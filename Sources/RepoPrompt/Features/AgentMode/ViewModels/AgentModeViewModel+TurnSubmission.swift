@@ -19,7 +19,6 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
-@MainActor
 extension AgentModeViewModel {
     // MARK: - User Interaction
 
@@ -27,7 +26,8 @@ extension AgentModeViewModel {
         _ token: AgentSessionLinkRunCatalogRouteToken,
         tabID: UUID
     ) -> Bool {
-        mcpRuntime.hasCurrentRunCatalogRouteToken(token, tabID: tabID)
+        _ = mcpRuntime
+        return runtimeHost.w25HasCurrentRunCatalogRouteToken(token, tabID: tabID)
     }
 
     /// Submit a user message to the agent
@@ -48,7 +48,7 @@ extension AgentModeViewModel {
         guard let sourceTabID = currentTabID else {
             return .blocked(message: "")
         }
-        guard let target = makeComposerSubmitTarget(tabID: sourceTabID, session: sessions[sourceTabID]) else {
+        guard let target = makeComposerSubmitTarget(tabID: sourceTabID, session: nil) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         return await submitUserTurnCreatingSessionIfNeeded(text: text, target: target)
@@ -56,446 +56,191 @@ extension AgentModeViewModel {
 
     @discardableResult
     func submitUserTurnCreatingSessionIfNeeded(
-        text: String,
-        target: AgentComposerSubmitTarget,
-        draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
-        peerInput: (any AgentPeerComposerInput)? = nil,
-        createAndActivateSessionTab: (() async -> UUID?)? = nil
+        text: String, target: AgentComposerSubmitTarget, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
+        peerInput: (any AgentPeerComposerInput)? = nil, createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
-        let attempt = AgentComposerSubmitAttempt(
-            id: peerInput?.id ?? UUID(),
-            target: target,
-            inputRevision: 0,
-            noticeRevision: 0,
-            rawDraftSnapshot: text, draftOrigin: draftOrigin
+        await runtimeHost.w25SubmitUserTurnCreatingSessionIfNeeded(
+            text: text, target: target, draftOrigin: draftOrigin, peerInput: peerInput,
+            createOverride: w25CreateOverride(createAndActivateSessionTab),
+            ui: w25FirstSendExecutionBridge, bridge: w25UserTurnBridge, local: w25LocalComposerBridge
         )
-        switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
-        case let .claimed(claim):
-            if draftOrigin == .peerWindow {
-                claim.retainPeerInput(peerInput)
-            }
-            let result = await executeComposerSubmitAttempt(
-                text: text,
-                claim: claim,
-                createAndActivateSessionTab: createAndActivateSessionTab
-            )
-            if result == .submitted { claim.scope.submissions.endCopyWithoutRow(claim) }
-            return result
-        case .rejected:
-            return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
     }
 
     @discardableResult
     func executeComposerSubmitAttempt(
-        text: String,
-        claim: AgentComposerSubmitClaim,
-        createAndActivateSessionTab: (() async -> UUID?)? = nil
+        text: String, claim: AgentComposerSubmitClaim, createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
-        let target = claim.attempt.target
-        let claimedSourceSession = claim.sourceSession
-        // Even a late, already-withdrawn executor must acknowledge its original producer.
-        defer { releaseComposerSubmitClaim(claim) }
-        guard !Task.isCancelled, claim.cancellation.beginExecution(), claim.scope.submissions.isCurrent(claim) else {
-            return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
+        await runtimeHost.w25ExecuteComposerSubmitAttempt(
+            text: text, claim: claim, createOverride: w25CreateOverride(createAndActivateSessionTab),
+            ui: w25FirstSendExecutionBridge, bridge: w25UserTurnBridge, local: w25LocalComposerBridge
+        )
+    }
 
-        switch target.route {
-        case .existingAgentSession:
-            // A canonical command already proved that its writer is restored. Going back
-            // through the active window here could adopt a successor or refuse on detach.
-            let preparedSession = if claim.canonicalHost != nil {
-                claimedSourceSession
-            } else {
-                await ensureSessionReady(tabID: target.tabID)
-            }
-            guard !Task.isCancelled, preparedSession === claimedSourceSession, sessions[target.tabID] === preparedSession,
-                  claim.ownsInput(to: preparedSession)
-            else {
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            // Recorded once the session is restored, so restoring it is not taken for a change.
-            claim.captureModelSelection(composerModelSelection(of: preparedSession, claim: claim))
-            if let host = claim.canonicalHost {
-                do {
-                    try await host.requireComposerWorkspace(claim)
-                } catch {
-                    if claim.cancellation.isWithdrawn { return .blocked(message: "") }
-                    return .blocked(message: (error as? LocalizedError)?.errorDescription ?? Self.staleComposerSubmitTargetMessage)
+    private func w25CreateOverride(_ callback: (() async -> UUID?)?) -> (@Sendable () async -> UUID?)? {
+        guard let callback else { return nil }
+        return { @MainActor in await callback() }
+    }
+
+    private var w25FirstSendExecutionBridge: AgentSessionRuntimeHost.W25FirstSendExecutionBridge {
+        let host = runtimeHost
+        let staleMessage = Self.staleComposerSubmitTargetMessage
+        return .init(
+            ensureReady: { [weak self] tabID in await self?.w25EnsureReady(tabID: tabID, host: host) },
+            materialize: { [weak self] tabID in await self?.w25Materialize(tabID: tabID, host: host) },
+            claim: { [weak self] attempt in await self?.w25Claim(attempt, host: host) ?? .rejected(.missingSession) },
+            createTab: { [weak self] claim in await self?.w25CreateTab(claim, host: host) },
+            rejectionReason: { [weak self] target, identity in
+                guard let self else { return "source_session_identity_mismatch" }
+                return await w25RejectionReason(target: target, identity: identity, host: host)
+            },
+            reject: { [weak self] target, reason in await self?.w25Reject(target: target, reason: reason, host: host) },
+            syncComposer: { [weak self] tabID, pills, onlyIfCurrent in
+                await self?.w25SyncComposer(tabID: tabID, pills: pills, onlyIfCurrent: onlyIfCurrent, host: host)
+            },
+            applyBindings: { [weak self] tabID, identity in
+                await self?.w25ApplyBindings(tabID: tabID, identity: identity, host: host)
+            },
+            movePending: { [weak self] id, tabID in await self?.movePendingComposerSubmission(id: id, to: tabID) },
+            hasWorkspaceResources: { [weak self] in await self?.w25HasWorkspaceResources() == true },
+            admitWorktree: { [weak self] id in
+                guard let self else {
+                    throw AgentSessionWorktreeRuntime.InitialPreparationError.unavailable(staleMessage)
                 }
-            }
-            guard !Task.isCancelled, sessions[target.tabID] === preparedSession, claim.ownsInput(to: preparedSession) else {
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            if let message = preparedSession.operationAdmissionFailureMessage {
-                return .blocked(message: message)
-            }
-            if claim.canonicalHost == nil, let rejectionReason = submitTargetRejectionReason(
-                target,
-                session: preparedSession,
-                validateSubmissionToken: false
-            ) {
-                logRejectedSubmitTarget(target, session: preparedSession, reason: rejectionReason)
-                resyncAfterRejectedSubmitTarget(target)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            let pendingState = Self.pendingUserTurnState(from: preparedSession)
-            guard let initialLocation = target.expectedInitialStartLocation,
-                  initialLocation != .local,
-                  pendingState.initialStartLocation == initialLocation
-            else {
-                let result = await submitClaimedComposerUserTurn(
-                    text: text,
-                    claim: claim,
-                    session: preparedSession,
-                    destinationTabID: target.tabID
-                )
-                if result == .submitted {
-                    clearComposerDraftIfUnchanged(for: claim)
-                }
-                return result
-            }
-            let sourceSnapshot = FirstSendSourceSnapshot(session: preparedSession)
-            claim.cancellation.ownsInitialPreparation(on: preparedSession)
-            AgentSessionComposerSubmitRuntime.beginInitialWorktreePreparation(for: preparedSession)
-            syncComposerUIState(tabID: target.tabID)
-            ui.statusPills.update(makeStatusPillsSnapshot())
-            defer {
-                AgentSessionComposerSubmitRuntime.endInitialWorktreePreparation(for: preparedSession)
-                if target.tabID == currentTabID {
-                    syncComposerUIState(tabID: target.tabID)
-                    ui.statusPills.update(makeStatusPillsSnapshot())
-                }
-            }
-            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
-                return blocked
-            }
-            do {
-                try await prepareInitialExecutionLocation(initialLocation, for: preparedSession) {
-                    !Task.isCancelled
-                        && self.composerSubmitRuntime.isCurrent(claim)
-                        && self.sessions[target.tabID] === preparedSession
-                        && self.composerSourceAgentSessionID(
-                            tabID: target.tabID,
-                            session: preparedSession
-                        ) == target.expectedSourceAgentSessionID
-                        && sourceSnapshot.matches(self.sessions[target.tabID])
-                        && Self.pendingUserTurnState(from: preparedSession) == pendingState
-                }
-            } catch {
-                return .blocked(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
-            }
-            guard composerSourceAgentSessionID(tabID: target.tabID, session: preparedSession)
-                == target.expectedSourceAgentSessionID
-            else {
-                logRejectedSubmitTarget(target, session: preparedSession, reason: "agent_session_id_mismatch")
-                resyncAfterRejectedSubmitTarget(target)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            guard !Task.isCancelled,
-                  composerSubmitRuntime.isCurrent(claim),
-                  sessions[target.tabID] === preparedSession,
-                  sourceSnapshot.matches(sessions[target.tabID]),
-                  Self.pendingUserTurnState(from: preparedSession) == pendingState
-            else {
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
-                return blocked
-            }
-            AgentSessionComposerSubmitRuntime.consumeInitialStartLocation(for: preparedSession)
-            if target.tabID == currentTabID {
-                applySessionToBindings(preparedSession)
-            }
-            let result = await submitClaimedComposerUserTurn(
-                text: text,
-                claim: claim,
-                session: preparedSession,
-                destinationTabID: target.tabID
-            )
-            if result == .submitted {
-                clearComposerDraftIfUnchanged(for: claim)
-            }
-            return result
-        case .createAgentSessionFromSourceTab:
-            let sourceSession = claimedSourceSession
-            claim.captureModelSelection(composerModelSelection(of: sourceSession, claim: claim))
-            if createAndActivateSessionTab == nil, let draft = claim.foregroundDraftCarrier, let host = claim.canonicalHost {
-                let result = await sendFromForegroundDraft(text, claim: claim, host: host, draft: draft)
-                if result == .submitted {
-                    clearComposerDraftIfUnchanged(for: claim)
-                }
-                return result
-            }
-            let sourceSnapshot = FirstSendSourceSnapshot(session: sourceSession)
-            let pendingState = Self.pendingUserTurnState(from: sourceSession)
-            let preparesExecutionLocation = pendingState.initialStartLocation != .local
-            if preparesExecutionLocation {
-                claim.cancellation.ownsInitialPreparation(on: sourceSession)
-                AgentSessionComposerSubmitRuntime.beginInitialWorktreePreparation(for: sourceSession)
-                syncComposerUIState(tabID: target.tabID)
-                ui.statusPills.update(makeStatusPillsSnapshot())
-            }
-            defer {
-                if preparesExecutionLocation {
-                    AgentSessionComposerSubmitRuntime.endInitialWorktreePreparation(for: sourceSession)
-                    if target.tabID == currentTabID {
-                        syncComposerUIState(tabID: target.tabID)
-                        ui.statusPills.update(makeStatusPillsSnapshot())
-                    }
-                }
-            }
-            let newTabID = if let createAndActivateSessionTab {
-                await createAndActivateSessionTab()
-            } else {
-                await self.createAndActivateSessionTab(composerClaim: claim)
-            }
-            guard let destinationTabID = newTabID else {
-                return .blocked(message: "Failed to create a new agent session.")
-            }
-            guard !Task.isCancelled,
-                  composerSubmitRuntime.isCurrent(claim)
-            else {
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            guard sessions[target.tabID] === sourceSession else {
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            if let rejectionReason = submitTargetRejectionReason(
-                target,
-                session: sourceSession,
-                validateSubmissionToken: false
-            ) {
-                logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: rejectionReason)
-                resyncAfterRejectedSubmitTarget(target)
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            guard composerSubmitRuntime.isCurrent(claim),
-                  sourceSnapshot.matches(sessions[target.tabID])
-            else {
-                logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: "source_pending_state_changed")
-                resyncAfterRejectedSubmitTarget(target)
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            guard destinationTabID != target.tabID else {
-                logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: "invalid_first_send_destination")
-                resyncAfterRejectedSubmitTarget(target)
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: "Failed to create a new agent session.")
-            }
-            let destinationSession = session(for: destinationTabID)
-            guard isFreshFirstSendDestination(destinationSession),
-                  claim.cancellation.destination === destinationSession || composerSubmitRuntime.alias(claim, to: destinationSession)
-            else {
-                logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: "invalid_first_send_destination")
-                resyncAfterRejectedSubmitTarget(target)
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: "Failed to create a new agent session.")
-            }
-            movePendingComposerSubmission(claim, to: destinationTabID)
-            if preparesExecutionLocation {
-                claim.cancellation.ownsInitialPreparation(on: destinationSession)
-                AgentSessionComposerSubmitRuntime.beginInitialWorktreePreparation(for: destinationSession)
-                syncComposerUIState(tabID: destinationTabID)
-            }
-            defer {
-                if preparesExecutionLocation {
-                    AgentSessionComposerSubmitRuntime.endInitialWorktreePreparation(for: destinationSession)
-                    if destinationTabID == currentTabID {
-                        syncComposerUIState(tabID: destinationTabID)
-                    }
-                }
-            }
-            let destinationBinding = destinationSession.persistentSessionBindingIdentity
-            sourceSnapshot.applySessionSettings(to: destinationSession)
-            if !pendingState.isEmpty {
-                installPendingUserTurnState(pendingState, on: destinationSession)
-            }
-            if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                clearPendingUserTurnState(on: destinationSession)
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return blocked
-            }
-            if preparesExecutionLocation {
-                do {
-                    try await prepareInitialExecutionLocation(pendingState.initialStartLocation, for: destinationSession) {
-                        !Task.isCancelled
-                            && self.composerSubmitRuntime.isCurrent(claim)
-                            && self.sessions[destinationTabID] === destinationSession
-                            && destinationSession.persistentSessionBindingIdentity == destinationBinding
-                            && self.sessions[target.tabID] === sourceSession
-                            && sourceSnapshot.matches(self.sessions[target.tabID])
-                            && Self.pendingUserTurnState(from: destinationSession) == pendingState
-                    }
-                } catch {
-                    if sessions[destinationTabID] === destinationSession,
-                       destinationSession.persistentSessionBindingIdentity == destinationBinding
-                    {
-                        clearPendingUserTurnState(on: destinationSession)
-                    }
-                    await discardFreshFirstSendDestinationIfPossible(
-                        destinationTabID,
-                        claim: claim
-                    )
-                    return .blocked(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
-                }
-            }
-            guard !Task.isCancelled,
-                  composerSubmitRuntime.isCurrent(claim),
-                  sessions[destinationTabID] === destinationSession,
-                  destinationSession.persistentSessionBindingIdentity == destinationBinding,
-                  sessions[target.tabID] === sourceSession,
-                  sourceSnapshot.matches(sessions[target.tabID]),
-                  Self.pendingUserTurnState(from: destinationSession) == pendingState
-            else {
-                if sessions[destinationTabID] === destinationSession,
-                   destinationSession.persistentSessionBindingIdentity == destinationBinding
-                {
-                    clearPendingUserTurnState(on: destinationSession)
-                }
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                clearPendingUserTurnState(on: destinationSession)
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return blocked
-            }
-            AgentSessionComposerSubmitRuntime.consumeInitialStartLocation(for: destinationSession)
-            if destinationTabID == currentTabID {
-                applySessionToBindings(destinationSession)
-            }
-            let result = await submitClaimedComposerUserTurn(
-                text: text,
-                claim: claim,
-                session: destinationSession,
-                destinationTabID: destinationTabID
-            )
-            guard result == .submitted else {
-                if sessions[destinationTabID] === destinationSession,
-                   destinationSession.persistentSessionBindingIdentity == destinationBinding
-                {
-                    clearPendingUserTurnState(on: destinationSession)
-                }
-                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
-                return result
-            }
-            guard !Task.isCancelled, sessions[destinationTabID] === destinationSession,
-                  destinationSession.persistentSessionBindingIdentity == destinationBinding,
-                  claim.ownsInput(to: destinationSession) else { return result }
-            clearPendingUserTurnState(on: sourceSession)
-            clearComposerDraftIfUnchanged(for: claim)
-            return result
+                return try await w25AdmitWorktree(sessionID: id, host: host)
+            },
+            sessionName: { [weak self] in await self?.resolvedSessionDisplayName(for: $0) ?? "" },
+            discardInfo: { [weak self] tabID in
+                await self?.w25DiscardInfo(tabID: tabID, host: host) ?? (false, true, false, false)
+            },
+            closeCarrier: { [weak self] tabID, isCurrent in
+                await self?.w25CloseCarrier(tabID: tabID, host: host, isCurrent: isCurrent)
+            },
+            removeUncarriedSession: { [weak self] tabID in
+                await self?.w25RemoveUncarriedSession(tabID: tabID, host: host)
+            },
+            focusSource: { [weak self] tabID in await self?.w25FocusSource(tabID: tabID, host: host) }
+        )
+    }
+
+    private func w25EnsureReady(tabID: UUID, host: AgentSessionRuntimeHost) async -> ObjectIdentifier? {
+        let session = await ensureSessionReady(tabID: tabID)
+        return runtimeHost === host ? ObjectIdentifier(session) : nil
+    }
+
+    private func w25Materialize(tabID: UUID, host: AgentSessionRuntimeHost) -> ObjectIdentifier? {
+        guard runtimeHost === host else { return nil }
+        return ObjectIdentifier(session(for: tabID))
+    }
+
+    private func w25Claim(_ attempt: AgentComposerSubmitAttempt, host: AgentSessionRuntimeHost) -> AgentComposerSubmitClaimResult {
+        guard runtimeHost === host else { return .rejected(.missingSession) }
+        return claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+    }
+
+    private func w25CreateTab(_ claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost) async -> UUID? {
+        guard runtimeHost === host else { return nil }
+        return await createAndActivateSessionTab(composerClaim: claim)
+    }
+
+    private func w25RejectionReason(
+        target: AgentComposerSubmitTarget, identity: ObjectIdentifier, host: AgentSessionRuntimeHost
+    ) -> String? {
+        guard runtimeHost === host, let session = sessions[target.tabID], ObjectIdentifier(session) == identity else {
+            return "source_session_identity_mismatch"
         }
+        return submitTargetRejectionReason(target, session: session, validateSubmissionToken: false)
+    }
+
+    private func w25Reject(target: AgentComposerSubmitTarget, reason: String, host: AgentSessionRuntimeHost) {
+        guard runtimeHost === host else { return }
+        logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: reason)
+        resyncAfterRejectedSubmitTarget(target)
+    }
+
+    private func w25SyncComposer(tabID: UUID, pills: Bool, onlyIfCurrent: Bool, host: AgentSessionRuntimeHost) {
+        guard runtimeHost === host, !onlyIfCurrent || currentTabID == tabID else { return }
+        syncComposerUIState(tabID: tabID)
+        if pills { ui.statusPills.update(makeStatusPillsSnapshot()) }
+    }
+
+    private func w25ApplyBindings(tabID: UUID, identity: ObjectIdentifier, host: AgentSessionRuntimeHost) {
+        guard runtimeHost === host, currentTabID == tabID,
+              let session = sessions[tabID], ObjectIdentifier(session) == identity else { return }
+        applySessionToBindings(session)
+    }
+
+    private func w25HasWorkspaceResources() -> Bool {
+        workspaceManager?.activeWorkspace?.repoPaths.first != nil && promptManager != nil
+    }
+
+    private func w25AdmitWorktree(sessionID: UUID, host: AgentSessionRuntimeHost) async throws -> AgentSessionWorktreeRuntime.Admission {
+        guard runtimeHost === host else {
+            throw AgentSessionWorktreeRuntime.InitialPreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
+        }
+        return try await admitWorktreeTransition(forSessionID: sessionID)
+    }
+
+    private func w25DiscardInfo(tabID: UUID, host: AgentSessionRuntimeHost) -> (Bool, Bool, Bool, Bool) {
+        guard runtimeHost === host else { return (false, true, false, false) }
+        return (
+            true, workspaceManager?.composeTab(with: tabID)?.isPinned == true,
+            promptManager?.currentComposeTabs.contains { $0.id == tabID } == true, currentTabID == tabID
+        )
+    }
+
+    private func w25CloseCarrier(tabID: UUID, host: AgentSessionRuntimeHost, isCurrent: @escaping () -> Bool) async {
+        guard runtimeHost === host else { return }
+        _ = await promptManager?.closeComposeTab(
+            tabID, deletionOrigin: .automaticDiscard,
+            isMutationContextCurrent: { [weak self] in
+                self?.runtimeHost === host && self?.workspaceManager?.composeTab(with: tabID)?.isPinned != true && isCurrent()
+            }
+        )
+    }
+
+    private func w25RemoveUncarriedSession(tabID: UUID, host: AgentSessionRuntimeHost) {
+        guard runtimeHost === host else { return }
+        removeRuntimeSession(tabID: tabID)
+        sessionIndexStore.removeSortDate(forTabID: tabID)
+        removePendingUIRefresh(for: tabID)
+    }
+
+    private func w25FocusSource(tabID: UUID, host: AgentSessionRuntimeHost) async {
+        guard runtimeHost === host else { return }
+        await promptManager?.switchComposeTab(tabID, focusIntent: .preservesLiveText)
+    }
+
+    private var w25LocalComposerBridge: AgentSessionRuntimeHost.W25LocalComposerBridge {
+        .init(
+            projectBinding: { [weak self] tabID, sessionID, workspaceID in
+                await self?.w25ProjectBinding(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
+            },
+            movePending: { [weak self] attemptID, tabID in await self?.movePendingComposerSubmission(id: attemptID, to: tabID) },
+            armComputerUse: { [self] session, isCurrent in
+                await armComputerUseForLocalUser(session: session, inputIsCurrent: isCurrent)
+            }
+        )
+    }
+
+    private func w25ProjectBinding(tabID: UUID, sessionID: UUID, workspaceID: UUID) {
+        _ = workspaceManager?.compareAndSetActiveAgentSessionID(
+            expected: nil, replacement: sessionID, forTabID: tabID, inWorkspaceID: workspaceID
+        )
     }
 
     func sendFromForegroundDraft(
         _ text: String, claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost, draft: ComposeTabState
     ) async -> UserTurnSubmissionResult {
-        let session = claim.sourceSession
-        guard let workspaceID = host.workspaceActivation?.key.owner.workspaceID else {
-            return .blocked(message: "This draft’s workspace is unavailable.")
-        }
-        if let blocked = preflightInitialUserTurn(text: text, session: session) { return blocked }
-        func projectSavedBinding() {
-            guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
-                  binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID
-            else { return }
-            _ = workspaceManager?.compareAndSetActiveAgentSessionID(
-                expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
-            )
-            if currentTabID == session.tabID, sessions[session.tabID] === session {
-                updateBindingsFromSession(session)
-            }
-        }
-        let prepared: (command: AgentSessionRuntimeStore.Command, stopFence: AgentRunStartStopFence)
-        do {
-            prepared = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
-        } catch {
-            projectSavedBinding()
-            if Task.isCancelled || claim.cancellation.isWithdrawn { return .blocked(message: "") }
-            return .blocked(message: (error as? LocalizedError)?.errorDescription ?? "Couldn’t send this message. Your draft was kept.")
-        }
-        guard !Task.isCancelled, !claim.cancellation.isWithdrawn else { return .blocked(message: "") }
-        guard claim.scope.submissions.isCurrent(claim), prepared.command.isCurrent,
-              prepared.command.writer.session === session, prepared.stopFence.permitsStart(of: session),
-              sessions[session.tabID] === session, session.persistentSessionBindingIdentity == prepared.command.writer.binding
-        else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-        projectSavedBinding()
-        return await submitClaimedComposerUserTurn(
-            text: text, claim: claim, session: session, destinationTabID: session.tabID, stopFence: prepared.stopFence
-        )
+        await runtimeHost.w25SendFromForegroundDraft(text, claim: claim, host: host, draft: draft, bridge: w25UserTurnBridge, local: w25LocalComposerBridge)
     }
 
-    /// Local consent belongs to the validated destination, not the source tab that
-    /// supplied the draft. Raw MCP/delivered submissions never pass through this seam.
     func submitClaimedComposerUserTurn(
-        text: String,
-        claim: AgentComposerSubmitClaim,
-        session: TabSession,
-        destinationTabID: UUID,
-        stopFence: AgentRunStartStopFence? = nil
+        text: String, claim: AgentComposerSubmitClaim, session: TabSession, destinationTabID: UUID, stopFence: AgentRunStartStopFence? = nil
     ) async -> UserTurnSubmissionResult {
-        let binding = session.persistentSessionBindingIdentity
-        func inputIsCurrent() -> Bool {
-            !Task.isCancelled && sessions[destinationTabID] === session && session.persistentSessionBindingIdentity == binding
-                && claim.ownsInput(to: session) && stopFence?.permitsStart(of: session) != false
-        }
-        guard inputIsCurrent() else {
-            return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
-        movePendingComposerSubmission(claim, to: destinationTabID)
-        if let invocation = resolvedNativeSlashCommand(in: text, session: session),
-           invocation.command == .computerUse,
-           !CodexComputerUseWorkflow.isOffCommand(argumentsText: invocation.argumentsText)
-        {
-            if let message = await armComputerUseForLocalUser(session: session, inputIsCurrent: { inputIsCurrent() }) {
-                return .blocked(message: message)
-            }
-            guard inputIsCurrent() else {
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-        }
-        guard inputIsCurrent() else {
-            return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
-        return await submitClaimedOrdinaryUserTurn(
-            text: text, tabID: destinationTabID, session: session, claim: claim,
-            rawDraftText: claim.attempt.rawDraftSnapshot, composerOrigin: .localComposer, stopFence: stopFence
+        await runtimeHost.w25SubmitClaimedComposerUserTurn(
+            text: text, claim: claim, session: session, destinationTabID: destinationTabID, stopFence: stopFence,
+            bridge: w25UserTurnBridge, local: w25LocalComposerBridge
         )
-    }
-
-    /// Scheduled attachment admission must remain joined to the composer claim, just like
-    /// provider-switch admission; `.submitted` from the synchronous ingress is only scheduling.
-    private func submitClaimedOrdinaryUserTurn(
-        text: String, tabID: UUID, session: TabSession, claim: AgentComposerSubmitClaim, rawDraftText: String,
-        composerOrigin: AgentUserInputOrigin, stopFence: AgentRunStartStopFence? = nil
-    ) async -> UserTurnSubmissionResult {
-        guard !Task.isCancelled, sessions[tabID] === session, claim.ownsInput(to: session),
-              claim.keepsModelSelection(of: session), stopFence?.permitsStart(of: session) != false else {
-            return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
-        var pending: Task<UserTurnSubmissionResult, Never>?
-        let immediate = submitUserTurn(
-            text: text, tabID: tabID, rawDraftText: rawDraftText, composerOrigin: composerOrigin,
-            providerSwitchClaim: claim, scheduledProviderSwitchSubmission: { pending = $0 }, stopFence: stopFence
-        )
-        if let pending {
-            return await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
-        }
-        return immediate
-    }
-
-    /// A Claude effort the session has not stored yet is resolved first, as its first reader would do.
-    private func composerModelSelection(of session: TabSession, claim: AgentComposerSubmitClaim) -> AgentComposerModelSelection {
-        if session.selectedAgent.usesClaudeTooling {
-            _ = (claim.canonicalHost?.claudeCoordinator ?? claudeCoordinator).currentClaudeEffortLevel(for: session)
-        }
-        return session.composerModelSelection
     }
 
     @discardableResult
@@ -504,7 +249,7 @@ extension AgentModeViewModel {
         sourceTabID: UUID,
         createAndActivateSessionTab: @escaping () async -> UUID?
     ) async -> UserTurnSubmissionResult {
-        guard let target = makeComposerSubmitTarget(tabID: sourceTabID, session: sessions[sourceTabID]) else {
+        guard let target = makeComposerSubmitTarget(tabID: sourceTabID, session: nil) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         return await submitUserTurnCreatingSessionIfNeeded(
@@ -514,157 +259,42 @@ extension AgentModeViewModel {
         )
     }
 
-    @MainActor
-    private struct FirstSendSourceSnapshot {
-        let model: AgentComposerModelSelection
-        let autoEditEnabled: Bool
-        let selectedWorkflow: AgentWorkflowDefinition?
-        let attachments: [AgentFileAttachment]
-        let taggedFileAttachments: [AgentTaggedFileAttachment]
-        let initialStartLocation: InitialStartLocation
-
-        init(session: TabSession) {
-            model = session.composerModelSelection
-            autoEditEnabled = session.autoEditEnabled
-            selectedWorkflow = session.selectedWorkflow
-            attachments = session.pendingFileAttachments
-            taggedFileAttachments = session.pendingTaggedFileAttachments
-            initialStartLocation = session.pendingInitialStartLocation
-        }
-
-        func matches(_ session: TabSession?) -> Bool {
-            guard let session else { return false }
-            return model == session.composerModelSelection
-                && autoEditEnabled == session.autoEditEnabled
-                && selectedWorkflow == session.selectedWorkflow
-                && attachments == session.pendingFileAttachments
-                && taggedFileAttachments == session.pendingTaggedFileAttachments
-                && initialStartLocation == session.pendingInitialStartLocation
-        }
-
-        func applySessionSettings(to session: TabSession) {
-            AgentSessionComposerSubmitRuntime.applyFirstSendSettings(model, autoEditEnabled: autoEditEnabled, to: session)
-        }
-    }
-
     func isFreshFirstSendDestination(_ session: TabSession) -> Bool {
-        session.isEmptyFirstSendDestination
-            && session.selectedWorkflow == nil
+        runtimeHost.w25IsFreshFirstSendDestination(session)
     }
 
     func preflightInitialUserTurn(
         text: String, session: TabSession, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session
     ) -> UserTurnSubmissionResult? {
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = draftOrigin.usesSessionAttachments ? session.pendingFileAttachments : []
-        let taggedFiles = draftOrigin.usesSessionAttachments ? session.pendingTaggedFileAttachments : []
-        guard !trimmedText.isEmpty || !attachments.isEmpty || !taggedFiles.isEmpty else {
-            return .blocked(message: "")
-        }
-        if let message = session.operationAdmissionFailureMessage {
-            return .blocked(message: message)
-        }
-        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
-            return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
-        }
-        let workflow = session.selectedWorkflow
-        if let workflow, resolvedNativeSlashCommand(in: trimmedText, session: session) == nil,
-           case let .unavailable(reason) = effectiveWorkflowAvailability(for: workflow, session: session)
-        {
-            return .blocked(message: reason.message)
-        }
-        if let nativeSlashCommand = resolvedNativeSlashCommand(in: trimmedText, session: session),
-           let validationFailure = validateNativeSlashCommandUsage(
-               nativeSlashCommand,
-               session: session,
-               attachments: attachments,
-               taggedFiles: taggedFiles,
-               activeWorkflow: workflow,
-               deferComputerUseRuntimeCheckUntilArming: true
-           )
-        {
-            return validationFailure
-        }
-        if resolvedNativeSlashCommand(in: trimmedText, session: session) == nil,
-           let validationFailure = validateSlashSkillUsage(in: trimmedText, activeWorkflow: workflow, agentKind: session.selectedAgent)
-        {
-            return validationFailure
-        }
-        return nil
+        runtimeHost.w25PreflightInitialUserTurn(text: text, session: session, draftOrigin: draftOrigin, bridge: w25UserTurnBridge)
     }
 
-    private typealias InitialNewWorktreePreparationError = AgentSessionWorktreeRuntime.InitialPreparationError
-
-    private func prepareInitialExecutionLocation(
-        _ choice: InitialStartLocation,
-        for session: TabSession,
-        validating operationIsCurrent: @escaping @MainActor () -> Bool
-    ) async throws {
-        guard let sessionID = session.activeAgentSessionID,
-              let workspaceManager,
-              let workspace = workspaceManager.activeWorkspace,
-              workspace.repoPaths.first != nil,
-              promptManager != nil
-        else {
-            throw InitialNewWorktreePreparationError.unavailable(
-                "Execution location requires an active Git-backed project workspace. Select Work locally or open a Git workspace."
-            )
-        }
-        guard !Task.isCancelled,
-              isReadyForInitialNewWorktreeCommit(session),
-              operationIsCurrent()
-        else {
-            throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
-        }
-        func originIsCurrent() -> Bool {
-            !Task.isCancelled && isReadyForInitialNewWorktreeCommit(session) && operationIsCurrent()
-        }
-        let admission: AgentSessionWorktreeRuntime.Admission
-        do {
-            admission = try await admitWorktreeTransition(forSessionID: sessionID)
-        } catch {
-            guard originIsCurrent() else {
-                throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
-            }
-            throw error
-        }
-        guard originIsCurrent() else {
-            throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
-        }
-        try await admission.command.writer.scope.worktrees.prepareInitialExecutionLocation(
-            choice, admission: admission, sessionName: resolvedSessionDisplayName(for: session.tabID),
-            operationIsCurrent: operationIsCurrent,
-            revalidateResources: { try await admission.resources.validatePlacement?() }
+    var w25UserTurnBridge: AgentSessionRuntimeHost.W25UserTurnBridge {
+        .init(
+            prepared: w25PreparedTurnBridge, availability: agentAvailabilityContext,
+            materialize: { [self] in session(for: $0) },
+            unavailableMessage: { [self] in unavailableAgentMessage(for: $0) },
+            retireTimedOutStop: { [self] in retireTimedOutManagedStopIfEligible($0) },
+            refreshSkills: { [weak self] in self?.scheduleSkillCatalogRefresh() },
+            codexFenceMessage: { CodexManagedSessionFence.shared.isFenced ? CodexManagedSessionFence.blockedMessage : nil },
+            hydrate: { [weak self] in await self?.prepareSessionForRunStart(tabID: $0, session: $1) },
+            isMarkedActive: { [weak self] in self?.tabsWithActiveAgentRun.contains($0) == true },
+            setMarkedActive: { [weak self] in self?.setAgentRunActive($0, isActive: $1) },
+            publishRunStart: { [weak self] tabID, identity in
+                await self?.w25PublishRunStart(tabID: tabID, identity: identity)
+            },
+            clearMarkedActive: { [weak self] in await self?.setAgentRunActive($0, isActive: false) },
+            initializeRunService: { [weak self] in await self?.w25InitializeRunService() }
         )
     }
 
-    private func isReadyForInitialNewWorktreeCommit(_ session: TabSession) -> Bool {
-        AgentSessionWorktreeRuntime.isReadyForInitialWorktreeCommit(session)
+    private func w25PublishRunStart(tabID: UUID, identity: ObjectIdentifier) {
+        guard let session = sessions[tabID], ObjectIdentifier(session) == identity else { return }
+        publishActiveAgentRunStartedAt(for: tabID, session: session)
     }
 
-    private func discardFreshFirstSendDestinationIfPossible(
-        _ tabID: UUID, claim: AgentComposerSubmitClaim
-    ) async {
-        let sourceTabID = claim.attempt.sourceTabID
-        guard claim.scope === runtimeSessionStore, tabID != sourceTabID, let session = sessions[tabID],
-              claim.cancellation.destination == nil || claim.cancellation.destination === session
-        else { return }
-        func ownsDiscard() -> Bool {
-            claim.scope === runtimeSessionStore && sessions[tabID] === session && isFreshFirstSendDestination(session)
-                && session.draftText.isEmpty && workspaceManager?.composeTab(with: tabID)?.isPinned != true
-        }
-        guard ownsDiscard() else { return }
-        let wasPresented = currentTabID == tabID
-        if promptManager?.currentComposeTabs.contains(where: { $0.id == tabID }) == true {
-            await promptManager?.closeComposeTab(tabID, deletionOrigin: .automaticDiscard, isMutationContextCurrent: ownsDiscard)
-        } else {
-            removeRuntimeSession(tabID: tabID)
-            sessionIndexStore.removeSortDate(forTabID: tabID)
-            removePendingUIRefresh(for: tabID)
-        }
-        if wasPresented, claim.scope === runtimeSessionStore, sessions[sourceTabID] === claim.sourceSession {
-            await promptManager?.switchComposeTab(sourceTabID, focusIntent: .preservesLiveText)
-        }
+    private func w25InitializeRunService() {
+        _ = runService
     }
 
     @discardableResult
@@ -682,252 +312,11 @@ extension AgentModeViewModel {
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil,
         stopFence: AgentRunStartStopFence? = nil
     ) -> UserTurnSubmissionResult {
-        let originatingHost = providerSwitchClaim?.canonicalHost
-        let session: TabSession
-        let availability: AgentModelCatalog.AvailabilityContext
-        if let claim = providerSwitchClaim, let originatingHost {
-            guard let target = claim.cancellation.runTarget, target.tabID == tabID, claim.ownsInput(to: target),
-                  let originatingAvailability = originatingHost.workspaceActivation?.modelAvailability
-            else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-            session = target
-            availability = originatingAvailability
-        } else {
-            session = self.session(for: tabID)
-            availability = agentAvailabilityContext
-        }
-        guard stopFence?.permitsStart(of: session) != false else {
-            return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draftOrigin = providerSwitchClaim?.attempt.draftOrigin ?? .session
-        let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
-        let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
-        let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
-        }
-        guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {
-            return .blocked(message: "")
-        }
-        let nativeSlashCommand = resolvedNativeSlashCommand(in: trimmedText, session: session)
-        if remoteInterviewFirst == true, nativeSlashCommand?.command.behavior == .controlPlane {
-            return .blocked(message: "Interview first requires a message that starts an agent turn.")
-        }
-        if let nativeSlashCommand,
-           nativeSlashCommand.command == .computerUse,
-           CodexComputerUseWorkflow.isOffCommand(argumentsText: nativeSlashCommand.argumentsText)
-        {
-            guard isLocalComposerInput, codexAttemptID == nil else {
-                return .blocked(message: "Computer Use accepts only local-user input.")
-            }
-            guard attachmentsToSend.isEmpty, taggedFilesToSend.isEmpty else {
-                return .blocked(message: "/computer-use off does not accept attachments or tagged files.")
-            }
-            // Off is local control: no hydration, provider input, or companion availability
-            // is required. Fence immediately, including while native startup is suspended.
-            let releaseAdmission = AgentSessionComposerSubmitRuntime.beginComputerUseRevocation(for: session)
-            let binding = session.currentRestorationBindingToken
-            let cancellation = providerSwitchClaim?.cancellation
-            Task { @MainActor [weak self] in
-                defer { releaseAdmission() }
-                guard let self else { return }
-                await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
-                guard !Task.isCancelled, sessions[tabID] === session, session.currentRestorationBindingToken == binding,
-                      cancellation?.isWithdrawn != true, session.operationAdmissionFailureMessage == nil else { return }
-                AgentSessionComposerSubmitRuntime.recordComputerUseRevocation(for: session)
-                requestUIRefresh(tabID: tabID, urgent: true)
-                persistenceRuntime.scheduleSave(for: tabID)
-            }
-            return .submitted
-        }
-        if let message = session.operationAdmissionFailureMessage {
-            return .blocked(message: message)
-        }
-        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: availability) else {
-            return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
-        }
-        if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
-           !retireTimedOutManagedStopIfEligible(session)
-        {
-            return .blocked(message: "Stopping this run…")
-        }
-        if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
-            return .blocked(message: CodexManagedSessionFence.blockedMessage)
-        }
-
-        if originatingHost == nil || originatingHost === runtimeHost {
-            scheduleSkillCatalogRefresh()
-        }
-
-        let restorationSelectedWorkflow = session.selectedWorkflow
-        let activeWorkflow = session.selectedWorkflow
-        let restorationSelectedWorkflowMutationGeneration = session.userWorkflowSelectionMutationGeneration
-        let nativePreparedTurn: NativeSlashPreparedUserTurn?
-        if let nativeSlashCommand {
-            if let validationFailure = validateNativeSlashCommandUsage(
-                nativeSlashCommand,
-                session: session,
-                attachments: attachmentsToSend,
-                taggedFiles: taggedFilesToSend,
-                activeWorkflow: activeWorkflow
-            ) {
-                return validationFailure
-            }
-            switch nativeSlashCommand.command.behavior {
-            case .controlPlane:
-                let goalAction: CodexAgentModeCoordinator.GoalSlashAction? = nativeSlashCommand.command == .goal
-                    ? CodexAgentModeCoordinator.goalSlashAction(from: nativeSlashCommand.argumentsText)
-                    : nil
-                let progressRestoreState = beginNativeSlashControlProgressIfNeeded(
-                    command: nativeSlashCommand.command,
-                    action: goalAction,
-                    session: session
-                )
-                linkExecutionRuntime.agentSelfCompactCancelForAcceptedLocalInput(session)
-                appendOptimisticGoalObjectiveUserBubbleIfNeeded(
-                    action: goalAction,
-                    session: session,
-                    workflow: activeWorkflow,
-                    composerOrigin: isLocalComposerInput && codexAttemptID == nil ? composerOrigin : nil
-                )
-                recordManualComposerResult(.submitted, claim: providerSwitchClaim)
-                let bindingToken = session.currentRestorationBindingToken
-                let cancellation = providerSwitchClaim?.cancellation
-                Task { [weak self] in
-                    var result: CodexAgentModeCoordinator.NativeSlashCommandExecutionResult? = nil
-                    defer {
-                        if let codexAttemptID {
-                            let state: CodexSteerAckTracker.TerminalState = if Task.isCancelled || cancellation?.isWithdrawn == true {
-                                .cancelled
-                            } else if let result {
-                                switch result {
-                                case .succeeded: .controlAccepted
-                                case let .failed(message): .failed(message: message)
-                                }
-                            } else if self?.sessions[tabID] !== session || session.currentRestorationBindingToken != bindingToken {
-                                .stale(reason: "The tab session changed during the native Codex slash command.")
-                            } else {
-                                .stale(reason: "Native Codex slash command could not be delivered.")
-                            }
-                            AgentSessionComposerSubmitRuntime.resolveCodexInput(codexAttemptID, state: state, for: session)
-                        }
-                    }
-                    guard let self else { return }
-                    if let codexAttemptID {
-                        guard await AgentSessionComposerSubmitRuntime.awaitCodexInputAuthorization(codexAttemptID, for: session) else { return }
-                    }
-                    guard !Task.isCancelled, sessions[tabID] === session,
-                          session.currentRestorationBindingToken == bindingToken, cancellation?.isWithdrawn != true else { return }
-                    result = await submitNativeSlashCommandAfterHydration(
-                        tabID: tabID,
-                        invocation: nativeSlashCommand,
-                        selectedWorkflowForGoal: activeWorkflow,
-                        progressRestoreState: progressRestoreState,
-                        inputIsCurrent: { cancellation?.isWithdrawn != true }
-                    )
-                }
-                return .submitted
-            case .userTurnWrapper:
-                nativePreparedTurn = prepareNativeSlashPreparedUserTurn(nativeSlashCommand)
-            }
-        } else {
-            nativePreparedTurn = nil
-        }
-        if nativePreparedTurn == nil,
-           let validationFailure = validateSlashSkillUsage(in: trimmedText, activeWorkflow: activeWorkflow, agentKind: session.selectedAgent)
-        {
-            return validationFailure
-        }
-
-        // If no explicit workflow but a slash-skill is present, create a display-only
-        // workflow for the chat bubble so the user sees which skill was used.
-        // template is nil → wrapUserText is a no-op; actual expansion happens later
-        // via expandSlashSkillInvocationIfNeeded in the augmentation path.
-        let bubbleWorkflow: AgentWorkflowDefinition? = {
-            if let nativePreparedTurn {
-                return nativePreparedTurn.bubbleWorkflow
-            }
-            if activeWorkflow != nil {
-                return activeWorkflow
-            }
-            let input = originatingHost?.scope.installedProviderInput ?? providerInputRuntime
-            guard let invocation = input.resolvedSlashSkillInvocations(in: trimmedText, agentKind: session.selectedAgent).first else { return nil }
-            return invocation.definition.asBubbleWorkflowDefinition()
-        }()
-
-        if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
-            activeWorkflow, routeToolSupport: (originatingHost ?? runtimeHost).effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy
-        ) { return .blocked(message: reason.message) }
-
-        if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: originatingHost?.scope.linkExecution ?? linkExecutionRuntime) {
-            return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
-        }
-
-        // An unloaded payload may restore a pending switch. Its composer remains untouched until
-        // hydration and actual input admission finish.
-        if originatingHost == nil, usesSessionAttachments, session.pendingHandoff.providerSwitchDelivery == nil,
-           !(isLocalComposerInput && codexAttemptID == nil && !taggedFilesToSend.isEmpty),
-           session.activeAgentSessionID == nil || session.hasLoadedPersistedState
-        {
-            AgentSessionComposerSubmitRuntime.consumeStagedComposerInput(for: session)
-            selectedWorkflow = nil
-        }
-
-        if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
-            Self.logCodexDebug("[AgentModeVM][RunID] deferring send until hydration completes for tab \(tabID)")
-            guard let sessionID = session.activeAgentSessionID,
-                  let originalWriter = try? runtimeWriter(sessionID: sessionID),
-                  originalWriter.scope === runtimeSessionStore, originalWriter.session === session,
-                  originalWriter.isCurrent, !originalWriter.scope.isRetiring
-            else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-            linkExecutionRuntime.agentSelfCompactCancelForAcceptedLocalInput(session)
-            let stopFence = stopFence ?? AgentRunStartStopFence(session: session)
-            // This operation-local task retains its original owner until hydration settles;
-            // do not store it as a persistent session-owned task.
-            let deferred = Task<UserTurnSubmissionResult, Never> { [weak self] in
-                guard let self else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-                return await submitUserTurnAfterHydration(
-                    tabID: tabID,
-                    originalWriter: originalWriter,
-                    trimmedText: trimmedText,
-                    attachmentsToSend: attachmentsToSend,
-                    taggedFilesToSend: taggedFilesToSend,
-                    activeWorkflow: bubbleWorkflow,
-                    nativePreparedTurn: nativePreparedTurn,
-                    codexAttemptID: codexAttemptID,
-                    rawDraftText: rawDraftText,
-                    composerOrigin: composerOrigin,
-                    restorationSelectedWorkflow: restorationSelectedWorkflow,
-                    restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                    stopFence: stopFence,
-                    isLocalComposerInput: isLocalComposerInput,
-                    remoteInterviewFirst: remoteInterviewFirst,
-                    providerSwitchClaim: providerSwitchClaim
-                )
-            }
-            scheduledProviderSwitchSubmission?(deferred)
-            return .submitted
-        }
-
-        return submitPreparedUserTurn(
-            tabID: tabID,
-            session: session,
-            trimmedText: trimmedText,
-            attachmentsToSend: attachmentsToSend,
-            taggedFilesToSend: taggedFilesToSend,
-            activeWorkflow: bubbleWorkflow,
-            nativePreparedTurn: nativePreparedTurn,
-            codexAttemptID: codexAttemptID,
-            rawDraftText: rawDraftText,
-            composerOrigin: composerOrigin,
-            restorationSelectedWorkflow: restorationSelectedWorkflow,
-            restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-            stopFence: stopFence,
-            isLocalComposerInput: isLocalComposerInput,
-            remoteInterviewFirst: remoteInterviewFirst,
-            providerSwitchClaim: providerSwitchClaim,
-            scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission,
-            waitingInstructionReceipt: waitingInstructionReceipt
+        runtimeHost.w25SubmitUserTurn(
+            text: text, tabID: tabID, codexAttemptID: codexAttemptID,
+            rawDraftText: rawDraftText, composerOrigin: composerOrigin, isLocalComposerInput: isLocalComposerInput,
+            providerSwitchClaim: providerSwitchClaim, remoteAttachments: remoteAttachments, remoteInterviewFirst: remoteInterviewFirst,
+            scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission, waitingInstructionReceipt: waitingInstructionReceipt, stopFence: stopFence, bridge: w25UserTurnBridge
         )
     }
 
@@ -957,85 +346,14 @@ extension AgentModeViewModel {
         remoteInterviewFirst: Bool? = nil,
         providerSwitchClaim: AgentComposerSubmitClaim? = nil
     ) async -> UserTurnSubmissionResult {
-        let session = originalWriter.session
-        guard originalWriter.scope === runtimeSessionStore, sessions[tabID] === session,
-              originalWriter.ownsPersistentClaim
-        else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-        func rejected(_ message: String) -> UserTurnSubmissionResult {
-            if isLocalComposerInput, originalWriter.ownsPersistentClaim, sessions[tabID] === session,
-               providerSwitchClaim?.cancellation.isWithdrawn != true {
-                let submittedDraft = rawDraftText ?? trimmedText
-                restoreRejectedManualSubmissionComposerState(
-                    tabID: tabID, session: session,
-                    draftText: draftRuntime.text(for: tabID) == submittedDraft ? "" : submittedDraft,
-                    attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
-                    selectedWorkflow: restorationSelectedWorkflow,
-                    selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                    message: message
-                )
-            }
-            return .blocked(message: message)
-        }
-        guard originalWriter.isCurrent, !originalWriter.scope.isRetiring else {
-            return rejected(Self.staleComposerSubmitTargetMessage)
-        }
-        guard !Task.isCancelled, stopFence.permitsStart(of: session) else {
-            return rejected("This scheduled run was cancelled by Stop.")
-        }
-        if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
-            return rejected(CodexManagedSessionFence.blockedMessage)
-        }
-        await prepareSessionForRunStart(tabID: tabID, session: session)
-        guard originalWriter.isCurrent, sessions[tabID] === session,
-              providerSwitchClaim?.ownsInput(to: session) != false else {
-            return rejected(Self.staleComposerSubmitTargetMessage)
-        }
-        let hydratedSession = session
-        guard !Task.isCancelled, stopFence.permitsStart(of: hydratedSession)
-        else { return rejected("This scheduled run was cancelled by Stop.") }
-        if let message = hydratedSession.operationAdmissionFailureMessage { return rejected(message) }
-        guard case .success = originalWriter.admitCommand() else {
-            return rejected(Self.staleComposerSubmitTargetMessage)
-        }
-        let carriedSwitch = hydratedSession.pendingHandoff.providerSwitchDelivery != nil
-        var pending: Task<UserTurnSubmissionResult, Never>?
-        let immediate = submitPreparedUserTurn(
-            tabID: tabID,
-            session: hydratedSession,
-            trimmedText: trimmedText,
-            attachmentsToSend: attachmentsToSend,
-            taggedFilesToSend: taggedFilesToSend,
-            activeWorkflow: activeWorkflow,
-            nativePreparedTurn: nativePreparedTurn,
-            codexAttemptID: codexAttemptID,
-            rawDraftText: rawDraftText,
-            composerOrigin: composerOrigin,
-            restorationSelectedWorkflow: restorationSelectedWorkflow,
-            restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-            stopFence: stopFence,
-            isLocalComposerInput: isLocalComposerInput,
-            remoteInterviewFirst: remoteInterviewFirst,
-            providerSwitchClaim: providerSwitchClaim,
-            scheduledProviderSwitchSubmission: { pending = $0 }
+        await runtimeHost.w25SubmitUserTurnAfterHydration(
+            tabID: tabID, originalWriter: originalWriter, trimmedText: trimmedText,
+            attachmentsToSend: attachmentsToSend, taggedFilesToSend: taggedFilesToSend, activeWorkflow: activeWorkflow,
+            nativePreparedTurn: nativePreparedTurn, codexAttemptID: codexAttemptID, rawDraftText: rawDraftText,
+            composerOrigin: composerOrigin, restorationSelectedWorkflow: restorationSelectedWorkflow, restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
+            stopFence: stopFence, isLocalComposerInput: isLocalComposerInput, remoteInterviewFirst: remoteInterviewFirst,
+            providerSwitchClaim: providerSwitchClaim, bridge: w25UserTurnBridge
         )
-        let result: UserTurnSubmissionResult = if let pending {
-            await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
-        } else { immediate }
-        if case let .blocked(message) = result { return rejected(message) }
-        guard result == .submitted else { return result }
-        guard !Task.isCancelled, originalWriter.ownsPersistentClaim, sessions[tabID] === session,
-              stopFence.permitsStart(of: session), providerSwitchClaim?.ownsInput(to: session) != false else { return result }
-        if !carriedSwitch {
-            // Consume only the submitted snapshot, never B/W2 added while A/W1 was hydrating.
-            let clearWorkflow = isLocalComposerInput
-                && hydratedSession.userWorkflowSelectionMutationGeneration == restorationSelectedWorkflowMutationGeneration
-                && hydratedSession.selectedWorkflow == restorationSelectedWorkflow
-            AgentSessionComposerSubmitRuntime.consumeStagedComposerInput(
-                for: hydratedSession, attachments: attachmentsToSend, tags: taggedFilesToSend, clearWorkflow: clearWorkflow
-            )
-            if clearWorkflow, currentTabID == tabID { selectedWorkflow = nil }
-        }
-        return result
     }
 
     static func validatedSteeringOriginRunID(
@@ -1081,10 +399,8 @@ extension AgentModeViewModel {
         reason: String,
         scope: AgentSessionRuntimeStore.Scope
     ) {
-        AgentSessionComposerSubmitRuntime.withdrawOptimisticCodexInput(for: session, itemID: itemID, scope: scope) {
-            Self.steeringDebugLog(
-                "[AgentRunSteeringWake] removed unconfirmed Codex optimistic item tab=\(session.tabID) itemID=\(itemID) reason=\(reason)"
-            )
-        }
+        runtimeHost.w25RemoveUnconfirmedOptimisticCodexUserItem(
+            session: session, itemID: itemID, reason: reason, originalScope: scope, log: { Self.steeringDebugLog($0) }
+        )
     }
 }

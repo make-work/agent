@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 /// User work belongs to the runtime, not the lifetime of its composer. The existing
@@ -7,15 +8,216 @@ import RepoPromptDomainRuntime
 package final class AgentSessionDraftRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
     /// Input of a tab that has no session, or whose chat is being deleted.
-    package var pendingTabDrafts: [UUID: AgentQueuedDraft] = [:]
-    package var ledger = AgentComposerDraftRestorationLedger()
+    package var pendingTabDrafts: [UUID: AgentQueuedDraft] = [:] {
+        didSet {
+            for tabID in Set(oldValue.keys).union(pendingTabDrafts.keys) {
+                if tabID != writingDraftTabID { refreshCachedDraft(tabID) }
+            }
+        }
+    }
+    package var ledger = AgentComposerDraftRestorationLedger() {
+        didSet {
+            for tabID in Set(oldValue.tabs.keys).union(ledger.tabs.keys) where tabID != writingDraftTabID {
+                let old = oldValue.tabs[tabID]
+                let new = ledger.tabs[tabID]
+                if old?.storedDraftSequence != new?.storedDraftSequence || old?.replacementSequence != new?.replacementSequence {
+                    refreshCachedDraft(tabID)
+                }
+            }
+        }
+    }
+
+    package struct DraftSnapshotPayload: Equatable, Sendable {
+        package let text: String
+        package let restorationSequence: UInt64
+    }
+
+    package struct CachedDraftState: Equatable, Sendable {
+        package let snapshot: DraftSnapshotPayload
+        package let composerTextVersion: UInt64
+        package let replacementSequence: UInt64
+        package let pendingAttachments: [AgentFileAttachment]
+        package let pendingTaggedFiles: [AgentTaggedFileAttachment]
+
+        fileprivate static let empty = Self(
+            snapshot: .init(text: "", restorationSequence: 0), composerTextVersion: 0, replacementSequence: 0,
+            pendingAttachments: [], pendingTaggedFiles: []
+        )
+    }
+
+    private var writingDraftTabID: UUID?
+    private nonisolated let draftCache = OSAllocatedUnfairLock(initialState: [UUID: CachedDraftState]())
+
+    private func refreshCachedDraft(_ tabID: UUID) {
+        let pending = pendingTabDrafts[tabID]
+        let session = draftOwner(tabID)
+        let state = CachedDraftState(
+            snapshot: .init(text: pending?.text ?? session?.draftText ?? "", restorationSequence: ledger.tabs[tabID]?.storedDraftSequence ?? 0),
+            composerTextVersion: composerTextVersion(for: tabID),
+            replacementSequence: ledger.tabs[tabID]?.replacementSequence ?? 0,
+            pendingAttachments: pending?.attachments ?? session?.pendingFileAttachments ?? [],
+            pendingTaggedFiles: pending?.tags ?? session?.pendingTaggedFileAttachments ?? []
+        )
+        draftCache.withLock { $0[tabID] = state == .empty ? nil : state }
+    }
+
+    package nonisolated func cachedDraftState(for tabID: UUID) -> CachedDraftState {
+        draftCache.withLock { $0[tabID] ?? .empty }
+    }
+
+    package nonisolated func cachedText(for tabID: UUID) -> String { cachedDraftState(for: tabID).snapshot.text }
+    package nonisolated func cachedComposerTextVersion(for tabID: UUID) -> UInt64 { cachedDraftState(for: tabID).composerTextVersion }
+    package nonisolated func cachedReplacementSequence(for tabID: UUID) -> UInt64 { cachedDraftState(for: tabID).replacementSequence }
+    package nonisolated func cachedDraftSnapshot(for tabID: UUID) -> DraftSnapshotPayload { cachedDraftState(for: tabID).snapshot }
+    package nonisolated func cachedPendingAttachments(for tabID: UUID) -> [AgentFileAttachment] { cachedDraftState(for: tabID).pendingAttachments }
+    package nonisolated func cachedPendingTaggedFiles(for tabID: UUID) -> [AgentTaggedFileAttachment] { cachedDraftState(for: tabID).pendingTaggedFiles }
+
+    package enum RestorationStrategyPayload: Sendable {
+        case replaceIfEmpty, prependAlways, replaceAlways
+
+        package init(_ strategy: AgentDraftRestorationStrategy) {
+            switch strategy {
+            case .replaceIfEmpty: self = .replaceIfEmpty
+            case .prependAlways: self = .prependAlways
+            case .replaceAlways: self = .replaceAlways
+            }
+        }
+
+        package var strategy: AgentDraftRestorationStrategy {
+            switch self {
+            case .replaceIfEmpty: .replaceIfEmpty
+            case .prependAlways: .prependAlways
+            case .replaceAlways: .replaceAlways
+            }
+        }
+    }
+
+    package struct RestorationOperationPayload: Sendable {
+        private struct Fragment: Sendable {
+            let sequence: UInt64
+            let text: String
+        }
+
+        private let rejectedDraftText: String
+        private let draftTextBeforeRestoration: String
+        private let composedDraftText: String
+        private let fragments: [Fragment]
+
+        package init(_ operation: AgentComposerDraftRestorationOperation) {
+            rejectedDraftText = operation.rejectedDraftText
+            draftTextBeforeRestoration = operation.draftTextBeforeRestoration
+            composedDraftText = operation.composedDraftText
+            fragments = operation.fragments.map { .init(sequence: $0.sequence, text: $0.text) }
+        }
+
+        package var operation: AgentComposerDraftRestorationOperation {
+            .init(
+                rejectedDraftText: rejectedDraftText, draftTextBeforeRestoration: draftTextBeforeRestoration,
+                composedDraftText: composedDraftText, fragments: fragments.map { .init(sequence: $0.sequence, text: $0.text) }
+            )
+        }
+    }
+
+    package struct StoreDraftOutcome: Sendable {
+        package let hadRuntime: Bool
+        package let previousText: String
+    }
+
+    package struct RestoreDraftOutcome: Sendable {
+        package let draft: StoreDraftOutcome
+        package let id: UUID
+        package let tabID: UUID
+        package let text: String
+        package let message: String
+        package let strategy: RestorationStrategyPayload
+        package let operation: RestorationOperationPayload?
+
+        package var event: AgentComposerDraftRestorationEvent {
+            .init(id: id, tabID: tabID, text: text, message: message, strategy: strategy.strategy, operation: operation?.operation)
+        }
+    }
+
+    package struct RestoreRejectedSubmissionOutcome: Sendable {
+        package let restored: Bool
+        package let selectedWorkflow: AgentWorkflowDefinition?
+    }
+
+    package func storeDraftCommand(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64) async -> StoreDraftOutcome {
+        performStoreDraft(tabID: tabID, text: text, acknowledgingThrough: sequence)
+    }
+
+    package func performStoreDraft(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64) -> StoreDraftOutcome {
+        let outcome = StoreDraftOutcome(hadRuntime: scope?.sessions[tabID] != nil, previousText: self.text(for: tabID))
+        store(tabID: tabID, text: text, acknowledgingThrough: sequence)
+        return outcome
+    }
+
+    package func restoreDraftCommand(
+        tabID: UUID, text: String, message: String, strategy: RestorationStrategyPayload, operation: RestorationOperationPayload?
+    ) async -> RestoreDraftOutcome {
+        performRestoreDraft(tabID: tabID, text: text, message: message, strategy: strategy, operation: operation)
+    }
+
+    package func performRestoreDraft(
+        tabID: UUID, text: String, message: String, strategy: RestorationStrategyPayload, operation: RestorationOperationPayload?
+    ) -> RestoreDraftOutcome {
+        let draft = StoreDraftOutcome(hadRuntime: scope?.sessions[tabID] != nil, previousText: self.text(for: tabID))
+        let event = restore(tabID: tabID, text: text, message: message, strategy: strategy.strategy, operation: operation?.operation)
+        return .init(
+            draft: draft, id: event.id, tabID: tabID, text: event.text, message: event.message,
+            strategy: .init(event.strategy), operation: event.operation.map(RestorationOperationPayload.init)
+        )
+    }
+
+    package func loadDraftSnapshotCommand(tabID: UUID) async -> DraftSnapshotPayload {
+        let snapshot = loadSnapshot(tabID: tabID)
+        return .init(text: snapshot.text, restorationSequence: snapshot.restorationSequence)
+    }
+
+    package func openUnsentTextCommand(
+        in workspaceID: UUID?, workflow: @escaping @Sendable (String) -> AgentWorkflowDefinition?,
+        locate: @escaping AgentUnsentTextStore.Locate
+    ) async {
+        await openUnsentText(in: workspaceID, workflow: workflow, locate: locate)?.value
+    }
+
+    package func hasUnshownTextCommand(for tabID: UUID) async -> Bool { hasUnshownText(for: tabID) }
+
+    package func attachCommand(_ files: [AgentFileAttachment], tags: [AgentTaggedFileAttachment], tabID: UUID) async {
+        attach(files, tags: tags, tabID: tabID)
+    }
+
+    package func addPendingTaggedFileCommand(_ attachment: AgentTaggedFileAttachment, tabID: UUID) async {
+        if let session = scope?.sessions[tabID] {
+            addPendingTaggedFile(attachment, to: session)
+        } else if pendingTabDrafts[tabID]?.tags.contains(where: { $0.relativePath == attachment.relativePath }) != true {
+            attach(tags: [attachment], tabID: tabID)
+        }
+    }
+
+    package func restoreRejectedSubmissionCommand(
+        tabID: UUID, draftText: String, attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
+        workflow: AgentWorkflowDefinition?, workflowMutationGeneration: UInt64?, message: String
+    ) async -> RestoreRejectedSubmissionOutcome {
+        guard let session = scope?.sessions[tabID],
+              restoreRejectedSubmission(
+                  session: session, draftText: draftText, attachments: attachments, taggedFiles: taggedFiles,
+                  workflow: workflow, workflowMutationGeneration: workflowMutationGeneration, message: message
+              )
+        else { return .init(restored: false, selectedWorkflow: nil) }
+        return .init(restored: true, selectedWorkflow: session.selectedWorkflow)
+    }
+
+    package func clearComposerIfMatchingVersionCommand(tabID: UUID, acceptedVersion: UInt64, acceptedText: String) async -> Bool {
+        clearComposerIfMatchingVersion(tabID: tabID, acceptedVersion: acceptedVersion, acceptedText: acceptedText)
+    }
 
     // MARK: - Unsent text
 
     package var unsentTextStore = AgentUnsentTextStore.shared
     private var workspaceID: UUID?
     private var isReturning = false
-    private var workflow: @MainActor (String) -> AgentWorkflowDefinition? = { _ in nil }
+    private var workflow: @Sendable (String) -> AgentWorkflowDefinition? = { _ in nil }
     private var composerTextVersions: [UUID: UInt64] = [:]
     private var restoringTakeoverTabs: Set<UUID> = []
     private var migratingRecoveredTabs: Set<UUID> = []
@@ -32,12 +234,13 @@ package final class AgentSessionDraftRuntime {
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
+        for tabID in scope.sessions.keys { refreshCachedDraft(tabID) }
     }
 
     /// Keeps this workspace's unsent text from now on, and shows what was saved in the tabs already open.
     @discardableResult
     package func openUnsentText(
-        in workspaceID: UUID?, workflow: @escaping @MainActor (String) -> AgentWorkflowDefinition?,
+        in workspaceID: UUID?, workflow: @escaping @Sendable (String) -> AgentWorkflowDefinition?,
         locate: @escaping AgentUnsentTextStore.Locate
     ) -> Task<Void, Never>? {
         if self.workspaceID != workspaceID { pendingRecoveredTakeovers.removeAll() }
@@ -71,6 +274,7 @@ package final class AgentSessionDraftRuntime {
 
     /// Runs on every keystroke.
     package func composerInputChanged(_ session: AgentTabSession) {
+        if writingDraftTabID != session.tabID, scope?.sessions[session.tabID] === session { refreshCachedDraft(session.tabID) }
         // Teardown rearranges the queue. That is neither typing nor sending.
         guard let workspaceID, let scope, !scope.isRetiring, draftOwner(session.tabID) === session,
               !restoringTakeoverTabs.contains(session.tabID) else { return }
@@ -86,6 +290,7 @@ package final class AgentSessionDraftRuntime {
 
     /// Shows a tab's saved text once its chat has loaded, except what another window still shows.
     package func takeUnsentText(for session: AgentTabSession) {
+        if scope?.sessions[session.tabID] === session { refreshCachedDraft(session.tabID) }
         guard let workspaceID, let scope, draftOwner(session.tabID) === session else { return }
         guard session.persistentSessionBindingIdentity == nil || session.hasLoadedPersistedState else {
             if !session.composerState.hasDraft { releaseUnsentText(session.tabID, in: workspaceID) }
@@ -103,6 +308,7 @@ package final class AgentSessionDraftRuntime {
                 && ($0.owner === self || $0.owner?.shows(session.tabID) != true)
         }
         guard !entries.isEmpty else { return }
+        defer { refreshCachedDraft(session.tabID) }
         // Publish the recovered editor as one draft, not a text-only snapshot missing its chips.
         let isTakingOver = entries.contains { !$0.takenOverRecoveredIDs.isEmpty } && restoringTakeoverTabs.insert(session.tabID).inserted
         defer {
@@ -246,6 +452,7 @@ package final class AgentSessionDraftRuntime {
         _ instruction: AgentRunPendingInstruction, for session: AgentTabSession, acceptedVersion: UInt64
     ) -> Bool {
         guard let turn = instruction.queuedTurn, let raw = instruction.localDraftText else { return false }
+        defer { refreshCachedDraft(session.tabID) }
         let firstAfterTurn = turn.delivery == .steerWhenReady
             ? session.pendingInstructions.firstIndex { $0.queuedTurn?.delivery == .afterTurn } : nil
         session.pendingInstructions.insert(instruction, at: firstAfterTurn ?? session.pendingInstructions.endIndex)
@@ -595,6 +802,7 @@ package final class AgentSessionDraftRuntime {
         if let scope, let session = draftOwner(tabID) {
             session.pendingFileAttachments += files
             session.pendingTaggedFileAttachments += tags
+            refreshCachedDraft(tabID)
             session.isDirty = true
             scope.presentation.bindingChanged(session)
             scope.persistence.scheduleSave(for: session)
@@ -624,6 +832,9 @@ package final class AgentSessionDraftRuntime {
     }
 
     package func write(tabID: UUID, text: String) {
+        let previousWritingTabID = writingDraftTabID
+        writingDraftTabID = tabID
+        defer { writingDraftTabID = previousWritingTabID }
         // Store and both restoration paths share this write boundary, including equal-text edits.
         composerTextVersions[tabID, default: 0] &+= 1
         if let scope, let session = draftOwner(tabID) {
@@ -642,10 +853,12 @@ package final class AgentSessionDraftRuntime {
                     scope.persistence.scheduleSave(for: session)
                 }
             }
+            refreshCachedDraft(tabID)
             scope.presentation.draftChanged(session, previousText: previous)
         } else {
             let draft = pendingTabDrafts[tabID]
             setPendingDraft(.init(text: text, attachments: draft?.attachments ?? [], tags: draft?.tags ?? [], workflow: nil), tabID: tabID)
+            refreshCachedDraft(tabID)
         }
     }
 
@@ -675,6 +888,8 @@ package final class AgentSessionDraftRuntime {
             restoredStrategy = strategy
             baseOperation = operation
         }
+        let priorWritingTabID = writingDraftTabID
+        writingDraftTabID = tabID
         let restoredOperation = baseOperation.map { operation in
             AgentComposerDraftRestorationOperation(
                 rejectedDraftText: operation.rejectedDraftText,
@@ -690,6 +905,7 @@ package final class AgentSessionDraftRuntime {
             expectReturnedText(in: receivingSession)
             scope.persistence.scheduleSave(for: receivingSession)
         }
+        writingDraftTabID = priorWritingTabID
         write(tabID: tabID, text: restoredText)
         let event = AgentComposerDraftRestorationEvent(
             id: UUID(), tabID: tabID, text: restoredText, message: message,
@@ -709,7 +925,10 @@ package final class AgentSessionDraftRuntime {
         let storedText = pending.reduce(text) { result, fragment in
             AgentComposerDraftRestorationReducer.compose(restoredText: fragment.text, above: result)
         }
+        let priorWritingTabID = writingDraftTabID
+        writingDraftTabID = tabID
         ledger.markStoredDraft(tabID: tabID, through: pending.last?.sequence ?? sequence)
+        writingDraftTabID = priorWritingTabID
         write(tabID: tabID, text: storedText)
     }
 
