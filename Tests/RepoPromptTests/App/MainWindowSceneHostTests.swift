@@ -733,6 +733,8 @@ final class MainWindowSceneHostTests: XCTestCase {
 
             window.deminiaturize(nil)
             @MainActor func composer() -> AttachmentAwareTextView? {
+                // This window is never on a display. This stands in for one display refresh.
+                vm.ui.screenUpdates.setVisible(true)
                 view.layoutSubtreeIfNeeded()
                 return descendants(view).lazy.compactMap { $0 as? AttachmentAwareTextView }.first
             }
@@ -813,7 +815,7 @@ final class MainWindowSceneHostTests: XCTestCase {
 
             let links = vm.linkExecutionRuntime
             let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
-            let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
+            let candidate = try XCTUnwrap(links.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false))
             let delivery = await links.agentSessionLinkPerformSend(
                 to: candidate,
                 request: AgentSessionLinkSendRequest(
