@@ -701,7 +701,7 @@ class WindowState: ObservableObject {
             },
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
-            keyManager: injectedKeyManager,
+            keyManager: injectedKeyManager ?? manager.keyManager,
             aiQueriesServiceFactory: aiQueriesServiceFactory,
             workspaceFileContextStore: injectedWorkspaceFileContextStore,
             storedPromptPersistence: storedPromptPersistence,

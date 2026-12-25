@@ -100,13 +100,11 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
     private let backendSecretProvider: BackendSecretProvider
     private let backendStore: ClaudeCodeCompatibleBackendStore
 
-    init(
-        keyManager: KeyManager = KeyManager(),
-        backendStore: ClaudeCodeCompatibleBackendStore = .shared
-    ) {
+    init(backendStore: ClaudeCodeCompatibleBackendStore = .shared) {
         let store = backendStore
         zaiKeyProvider = {
-            try await keyManager.getAPIKey(for: .zAI)
+            // A manager kept here would not see a key saved later in Settings.
+            try await KeyManager().getAPIKey(for: .zAI)
         }
         backendSecretProvider = { id in
             try await store.secret(for: id)
