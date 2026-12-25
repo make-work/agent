@@ -632,6 +632,7 @@ enum MCPPhysicalContextBuilderToolService {
                         chatID,
                         capturedOracleExportDestination
                     )
+                    try Task.checkCancellation()
                     let resolvedPath = try await dependencies.execution.writeGeneratedOracleExportFile(
                         exportPath,
                         markdown,
