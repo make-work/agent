@@ -170,6 +170,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
     private var preloadedWorkspaceFileContextRootsByRootKey: [String: WorkspaceRootRecord] = [:]
     private var activeRootTeardownFlightsByRootKey: [String: RootTeardownFlight] = [:]
     private var rootLoadLifecycleGeneration: UInt64 = 0
+    private var rootLoadGenerationByRootKey: [String: UInt64] = [:]
     private var currentFolderLoadingTask: Task<Void, Error>?
     private var currentFolderLoadingTaskID: UUID?
 
@@ -471,7 +472,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
         return rootRecord
     }
 
-    func detachRootShell(id rootID: UUID) {
+    func detachRootShell(id rootID: UUID, dropSelections shouldDropSelections: Bool = false) {
         guard let index = rootFolders.firstIndex(where: { $0.id == rootID }) else { return }
         let removed = rootFolders.remove(at: index)
         let key = rootKey(forPath: removed.standardizedFullPath)
@@ -481,10 +482,40 @@ final class WorkspaceFilesViewModel: ObservableObject {
         if preloadedWorkspaceFileContextRootsByRootKey[key]?.id == rootID {
             preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: key)
         }
+        if shouldDropSelections {
+            dropSelections(underFolderFullPath: removed.standardizedFullPath)
+        }
         publishRootFoldersChanged()
         if rootFolders.isEmpty {
             allFoldersUnloadedPublisher.send()
         }
+    }
+
+    func dropSelections(underFolderFullPath folderFullPath: String) {
+        let standardizedFolderFullPath = StandardizedPath.absolute(folderFullPath)
+        let nextSelectedPaths = storedSelection.selectedPaths.filter { path in
+            !StandardizedPath.isDescendant(StandardizedPath.absolute(path), of: standardizedFolderFullPath)
+        }
+        let nextManualCodemapPaths = storedSelection.manualCodemapPaths.filter { path in
+            !StandardizedPath.isDescendant(StandardizedPath.absolute(path), of: standardizedFolderFullPath)
+        }
+        let nextSlices = storedSelection.slices.filter { path, _ in
+            !StandardizedPath.isDescendant(StandardizedPath.absolute(path), of: standardizedFolderFullPath)
+        }
+        let removedSelectedFiles = selectedFiles.contains {
+            StandardizedPath.isDescendant($0.standardizedFullPath, of: standardizedFolderFullPath)
+        }
+        guard removedSelectedFiles
+            || nextSelectedPaths.count != storedSelection.selectedPaths.count
+            || nextManualCodemapPaths.count != storedSelection.manualCodemapPaths.count
+            || nextSlices.count != storedSelection.slices.count
+        else { return }
+        installStoredSelection(StoredSelection(
+            selectedPaths: nextSelectedPaths,
+            manualCodemapPaths: nextManualCodemapPaths,
+            slices: nextSlices,
+            codemapAutoEnabled: storedSelection.codemapAutoEnabled
+        ))
     }
 
     func ownsActiveVisibleRootShell(rootID: UUID) -> Bool {
@@ -531,6 +562,10 @@ final class WorkspaceFilesViewModel: ObservableObject {
         let stdURL = canonicalURL(for: url, assumingDirectory: true)
         let key = rootKey(forPath: stdURL.path)
         let lifecycleGeneration = rootLoadLifecycleGeneration
+        let rootGeneration = (rootLoadGenerationByRootKey[key] ?? 0) &+ 1
+        rootLoadGenerationByRootKey[key] = rootGeneration
+        let hadRootShellBeforeLoad = workspaceFileContextRootsByRootKey[key] != nil
+        let store = workspaceFileContextStore
         let loadTaskID = UUID()
         let isSystemRoot = rootKind == .supplementalSystem
         let storeRootKind = workspaceRootKind(for: rootKind, url: stdURL)
@@ -546,7 +581,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
             var pendingPresentation: WorkspaceFileContextStore.RootPresentationHandoff?
             var attachedRecord: WorkspaceRootRecord?
             do {
-                let presentation = try await workspaceFileContextStore.loadRootForPresentation(
+                let presentation = try await store.loadRootForPresentation(
                     path: stdURL.path,
                     isSystemRoot: isSystemRoot,
                     kind: storeRootKind,
@@ -557,7 +592,11 @@ final class WorkspaceFilesViewModel: ObservableObject {
                     cancellationOwnerID: loadTaskID
                 )
                 pendingPresentation = presentation
-                guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
+                guard !Task.isCancelled,
+                      rootLoadLifecycleGeneration == lifecycleGeneration,
+                      rootLoadGenerationByRootKey[key] == rootGeneration,
+                      workspaceFileContextStore === store
+                else {
                     throw CancellationError()
                 }
                 let attached = try attachRootShell(for: presentation.root, workspaceID: workspace.id)
@@ -569,29 +608,56 @@ final class WorkspaceFilesViewModel: ObservableObject {
                         await rootLoadDidAttachRootShellHandler(key, attached.id)
                     }
                 #endif
-                guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
+                guard !Task.isCancelled,
+                      rootLoadLifecycleGeneration == lifecycleGeneration,
+                      rootLoadGenerationByRootKey[key] == rootGeneration,
+                      workspaceFileContextStore === store
+                else {
                     throw CancellationError()
                 }
                 try await performPostCatalogRootWork(for: attached, workspace: workspace, rootKind: rootKind)
-                isLoading = false
+                if currentFolderLoadingTaskID == loadTaskID {
+                    isLoading = false
+                }
             } catch {
                 let lifecycleCurrent = rootLoadLifecycleGeneration == lifecycleGeneration
-                if lifecycleCurrent {
-                    await workspaceFileContextStore.cancelRootLoad(path: stdURL.path, ownerID: loadTaskID)
+                let rootGenerationCurrent = rootLoadGenerationByRootKey[key] == rootGeneration
+                let loadedRootIsCurrent = attachedRecord.map {
+                    workspaceFileContextRootsByRootKey[key]?.id == $0.id
+                } ?? false
+                if error is FileSystemWatcherActivationError,
+                   lifecycleCurrent,
+                   rootGenerationCurrent,
+                   loadedRootIsCurrent
+                {
+                    if currentFolderLoadingTaskID == loadTaskID {
+                        isLoading = false
+                    }
+                    return
+                }
+                let hasNewerShellInNewerLifecycle = !lifecycleCurrent
+                    && workspaceFileContextRootsByRootKey[key] != nil
+                let canCleanSharedRootState = rootGenerationCurrent
+                    && (lifecycleCurrent || !hasNewerShellInNewerLifecycle)
+                let loadOwnsRootShell = attachedRecord != nil || !hadRootShellBeforeLoad
+                if canCleanSharedRootState {
+                    await store.cancelRootLoad(path: stdURL.path, ownerID: loadTaskID)
                 }
                 if let pendingPresentation {
                     await settleRootPresentation(
                         pendingPresentation,
                         attached: false,
-                        mayDetach: lifecycleCurrent
+                        mayDetach: canCleanSharedRootState && loadOwnsRootShell
                     )
-                } else if let attachedRecord, lifecycleCurrent,
+                } else if let attachedRecord, canCleanSharedRootState, loadOwnsRootShell,
                           workspaceFileContextRootsByRootKey[key]?.id == attachedRecord.id
                 {
                     detachRootShell(id: attachedRecord.id)
                     await detachRootPresentationsIfUnowned(ids: [attachedRecord.id])
                 }
-                isLoading = false
+                if currentFolderLoadingTaskID == loadTaskID {
+                    isLoading = false
+                }
                 throw error
             }
         }
@@ -606,16 +672,31 @@ final class WorkspaceFilesViewModel: ObservableObject {
         try await withTaskCancellationHandler {
             try await loadTask.value
         } onCancel: {
+            loadTask.cancel()
             Task { [weak self] in
-                await self?.cancelFolderLoadIfCurrent(loadTaskID: loadTaskID, path: stdURL.path)
+                await self?.cancelFolderLoadIfOwned(
+                    loadTaskID: loadTaskID,
+                    rootKey: key,
+                    rootGeneration: rootGeneration,
+                    store: store,
+                    path: stdURL.path
+                )
             }
         }
     }
 
-    private func cancelFolderLoadIfCurrent(loadTaskID: UUID, path: String) async {
-        guard currentFolderLoadingTaskID == loadTaskID else { return }
-        currentFolderLoadingTask?.cancel()
-        await workspaceFileContextStore.cancelRootLoad(path: path, ownerID: loadTaskID)
+    private func cancelFolderLoadIfOwned(
+        loadTaskID: UUID,
+        rootKey: String,
+        rootGeneration: UInt64,
+        store: WorkspaceFileContextStore,
+        path: String
+    ) async {
+        if currentFolderLoadingTaskID == loadTaskID {
+            currentFolderLoadingTask?.cancel()
+        }
+        guard rootLoadGenerationByRootKey[rootKey] == rootGeneration else { return }
+        await store.cancelRootLoad(path: path, ownerID: loadTaskID)
     }
 
     func performPostCatalogRootWork(
@@ -629,10 +710,25 @@ final class WorkspaceFilesViewModel: ObservableObject {
         try await workspaceFileContextStore.startWatchingRoot(id: rootRecord.id)
     }
 
+    func loadSupplementalRoot(
+        at url: URL,
+        for workspace: WorkspaceModel,
+        refreshRootFolderStateAfterLoad: Bool = true
+    ) async throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+        try await loadFolder(
+            at: url,
+            for: workspace,
+            freshStart: false,
+            rootKind: .supplementalSystem,
+            refreshRootFolderStateAfterLoad: refreshRootFolderStateAfterLoad
+        )
+    }
+
     func ensureGitDataRootLoaded(
         workspace: WorkspaceModel,
         workspaceManager: WorkspaceManagerViewModel,
-        refreshRootFolderStateAfterLoad _: Bool = true
+        refreshRootFolderStateAfterLoad: Bool = true
     ) async throws -> WorkspaceRootRef {
         guard workspace.isSystemWorkspace == false else {
             throw GitDataRootLoadError.systemWorkspace(workspaceID: workspace.id)
@@ -640,17 +736,11 @@ final class WorkspaceFilesViewModel: ObservableObject {
         let gitDataURL = workspaceManager.gitDataDirectory(for: workspace)
         let key = rootKey(forPath: gitDataURL.path)
         if workspaceFileContextRootsByRootKey[key] == nil {
-            let record = try await workspaceFileContextStore.loadRoot(
-                path: gitDataURL.path,
-                isSystemRoot: true,
-                kind: .workspaceGitData,
-                respectRepoIgnore: false,
-                respectCursorignore: false,
-                skipSymlinks: skipSymlinks,
-                enableHierarchicalIgnores: false
+            try await loadSupplementalRoot(
+                at: gitDataURL,
+                for: workspace,
+                refreshRootFolderStateAfterLoad: refreshRootFolderStateAfterLoad
             )
-            addRootFolder(record)
-            try? await workspaceFileContextStore.startWatchingRoot(id: record.id)
         }
         guard let exactRoot = await workspaceFileContextStore.exactRootRef(
             path: gitDataURL.path,
@@ -697,7 +787,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
                 }
             #endif
             if workspaceFileContextRootsByRootKey[key]?.id == rootRef.id {
-                detachRootShell(id: rootRef.id)
+                detachRootShell(id: rootRef.id, dropSelections: true)
             }
             await workspaceFileContextStore.unloadRoot(id: rootRef.id)
             return .unloaded
