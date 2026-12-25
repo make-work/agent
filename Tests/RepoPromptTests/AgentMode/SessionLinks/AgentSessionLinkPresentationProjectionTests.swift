@@ -1217,4 +1217,168 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         XCTAssertNotNil(viewModel.monitorPillPropsByEndpoint[fixture.endpoint])
         assertCurrent("prune of non-current stale endpoint")
     }
+
+    func testDelegationScopeRuntimePushesPlainValueSnapshotsAndDeduplicates() throws {
+        let clock = Date(timeIntervalSince1970: 2_000_000)
+        var catalogChanges: [UUID] = []
+        let runtime = DelegationScopeRuntime(
+            persistenceMode: .ephemeral,
+            now: { clock },
+            notifyCatalogChanged: { catalogChanges.append($0) }
+        )
+        let presentation = runtime.presentation
+        var emissions = 0
+        let cancellable = presentation.$scopeSnapshot.dropFirst().sink { _ in
+            emissions += 1
+        }
+        defer { cancellable.cancel() }
+
+        XCTAssertEqual(presentation.scopeSnapshot.availability, .ephemeral)
+        XCTAssertTrue(presentation.activeLiveScopes(at: clock).isEmpty)
+
+        let requester = UUID()
+        let tabID = UUID()
+        let target = UUID()
+        let request = try runtime.requestScope(
+            requesterSessionID: requester,
+            requesterTabID: tabID,
+            kind: .session(targetSessionID: target),
+            capabilities: [.observe, .control],
+            guardrails: .init(),
+            reason: "Check presentation push",
+            idempotencyKey: "pres-1"
+        ).get()
+        XCTAssertEqual(presentation.pendingRequests(forTab: tabID, sessionID: requester).map(\.id), [request.id])
+        XCTAssertEqual(presentation.scopeSnapshot.requests[request.id]?.state, .pending)
+
+        let record = try runtime.approve(requestID: request.id, grantAllForSession: true).get()
+        XCTAssertTrue(presentation.pendingRequests(forTab: tabID, sessionID: requester).isEmpty)
+        XCTAssertEqual(presentation.activeLiveScopes(at: clock).map(\.id), [record.id])
+        XCTAssertEqual(presentation.scopeSnapshot.sessionWideApprovals, [requester])
+        XCTAssertEqual(catalogChanges, [requester])
+
+        let emissionsBeforeNoop = emissions
+        runtime.publishScopePresentation()
+        XCTAssertEqual(emissions, emissionsBeforeNoop, "Identical scope snapshots must deduplicate")
+
+        runtime.revoke(scopeID: record.id)
+        XCTAssertTrue(presentation.activeLiveScopes(at: clock).isEmpty)
+        XCTAssertTrue(presentation.scopeSnapshot.sessionWideApprovals.isEmpty)
+        XCTAssertEqual(presentation.scopeSnapshot.recentScopeEndings.first?.id, record.id)
+        XCTAssertEqual(presentation.scopeSnapshot.recentScopeEndings.first?.ending.reason, .userRevoked)
+        XCTAssertEqual(presentation.endingGrantee(for: record.id), requester)
+
+        runtime.freezeForTermination()
+        XCTAssertEqual(presentation.scopeSnapshot.availability, .terminating)
+        XCTAssertNotNil(presentation.scopeSnapshot.authorityUnavailableReason)
+    }
+
+    func testBatchConfirmationCoordinatorPushesConfirmationSnapshotsToPresentation() throws {
+        let clock = Date(timeIntervalSince1970: 2_000_000)
+        let runtime = DelegationScopeRuntime(
+            persistenceMode: .ephemeral,
+            now: { clock },
+            notifyCatalogChanged: { _ in }
+        )
+        let presentation = runtime.presentation
+        let grantee = UUID()
+        let tabID = UUID()
+        let request = try runtime.requestScope(
+            requesterSessionID: grantee,
+            requesterTabID: tabID,
+            kind: .allSessions,
+            capabilities: [.observe, .organize, .restructure],
+            guardrails: .init(),
+            reason: "Batch test",
+            idempotencyKey: nil
+        ).get()
+        let scope = try runtime.approve(requestID: request.id).get()
+        let itemA = UUID()
+        let itemB = UUID()
+        let items = [
+            BatchConfirmationItem(sessionID: itemA, title: "Alpha", effect: "Retire"),
+            BatchConfirmationItem(sessionID: itemB, title: "Beta", effect: "Retire")
+        ]
+
+        let result = runtime.confirmations.request(
+            scope: scope,
+            operation: .monitorRetireLane,
+            idempotencyKey: "batch-1",
+            granteeTabID: tabID,
+            reason: .destructive,
+            items: items,
+            argumentsDigest: "d1"
+        )
+        guard case let .created(card) = result else {
+            return XCTFail("Expected .created, got \(result)")
+        }
+        XCTAssertEqual(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).map(\.id), [card.id])
+
+        runtime.confirmations.setItem(itemB, ticked: false, confirmationID: card.id)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.approvedSessionIDs, [itemA])
+
+        _ = runtime.confirmations.approve(confirmationID: card.id)
+        XCTAssertTrue(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).isEmpty)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.state, .approved)
+
+        XCTAssertTrue(runtime.confirmations.beginApplying(confirmationID: card.id))
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.state, .applying)
+        runtime.confirmations.finishApplying(confirmationID: card.id, succeeded: true)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.state, .consumed)
+
+        let secondResult = runtime.confirmations.request(
+            scope: scope,
+            operation: .monitorRetireLane,
+            idempotencyKey: "batch-2",
+            granteeTabID: tabID,
+            reason: .destructive,
+            items: items,
+            argumentsDigest: "d2"
+        )
+        guard case let .created(secondCard) = secondResult else {
+            return XCTFail("Expected .created for second card, got \(secondResult)")
+        }
+        XCTAssertEqual(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).map(\.id), [secondCard.id])
+        runtime.confirmations.invalidate(scopeID: scope.id)
+        XCTAssertTrue(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).isEmpty)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[secondCard.id]?.state, .invalidated)
+    }
+
+    func testBridgePushesLinkPresentationSnapshotsForWarningsCreatorNamesAndFreeze() {
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(),
+                lifecycleGeneration: 1,
+                processID: 1,
+                mode: .app,
+                createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: authority,
+            toolAdvertisementInvalidator: { _ in },
+            delegationScopes: scopes
+        )
+        XCTAssertTrue(bridge.presentation === scopes.presentation)
+        XCTAssertFalse(bridge.presentation.linkSnapshot.isFrozenForTermination)
+
+        bridge.reportPersistenceWarning(id: "pres.warn", message: "Unsettled continuity")
+        XCTAssertEqual(bridge.presentation.linkSnapshot.persistencePresentation.warnings.map(\.id), ["pres.warn"])
+
+        bridge.dismissPersistenceWarnings(ids: ["pres.warn"])
+        XCTAssertTrue(bridge.presentation.linkSnapshot.persistencePresentation.warnings.isEmpty)
+
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let creatorID = UUID()
+        bridge.noteCreatorNameSourceChanged(
+            windowID: 1,
+            sources: [tabID: AgentSessionCreatorNames.Source(workspaceID: workspaceID, sessionID: creatorID, name: "Lead")]
+        )
+        XCTAssertEqual(bridge.presentation.linkSnapshot.creatorNames[creatorID], "Lead")
+
+        bridge.freezeForTermination()
+        XCTAssertTrue(bridge.presentation.linkSnapshot.isFrozenForTermination)
+    }
 }

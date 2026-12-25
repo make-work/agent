@@ -5172,4 +5172,63 @@ extension DomainAgentSessionLinkAuthorityTests {
         )
         XCTAssertNotNil(restoredZeroRowProof, "restoring a valid permitting grant must re-enable zero-row proof minting")
     }
+
+    func testAuthorityServesGrantsSnapshotsAndRevocationWhileMainThreadIsBlocked() async throws {
+        final class MainThreadBlockGate: @unchecked Sendable {
+            private let release = DispatchSemaphore(value: 0)
+
+            func blockMainThread() async {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { [release] in
+                        continuation.resume()
+                        release.wait()
+                    }
+                }
+            }
+
+            func releaseMainThread() {
+                release.signal()
+            }
+        }
+
+        let gate = MainThreadBlockGate()
+        await gate.blockMainThread()
+        defer { gate.releaseMainThread() }
+
+        let authority = makeAuthority()
+        let observer = makeEndpoint(windowID: 1)
+        let target = makeEndpoint(windowID: 2)
+        let grant = try await activateLink(authority, observer: observer, target: target)
+
+        let publishOutcome = await authority.publishTargetSnapshot(
+            endpoint: target,
+            snapshot: makeSnapshot(sessionID: target.sessionID, status: .running),
+            sourcePublicationSequence: 2
+        )
+        guard case .accepted = publishOutcome else {
+            return XCTFail("Expected accepted snapshot publication while main is blocked, got \(publishOutcome)")
+        }
+
+        let presentation = await authority.presentationSnapshot(additionalEndpoints: [observer, target])
+        XCTAssertEqual(presentation.inputs[observer]?.outbound.items.map(\.linkID), [grant.id])
+        XCTAssertTrue(presentation.activeOutboundObserverEndpoints.contains(observer))
+
+        let pollAuth = await authority.authorize(
+            operation: .monitorPoll,
+            observerEndpoint: observer,
+            targetSessionID: target.sessionID
+        )
+        guard case let .success(lease) = pollAuth else {
+            return XCTFail("Expected monitorPoll authorization while main is blocked, got \(pollAuth)")
+        }
+        XCTAssertEqual(lease.linkID, grant.id)
+
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        let postRevoke = await authority.authorize(
+            operation: .monitorPoll,
+            observerEndpoint: observer,
+            targetSessionID: target.sessionID
+        )
+        XCTAssertEqual(postRevoke, .failure(.noActiveLink))
+    }
 }

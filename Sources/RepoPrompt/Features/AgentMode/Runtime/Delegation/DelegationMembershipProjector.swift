@@ -200,7 +200,7 @@ extension DelegationMembershipProjector {
 }
 
 /// Membership from spawn provenance, with the organizational-parent seam.
-@MainActor
+/// Inherits actor isolation from `DelegationMembershipProjector`.
 struct SpawnProvenanceDelegationMembershipProjector: DelegationMembershipProjector {
     /// Defensive bound on parent-chain walks; a longer or cyclic chain is not a member.
     static let maxChainLength = 256
@@ -213,7 +213,7 @@ struct SpawnProvenanceDelegationMembershipProjector: DelegationMembershipProject
     /// store's live readiness; unavailable ownership is unknown usage, never an empty set.
     var ownershipAccountingReady: @MainActor () -> Bool = { true }
     /// Optional operation-count witness; not retained in an authority proof.
-    var onAncestryLookup: ((UUID) -> Void)?
+    var onAncestryLookup: (@MainActor (UUID) -> Void)?
 
     func withSynchronousCensus<Result>(_ body: (any DelegationMembershipProjector) -> Result) -> Result {
         var projector = Self(source: census(), onAncestryLookup: onAncestryLookup)

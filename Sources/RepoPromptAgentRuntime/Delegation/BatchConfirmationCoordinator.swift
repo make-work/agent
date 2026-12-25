@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -131,7 +130,7 @@ package enum BatchConfirmationRequestResult: Equatable {
 
 /// Owns pending batch confirmation cards. Process-local; cards do not survive relaunch.
 @MainActor
-package final class BatchConfirmationCoordinator: ObservableObject {
+package final class BatchConfirmationCoordinator {
     private struct Key: Hashable {
         let granteeSessionID: UUID
         let idempotencyKey: String
@@ -142,13 +141,21 @@ package final class BatchConfirmationCoordinator: ObservableObject {
     /// Undecided cards per grantee. Keeps an agent minting new keys from flooding the user.
     package static let maxPendingPerGrantee = 8
 
-    @Published package private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
+    package private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
     private var confirmationIDByKey: [Key: UUID] = [:]
     private var order: [UUID] = []
-    private let now: () -> Date
-    private let makeUUID: () -> UUID
+    private let now: @MainActor () -> Date
+    private let makeUUID: @MainActor () -> UUID
+    package var onDidChange: (@MainActor () -> Void)?
 
-    package init(now: @escaping () -> Date = Date.init, makeUUID: @escaping () -> UUID = UUID.init) {
+    package var confirmationOrder: [UUID] {
+        order
+    }
+
+    package init(
+        now: @escaping @MainActor () -> Date = Date.init,
+        makeUUID: @escaping @MainActor () -> UUID = UUID.init
+    ) {
         self.now = now
         self.makeUUID = makeUUID
     }
@@ -193,6 +200,7 @@ package final class BatchConfirmationCoordinator: ObservableObject {
         confirmationIDByKey[key] = confirmation.id
         order.append(confirmation.id)
         trimRetention()
+        notifyChanged()
         return .created(confirmation)
     }
 
@@ -208,6 +216,7 @@ package final class BatchConfirmationCoordinator: ObservableObject {
             confirmation.untickedSessionIDs.insert(sessionID)
         }
         confirmations[confirmationID] = confirmation
+        notifyChanged()
     }
 
     /// Approves the ticked subset. An approval with every item unticked is a denial.
@@ -217,10 +226,12 @@ package final class BatchConfirmationCoordinator: ObservableObject {
         guard !confirmation.approvedSessionIDs.isEmpty else {
             confirmation.state = .denied(reason: "No items were selected.")
             confirmations[confirmationID] = confirmation
+            notifyChanged()
             return nil
         }
         confirmation.state = .approved
         confirmations[confirmationID] = confirmation
+        notifyChanged()
         return confirmation.domainConfirmation
     }
 
@@ -231,6 +242,7 @@ package final class BatchConfirmationCoordinator: ObservableObject {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .approved else { return false }
         confirmation.state = .applying
         confirmations[confirmationID] = confirmation
+        notifyChanged()
         return true
     }
 
@@ -240,23 +252,30 @@ package final class BatchConfirmationCoordinator: ObservableObject {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .applying else { return }
         confirmation.state = succeeded ? .consumed : .approved
         confirmations[confirmationID] = confirmation
+        notifyChanged()
     }
 
     package func deny(confirmationID: UUID, reason: String? = nil) {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .pending else { return }
         confirmation.state = .denied(reason: reason)
         confirmations[confirmationID] = confirmation
+        notifyChanged()
     }
 
     /// Invalidates every undecided or approved-but-unused card bound to the scope (revocation,
     /// expiry, re-generation). An approval for a generation that no longer exists authorizes nothing.
     package func invalidate(scopeID: UUID) {
+        var didMutate = false
         for (id, confirmation) in confirmations
             where confirmation.scopeID == scopeID && (confirmation.state == .pending || confirmation.state == .approved)
         {
             var updated = confirmation
             updated.state = .invalidated
             confirmations[id] = updated
+            didMutate = true
+        }
+        if didMutate {
+            notifyChanged()
         }
     }
 
@@ -275,6 +294,7 @@ package final class BatchConfirmationCoordinator: ObservableObject {
 
     /// Rebinding a tab cannot present or apply the previous session's unused approval.
     package func invalidateStaleConfirmations(tabID: UUID, currentSessionID: UUID?) {
+        var didMutate = false
         for (id, card) in confirmations where card.granteeTabID == tabID
             && card.granteeSessionID != currentSessionID
             && (card.state == .pending || card.state == .approved)
@@ -282,6 +302,10 @@ package final class BatchConfirmationCoordinator: ObservableObject {
             var updated = card
             updated.state = .invalidated
             confirmations[id] = updated
+            didMutate = true
+        }
+        if didMutate {
+            notifyChanged()
         }
     }
 
@@ -289,6 +313,7 @@ package final class BatchConfirmationCoordinator: ObservableObject {
     /// is not on screen to run `invalidateStaleConfirmations`. Such a card could never be presented
     /// again, so it must not keep holding one of the grantee's pending slots.
     package func invalidateUnpresentableConfirmations(granteeSessionID: UUID, liveBoundSession: @MainActor (UUID) -> UUID?) {
+        var didMutate = false
         for (id, card) in confirmations where card.granteeSessionID == granteeSessionID
             && (card.state == .pending || card.state == .approved)
         {
@@ -296,7 +321,15 @@ package final class BatchConfirmationCoordinator: ObservableObject {
             var updated = card
             updated.state = .invalidated
             confirmations[id] = updated
+            didMutate = true
         }
+        if didMutate {
+            notifyChanged()
+        }
+    }
+
+    private func notifyChanged() {
+        onDidChange?()
     }
 
     /// UI actions re-read the live binding rather than trusting the rendered card's tab.
