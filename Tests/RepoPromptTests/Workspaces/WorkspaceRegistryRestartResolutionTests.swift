@@ -642,7 +642,9 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertTrue(windows[1].workspaceFileContextStore === store)
             let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
             let root = try XCTUnwrap(roots.first)
-            _ = try await store.readContent(rootID: root.id, relativePath: "Ranges.swift")
+            let foundRecord = await store.file(rootID: root.id, relativePath: "Ranges.swift")
+            let record = try XCTUnwrap(foundRecord)
+            _ = try await store.interactiveReadSnapshot(for: record)
 
             try await store.editFile(rootID: root.id, relativePath: "Ranges.swift", newContent: "added\n" + original)
 
