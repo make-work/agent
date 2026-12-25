@@ -288,6 +288,33 @@ final class MinibrainProfileTests: XCTestCase {
         XCTAssertFalse(try parent.contains(ProfilePathIdentity(sandbox.appendingPathComponent(composed + "s"))), "A longer sibling name")
     }
 
+    /// Another task can create a workspace folder while its chats folder is being checked.
+    func testFolderCreatedDuringTheCheckIsAcceptedButALinkOutIsRefused() throws {
+        let outside = sandbox.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let workspaces = release.workspaceRoot
+        try FileManager.default.createDirectory(at: workspaces, withIntermediateDirectories: true)
+
+        func check(_ name: String, whenFolderAppears create: (URL) throws -> Void) throws {
+            let folder = workspaces.appendingPathComponent(name, isDirectory: true)
+            let resolvedBefore = try ProfilePathIdentity(folder)
+            try create(folder)
+            try release.validateMetadataURL(
+                folder.appendingPathComponent("AgentSessions"), within: folder, rootIdentity: resolvedBefore, protected: []
+            )
+        }
+        XCTAssertNoThrow(try check("Created") {
+            try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: false)
+        })
+        XCTAssertThrowsError(try check("Linked") {
+            try FileManager.default.createSymbolicLink(at: $0, withDestinationURL: outside)
+        })
+        XCTAssertThrowsError(try check("LinkedInside") {
+            try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: false)
+            try FileManager.default.createSymbolicLink(at: $0.appendingPathComponent("AgentSessions"), withDestinationURL: outside)
+        })
+    }
+
     // MARK: - Custom storage
 
     func testSelectedFolderGetsOneOwnedChildThatOnlyThisProfileReopens() throws {
