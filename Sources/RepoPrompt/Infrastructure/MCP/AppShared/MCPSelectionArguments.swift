@@ -235,12 +235,12 @@ extension MCPSelectionArguments {
             let fullPaths = paths.filter { !slicePaths.contains($0) }
             if !fullPaths.isEmpty {
                 if op == "add" {
-                    let added = await service.addPaths(existing: next, paths: fullPaths, rawPaths: ordinary, mode: mode, rootScope: scope)
+                    let added = await service.addPaths(existing: next, paths: fullPaths, rawPaths: ordinary, rootScope: scope)
                     next = added.selection
                     invalid += added.invalidPaths
                     resolved = resolved || !added.resolvedMap.isEmpty || added.mutated
                 } else {
-                    let removed = await service.removePaths(existing: next, paths: fullPaths, rawPaths: ordinary, mode: mode, rootScope: scope)
+                    let removed = await service.removePaths(existing: next, paths: fullPaths, rawPaths: ordinary, rootScope: scope)
                     next = removed.selection
                     invalid += removed.invalidPaths
                     resolved = resolved || !removed.resolvedMap.isEmpty || removed.mutated

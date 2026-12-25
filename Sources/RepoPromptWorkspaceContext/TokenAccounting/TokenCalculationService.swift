@@ -9,29 +9,24 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// Info for each file/folder's tokens
-/// Stores both full file tokens and codemap tokens to support different rendering modes.
 package struct TokenInfo: Identifiable, Equatable {
     package let id = UUID()
-    /// The "display" token count based on current rendering mode (full, slice, or codemap)
+    /// The "display" token count based on current rendering mode (full or slice)
     package let count: Int
     /// Always stores the full file content tokens (for `fullTokens()` lookups)
     package let fullCount: Int
-    /// Stores the codemap token count if available (0 if no codemap)
-    package let codemapCount: Int
     let formatted: String
     let percentage: Double
 
-    package init(count: Int, fullCount: Int? = nil, codemapCount: Int = 0, totalTokens: Int) {
+    package init(count: Int, fullCount: Int? = nil, totalTokens: Int) {
         self.count = count
         self.fullCount = fullCount ?? count
-        self.codemapCount = codemapCount
         formatted = String(format: "%.2fk", Double(count) / 1000.0)
         percentage = totalTokens > 0 ? Double(count) / Double(totalTokens) : 0
     }
 }
 
 /// High-level struct for returning all relevant token results.
-/// Now includes codeMapFileCount and codeMapTokenCount.
 package struct TokenCalculationResult {
     package let totalTokenCount: Int
     // NEW – raw integer count of tokens for **files only**
@@ -44,9 +39,6 @@ package struct TokenCalculationResult {
     package let fileTreeContent: String
     let fileTreeTokenCount: Double
     package let fileTreeTokenCountRaw: Int
-    package let codeMapContent: String // NEW – raw code-map block text
-    package let codeMapFileCount: Int
-    package let codeMapTokenCount: Int
     package let entryResultsByFileID: [UUID: PromptEntriesEvaluation.EntryResult]
 }
 
@@ -91,7 +83,6 @@ package struct PromptEntriesEvaluation {
     package enum RenderMode: String {
         case full
         case slice
-        case codemap
     }
 
     package struct EntryResult {
@@ -100,7 +91,6 @@ package struct PromptEntriesEvaluation {
         package let renderMode: RenderMode
         package let displayTokens: Int
         package let fullTokens: Int
-        package let codemapTokens: Int
         package let displayLineCount: Int?
         package init(
             fileID: UUID,
@@ -108,7 +98,6 @@ package struct PromptEntriesEvaluation {
             renderMode: RenderMode,
             displayTokens: Int,
             fullTokens: Int,
-            codemapTokens: Int,
             displayLineCount: Int?
         ) {
             self.fileID = fileID
@@ -116,7 +105,6 @@ package struct PromptEntriesEvaluation {
             self.renderMode = renderMode
             self.displayTokens = displayTokens
             self.fullTokens = fullTokens
-            self.codemapTokens = codemapTokens
             self.displayLineCount = displayLineCount
         }
     }
@@ -126,16 +114,11 @@ package struct PromptEntriesEvaluation {
     let totalContentTokens: Int
     package let fullCount: Int
     let sliceCount: Int
-    package let codemapCount: Int
     package let fullTokens: Int
     let sliceTokens: Int
-    package let codemapTokens: Int
     package let fileTokenInfo: [UUID: TokenInfo]
     package let folderTokenInfo: [String: TokenInfo]
     package let charCount: Int
-    package let codeMapContent: String
-    package let codeMapFileCount: Int
-    package let codeMapTokenCount: Int
 
     static let empty = PromptEntriesEvaluation(
         entryResultsByFileID: [:],
@@ -143,16 +126,11 @@ package struct PromptEntriesEvaluation {
         totalContentTokens: 0,
         fullCount: 0,
         sliceCount: 0,
-        codemapCount: 0,
         fullTokens: 0,
         sliceTokens: 0,
-        codemapTokens: 0,
         fileTokenInfo: [:],
         folderTokenInfo: [:],
-        charCount: 0,
-        codeMapContent: "",
-        codeMapFileCount: 0,
-        codeMapTokenCount: 0
+        charCount: 0
     )
 }
 
@@ -247,48 +225,21 @@ package actor TokenCalculationService {
     private static func evaluatePromptEntries(
         _ fileEntries: [PromptFileEntrySnapshot]
     ) -> PromptEntriesEvaluation {
-        let contentEntries = fileEntries.filter { !$0.isCodemapRequested }
-        let codemapEntries = fileEntries.filter { $0.isCodemapRequested && $0.codeMapContent != nil }
-        let unresolvedCodemapEntries = fileEntries.filter { $0.isCodemapRequested && $0.codeMapContent == nil }
-
-        let sliceAssemblies = Self.buildSliceAssemblies(for: contentEntries)
+        let sliceAssemblies = Self.buildSliceAssemblies(for: fileEntries)
         if Task.isCancelled { return PromptEntriesEvaluation.empty }
 
-        let codeMapComposed: (content: String, fileCount: Int, tokenCount: Int) = {
-            var snippets: [String] = []
-            var fileCount = 0
-            var tokenCount = 0
-            for entry in codemapEntries {
-                guard let content = entry.codeMapContent, !content.isEmpty else { continue }
-                snippets.append(content)
-                fileCount += 1
-                tokenCount += entry.availableCodeMapTokenCount
-            }
-            return (Self.joinWithNewlines(snippets), fileCount, tokenCount)
-        }()
-
-        let aggregated = Self.calculateEntryTokens(
-            contentEntries: contentEntries,
-            codemapEntries: codemapEntries,
-            unresolvedCodemapEntries: unresolvedCodemapEntries,
-            sliceAssemblies: sliceAssemblies
-        )
+        let aggregated = Self.calculateEntryTokens(for: fileEntries, sliceAssemblies: sliceAssemblies)
         return PromptEntriesEvaluation(
             entryResultsByFileID: aggregated.entryResultsByFileID,
-            totalDisplayTokens: aggregated.totalContentTokens + codeMapComposed.tokenCount,
+            totalDisplayTokens: aggregated.totalContentTokens,
             totalContentTokens: aggregated.totalContentTokens,
             fullCount: aggregated.fullCount,
             sliceCount: aggregated.sliceCount,
-            codemapCount: aggregated.codemapCount,
             fullTokens: aggregated.fullTokens,
             sliceTokens: aggregated.sliceTokens,
-            codemapTokens: aggregated.codemapTokens,
             fileTokenInfo: aggregated.fileTokenInfo,
             folderTokenInfo: aggregated.folderTokenInfo,
-            charCount: aggregated.charCount,
-            codeMapContent: codeMapComposed.content,
-            codeMapFileCount: codeMapComposed.fileCount,
-            codeMapTokenCount: codeMapComposed.tokenCount
+            charCount: aggregated.charCount
         )
     }
 
@@ -337,9 +288,6 @@ package actor TokenCalculationService {
                 fileTreeContent: fileTreeContent,
                 fileTreeTokenCount: Double(fileTreeTokens) / 1000.0,
                 fileTreeTokenCountRaw: fileTreeTokens,
-                codeMapContent: evaluation.codeMapContent,
-                codeMapFileCount: evaluation.codeMapFileCount,
-                codeMapTokenCount: evaluation.codeMapTokenCount,
                 entryResultsByFileID: evaluation.entryResultsByFileID
             )
         }
@@ -382,19 +330,15 @@ package actor TokenCalculationService {
         let totalContentTokens: Int
         let fullCount: Int
         let sliceCount: Int
-        let codemapCount: Int
         let fullTokens: Int
         let sliceTokens: Int
-        let codemapTokens: Int
         let fileTokenInfo: [UUID: TokenInfo]
         let folderTokenInfo: [String: TokenInfo]
         let charCount: Int
     }
 
     private static func calculateEntryTokens(
-        contentEntries: [PromptFileEntrySnapshot],
-        codemapEntries: [PromptFileEntrySnapshot],
-        unresolvedCodemapEntries: [PromptFileEntrySnapshot],
+        for entries: [PromptFileEntrySnapshot],
         sliceAssemblies: [UUID: WorkspaceSliceAssembly]
     ) -> AggregatedEntryTokens {
         var entryResultsByFileID: [UUID: PromptEntriesEvaluation.EntryResult] = [:]
@@ -402,12 +346,10 @@ package actor TokenCalculationService {
         var totalChars = 0
         var fullCount = 0
         var sliceCount = 0
-        var codemapCount = 0
         var fullTokens = 0
         var sliceTokens = 0
-        var codemapTokens = 0
 
-        for entry in contentEntries {
+        for entry in entries {
             if Task.isCancelled { break }
 
             let assembly = sliceAssemblies[entry.fileID]
@@ -445,7 +387,6 @@ package actor TokenCalculationService {
                 renderMode: renderMode,
                 displayTokens: displayTokens,
                 fullTokens: fullTokenCount,
-                codemapTokens: entry.availableCodeMapTokenCount,
                 displayLineCount: displayLineCount
             )
             totalChars += charCountContribution
@@ -453,52 +394,17 @@ package actor TokenCalculationService {
             folderTokenAccum[folderPath, default: 0] += displayTokens
         }
 
-        for entry in codemapEntries {
-            if Task.isCancelled { break }
-
-            let apiTokens = entry.availableCodeMapTokenCount
-            codemapCount += 1
-            codemapTokens += apiTokens
-            entryResultsByFileID[entry.fileID] = .init(
-                fileID: entry.fileID,
-                renderedDisplayPath: entry.renderedDisplayPath,
-                renderMode: .codemap,
-                displayTokens: apiTokens,
-                fullTokens: entry.cachedFullTokenCount ?? entry.loadedContent.map(Self.estimateTokens(for:)) ?? 0,
-                codemapTokens: apiTokens,
-                displayLineCount: entry.codeMapContent.map(WorkspaceTextLineCounter.countLines(in:))
-            )
-            let folderPath = extractFolderPath(from: entry.relativePath)
-            folderTokenAccum[folderPath, default: 0] += apiTokens
-        }
-
-        for entry in unresolvedCodemapEntries {
-            if entryResultsByFileID[entry.fileID] != nil { continue }
-            codemapCount += 1
-            entryResultsByFileID[entry.fileID] = .init(
-                fileID: entry.fileID,
-                renderedDisplayPath: entry.renderedDisplayPath,
-                renderMode: .codemap,
-                displayTokens: 0,
-                fullTokens: entry.cachedFullTokenCount ?? entry.loadedContent.map(Self.estimateTokens(for:)) ?? 0,
-                codemapTokens: 0,
-                displayLineCount: nil
-            )
-        }
-
         let totalContentTokens = fullTokens + sliceTokens
-        let combinedDisplayTokens = totalContentTokens + codemapTokens
         let fileTokenInfo = entryResultsByFileID.reduce(into: [UUID: TokenInfo]()) { partial, item in
             let result = item.value
             partial[item.key] = TokenInfo(
                 count: result.displayTokens,
                 fullCount: result.fullTokens,
-                codemapCount: result.codemapTokens,
-                totalTokens: combinedDisplayTokens
+                totalTokens: totalContentTokens
             )
         }
         let folderTokenInfo = folderTokenAccum.reduce(into: [String: TokenInfo]()) { partial, item in
-            partial[item.key] = TokenInfo(count: item.value, totalTokens: combinedDisplayTokens)
+            partial[item.key] = TokenInfo(count: item.value, totalTokens: totalContentTokens)
         }
 
         return AggregatedEntryTokens(
@@ -506,10 +412,8 @@ package actor TokenCalculationService {
             totalContentTokens: totalContentTokens,
             fullCount: fullCount,
             sliceCount: sliceCount,
-            codemapCount: codemapCount,
             fullTokens: fullTokens,
             sliceTokens: sliceTokens,
-            codemapTokens: codemapTokens,
             fileTokenInfo: fileTokenInfo,
             folderTokenInfo: folderTokenInfo,
             charCount: totalChars
@@ -537,9 +441,6 @@ package actor TokenCalculationService {
             fileTreeContent: "",
             fileTreeTokenCount: 0,
             fileTreeTokenCountRaw: 0,
-            codeMapContent: "",
-            codeMapFileCount: 0,
-            codeMapTokenCount: 0,
             entryResultsByFileID: [:]
         )
     }

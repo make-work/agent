@@ -361,7 +361,6 @@ struct SelectedGitDiffArtifactAuthorizationService {
             entries.append(
                 ResolvedPromptFileEntry(
                     file: file,
-                    isCodemap: false,
                     mode: .fullFile,
                     loadedContent: content,
                     rootFolderPath: capability.gitDataRoot.standardizedFullPath,

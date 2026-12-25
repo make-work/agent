@@ -159,7 +159,6 @@ package enum GitProcessCommandFamily: String, Equatable, Sendable {
     case indexManifest
     case status
     case authorityMetadata
-    case codemapAuthority
     case repositoryRead
     case mutation
 }

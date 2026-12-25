@@ -625,7 +625,6 @@ import RepoPromptWorkspaceCore
                 "materialized_folder_vms": counts.folderCount,
                 "materialized_file_vms": counts.fileCount,
                 "selected_files": fileManager.selectedFiles.count,
-                "auto_codemap_files": fileManager.autoCodemapFiles.count,
                 "notes": "UI projection counts are informational only; store catalog counts are canonical for workspace loading/search readiness."
             ]
         }

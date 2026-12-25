@@ -58,14 +58,6 @@ extension WindowState {
             )
             guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
             if bindsFileResources {
-                // Until install, subscribers still target the chooser. Catch up after either suspension.
-                let settings = workspaceFilesViewModel.settingsStore
-                while true {
-                    let snapshot = settings.codeMapSettingsSnapshot()
-                    await lease.runtime.fileContextStore.applyCodeMapSettings(snapshot)
-                    guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
-                    if settings.codeMapSettingsSnapshot() == snapshot { break }
-                }
                 installFileResources(runtime: lease.runtime)
             }
             activeWorkspaceRuntimeLease = lease

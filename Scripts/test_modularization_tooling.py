@@ -593,7 +593,7 @@ class CatalogTests(unittest.TestCase):
             'Sources/X.swift', '1', '2', "'f' is deprecated [#DeprecatedDeclaration]",
         ))
         for owned in ('/checkout/Tests/RepoPromptTests/T.swift', '/checkout/Packages/P/Sources/P/P.swift',
-                      '/checkout/Sources/TreeSitterScannerSupport/src/scanner.c'):
+                      '/checkout/Sources/RepoPromptC/src/wildmatch/wildmatch.c'):
             with self.subTest(owned=owned):
                 self.assertIsNotNone(ci_build.first_party_warning(f'{owned}:1:2: warning: w', root))
         for foreign in (

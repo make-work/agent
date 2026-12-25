@@ -55,32 +55,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:]
     @Published package private(set) var chatSettings: [UUID: ChatGlobalSettings] = [:]
     @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:]
-    package struct CodeMapSettingsSnapshot: Equatable {
-        package let nonGitCodeMapsEnabled: Bool
-        package let codeMapsGloballyDisabled: Bool
-        package let globalSettingRevision: UInt64
-        package let nonGitSettingRevision: UInt64
-
-        package init(
-            nonGitCodeMapsEnabled: Bool,
-            codeMapsGloballyDisabled: Bool,
-            globalSettingRevision: UInt64,
-            nonGitSettingRevision: UInt64 = 1
-        ) {
-            self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
-            self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
-            self.globalSettingRevision = globalSettingRevision
-            self.nonGitSettingRevision = nonGitSettingRevision
-        }
-    }
-
-    /// Code maps are retired. Saved values of the old settings stay in the file and have no effect.
-    package nonisolated func codeMapSettingsSnapshot() -> CodeMapSettingsSnapshot {
-        CodeMapSettingsSnapshot(nonGitCodeMapsEnabled: false, codeMapsGloballyDisabled: true, globalSettingRevision: 1)
-    }
-
-    @Published package private(set) var codeMapsGloballyDisabled: Bool = true
-    @Published package private(set) var nonGitCodeMapsEnabled: Bool = false
     /// Non-nil when the on-disk settings file is blocked (unreadable or a newer schema).
     /// UI surfaces this when the store cannot safely repair the document automatically.
     @Published package private(set) var persistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
@@ -1958,10 +1932,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             (result ^ UInt64(scalar.value)).multipliedReportingOverflow(by: 1_099_511_628_211).partialValue
         }
         return palette[Int(hash % UInt64(palette.count))]
-    }
-
-    package func globalCodeMapsDisabled() -> Bool {
-        codeMapsGloballyDisabled
     }
 
     /// Publishes `objectWillChange` when `globalDefaults` changed and persists if `commit`.

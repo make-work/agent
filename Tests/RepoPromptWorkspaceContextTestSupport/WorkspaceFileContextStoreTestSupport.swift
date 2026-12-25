@@ -6,7 +6,6 @@ import RepoPromptVCS
 
 enum WorkspaceFileContextStoreTestSupportError: Error {
     case unexpectedGitCall(String)
-    case codemapRuntimeDisabledInNonGitTestHost
 }
 
 struct NonGitWorkspaceTestGitClient: WorkspaceGitClient {
@@ -46,10 +45,6 @@ struct NonGitWorkspaceTestGitClient: WorkspaceGitClient {
         replacing _: GitWorkspacePendingInitializationAuthorityFence
     ) async throws -> GitWorkspacePendingInitializationAuthorityFence {
         throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func resolveGitBlobRepository(containing _: URL) async throws -> GitRepositoryLayout? {
-        nil
     }
 
     func spoolLoadedRootTreeInventory(
@@ -129,38 +124,6 @@ struct NonGitWorkspaceTestGitClient: WorkspaceGitClient {
     ) async throws -> (metadata: GitWorkspaceAuthorityMetadata, snapshot: GitWorkspaceAuthoritySnapshot) {
         throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
     }
-
-    func gitBlobObjectFormat(at _: URL) async throws -> GitObjectFormat {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitBlobObjectSize(in _: GitRepositoryLayout, oid _: GitBlobOID) async throws -> UInt64 {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitBlobObjectBytes(in _: GitRepositoryLayout, oid _: GitBlobOID, expectedByteCount _: Int) async throws -> Data {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitBlobIndexEntries(at _: URL, repositoryRelativePaths _: [String]) async throws -> [GitBlobIndexEntry] {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitBlobStatusRecords(at _: URL, repositoryRelativePaths _: [String]) async throws -> [GitPorcelainV2PathRecord] {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitBlobAttributes(at _: URL, repositoryRelativePaths _: [String]) async throws -> [String: GitBlobPathAttributes] {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitBlobCheckoutConfiguration(at _: URL) async throws -> GitBlobCheckoutConfiguration {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
-
-    func gitCodemapAuthorityConfiguration(at _: URL) async throws -> GitCodemapAuthorityConfiguration {
-        throw WorkspaceFileContextStoreTestSupportError.unexpectedGitCall(#function)
-    }
 }
 
 enum WorkspaceFileContextStoreTestSupport {
@@ -203,9 +166,5 @@ enum WorkspaceFileContextStoreTestSupport {
                 )
             }
         )
-    }
-
-    static func makeNonGitEligibilityProbe() -> WorkspaceCodemapGitEligibilityProbe {
-        .production(gitService: NonGitWorkspaceTestGitClient())
     }
 }

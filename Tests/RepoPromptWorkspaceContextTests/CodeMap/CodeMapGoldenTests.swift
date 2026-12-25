@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 
 final class CodeMapGoldenTests: XCTestCase {
-    func testSnapshotFileTreeMarksCodeMapFixtures() throws {
+    func testSnapshotFileTreeListsFilesWithoutMarkers() throws {
         let tempRoot = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: tempRoot) }
         let expected = CodeMapFixtureRunner.expectedFileTree()
@@ -37,9 +37,9 @@ final class CodeMapGoldenTests: XCTestCase {
             selectedFileIDs: [selectedID]
         )
 
-        XCTAssertTrue(actual.contains("sample.swift * +"))
+        XCTAssertTrue(actual.contains("sample.swift *"))
         XCTAssertTrue(actual.contains("(* denotes selected files)"))
-        XCTAssertTrue(actual.contains("(+ denotes code-map available)"))
+        XCTAssertFalse(actual.contains("+"))
         XCTAssertFalse(actual.contains("worker.go"))
     }
 

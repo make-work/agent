@@ -5,32 +5,23 @@ package struct PromptFileEntrySnapshot {
     package let fileID: UUID
     package let relativePath: String
     package let renderedDisplayPath: String
-    package let isCodemapRequested: Bool
     package let ranges: [LineRange]?
     package let cachedFullTokenCount: Int?
     package let loadedContent: String?
-    package let codeMapContent: String?
-    package let availableCodeMapTokenCount: Int
     package init(
         fileID: UUID,
         relativePath: String,
         renderedDisplayPath: String,
-        isCodemapRequested: Bool,
         ranges: [LineRange]?,
         cachedFullTokenCount: Int?,
-        loadedContent: String?,
-        codeMapContent: String?,
-        availableCodeMapTokenCount: Int
+        loadedContent: String?
     ) {
         self.fileID = fileID
         self.relativePath = relativePath
         self.renderedDisplayPath = renderedDisplayPath
-        self.isCodemapRequested = isCodemapRequested
         self.ranges = ranges
         self.cachedFullTokenCount = cachedFullTokenCount
         self.loadedContent = loadedContent
-        self.codeMapContent = codeMapContent
-        self.availableCodeMapTokenCount = availableCodeMapTokenCount
     }
 }
 

@@ -765,37 +765,24 @@ extension MCPServerViewModel {
             throw MCPError.invalidParams("invalid mode: \(mode)")
         }
         let display = await MainActor.run { promptVM.filePathDisplayOption }
-        let markers = await MainActor.run { !promptVM.codeMapsGloballyDisabled }
-        let selection = try await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: true)
+        let selection = try await storedSelectionForCurrentTabContext(route: routeResources)
         return try await MCPFileReadResources.build(
             store: promptVM.workspaceFileContextStore, selection: selection,
-            display: display, showCodeMapMarkers: markers,
+            display: display,
             mode: mode, maxDepth: maxDepth, startPath: startPath, lookupContext: lookupContext,
             workspaceMessage: { [self] path in await workspaceContextMessage(forOperation: MCPWindowToolName.getFileTree, path: path) }
         )
     }
 
     @MainActor
-    func storedSelection(
-        for context: TabContextSnapshot,
-        includeCodemapPathsWhenSelectedUsage: Bool
-    ) -> StoredSelection {
-        _ = includeCodemapPathsWhenSelectedUsage
-        return context.selection
-    }
-
-    @MainActor
-    private func storedSelectionForCurrentTabContext(route routeResources: MCPHostRouteResources, includeCodemapPathsWhenSelectedUsage: Bool) async throws -> StoredSelection {
+    private func storedSelectionForCurrentTabContext(route routeResources: MCPHostRouteResources) async throws -> StoredSelection {
         let metadata = await captureRequestMetadata()
         let resolved = try resolveTabContextSnapshot(
             route: routeResources,
             from: metadata,
             toolName: MCPWindowToolName.getFileTree
         )
-        return storedSelection(
-            for: resolved.snapshot,
-            includeCodemapPathsWhenSelectedUsage: includeCodemapPathsWhenSelectedUsage
-        )
+        return resolved.snapshot.selection
     }
 
     // MARK: - Error handling helpers
@@ -941,41 +928,11 @@ extension MCPServerViewModel {
         )
     }
 
-    var selectionCodemapAutoEnabled: Bool {
-        get async {
-            let selection = try? await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: false)
-            return selection?.codemapAutoEnabled ?? false
-        }
-    }
-
     func selectedFiles(route routeResources: MCPHostRouteResources) async throws -> [WorkspaceFileRecord] {
-        let selection = try await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: false)
+        let selection = try await storedSelectionForCurrentTabContext(route: routeResources)
         let paths = StoredSelectionPathNormalization.standardizedPaths(selection.selectedPaths)
         let resolved = await promptVM.workspaceFileContextStore.lookupFiles(atPaths: paths, profile: .mcpSelection, rootScope: .allLoaded)
         return paths.compactMap { resolved[$0] }
-    }
-
-    func selectionSnapshot(route routeResources: MCPHostRouteResources) async throws -> (selected: [WorkspaceFileRecord], codemap: [WorkspaceFileRecord], slices: [UUID: [LineRange]], autoEnabled: Bool) {
-        let selection = try await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: false)
-        let selectedPaths = StoredSelectionPathNormalization.standardizedPaths(selection.selectedPaths)
-        let manualCodemapPaths = StoredSelectionPathNormalization.standardizedPaths(
-            selection.manualCodemapPaths
-        )
-        let resolved = await promptVM.workspaceFileContextStore.lookupFiles(
-            atPaths: selectedPaths + manualCodemapPaths,
-            profile: .mcpSelection,
-            rootScope: .allLoaded
-        )
-        var sliceSnapshot: [UUID: [LineRange]] = [:]
-        for (path, ranges) in StoredSelectionPathNormalization.standardizedSlices(selection.slices) {
-            if let file = resolved[path] { sliceSnapshot[file.id] = ranges }
-        }
-        return (
-            selected: selectedPaths.compactMap { resolved[$0] },
-            codemap: manualCodemapPaths.compactMap { resolved[$0] },
-            slices: sliceSnapshot,
-            autoEnabled: selection.codemapAutoEnabled
-        )
     }
 }
 

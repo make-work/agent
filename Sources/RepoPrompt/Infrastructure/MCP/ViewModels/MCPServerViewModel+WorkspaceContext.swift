@@ -31,18 +31,10 @@ extension MCPServerViewModel {
         // Get active and effective presets + resolved config
         let activePreset = promptVM.currentCopyPreset()
         let effectivePreset = copyPresetOverride ?? activePreset
-        var resolvedCfg = promptVM.resolvePromptContext(effectivePreset, custom: promptVM.workingCopyCustomizations)
-        if promptVM.codeMapsGloballyDisabled {
-            resolvedCfg.codeMapUsage = .none
-        }
+        let resolvedCfg = promptVM.resolvePromptContext(effectivePreset, custom: promptVM.workingCopyCustomizations)
         let projectionConfig = projectionConfig(from: resolvedCfg)
 
         if requireSelectionData {
-            // Always use .auto mode for normalized view
-            let source = StoredSelectionSource(
-                stored: effectiveSelection,
-                codeMapUsage: effectiveMCPCodeMapUsage(.auto)
-            )
             let formatter = PathFormatter(
                 format: .relative,
                 owner: self,
@@ -51,7 +43,7 @@ extension MCPServerViewModel {
             )
             let tokens = TokenServices(owner: self)
             let gathered = await SelectionReplyAssembler.collect(
-                from: source,
+                from: effectiveSelection,
                 owner: self,
                 rootScope: lookupContext.rootScope,
                 contentPolicy: include.contains("files") ? .loadContent : .cachedOnly,
@@ -101,11 +93,9 @@ extension MCPServerViewModel {
                     filePathDisplay: promptVM.filePathDisplayOption,
                     onlyIncludeRootsWithSelectedFiles: false,
                     includeLegend: true,
-                    showCodeMapMarkers: !promptVM.codeMapsGloballyDisabled,
                     rootScope: lookupContext.rootScope
                 ),
                 lookupContext: lookupContext,
-                codemapPresentation: collections?.codemapPresentation ?? .empty,
                 profile: .uiAssisted
             )
             if treePresentation.rootCount == 0 {
@@ -134,13 +124,11 @@ extension MCPServerViewModel {
         if include.contains("tokens") {
             let fileTokens = selectionReply?.totalTokens ?? 0
             let filesContentTokens = (selectionReply?.summary?.fullTokens ?? 0) + (selectionReply?.summary?.sliceTokens ?? 0)
-            let codemapsTokens = selectionReply?.summary?.codemapTokens ?? 0
 
             if let prepared = preparedTokenAccounting {
                 tokenStatsDTO = Self.makeTokenStats(
                     filesTokens: fileTokens,
                     filesContentTokens: filesContentTokens > 0 ? filesContentTokens : nil,
-                    codemapsTokens: codemapsTokens > 0 ? codemapsTokens : nil,
                     breakdown: prepared.breakdown
                 )
             }
@@ -192,7 +180,6 @@ extension MCPServerViewModel {
     ) async throws -> [ToolResultDTOs.SelectedFileInfo] {
         guard cfg.includeFiles else { return [] }
         let tokens = TokenServices(owner: self)
-        let effectiveCodeMapUsage = effectiveMCPCodeMapUsage(cfg.codeMapUsage)
         let resolved = try await resolvedContextForExportSelectedFiles(route: routeResources, resolvedContext)
 
         let lookupContext = if let lookupContextOverride {
@@ -211,18 +198,14 @@ extension MCPServerViewModel {
         let selectionForCollections = selectionOverride ?? resolved?.snapshot.selection
         let collections: SelectionReplyAssembler.SelectionCollections
         if let selectionForCollections {
-            let source = StoredSelectionSource(
-                stored: lookupContext.physicalizeSelection(selectionForCollections),
-                codeMapUsage: effectiveCodeMapUsage
-            )
             collections = await SelectionReplyAssembler.collect(
-                from: source,
+                from: lookupContext.physicalizeSelection(selectionForCollections),
                 owner: self,
                 rootScope: lookupContext.rootScope,
                 lookupContext: lookupContext
             )
         } else {
-            collections = SelectionReplyAssembler.SelectionCollections.empty(codeMapUsage: effectiveCodeMapUsage)
+            collections = .empty
         }
 
         let evaluationSelection: StoredSelection? = if let selectionOverride {
@@ -235,7 +218,6 @@ extension MCPServerViewModel {
         let entryResultsByFileID: [UUID: PromptEntriesEvaluation.EntryResult]? = if let evaluationSelection {
             await evaluateVirtualPromptEntries(
                 for: evaluationSelection,
-                codeMapUsage: collections.codeMapUsage,
                 rootScope: lookupContext.rootScope
             ).entryResultsByFileID
         } else {
@@ -273,16 +255,13 @@ extension MCPServerViewModel {
             bindings: context.worktreeBindings
         )
         let coordinator = AutomaticReviewGitDiffCoordinator()
-        var effectiveCfg = cfg
-        effectiveCfg.codeMapUsage = effectiveMCPCodeMapUsage(cfg.codeMapUsage)
         let preAssemblyRequest = PromptContextPreAssemblyRequest(
-            cfg: effectiveCfg,
+            cfg: cfg,
             selection: context.selection,
             store: store,
             lookupContext: lookupContext,
             filePathDisplay: promptVM.filePathDisplayOption,
             onlyIncludeRootsWithSelectedFiles: promptVM.onlyIncludeRootsWithSelectedFiles,
-            showCodeMapMarkers: !promptVM.codeMapsGloballyDisabled,
             selectedGitDiffFolderPolicy: .filesOnly,
             selectedGitDiffLookupProfile: .mcpSelection,
             selectedGitDiffArtifactPolicy: .respectGitInclusion,
@@ -314,7 +293,6 @@ extension MCPServerViewModel {
                 includeFiles: cfg.includeFiles,
                 includeUserPrompt: cfg.includeUserPrompt,
                 filePathDisplay: self.promptVM.filePathDisplayOption,
-                codemapPresentation: preAssembly.codemapPresentation,
                 includeDatetimeInUserInstructions: self.promptVM.includeDatetimeInUserInstructions,
                 promptSectionsOrder: self.promptVM.promptSectionsOrder,
                 disabledPromptSections: self.promptVM.disabledPromptSections,

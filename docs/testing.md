@@ -490,19 +490,6 @@ size, each prefixed with the fixture parameters (`turns`, `itemsPerTurn`,
 fixture contracts (every synthetic turn imported and retained, projections
 non-empty). Ordinary test runs skip it unless opted in.
 
-## Codemap-sensitive changes
-
-Routine pipeline and integration tests should not await real codemap generation when generation correctness is not the contract. Prefer seams, fakes, synthetic artifacts, or dual-path assertions that accept either pending/not-ready codemap status or ready code-structure output while still proving routing, path shape, and leakage boundaries.
-
-Use the retained deterministic CodeMap tests for local coverage:
-
-```bash
-make dev-test FILTER=CodeMapGoldenTests
-make dev-test FILTER=CodeMapArtifactContainerTests
-```
-
-Run these when changes touch CodeMap generation, syntax parsing, artifact storage, or Tree-sitter support. The packaged-app live codemap projection-demand gate is documented later in this guide.
-
 ## Performance and optimization evidence
 
 Define the workload, acceptance threshold, comparable environment, sample count, warmup policy, source-state controls, invalid-sample rules, and retained evidence before measuring. Keep root and provider timings separate unless a derived serial estimate is clearly labeled. Diagnostic and wake-probe runs are lifecycle evidence, not valid timing samples.
@@ -974,179 +961,11 @@ created non-overwriting with mode `0700`; files use `0600`. Review before
 sharing. Summary/scoreboard output must not be treated as privacy-scrubbed raw
 evidence.
 
-### Mandatory live codemap projection-demand gate
+### Retired code map steps
 
-`codemap-gate` is the packaged-app release authority for live codemap demand.
-It uses the already-running current DEBUG app, `rpce-cli-debug`, the exact
-dedicated workspace plan above, and real `agent_run` sessions. It never builds,
-launches, stops, or relaunches the app; prepare lifecycle state separately with `make dev-run`. The planned root must be an owned,
-synthetic or explicitly source-allowlisted Git workspace with at least 5,000
-supported code files; the existing `plan` command's 100,000-file minimum is a
-valid stronger fixture. Each measured directory fixture must remain within the
-gate's 100-file output bound; use the separate overflow fixture for rejection.
-
-Create a private fixture JSON. It must contain at least 20 unique individual
-files and 20 unique directories. Every marker must occur in the exact tracked
-or intentionally synthetic source file named by that entry, and the overflow
-directory must contain at least two listed individual fixtures:
-
-```json
-{
-  "schema_version": 1,
-  "individuals": [
-    {"path": "Sources/Large/A.swift", "marker": "CodemapGateA"}
-  ],
-  "directories": [
-    {
-      "path": "Sources/Large/DirectoryA",
-      "expected_file": "Sources/Large/DirectoryA/Entry.swift",
-      "marker": "CodemapDirectoryGateA"
-    }
-  ],
-  "overflow_directory": "Sources/Large/Overflow",
-  "watcher_directory": ".rpce-codemap-gate"
-}
-```
-
-Use a retained, previously accepted `codemap-gate` `summary.json` from the same
-fixture digest as the baseline, plus a separately reviewed acceptance ledger.
-The ledger is strict JSON and binds the raw summary-file SHA-256, artifact ID,
-and fixture SHA-256; one exact entry must match. Supply the ledger's separately
-reviewed SHA-256 explicitly so a synthetic summary plus synthetic ledger cannot
-self-attest:
-
-```json
-{
-  "schema_version": 1,
-  "kind": "codemap-gate-baseline-ledger",
-  "accepted_summaries": [
-    {
-      "artifact_id": "20260625T000000Z-codemap-gate-example",
-      "summary_sha256": "<sha256-of-the-exact-summary.json-bytes>",
-      "fixture_sha256": "<fixture_sha256-from-summary.json>"
-    }
-  ]
-}
-```
-
-Baseline validation compares the schema, gate, metric, configuration, privacy,
-and fixture-digest inventories, not individual correctness scenario keys, and
-the non-Git checks contribute no performance metric. A previously accepted
-same-fixture baseline therefore stays valid across the non-Git scenario change;
-record the changed scenario set in the run's acceptance notes instead of
-bumping the schema version, loosening thresholds, or self-accepting a baseline
-from the feature run.
-
-The release gate deliberately refuses a missing, hand-written/unaccepted,
-different-fixture, wrong-count, missing-inventory, zero, `NaN`, or infinite
-baseline:
-
-```bash
-python3 Scripts/worktree_startup_live_benchmark.py codemap-gate \
-  --plan /tmp/rpce-worktree-startup-plan.json \
-  --fixture /tmp/rpce-codemap-gate-fixture.json \
-  --baseline /tmp/rpce-codemap-retained-baseline/summary.json \
-  --baseline-ledger /tmp/rpce-codemap-baseline-ledger.json \
-  --baseline-ledger-sha256 <independently-reviewed-ledger-sha256> \
-  --cold-samples 20 \
-  --warm-samples 40 \
-  --confirm-live-debug-app \
-  --confirm-dedicated-workspace \
-  --confirm-synthetic-allowlisted-source
-```
-
-The printed artifact directory is local raw evidence. It contains the exact
-`rpce-cli-debug` JSON, agent transcript XML, sample NDJSON, state, cleanup,
-resource, fixture, plan, and derived summary files. Directories must remain
-`0700` and files `0600`. The final scan fails closed on credential patterns,
-the developer checkout, unallowlisted home/private paths, or mode drift.
-Only the separate derived `summary.json` shape is shareable: scenario IDs,
-hashed relative identifiers, content/presence hashes, statuses, issue codes,
-counters, and timings. Do not publish raw artifacts.
-
-The command passes only when all of these gates pass:
-
-1. There are exactly the configured counts (minimum 20 cold and 40 warm) for both the
-   individual-file and directory cohorts. Every cold file must first prove
-   absence of its exact codemap `+` marker through a non-demanding tree probe;
-   warm repetitions reuse those same cold fixtures. All requests use the
-   server-owned fixed 10-second readiness deadline. Before live work begins,
-   the harness saves `rpce-cli-debug describe get_code_structure` and fails
-   immediately if the model-facing schema advertises a caller-controlled
-   readiness deadline; no harness or agent request may tune that deadline.
-2. Every successful structure request is exactly `ready`, contains the expected
-   real codemap marker and a content hash at the current logical path, and is
-   followed by an atomically same-context tree request bound to the exact root,
-   requested direct parent, full reconstructed logical file path, `+` marker and
-   `(+ denotes code-map available)` legend. `partial`/`pending` or a
-   readiness-derived subset fails.
-3. One small, fail-fast real `agent_run` probe covers two individual files and
-   two directories, followed by the inherited-worktree child and concurrent
-   ordinary/linked agents; this is not a large inference/stress loop. Raw
-   transcripts prove ordered call/result pairs and forbid caller-controlled
-   readiness limits.
-   Every agent also has exact monotonic timings and structured content/path/tree
-   evidence. If transcript result events are spartan, the harness performs the
-   exact structure/tree probes atomically in that same session context/worktree
-   and records the session-context-binding correlation. Any Bash, shell,
-   exec, command, delegation, substitute encoding, unexpected tool, missing
-   result, reordering, or wrong final sentinel fails. Spartan self-closing agent
-   result events are invocation evidence only and never borrow evidence from an
-   unrelated cohort.
-4. The primary root continues serving structure while a script-owned secondary
-   linked-worktree root is added and removed. A root-targeted DEBUG hold keeps
-   the linked-root agent itself running immediately before removal. After
-   removal, that exact session/context must terminalize or be cancelled and an
-   atomic probe of its old full path must return typed empty revocation with the
-   linked root absent from binding and no primary/cross-root fallback.
-5. Non-Git search/read succeeds and structure maps the root's current on-disk
-   bytes: the scoped engine is present, reports `source_kind:filesystem` and
-   `manifest_mode:not_applicable`, records no manifest write or queued manifest
-   mutation byte, and a subsequent edit replaces the old marker with the new one
-   in the next structure reply. Build/projection/catalog counters are not
-   required to move, because automatic indexing may already have completed and
-   content-addressed reuse can avoid extraction; process absence is proven by
-   the native injected-spawner test, not by this mode text. Watcher
-   create/edit/rename/delete publishes only current structure and markers.
-   Strict directory overflow returns empty `budget`, `attempted:2`, `limit:1`,
-   and zero downstream build/projection/catalog demand.
-6. Every directly timed server `get_code_structure` request in raw CLI evidence
-   terminates within the 10,000 ms server wait plus 500 ms harness allowance;
-   agent calls additionally require ordered paired results and terminal success.
-   The held timeout itself must occur within 10,000 ms ± 500 ms and
-   report `attempted` in that same band with `limit:10000`; these values come
-   from the internal fixed default, never a request field. An immediate mocked
-   timeout fails. The DEBUG-only token-owned hold pauses only future projection
-   batch admission, auto-expires, and must produce an empty typed `timeout` with
-   `readiness_timeout`, issue-level and reply-level retry metadata. Releasing
-   the exact hold followed by retry must produce current `ready` content.
-7. The baseline must have the exact metric, gate, privacy, configuration, and
-   sample inventories; every required p50/p95 is finite and positive, every
-   gate passes, privacy is complete, and the separate acceptance-ledger digest
-   matches. Separate p50/p95 distributions are present for cold/warm individual
-   structure, cold/warm directory structure, tree-marker availability, first
-   search, first read, root readiness, projection queue wait, operation
-   duration, and memory deltas. Root/search/read p95 and warm structure p50/p95
-   may regress no more than 10% from the retained baseline; memory-delta p95
-   uses the same fail-closed 10% ceiling.
-8. No projection budget/resource counter is exceeded, no byte counter
-   saturates, all holds are released or proven expired, only script-owned roots,
-   files, agents, and worktrees are removed, memory sampling is stopped, the
-   benchmark setting is unchanged, and the workspace returns to its sole
-   planned root. Interrupted Git-root removal additionally requires successful
-   live `cleanup_worktree_ownership_evidence`; non-Git removal requires its live
-   artifact/plan/token-bound marker. Cleanup directly proves every recorded
-   session and has no 1,000-session cap.
-
-Any missing raw evidence, missing retry delay, stale path/content/marker,
-privacy leak, non-Git manifest persistence, stale non-Git marker,
-latency/resource regression, nonterminal agent, ambiguous ownership, or
-incomplete cleanup is a hard failure. On an
-interrupted run, use the existing `cleanup` command with the artifact path; it
-releases or proves expiry of recorded codemap holds and removes recorded added
-roots only when its independent ownership checks pass. Temporary non-Git roots
-carry an exclusive artifact/plan/token-bound ownership marker; a mutable
-`state.json` path or basename prefix is never sufficient deletion proof.
+Code maps and `get_code_structure` were removed. The script still contains their
+steps and the `codemap-gate` command. Those can no longer pass, so remove them
+from the script before using it as evidence again.
 
 ### Aggregation, thresholds, and append-only scoreboard
 
@@ -1218,7 +1037,6 @@ python3 Scripts/worktree_startup_live_benchmark.py record-evidence --help
 python3 Scripts/worktree_startup_live_benchmark.py preflight --help
 python3 Scripts/worktree_startup_live_benchmark.py run --help
 python3 Scripts/worktree_startup_live_benchmark.py smoke --help
-python3 Scripts/worktree_startup_live_benchmark.py codemap-gate --help
 python3 Scripts/worktree_startup_live_benchmark.py aggregate --help
 python3 Scripts/worktree_startup_live_benchmark.py cleanup --help
 ```

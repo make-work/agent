@@ -40,14 +40,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
         }
 
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let presentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let presentation = await store.makeFileTreePresentation(
             selection: StoredSelection(selectedPaths: []),
             request: WorkspaceFileTreePresentationRequest(
                 mode: .auto,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .allLoaded
             ),
             lookupContext: .visibleWorkspace
@@ -75,14 +74,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
 
         // .auto with onlyIncludeRootsWithSelectedFiles: walks RootA (4 folders: RootA, Sources, Alpha, Beta) and skips RootB + WorktreeC.
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let autoPresentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let autoPresentation = await store.makeFileTreePresentation(
             selection: selection,
             request: WorkspaceFileTreePresentationRequest(
                 mode: .auto,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .allLoaded
             ),
             lookupContext: .visibleWorkspace
@@ -95,14 +93,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
 
         // .selected additionally prunes non-selected sibling folders (Beta) inside RootA -> only 3 folders (RootA, Sources, Alpha).
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let selectedPresentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let selectedPresentation = await store.makeFileTreePresentation(
             selection: selection,
             request: WorkspaceFileTreePresentationRequest(
                 mode: .selected,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .allLoaded
             ),
             lookupContext: .visibleWorkspace
@@ -125,14 +122,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
         }
 
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let presentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let presentation = await store.makeFileTreePresentation(
             selection: StoredSelection(selectedPaths: []),
             request: WorkspaceFileTreePresentationRequest(
                 mode: .full,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .visibleWorkspace
             ),
             lookupContext: .visibleWorkspace
@@ -157,14 +153,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
         // 1. startPath pointing to subfolder without the selected file -> 0 visits, rootCount == 1.
         let selectedInAlpha = StoredSelection(selectedPaths: [rootA.appendingPathComponent("Sources/Alpha/Keep.swift").path])
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let startPathPresentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let startPathPresentation = await store.makeFileTreePresentation(
             selection: selectedInAlpha,
             request: WorkspaceFileTreePresentationRequest(
                 mode: .auto,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .visibleWorkspace,
                 startPath: rootA.appendingPathComponent("Sources/Beta").path
             ),
@@ -178,14 +173,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
         // 2. mode == .none -> 0 visits, candidate rootCount preserved.
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
         let sourcesPath = rootA.appendingPathComponent("Sources").path
-        let nonePresentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let nonePresentation = await store.makeFileTreePresentation(
             selection: StoredSelection(selectedPaths: [sourcesPath]),
             request: WorkspaceFileTreePresentationRequest(
                 mode: .none,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: false,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .visibleWorkspace
             ),
             lookupContext: .visibleWorkspace
@@ -200,14 +194,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
         let cancelledTask = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             XCTAssertTrue(Task.isCancelled)
-            let presentation = await store.makeCurrentSnapshotFileTreePresentation(
+            let presentation = await store.makeFileTreePresentation(
                 selection: selectedInAlpha,
                 request: WorkspaceFileTreePresentationRequest(
                     mode: .full,
                     filePathDisplay: .relative,
                     onlyIncludeRootsWithSelectedFiles: false,
                     includeLegend: false,
-                    showCodeMapMarkers: false,
                     rootScope: .visibleWorkspace
                 ),
                 lookupContext: .visibleWorkspace
@@ -245,14 +238,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
 
         // In .auto mode, managedOnly files are excluded -> root must not be walked or emitted.
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let autoPresentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let autoPresentation = await store.makeFileTreePresentation(
             selection: selection,
             request: WorkspaceFileTreePresentationRequest(
                 mode: .auto,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .visibleWorkspace
             ),
             lookupContext: .visibleWorkspace
@@ -263,14 +255,13 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
 
         // In .selected mode, explicitly selected managedOnly files ARE included -> walked and emitted.
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
-        let selectedPresentation = await store.makeCurrentSnapshotFileTreePresentation(
+        let selectedPresentation = await store.makeFileTreePresentation(
             selection: selection,
             request: WorkspaceFileTreePresentationRequest(
                 mode: .selected,
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: true,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .visibleWorkspace
             ),
             lookupContext: .visibleWorkspace

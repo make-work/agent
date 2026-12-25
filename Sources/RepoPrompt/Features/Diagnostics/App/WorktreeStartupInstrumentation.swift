@@ -408,11 +408,6 @@ enum WorktreeStartupInstrumentation {
 
         typealias BenchmarkMetricTag = WorkspaceBenchmarkMetricTag
 
-        enum BenchmarkMetricAttribution: String, Equatable {
-            case unavailable
-            case exact
-        }
-
         typealias BenchmarkPlannerPhase = WorkspaceBenchmarkPlannerPhase
 
         typealias BenchmarkMarkerPublicationSource = WorkspaceBenchmarkMarkerPublicationSource
@@ -441,11 +436,6 @@ enum WorktreeStartupInstrumentation {
             var contentReadOverloadCount = 0
             var contentReadWaitMicroseconds: UInt64 = 0
             var contentReadExecutionMicroseconds: UInt64 = 0
-            var codemapRequestCount = 0
-            var codemapBuildCount = 0
-            var codemapQueueMicroseconds: UInt64 = 0
-            var codemapPermitWaitMicroseconds: UInt64 = 0
-            var codemapAttribution: BenchmarkMetricAttribution = .unavailable
             var plannerPhases: [BenchmarkPlannerPhase: BenchmarkPhaseMetric] = [:]
             var mutationLockCount = 0
             var mutationLockQueueMicroseconds: UInt64 = 0
@@ -923,38 +913,6 @@ enum WorktreeStartupInstrumentation {
             lock.unlock()
         }
 
-        static func recordBenchmarkCodemapWork(
-            tag: BenchmarkMetricTag?,
-            durations: CodeMapArtifactCoordinatorDurations?,
-            buildPerformed: Bool,
-            exactlyAttributed: Bool
-        ) {
-            guard let tag else { return }
-            lock.lock()
-            var metrics = benchmarkMetricsByTag[tag] ?? BenchmarkMetricSnapshot()
-            metrics.codemapRequestCount = incremented(metrics.codemapRequestCount)
-            if !exactlyAttributed {
-                metrics.codemapAttribution = .unavailable
-            } else if metrics.codemapAttribution != .unavailable || metrics.codemapRequestCount == 1 {
-                metrics.codemapAttribution = .exact
-                if buildPerformed {
-                    metrics.codemapBuildCount = incremented(metrics.codemapBuildCount)
-                }
-                if let durations {
-                    metrics.codemapQueueMicroseconds = adding(
-                        metrics.codemapQueueMicroseconds,
-                        durations.buildQueueNanoseconds / 1000
-                    )
-                    metrics.codemapPermitWaitMicroseconds = adding(
-                        metrics.codemapPermitWaitMicroseconds,
-                        durations.buildPermitNanoseconds / 1000
-                    )
-                }
-            }
-            benchmarkMetricsByTag[tag] = metrics
-            lock.unlock()
-        }
-
         static func recordBenchmarkPlannerPhase(
             tag: BenchmarkMetricTag?,
             phase: BenchmarkPlannerPhase,
@@ -1352,13 +1310,6 @@ struct AppWorkspaceStartupEventRecorder: WorkspaceStartupEventRecording {
                     tag: tag,
                     durationMicroseconds: durationMicroseconds,
                     itemCount: itemCount
-                )
-            case let .benchmarkCodemapWork(tag, durations, buildPerformed, exactlyAttributed):
-                WorktreeStartupInstrumentation.recordBenchmarkCodemapWork(
-                    tag: tag,
-                    durations: durations,
-                    buildPerformed: buildPerformed,
-                    exactlyAttributed: exactlyAttributed
                 )
             case let .benchmarkMutationWork(tag, mutationDurationMicroseconds, postMutationFinalizationMicroseconds):
                 WorktreeStartupInstrumentation.recordBenchmarkMutationWork(

@@ -4,7 +4,6 @@ import RepoPromptDomainRuntime
 package enum GitProcessAdmissionPriority: Int, CaseIterable, Hashable {
     case rootBootstrap = 0
     case userInitiatedAuthority = 1
-    case codemapDemand = 2
     case background = 3
 }
 
@@ -86,11 +85,9 @@ package actor GitProcessAdmissionController {
     package nonisolated static let defaultMaximumDeadlineWaiterCount = 128
     package nonisolated static let serviceRing: [GitProcessAdmissionPriority] = [
         .rootBootstrap, .userInitiatedAuthority,
-        .rootBootstrap, .codemapDemand,
         .rootBootstrap, .userInitiatedAuthority,
         .rootBootstrap, .background,
         .rootBootstrap, .userInitiatedAuthority,
-        .rootBootstrap, .codemapDemand,
         .rootBootstrap, .userInitiatedAuthority,
         .rootBootstrap
     ]

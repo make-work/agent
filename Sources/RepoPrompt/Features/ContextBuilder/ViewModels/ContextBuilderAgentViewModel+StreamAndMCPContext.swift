@@ -1070,7 +1070,6 @@ extension ContextBuilderAgentViewModel {
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: false,
                 includeLegend: true,
-                showCodeMapMarkers: true,
                 rootScope: .allLoaded
             ),
             profile: .uiAssisted

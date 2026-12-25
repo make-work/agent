@@ -2965,7 +2965,7 @@ private actor WorktreeTeardownNativeController: NativeAgentRuntimeControlling {
                 let created = try await authority.create(workspace, fileURL: fileURL)
                 XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
 
-                let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+                let files = WorkspaceFileContextStore()
                 let loadedRoot = try await files.loadRoot(path: logical.path)
                 let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
                 let settings = APISettingsViewModel(
@@ -3222,7 +3222,7 @@ private actor WorktreeTeardownNativeController: NativeAgentRuntimeControlling {
             let created = try await authority.create(workspace, fileURL: directory.appendingPathComponent("workspace-a.json"))
             XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
 
-            let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+            let files = WorkspaceFileContextStore()
             let loadedRootA = try await files.loadRoot(path: logical.path)
             let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
             let settings = APISettingsViewModel(

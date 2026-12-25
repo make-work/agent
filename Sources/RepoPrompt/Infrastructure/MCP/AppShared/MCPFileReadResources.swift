@@ -247,7 +247,6 @@ struct MCPFileReadResources {
         selection: StoredSelection, isRootless: Bool, validate: @escaping @MainActor () async throws -> Void
     ) async throws -> Value {
         let display = FilePathDisplay(rawValue: settings.filePathDisplayOptionRaw()) ?? .full
-        let markers = !settings.globalCodeMapsDisabled()
         return try await MCPFileToolProvider.executeDomainRead(args: args, tree: .init(
             store: store, lookupContext: lookup, filePathDisplay: display,
             isGenuinelyRootless: isRootless,
@@ -255,7 +254,7 @@ struct MCPFileReadResources {
             build: { mode, depth, path, lookup in
                 try await validate()
                 return try await Self.build(
-                    store: store, selection: selection, display: display, showCodeMapMarkers: markers,
+                    store: store, selection: selection, display: display,
                     mode: mode, maxDepth: depth, startPath: path, lookupContext: lookup
                 )
             }
@@ -266,7 +265,7 @@ struct MCPFileReadResources {
     /// schema is duplicated by the independent route composition.
     static func build(
         store: WorkspaceFileContextStore, selection logicalSelection: StoredSelection,
-        display: FilePathDisplay, showCodeMapMarkers: Bool,
+        display: FilePathDisplay,
         mode: String, maxDepth: Int?, startPath: String?, lookupContext: WorkspaceLookupContext,
         workspaceMessage: (@MainActor (String?) async -> String)? = nil
     ) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?) {
@@ -280,14 +279,14 @@ struct MCPFileReadResources {
         }
         let selection = lookupContext.physicalizeSelection(logicalSelection)
         if presentationMode == .selected, selection.isEmptyForSelectedFileTree {
-            return (FileTreeResult(tree: "No files are selected.", usedSelectedMarker: false, usedCodeMapMarker: false, wasTruncated: false, note: "Selection is empty"), 0, .selectionEmpty)
+            return (FileTreeResult(tree: "No files are selected.", usedSelectedMarker: false, wasTruncated: false, note: "Selection is empty"), 0, .selectionEmpty)
         }
-        let fileTree = await store.makeCurrentSnapshotFileTreePresentation(
+        let fileTree = await store.makeFileTreePresentation(
             selection: selection,
             request: WorkspaceFileTreePresentationRequest(
                 mode: presentationMode, filePathDisplay: display,
                 onlyIncludeRootsWithSelectedFiles: presentationMode == .selected, includeLegend: false,
-                showCodeMapMarkers: showCodeMapMarkers, rootScope: lookupContext.rootScope,
+                rootScope: lookupContext.rootScope,
                 startPath: startPath.map { lookupContext.translateInputPath($0) }, maxDepth: maxDepth
             ), lookupContext: lookupContext, profile: .mcpRead
         )
@@ -304,9 +303,9 @@ struct MCPFileReadResources {
             } else { "The resolved workspace has no configured roots." }
             let reason: MCPStoreBackedFileTreeEmptyReason = hasStartPath ? .requestedPathOutsideLoadedRoots : (presentationMode == .selected ? .selectionEmpty : .rootProjectionEmpty)
             let note = selectedPathsUnavailable ? "Selected files are unavailable" : (hasStartPath ? "Requested path is outside the loaded roots" : "No roots configured")
-            return (FileTreeResult(tree: msg, usedSelectedMarker: false, usedCodeMapMarker: false, wasTruncated: false, note: note), 0, reason)
+            return (FileTreeResult(tree: msg, usedSelectedMarker: false, wasTruncated: false, note: note), 0, reason)
         }
-        return (FileTreeResult(tree: fileTree.content, usedSelectedMarker: fileTree.content.contains(" *"), usedCodeMapMarker: showCodeMapMarkers && fileTree.content.contains(" +"), wasTruncated: false, note: nil), fileTree.rootCount, nil)
+        return (FileTreeResult(tree: fileTree.content, usedSelectedMarker: fileTree.content.contains(" *"), wasTruncated: false, note: nil), fileTree.rootCount, nil)
     }
 
     private static func workspaceMessage(

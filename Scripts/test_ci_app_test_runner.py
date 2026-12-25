@@ -1130,7 +1130,7 @@ class SuiteCostPlannerTests(unittest.TestCase):
             with self.subTest(rows=rows), mock.patch.object(runner, 'SLOW_SUITE_ESTIMATES', rows), \
                     self.assertRaises(ValueError):
                 runner.assign_suites_to_shards({}, 4)  # Even unused bad rows are rejected.
-        self.assertEqual(len(runner._validated_suite_estimates()), 20)
+        self.assertEqual(len(runner._validated_suite_estimates()), 19)
         for count in (True, False, 0, -1, 1.5, '1'):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 runner.assign_suites_to_shards({'Target.Suite': count}, 4)
@@ -1141,7 +1141,7 @@ class TestBundleResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bin_path = Path(directory)
             first = bin_path / "RepoPromptTests.xctest"
-            second = bin_path / "RepoPromptCodeMapCoreTests.xctest"
+            second = bin_path / "RepoPromptRegexCoreTests.xctest"
             first.mkdir()
             second.mkdir()
             completed = subprocess.CompletedProcess(
@@ -1156,7 +1156,7 @@ class TestBundleResolutionTests(unittest.TestCase):
         self.assertEqual(
             discovered,
             {
-                "RepoPromptCodeMapCoreTests": second,
+                "RepoPromptRegexCoreTests": second,
                 "RepoPromptTests": first,
             },
         )
@@ -1189,8 +1189,8 @@ class TestBundleResolutionTests(unittest.TestCase):
         root_bundle = Path("/tmp/RepoPromptTests.xctest")
         discovered = {
             "RepoPromptTests": root_bundle,
-            "RepoPromptCodeMapCoreTests": Path(
-                "/tmp/RepoPromptCodeMapCoreTests.xctest"
+            "RepoPromptRegexCoreTests": Path(
+                "/tmp/RepoPromptRegexCoreTests.xctest"
             ),
         }
         with mock.patch.object(

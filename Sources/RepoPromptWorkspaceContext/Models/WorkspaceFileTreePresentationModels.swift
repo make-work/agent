@@ -8,7 +8,6 @@ package struct WorkspaceFileTreePresentationSnapshot {
     let showFullPaths: Bool
     let onlyIncludeRootsWithSelectedFiles: Bool
     let includeLegend: Bool
-    let showCodeMapMarkers: Bool
     let maxDepth: Int?
     let candidateRootCount: Int
 
@@ -19,7 +18,6 @@ package struct WorkspaceFileTreePresentationSnapshot {
         showFullPaths: Bool,
         onlyIncludeRootsWithSelectedFiles: Bool,
         includeLegend: Bool,
-        showCodeMapMarkers: Bool = true,
         maxDepth: Int? = nil,
         candidateRootCount: Int? = nil
     ) {
@@ -29,7 +27,6 @@ package struct WorkspaceFileTreePresentationSnapshot {
         self.showFullPaths = showFullPaths
         self.onlyIncludeRootsWithSelectedFiles = onlyIncludeRootsWithSelectedFiles
         self.includeLegend = includeLegend
-        self.showCodeMapMarkers = showCodeMapMarkers
         self.maxDepth = maxDepth
         self.candidateRootCount = candidateRootCount ?? roots.count
     }
@@ -48,7 +45,6 @@ struct WorkspaceFileTreeFilePresentation: Hashable {
     let id: UUID
     let name: String
     let fileExtension: String?
-    let hasCodeMap: Bool
 }
 
 indirect enum WorkspaceFileTreeNodePresentation: Hashable {
@@ -74,8 +70,6 @@ package struct WorkspaceFileTreePresentation {
     package let content: String
     package let rootCount: Int
     package let usesLegend: Bool
-    let codemapCoverage: WorkspaceCodemapOperationPresentationCoverage
-    let codemapIssues: [WorkspaceCodemapOperationIssue]
 }
 
 extension WorkspaceFileTreePresentationSnapshot {
@@ -108,7 +102,6 @@ extension WorkspaceFileTreePresentationSnapshot {
             showFullPaths: showFullPaths,
             onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles,
             includeLegend: includeLegend,
-            showCodeMapMarkers: showCodeMapMarkers,
             maxDepth: maxDepth,
             candidateRootCount: candidateRootCount
         )

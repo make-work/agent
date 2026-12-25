@@ -807,10 +807,9 @@ extension AgentModeViewModel {
             tokenCap: tokenCap,
             store: promptManager.workspaceFileContextStore,
             lookupContext: lookupContext,
-            overTokenCapSummaryProvider: { [weak self] selection, lookupContext, presentation in
+            overTokenCapSummaryProvider: { [weak self] selection, lookupContext in
                 guard let self, let mcp = mcpServer else { return nil }
                 let reply = await mcp.buildBorrowedTabSelectionReply(
-                    codemapPresentation: presentation,
                     from: selection,
                     includeBlocks: false,
                     display: .relative,

@@ -369,7 +369,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                 let created = try await authority.create(workspace, fileURL: workspaceFileURL)
                 XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
 
-                let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+                let files = WorkspaceFileContextStore()
                 let keys = KeyManager()
                 let apiSettings = APISettingsViewModel(
                     aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false

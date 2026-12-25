@@ -126,7 +126,6 @@ SLOW_SUITE_ESTIMATES = (
     ('RepoPromptVCSTests.VCSServiceSharedWorktreeListingTests', 34639, 22),
     ('RepoPromptTests.WorkspaceRootCatalogDeltaTests', 262369, 6),
     ('RepoPromptTests.WorktreeBindingProviderRegressionTests', 132446, 33),
-    ('RepoPromptWorkspaceContextTests.WorkspaceCodemapGraphIncrementalIndexOwningTests', 32280, 8),
 )
 FALLBACK_METHOD_COST_MS = 250
 

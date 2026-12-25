@@ -5382,7 +5382,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let document = try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: documentURL)
             _ = await domain.workspaceStore.registerReadDocument(document)
         }
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         var rootIDs: [UUID] = []
         if let rootPath = workspace.repoPaths.first {
             let root = try await files.loadRoot(path: rootPath)

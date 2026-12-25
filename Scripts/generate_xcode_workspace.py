@@ -135,12 +135,9 @@ def validate_manifest(manifest: dict, repo_root: Path) -> None:
         "RepoPromptWorkspaceCore",
         "RepoPromptDomainRuntime",
         "RepoPromptRegexCore",
-        "RepoPromptCodeMapCore",
-        "TreeSitterScannerSupport",
         "RepoPromptWorkspaceCoreTests",
         "RepoPromptDomainRuntimeTests",
         "RepoPromptRegexCoreTests",
-        "RepoPromptCodeMapCoreTests",
         "RepoPromptTests",
     )
     for name in required_targets:
@@ -180,13 +177,13 @@ def validate_manifest(manifest: dict, repo_root: Path) -> None:
     }
     if (
         _by_name_dependencies(domain_runtime)
-        != ["RepoPromptAIContracts", "RepoPromptShared", "RepoPromptWorkspaceCore", "RepoPromptC", "RepoPromptCodeMapCore"]
+        != ["RepoPromptAIContracts", "RepoPromptShared", "RepoPromptWorkspaceCore", "RepoPromptC"]
         or domain_runtime_products != {("Logging", "swift-log"), ("MCP", "swift-sdk")}
-        or len(domain_runtime.get("dependencies", [])) != 7
+        or len(domain_runtime.get("dependencies", [])) != 6
     ):
         raise GeneratorError(
             "RepoPromptDomainRuntime dependencies must remain RepoPromptAIContracts, RepoPromptShared, RepoPromptWorkspaceCore, RepoPromptC, "
-            "RepoPromptCodeMapCore, Logging, and pinned MCP"
+            "Logging, and pinned MCP"
         )
 
     domain_runtime_tests = targets["RepoPromptDomainRuntimeTests"]
@@ -207,30 +204,6 @@ def validate_manifest(manifest: dict, repo_root: Path) -> None:
                     f"Target '{target.get('name')}' must not import an Objective-C bridging header; "
                     "expose C declarations through a C target module instead"
                 )
-
-    expected_resources = {("Fixtures", True), ("Goldens", True)}
-    test_targets_with_codemap_resources = []
-    for target in targets.values():
-        if target.get("type") != "test":
-            continue
-        resources = {
-            (resource.get("path"), "copy" in resource.get("rule", {}))
-            for resource in target.get("resources", [])
-        }
-        if expected_resources.issubset(resources):
-            test_targets_with_codemap_resources.append(target.get("name"))
-    if test_targets_with_codemap_resources != ["RepoPromptCodeMapCoreTests"]:
-        raise GeneratorError(
-            "RepoPromptCodeMapCoreTests must be the sole SwiftPM test target "
-            "that copies Fixtures and Goldens"
-        )
-
-    expected_scanners = ["src/javascript/scanner.c", "src/python/scanner.c"]
-    scanners = targets["TreeSitterScannerSupport"].get("sources")
-    if scanners != expected_scanners:
-        raise GeneratorError(
-            "TreeSitterScannerSupport must retain exactly the JavaScript and Python scanners"
-        )
 
     required_paths = (
         "Package.swift",

@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -603,7 +602,7 @@ extension WorkspaceFileContextStore {
             case candidateMissingFilePrune
             case missingFilePruneFence
             case explicitManagedRegistration
-            case codemapCleanupWait
+            case explicitMaterializationDidCommit
             case canonicalCompactionRevalidation
         }
     #endif

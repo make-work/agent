@@ -752,7 +752,6 @@ package struct WorkspaceRootBindingProjection: Equatable {
             showFullPaths: snapshot.showFullPaths,
             onlyIncludeRootsWithSelectedFiles: snapshot.onlyIncludeRootsWithSelectedFiles,
             includeLegend: snapshot.includeLegend,
-            showCodeMapMarkers: snapshot.showCodeMapMarkers,
             maxDepth: snapshot.maxDepth
         )
     }
@@ -1404,7 +1403,6 @@ package enum WorkspaceStartupDiagnosticEvent {
         case benchmarkPlannerPhase(tag: WorkspaceBenchmarkMetricTag?, phase: WorkspaceBenchmarkPlannerPhase, durationMicroseconds: UInt64, itemCount: Int)
         case benchmarkPassiveTree(tag: WorkspaceBenchmarkMetricTag?, durationMicroseconds: UInt64)
         case benchmarkFilesystemWork(tag: WorkspaceBenchmarkMetricTag?, durationMicroseconds: UInt64, itemCount: Int)
-        case benchmarkCodemapWork(tag: WorkspaceBenchmarkMetricTag?, durations: CodeMapArtifactCoordinatorDurations?, buildPerformed: Bool, exactlyAttributed: Bool)
         case benchmarkMutationWork(tag: WorkspaceBenchmarkMetricTag?, mutationDurationMicroseconds: UInt64, postMutationFinalizationMicroseconds: UInt64)
         case benchmarkMarkerPublication(tag: WorkspaceBenchmarkMetricTag?, rootID: UUID, rootLifetimeID: UUID, revision: UInt64, effectiveChangeCount: Int, source: WorkspaceBenchmarkMarkerPublicationSource)
     #endif
@@ -1563,10 +1561,6 @@ package enum WorkspaceContextStartupInstrumentation {
 
         static func recordBenchmarkFilesystemWork(tag: BenchmarkMetricTag?, durationMicroseconds: UInt64, itemCount: Int) {
             emit(.benchmarkFilesystemWork(tag: tag, durationMicroseconds: durationMicroseconds, itemCount: itemCount))
-        }
-
-        static func recordBenchmarkCodemapWork(tag: BenchmarkMetricTag?, durations: CodeMapArtifactCoordinatorDurations?, buildPerformed: Bool, exactlyAttributed: Bool) {
-            emit(.benchmarkCodemapWork(tag: tag, durations: durations, buildPerformed: buildPerformed, exactlyAttributed: exactlyAttributed))
         }
 
         static func recordBenchmarkMutationWork(tag: BenchmarkMetricTag?, mutationDurationMicroseconds: UInt64, postMutationFinalizationMicroseconds: UInt64) {

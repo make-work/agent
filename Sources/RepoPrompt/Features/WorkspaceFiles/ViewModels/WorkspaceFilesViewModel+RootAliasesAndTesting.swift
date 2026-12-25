@@ -137,7 +137,7 @@ extension WorkspaceFilesViewModel {
 
     /// Remove the file VM from its parent’s children array, using full paths instead of relative paths.
     func removeFileFromParentChildrenArray(_ fileVM: FileViewModel) {
-        pruneRemovedFilesFromSelectionAndCodemap([fileVM])
+        pruneRemovedFilesFromSelection([fileVM])
 
         // Compute the parent folder's absolute path
         let parentFullPath = (fileVM.fullPath as NSString).deletingLastPathComponent

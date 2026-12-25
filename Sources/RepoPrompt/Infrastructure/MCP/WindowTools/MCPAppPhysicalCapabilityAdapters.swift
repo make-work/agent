@@ -107,7 +107,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ resultWorkspaceID: UUID,
         _ includeBlocks: Bool,
         _ display: FilePathDisplay,
-        _ codeMapUsageOverride: CodeMapUsage?,
         _ lookupContextOverride: WorkspaceLookupContext?,
         _ reviewGitContextOverride: FrozenPromptGitReviewContext?
     ) async throws -> ToolResultDTOs.SelectionReply
@@ -227,7 +226,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ display: FilePathDisplay,
         _ extraInvalid: [String],
         _ viewMode: String?,
-        _ codeMapUsageOverride: CodeMapUsage?,
         _ lookupContext: WorkspaceLookupContext,
         _ virtualContext: MCPTabContextSnapshot?,
         _ reviewGitContext: FrozenPromptGitReviewContext?
@@ -238,7 +236,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ display: FilePathDisplay,
         _ extraInvalid: [String],
         _ viewMode: String?,
-        _ codeMapUsageOverride: CodeMapUsage?,
         _ virtualContext: MCPTabContextSnapshot?,
         _ lookupContext: WorkspaceLookupContext,
         _ reviewGitContext: FrozenPromptGitReviewContext?

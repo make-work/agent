@@ -57,7 +57,6 @@ extension PromptViewModel {
     ///
     /// Headless specifics:
     /// - File tree: auto mode
-    /// - Codemaps: auto mode
     /// - Git diff: included only for review
     /// - Warning: NOT included
     /// - System prompt depends on mode (plan uses architect, chat uses default chat, review uses stored review prompt)
@@ -76,7 +75,6 @@ extension PromptViewModel {
             includeMetaPrompts: false,
             includeFileTree: true,
             fileTreeMode: .auto,
-            codeMapUsage: .none,
             gitInclusion: effectiveGitScope,
             storedPromptIds: []
         )
@@ -135,21 +133,16 @@ extension PromptViewModel {
             } else {
                 nil
             }
-            let partitionedBlocks = PromptPackagingService.generatePartitionedFileBlocks(
+            let fileContents = PromptPackagingService.generateFileContents(
                 codeEntries,
                 filePathDisplay: self.filePathDisplayOption,
-                codemapPresentation: preAssembly.codemapPresentation,
                 displayPathResolver: displayPathResolver
             )
-            let fileTree = PromptPackagingService.combinedFileMapContent(
-                fileTreeContent: preAssembly.fileTreeContent,
-                codemapBlocks: partitionedBlocks.codemapBlocks
-            ) ?? ""
             return PromptPackagingService.buildAIMessage(
                 systemPrompt: systemPrompt,
                 metaInstructions: oraclePromptConfiguration?.metaInstructions ?? [],
-                fileTree: fileTree,
-                fileContents: partitionedBlocks.contentBlocks,
+                fileTree: preAssembly.fileTreeContent ?? "",
+                fileContents: fileContents,
                 gitDiff: preAssembly.gitDiff,
                 conversation: conversation,
                 temperature: self.setModelTemperature ? self.modelTemperature : nil,

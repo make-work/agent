@@ -837,11 +837,11 @@ import XCTest
                     maxPaths: 100, paths: [], rootScope: context.rootScope, store: store, workspaceManager: nil
                 )
                 XCTAssertEqual(Set(search.paths ?? []), Set(expectedPaths))
-                let tree = await store.makeCurrentSnapshotFileTreePresentation(
+                let tree = await store.makeFileTreePresentation(
                     selection: StoredSelection(),
                     request: WorkspaceFileTreePresentationRequest(
                         mode: .full, filePathDisplay: .relative, onlyIncludeRootsWithSelectedFiles: false,
-                        includeLegend: false, showCodeMapMarkers: false, rootScope: context.rootScope
+                        includeLegend: false, rootScope: context.rootScope
                     ),
                     lookupContext: context
                 )

@@ -83,7 +83,7 @@ import RepoPromptWorkspaceContext
             let uiProjection = debugUIProjectionPayload(for: window.workspaceFilesViewModel)
             let readiness = debugReadinessStatePayload(window.workspaceManager.workspaceSearchReadinessState)
             let currentPreset = promptViewModel.currentChatPreset()
-            let fixtureDescription = "real workspace \"\(workspace?.name ?? "<none>")\"; storeRoots=\(storeDiagnostics.rootCount), storeFolders=\(storeDiagnostics.folderCount), storeFiles=\(storeDiagnostics.fileCount), catalogGeneration=\(storeDiagnostics.generation), readiness=\(readiness["state"] ?? "unknown"), indexedGeneration=\(indexedGeneration.map(String.init) ?? "nil"), indexedPaths=\(indexedPathCount), uiRootShells=\(uiProjection["root_shells"] ?? 0), uiMaterializedFolders=\(uiProjection["materialized_folder_vms"] ?? 0), uiMaterializedFiles=\(uiProjection["materialized_file_vms"] ?? 0), selected=\(window.workspaceFilesViewModel.selectedFiles.count), autoCodemap=\(window.workspaceFilesViewModel.autoCodemapFiles.count), chatPreset=\(currentPreset.name), fileTree=\(promptViewModel.fileTreeOptionForChat.rawValue), codeMap=\(promptViewModel.codeMapUsageForChat.rawValue), git=\(promptViewModel.gitDiffInclusionModeForChat.rawValue)"
+            let fixtureDescription = "real workspace \"\(workspace?.name ?? "<none>")\"; storeRoots=\(storeDiagnostics.rootCount), storeFolders=\(storeDiagnostics.folderCount), storeFiles=\(storeDiagnostics.fileCount), catalogGeneration=\(storeDiagnostics.generation), readiness=\(readiness["state"] ?? "unknown"), indexedGeneration=\(indexedGeneration.map(String.init) ?? "nil"), indexedPaths=\(indexedPathCount), uiRootShells=\(uiProjection["root_shells"] ?? 0), uiMaterializedFolders=\(uiProjection["materialized_folder_vms"] ?? 0), uiMaterializedFiles=\(uiProjection["materialized_file_vms"] ?? 0), selected=\(window.workspaceFilesViewModel.selectedFiles.count), chatPreset=\(currentPreset.name), fileTree=\(promptViewModel.fileTreeOptionForChat.rawValue), git=\(promptViewModel.gitDiffInclusionModeForChat.rawValue)"
 
             return .payload([
                 "ok": true,
@@ -119,15 +119,13 @@ import RepoPromptWorkspaceContext
                     "ui_visible_root_shells": uiProjection["visible_root_shells"] ?? 0,
                     "ui_materialized_folder_vms": uiProjection["materialized_folder_vms"] ?? 0,
                     "ui_materialized_file_vms": uiProjection["materialized_file_vms"] ?? 0,
-                    "selected_files": window.workspaceFilesViewModel.selectedFiles.count,
-                    "auto_codemap_files": window.workspaceFilesViewModel.autoCodemapFiles.count
+                    "selected_files": window.workspaceFilesViewModel.selectedFiles.count
                 ],
                 "chat_preset": [
                     "id": currentPreset.id.uuidString,
                     "name": currentPreset.name,
                     "mode": currentPreset.mode.rawValue,
                     "file_tree": promptViewModel.fileTreeOptionForChat.rawValue,
-                    "code_map": promptViewModel.codeMapUsageForChat.rawValue,
                     "git": promptViewModel.gitDiffInclusionModeForChat.rawValue
                 ],
                 "selector": "\(MCPIntegrationHelper.cliCommandName) --call __repoprompt_debug_diagnostics --json '{\"op\":\"chat_preview_context_latency\",\"window_id\":\(window.windowID),\"warmups\":\(warmups),\"iterations\":\(iterations)}'"

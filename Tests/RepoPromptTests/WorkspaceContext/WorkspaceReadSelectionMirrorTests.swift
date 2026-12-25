@@ -26,7 +26,7 @@ import XCTest
                 var observedMirror = false
                 var capture: ComposeTabState?
                 // Observe the first physical change synchronously, before the file UI settles.
-                let observation = fixture.files.$codemapAutoEnabled.dropFirst().sink { _ in
+                let observation = fixture.files.$selectedFiles.dropFirst().sink { _ in
                     guard coordinator.isApplyingSelectionMirror, !observedMirror else { return }
                     observedMirror = true
                     manager.promptViewModel.promptText = text

@@ -114,10 +114,7 @@ extension MCPServerViewModel {
 
     @MainActor
     private func mcpSelectionMutationService() -> WorkspaceSelectionMutationService {
-        WorkspaceSelectionMutationService(
-            store: promptVM.workspaceFileContextStore,
-            codemapsGloballyDisabled: true
-        )
+        WorkspaceSelectionMutationService(store: promptVM.workspaceFileContextStore)
     }
 
     @MainActor
@@ -159,15 +156,6 @@ extension MCPServerViewModel {
         )
     }
 
-    /// Result of adding paths to stored selection
-    struct AddStoredSelectionResult {
-        let selection: StoredSelection
-        let invalidPaths: [String]
-        let resolvedMap: [String: String]
-        let mutated: Bool
-        let codemapUnavailable: [String]
-    }
-
     @MainActor
     func mergePrimaryGitDiffArtifactsIntoSelection(
         existing: StoredSelection,
@@ -184,22 +172,13 @@ extension MCPServerViewModel {
         existing: StoredSelection,
         paths: [String],
         rawPaths: [String],
-        mode: String,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> AddStoredSelectionResult {
-        let result = await mcpSelectionMutationService().addPaths(
+    ) async -> WorkspaceAddSelectionResult {
+        await mcpSelectionMutationService().addPaths(
             existing: existing,
             paths: paths,
             rawPaths: rawPaths,
-            mode: mode,
             rootScope: lookupRootScope
-        )
-        return AddStoredSelectionResult(
-            selection: result.selection,
-            invalidPaths: result.invalidPaths,
-            resolvedMap: result.resolvedMap,
-            mutated: result.mutated,
-            codemapUnavailable: result.codemapUnavailable
         )
     }
 }

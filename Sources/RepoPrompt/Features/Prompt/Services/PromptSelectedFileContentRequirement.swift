@@ -24,7 +24,7 @@ struct PromptSelectedFileContentUnavailableError: LocalizedError, Equatable {
 }
 
 /// Oracle-only guard around prompt preassembly. Explicit full/slice selections are required
-/// content; manual codemaps, folder descendants, and authorized git artifacts stay best-effort.
+/// content; folder descendants, and authorized git artifacts stay best-effort.
 enum PromptSelectedFileContentRequirement {
     /// Bounded so a stalled watcher cannot hold an Oracle send; unresolved paths still fail closed.
     static let ingressWaitTimeout: Duration = .seconds(15)
@@ -66,7 +66,6 @@ enum PromptSelectedFileContentRequirement {
         )
         let unreadDirectEntries = result.entries.filter { entry in
             entry.role == .ordinary
-                && entry.mode != .codemap
                 && entry.loadedContent == nil
                 && directPaths.contains(entry.file.standardizedFullPath)
         }

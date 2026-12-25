@@ -271,7 +271,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     }
 
     @Published private(set) var selectionStateRevision: UInt64 = 0
-    @Published private(set) var codemapMarkerReadinessRevision: UInt64 = 0
 
     @Published private(set) var selectedFiles: [FileViewModel] = [] {
         didSet {
@@ -280,43 +279,16 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var autoCodemapFiles: [FileViewModel] = [] {
-        didSet {
-            guard autoCodemapFiles.map(\.id) != oldValue.map(\.id) else { return }
-            selectionStateRevision &+= 1
-        }
-    }
-
     /// Code-map paths from an older saved selection. Only carried so saving keeps them.
     var savedCodemapPaths: [String] = []
 
-    var autoCodemapFileIDs: Set<UUID> = []
+    /// Read from an older saved selection and saved back unchanged.
     @Published var codemapAutoEnabled: Bool = true {
         didSet {
             guard codemapAutoEnabled != oldValue else { return }
             selectionStateRevision &+= 1
-            invalidateAutomaticCodemapSelection()
-            // Crossing either direction invalidates the transient inferred projection.
-            resetAutoCodemapFiles([])
-            if codemapAutoEnabled {
-                scheduleAutoCodemapSync()
-            }
         }
     }
-
-    struct AutomaticCodemapPendingMarker: Hashable {
-        let rootEpoch: WorkspaceCodemapRootEpoch
-        let fileID: UUID
-        let requestGeneration: UInt64
-    }
-
-    var autoCodemapSyncTask: Task<Void, Never>?
-    var autoCodemapReadinessRetryTask: Task<Void, Never>?
-    var autoCodemapSelectionGeneration: UInt64 = 0
-    var autoCodemapReadinessRetryAvailable = false
-    var autoCodemapReadinessRetryPending = false
-    var autoCodemapPendingMarkers: Set<AutomaticCodemapPendingMarker> = []
-    private var autoCodemapVisibleRootIDs: Set<UUID> = []
 
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var error: FileManagerError?
@@ -329,43 +301,11 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     var onRootFoldersChanged: (() -> Void)?
     private let rootShellProjectionsChangedSubject = PassthroughSubject<Void, Never>()
-    let codemapRootStatusesChangedSubject = PassthroughSubject<Void, Never>()
-    var codemapRootStatusesByRootID: [UUID: WorkspaceCodemapRootStatusSnapshot] = [:]
-    var acceptedCodemapRootStatusRevision: UInt64?
     private var rootShellProjectionChangeBatchDepth = 0
     private var hasPendingRootShellProjectionChange = false
 
     var rootShellProjectionsChangedPublisher: AnyPublisher<Void, Never> {
         rootShellProjectionsChangedSubject.eraseToAnyPublisher()
-    }
-
-    var codemapRootStatusesChangedPublisher: AnyPublisher<Void, Never> {
-        codemapRootStatusesChangedSubject.eraseToAnyPublisher()
-    }
-
-    func codemapRootStatus(rootID: UUID) -> WorkspaceCodemapRootStatusSnapshot? {
-        codemapRootStatusesByRootID[rootID]
-    }
-
-    func setCodemapGenerationSuspended(rootID: UUID, suspended: Bool) async {
-        _ = await workspaceFileContextStore.setCodemapGenerationSuspended(
-            rootID: rootID,
-            suspended: suspended
-        )
-        let update = await workspaceFileContextStore.currentCodemapRootStatusUpdate()
-        handleCodemapRootStatus(update)
-    }
-
-    @discardableResult
-    func prioritizeCodemapGraphIndexNow(
-        rootID: UUID
-    ) async -> WorkspaceCodemapGraphIndexPrioritizeDisposition {
-        let disposition = await workspaceFileContextStore.prioritizeCodemapGraphIndexNow(
-            rootID: rootID
-        )
-        let update = await workspaceFileContextStore.currentCodemapRootStatusUpdate()
-        handleCodemapRootStatus(update)
-        return disposition
     }
 
     @MainActor
@@ -395,16 +335,6 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
         publishRootFoldersChanged()
         rootShellProjectionsChangedSubject.send(())
-
-        let visibleRootIDs = Set(visibleRootFolders.map(\.id))
-        guard visibleRootIDs != autoCodemapVisibleRootIDs else { return }
-        autoCodemapVisibleRootIDs = visibleRootIDs
-        guard codemapAutoEnabled else { return }
-        invalidateAutomaticCodemapSelection()
-        resetAutoCodemapFiles([])
-        if !visibleSelectedFileIDs().isEmpty {
-            scheduleAutoCodemapSync()
-        }
     }
 
     @Published var selectedFileIDs: Set<UUID> = []
@@ -422,15 +352,13 @@ class WorkspaceFilesViewModel: ObservableObject {
             runtimeViewportID = viewportID
             return []
         }
-        let previous = [workspaceStoreDeltaBridgeTask, codemapMarkerReadinessTask, codemapRootStatusTask].compactMap(\.self)
+        let previous = [workspaceStoreDeltaBridgeTask].compactMap(\.self)
         for task in previous {
             task.cancel()
         }
         workspaceFileContextStore = store
         runtimeViewportID = viewportID
         subscribeToWorkspaceStoreDeltaEvents()
-        subscribeToCodemapMarkerReadinessUpdates()
-        subscribeToCodemapRootStatusUpdates()
         return previous
     }
 
@@ -450,8 +378,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     var rootShellPersistenceKeysByRootKey: [RootKey: WorkspaceRootShellPersistenceKey] = [:]
     var partitionStoreSaveCancellable: AnyCancellable?
     var fileSystemSettingsCancellable: AnyCancellable?
-    var nonGitCodeMapsSettingCancellable: AnyCancellable?
-    var globalCodeMapsSettingCancellable: AnyCancellable?
     var forceReloadOnNextFileSystemSettingsRefresh = false
 
     let selectionSliceCoordinator = SelectionSliceCoordinator()
@@ -899,13 +825,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     #endif
     var workspaceStoreDeltaBridgeTask: Task<Void, Never>?
-    var codemapMarkerReadinessTask: Task<Void, Never>?
-    var codemapRootStatusTask: Task<Void, Never>?
     let alwaysReadableHomeDirectoryURL: URL
-    let automaticCodemapSelectionRequestPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy
-    let automaticCodemapReadinessRetryPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy
-    let automaticCodemapSelectionWaiter: WorkspaceCodemapAutomaticSelectionWaiter
-    let automaticCodemapReadinessRetryDelay: Duration
     let defaultApplicationOpener: DefaultApplicationOpener
     let settingsStore: GlobalSettingsStore
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
@@ -914,15 +834,6 @@ class WorkspaceFilesViewModel: ObservableObject {
         alwaysReadableHomeDirectoryURL: URL? = nil,
         workspaceFileContextStore: WorkspaceFileContextStore,
         settingsStore: GlobalSettingsStore = .shared,
-        automaticCodemapSelectionRequestPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy = .default,
-        automaticCodemapReadinessRetryPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy = .init(
-            maximumReadinessRounds: 16,
-            initialBackoffMilliseconds: 50,
-            maximumBackoffMilliseconds: 1000,
-            maximumTotalWait: .seconds(10)
-        ),
-        automaticCodemapSelectionWaiter: WorkspaceCodemapAutomaticSelectionWaiter = .production,
-        automaticCodemapReadinessRetryDelay: Duration = .milliseconds(400),
         defaultApplicationOpener: DefaultApplicationOpener = .system,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
@@ -930,10 +841,6 @@ class WorkspaceFilesViewModel: ObservableObject {
         self.settingsStore = settingsStore
         self.alwaysReadableHomeDirectoryURL = (alwaysReadableHomeDirectoryURL ?? FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL
         self.workspaceFileContextStore = workspaceFileContextStore
-        self.automaticCodemapSelectionRequestPolicy = automaticCodemapSelectionRequestPolicy
-        self.automaticCodemapReadinessRetryPolicy = automaticCodemapReadinessRetryPolicy
-        self.automaticCodemapSelectionWaiter = automaticCodemapSelectionWaiter
-        self.automaticCodemapReadinessRetryDelay = automaticCodemapReadinessRetryDelay
         self.defaultApplicationOpener = defaultApplicationOpener
         // If you store sortMethod in user defaults, do that here
         if let loaded = SortMethod(rawValue: storedSortMethod) {
@@ -947,8 +854,6 @@ class WorkspaceFilesViewModel: ObservableObject {
         syncFileSystemPreferencesFromGlobalSettings()
 
         subscribeToWorkspaceStoreDeltaEvents()
-        subscribeToCodemapMarkerReadinessUpdates()
-        subscribeToCodemapRootStatusUpdates()
         subscribeToPartitionStoreSaves()
         subscribeToFileSystemPreferenceChanges()
     }
@@ -965,10 +870,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     deinit {
         // Cancel the subscriptions if this VM goes away
         workspaceStoreDeltaBridgeTask?.cancel()
-        codemapMarkerReadinessTask?.cancel()
-        codemapRootStatusTask?.cancel()
-        autoCodemapSyncTask?.cancel()
-        autoCodemapReadinessRetryTask?.cancel()
         for task in sliceRebaseTasksByFullPath.values {
             task.cancel()
         }
@@ -1174,20 +1075,8 @@ class WorkspaceFilesViewModel: ObservableObject {
         rootFolders = folders
     }
 
-    func incrementCodemapMarkerReadinessRevision() {
-        codemapMarkerReadinessRevision &+= 1
-    }
-
     func setSelectedFiles(_ files: [FileViewModel]) {
         selectedFiles = files
-    }
-
-    func setAutoCodemapFiles(_ files: [FileViewModel]) {
-        autoCodemapFiles = files
-    }
-
-    func removeAutoCodemapFiles(where shouldBeRemoved: (FileViewModel) -> Bool) {
-        autoCodemapFiles.removeAll(where: shouldBeRemoved)
     }
 
     func setIsLoading(_ loading: Bool) {

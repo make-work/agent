@@ -7,7 +7,6 @@ import RepoPromptWorkspaceCore
 /// Frozen copy settings for context rendering without an active window or published UI metrics.
 @MainActor
 struct CapturedSelectionContext {
-    let codeMapsGloballyDisabled: Bool
     let config: PromptContextResolved
     let metaText: String
     let missingMeta: Bool
@@ -32,8 +31,6 @@ struct CapturedSelectionContext {
             lookupContext: lookup,
             filePathDisplay: display,
             onlyIncludeRootsWithSelectedFiles: onlyIncludeSelectedRoots,
-            showCodeMapMarkers: !codeMapsGloballyDisabled,
-            codeMapUsage: codeMapsGloballyDisabled ? CodeMapUsage.none : .auto,
             selectedGitDiffFolderPolicy: .expandFolders,
             reviewGitContext: reviewGitContext,
             sourceTabID: tabID,
@@ -54,14 +51,12 @@ struct CapturedSelectionContext {
             let blocks = PromptPackagingService.generateFileBlocksDetailed(
                 files: assembly.entries,
                 filePathDisplay: display,
-                codemapPresentation: assembly.codemapPresentation,
                 displayPathResolver: displayPath
             )
-            let snapshots = await PromptContextAccountingService().makePromptFileEntrySnapshots(from: assembly.entries, codemapPresentation: assembly.codemapPresentation, filePathDisplay: display, displayPathResolver: displayPath)
+            let snapshots = await PromptContextAccountingService().makePromptFileEntrySnapshots(from: assembly.entries, filePathDisplay: display, displayPathResolver: displayPath)
             let evaluation = await TokenCalculationService().evaluatePromptEntries(snapshots)
             try Task.checkCancellation()
-            let content = blocks.filter { !$0.isCodemap }.map(\.text)
-            let maps = blocks.filter(\.isCodemap).map(\.text)
+            let content = blocks.map(\.text)
             let infos = assembly.entries.map { entry in
                 let metric = evaluation.entryResultsByFileID[entry.file.id]
                 let mode = metric?.renderMode.rawValue ?? "full"
@@ -70,16 +65,15 @@ struct CapturedSelectionContext {
                     tokens: metric?.displayTokens ?? 0,
                     renderMode: mode,
                     ranges: entry.lineRanges?.map(ToolResultDTOs.LineRangeDTO.init(range:)),
-                    isAuto: entry.isCodemap && !assembly.physicalSelection.manualCodemapPaths.contains(entry.file.standardizedFullPath),
+                    isAuto: false,
                     codemapOrigin: nil,
-                    copyPreset: .copyProjection(renderMode: mode, usage: config.codeMapUsage, codemapTokens: metric?.codemapTokens ?? 0)
+                    copyPreset: nil
                 )
             }
             let fileSlices = infos.compactMap { info in info.ranges.map { ToolResultDTOs.FileSliceDTO(path: info.path, ranges: $0) } }
-            var selected = ToolResultDTOs.SelectedFilesReply.accounted(files: infos, slices: fileSlices, usage: .none, copyUsage: nil)
-            selected.projectCopyPreset(includeFiles: config.includeFiles, usage: config.codeMapUsage)
+            var selected = ToolResultDTOs.SelectedFilesReply.accounted(files: infos, slices: fileSlices)
+            selected.projectCopyPreset(includeFiles: config.includeFiles)
             let selectedTokens = selected.totalTokens
-            let userFileTokens = selected.userCopyTokens.flatMap { $0 != selectedTokens ? $0 : nil }
             let components = TokenCalculationService.calculateComponentBreakdown(
                 promptText: config.includeUserPrompt ? prompt : "", selectedInstructionsText: metaText,
                 fileTreeText: assembly.fileTreeContent ?? "", gitDiffText: assembly.gitDiff, metadataText: nil,
@@ -89,7 +83,6 @@ struct CapturedSelectionContext {
             var incomplete: [String] = []
             if !missing.isEmpty { incomplete.append("files") }
             if missingMeta { incomplete.append("meta") }
-            if !codeMapsGloballyDisabled, !assembly.codemapPresentation.issues.isEmpty { incomplete.append("codemaps") }
             let accounting = ToolResultDTOs.TokenAccountingDTO(
                 status: incomplete.isEmpty ? "fresh" : "incomplete",
                 source: "captured_selection",
@@ -99,22 +92,19 @@ struct CapturedSelectionContext {
             var notes: [String] = []
             if !missing.isEmpty { notes.append("Unavailable selected paths: " + missing.joined(separator: ", ")) }
             if !incomplete.isEmpty { notes.append("Partial token estimate for " + incomplete.joined(separator: ", ")) }
-            if let userFileTokens {
-                notes.append("Your copy preset uses \(userFileTokens) file tokens. The normalized selection uses \(selectedTokens).")
-            }
             let contentTokens = (selected.summary?.fullTokens ?? 0) + (selected.summary?.sliceTokens ?? 0)
-            func stats(_ files: Int, _ content: Int?, _ maps: Int?) -> ToolResultDTOs.TokenStats {
-                .from(breakdown: components, files: files, content: content.flatMap { $0 > 0 ? $0 : nil }, codemaps: maps.flatMap { $0 > 0 ? $0 : nil })
+            func stats(_ files: Int, _ content: Int?) -> ToolResultDTOs.TokenStats {
+                .from(breakdown: components, files: files, content: content.flatMap { $0 > 0 ? $0 : nil }, codemaps: nil)
             }
             let scope = ToolResultDTOs.WorktreeScopeDTO.sessionBound(from: lookup.bindingProjection)
             return .init(
                 prompt: include.contains("prompt") ? prompt : "",
                 selection: include.contains("selection") ? selected : nil,
                 fileBlocks: include.contains("files") ? content : nil,
-                codeStructure: include.contains("code") && !codeMapsGloballyDisabled ? .init(fileCount: maps.count, content: maps.joined(separator: "\n\n"), worktreeScope: scope) : nil,
+                codeStructure: nil,
                 fileTree: include.contains("tree") ? .init(rootsCount: assembly.roots.count, usesLegend: true, tree: assembly.fileTreeContent ?? "", note: nil, worktreeScope: scope) : nil,
-                tokenStats: include.contains("tokens") ? stats(selectedTokens, contentTokens, selected.summary?.codemapTokens) : nil,
-                userTokenStats: include.contains("tokens") ? userFileTokens.map { stats($0, selected.userCopyContentTokens, selected.userCopyCodemapTokens) } : nil,
+                tokenStats: include.contains("tokens") ? stats(selectedTokens, contentTokens) : nil,
+                userTokenStats: nil,
                 tokenStatsNote: notes.isEmpty ? nil : notes.joined(separator: ". "), tokenAccounting: accounting,
                 copyPreset: nil,
                 copyPresets: nil,

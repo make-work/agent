@@ -151,14 +151,12 @@ extension MCPServerViewModel {
     /// Configuration for computing selection projection under a copy preset
     struct CopyPresetProjectionConfig {
         let includeFiles: Bool
-        let codeMapUsage: CodeMapUsage
     }
 
     /// Builds a projection config from a resolved prompt context
     nonisolated func projectionConfig(from resolved: PromptContextResolved) -> CopyPresetProjectionConfig {
         CopyPresetProjectionConfig(
-            includeFiles: resolved.includeFiles,
-            codeMapUsage: resolved.codeMapUsage
+            includeFiles: resolved.includeFiles
         )
     }
 }

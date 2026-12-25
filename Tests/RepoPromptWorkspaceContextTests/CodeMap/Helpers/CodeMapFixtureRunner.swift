@@ -7,12 +7,9 @@ enum CodeMapFixtureRunner {
         """
         <ROOT>
         ├── nested
-        │   └── helper.py +
-        ├── sample.swift +
-        └── worker.go +
-
-
-        (+ denotes code-map available)
+        │   └── helper.py
+        ├── sample.swift
+        └── worker.go
         """
             + "\n"
     }
@@ -39,8 +36,7 @@ enum CodeMapFixtureRunner {
                 .file(FileTreeFileSnapshot(
                     id: helperID,
                     name: "helper.py",
-                    fileExtension: "py",
-                    hasCodeMap: true
+                    fileExtension: "py"
                 ))
             ]
         )
@@ -55,15 +51,13 @@ enum CodeMapFixtureRunner {
                 .file(FileTreeFileSnapshot(
                     id: sourceID,
                     name: "sample.swift",
-                    fileExtension: "swift",
-                    hasCodeMap: true
+                    fileExtension: "swift"
                 )),
                 .folder(nestedFolder),
                 .file(FileTreeFileSnapshot(
                     id: goID,
                     name: "worker.go",
-                    fileExtension: "go",
-                    hasCodeMap: true
+                    fileExtension: "go"
                 ))
             ]
         )
@@ -74,8 +68,7 @@ enum CodeMapFixtureRunner {
             mode: mode,
             showFullPaths: true,
             onlyIncludeRootsWithSelectedFiles: false,
-            includeLegend: true,
-            showCodeMapMarkers: true
+            includeLegend: true
         )
         let rendered = CodeMapExtractor.generateFileTree(using: snapshot)
         return rendered.isEmpty ? "" : normalize(rendered, tempRoot: tempRoot)

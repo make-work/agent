@@ -374,7 +374,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
                         includeMetaPrompts: true,
                         includeFileTree: true,
                         fileTreeMode: .auto,
-                        codeMapUsage: .auto,
                         gitInclusion: .none,
                         storedPromptIds: preset.storedPromptIds
                     ),
