@@ -36,6 +36,7 @@ enum StartupPhaseLog {
         case sceneIdentity
         case windowAttached
         case windowAppeared
+        case windowPresentation
         case restoreSessionLoad
         case restoreEntryAssigned
         case restoreCoordinatorSettle

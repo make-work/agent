@@ -240,7 +240,8 @@ def census(path):
 def preflight(cell, evidence):
     if cell not in ('preflight-eager', 'preflight-fresh'):
         raise ValueError('invalid preflight')
-    expected = [3, 3, 1 if cell == 'preflight-fresh' else 3, 2]
+    drawn = 1 if cell == 'preflight-fresh' else 3
+    expected = [3, drawn, drawn, 2]
     if not evidence['failure'] and [evidence[k] for k in ('live', 'sidebars', 'details', 'eligible')] != expected:
         raise ValueError('invalid realization')
     return {'cell': cell, 'evidence': evidence}

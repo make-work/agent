@@ -129,7 +129,7 @@ extension AgentModeViewModel {
     /// an attempt admitted for the complete current scope (owner, tab, object, binding incarnation,
     /// transition). Such a re-entry joins that work instead of abandoning it.
     func isDuplicateActivationOfLiveTarget(_ tabID: UUID) -> Bool {
-        guard isAgentModeActive,
+        guard isAgentModeActive || loadsOpenChatBeforeFirstShow,
               let continuation = liveActivationContinuation,
               continuation.tabID == tabID,
               continuation.generation == sessionActivationGeneration,

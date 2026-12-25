@@ -1251,8 +1251,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         try await AsyncTestWait.waitUntil("resident steer accepted") {
             await MainActor.run { callerCompletion.isWaiting }
         }
+        // The transcript is rebuilt in the background, so bring it up to date before comparing.
+        window.agentModeViewModel.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let acceptedItems = session.items
         let acceptedTranscript = session.transcript
+        XCTAssertFalse(acceptedTranscript.turns.isEmpty)
         let acceptedAudit = session.automationTurnAudit
         let acceptedQueue = session.pendingClaudeSteeringInstructions
         XCTAssertEqual(acceptedValue?.objectValue?["_meta"]?.objectValue?["delivery"], .string("queued_claude_interrupt"))
@@ -3889,6 +3892,37 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             fixture.session = local
             try await assertDelivered("sent to the window", route: window.windowID)
             XCTAssertEqual(provider.promptedMessages.count, 2)
+        }
+
+        /// A window switching tabs or another chat's edit must not end a start on the chat's own host.
+        func testIndependentStartOutlivesOtherEditsButNotItsOwnChats() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            try await loadIndependentSession(fixture, idleAgent: .openCode)
+            let host = try fixture.liveHost()
+            let command = try host.scope.admit(session: fixture.liveSession())
+            @MainActor func edit(_ change: (inout WorkspaceModel) -> Void) async throws {
+                var workspace = try await canonicalWorkspace(fixture)
+                change(&workspace)
+                try await replace(workspace, in: fixture)
+            }
+
+            let start = try await host.captureStartupResources(for: command)
+            try await edit { $0.activeComposeTabID = fixture.tabID }
+            let afterSwitch = await start.validate()
+            XCTAssertTrue(afterSwitch, "Showing the chat in a window must not end its start")
+            try await edit { $0.composeTabs[0].promptText = "Another chat" }
+            let afterOtherChat = await start.validate()
+            XCTAssertTrue(afterOtherChat, "Another chat's edit must not end this start")
+            try await edit { $0.composeTabs[1].promptText = "Changed" }
+            let afterOwnEdit = await start.validate()
+            XCTAssertFalse(afterOwnEdit, "This chat's own input changed")
+
+            let restart = try await host.captureStartupResources(for: command)
+            let tab = try await canonicalWorkspace(fixture).composeTabs[1]
+            try await edit { $0.composeTabs.remove(at: 1) }
+            try await edit { $0.composeTabs.append(tab) }
+            let afterReinsertion = await restart.validate()
+            XCTAssertFalse(afterReinsertion, "A chat removed and added back is a new placement")
         }
 
         func testWindowOpenedDuringSendKeepsTheAcceptedMessage() async throws {

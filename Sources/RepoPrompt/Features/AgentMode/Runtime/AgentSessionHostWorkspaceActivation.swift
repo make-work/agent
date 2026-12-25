@@ -247,10 +247,10 @@ final class AgentSessionHostWorkspaceActivation {
         _ captured: DomainWorkspaceSnapshot, _ current: DomainWorkspaceSnapshot,
         command: AgentSessionRuntimeStore.Command
     ) -> Bool {
-        // A saved target's placement comes from the canonical document revision. Matching
-        // bytes after removal and reinsertion cannot renew the old carrier receipt.
-        if savedTarget != nil { return captured == current }
-        guard current.changesOnlyOtherChats(since: captured, besides: command.writer.session.tabID),
+        let tabID = command.writer.session.tabID
+        // An archived chat has no revision of its own, so any edit to the project's content ends its start.
+        let isOpen = captured.contexts.contains { $0.metadata.identity.contextID == tabID }
+        guard isOpen ? current.changesOnlyOtherChats(since: captured, besides: tabID) : current.isInSameExecutionLineage(as: captured),
               let original = executionTab(in: captured, command: command),
               let live = executionTab(in: current, command: command)
         else { return false }
@@ -263,9 +263,7 @@ final class AgentSessionHostWorkspaceActivation {
         // Pinning, focus and other chats' edits leave the start alone. An edit to this chat's
         // input ends it, even when the old bytes were subsequently restored.
         guard isCurrent, command.isCurrent,
-              await lease.isCurrent(requiresExactSnapshot: savedTarget != nil, matchesSnapshot: {
-                  self.executionInputMatches($0, $1, command: command)
-              })
+              await lease.isCurrent(matchesSnapshot: { self.executionInputMatches($0, $1, command: command) })
         else { return false }
         return isCurrent && command.isCurrent && lease.rootsAreCurrent && !Task.isCancelled
     }

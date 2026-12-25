@@ -1428,10 +1428,6 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         removedWindowIDs.remove(windowID)
         updateActiveWorkspaceMembership(windowID: windowID, newWorkspaceID: state.workspaceManager.activeWorkspaceID)
 
-        host.$presented.dropFirst()
-            .sink { [weak self] _ in self?.markWindowDirty(windowID, fullSessionScan: true) }
-            .store(in: &registration.cancellables)
-
         state.workspaceManager.onceInitialized { [weak self] in self?.markWindowDirty(windowID, fullSessionScan: true) }
 
         state.workspaceManager.$activeWorkspaceID.dropFirst()
@@ -1708,7 +1704,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         guard let manager = windowStatesManager, !manager.isTerminating,
               let window = registration.window, let host = registration.host,
               !window.isClosing, !host.isClosing,
-              host.presented === window, host.readyState === window,
+              host.readyState === window,
               window.nsWindow != nil, !window.hasUnfinishedRestoreExecution,
               manager.indexedRegisteredWindow(withID: window.windowID) === window else { return nil }
 

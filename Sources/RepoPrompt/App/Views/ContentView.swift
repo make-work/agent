@@ -34,6 +34,8 @@ struct ContentView: View {
 
             // Evaluate initial route (workspace entry vs main) and auto-onboarding
             viewModel.evaluateInitialRouteIfNeeded()
+            viewModel.showSetupGuideIfWanted()
+            showMCPStatusIfWanted()
         }
         .onReceive(
             NotificationCenter.default.publisher(
@@ -54,13 +56,9 @@ struct ContentView: View {
         ))
         .modifier(ContentViewNotificationHandler(
             windowState: viewModel.state,
-            onShowWizard: { viewModel.presentSetupGuide() },
+            onShowWizard: { viewModel.showSetupGuideIfWanted() },
             onShowCreatePresetSheet: { showCreatePresetSheet = true },
-            onShowMCPStatusSheet: {
-                if !viewModel.isMCPApprovalPresentedHere {
-                    showMCPStatusSheet = true
-                }
-            },
+            onShowMCPStatusSheet: { showMCPStatusIfWanted() },
             onAppWillRestartForUpdate: { closeAllSheets() }
         ))
         // Close all sheets when a connection approval request comes in
@@ -87,6 +85,14 @@ struct ContentView: View {
                 targetWindowID: workspaceApprovalManager.presentedTargetWindowID,
                 inWindowID: viewModel.state.windowID
             )
+    }
+
+    private func showMCPStatusIfWanted() {
+        guard viewModel.state.wantsMCPStatusSheet else { return }
+        viewModel.state.wantsMCPStatusSheet = false
+        if !viewModel.isMCPApprovalPresentedHere {
+            showMCPStatusSheet = true
+        }
     }
 
     private func closeAllSheets() {

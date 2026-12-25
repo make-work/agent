@@ -788,6 +788,8 @@ extension CodexAgentModeCoordinator {
     enum CodexFallbackAbandonmentMode: Equatable {
         case restoreInput
         case discardInput
+        /// The chat is closing and its unsent messages are already set aside.
+        case inputTaken
     }
 
     private func withdrawQueuedInput(
@@ -799,7 +801,8 @@ extension CodexAgentModeCoordinator {
               let index = session.items.firstIndex(where: { $0.id == id }) else { return }
         // Handoff context can augment the queued payload after the optimistic row was published.
         let item = session.items[index]
-        guard item.kind == .user, item.userInputOrigin == nil,
+        // Another client's entry must not remove a row that was typed in the composer.
+        guard item.kind == .user, item.userInputOrigin == nil || !entry.origin.isMCP,
               !session.items.dropFirst(index + 1).contains(where: { $0.id == id }),
               item.crossSessionAttribution == nil || item.externalInputMetadata == nil,
               !session.automationTurnAudit.contains(where: {
@@ -812,7 +815,10 @@ extension CodexAgentModeCoordinator {
         // positional merge can fill its slot with the next request and retain that request twice.
         let turns = session.transcript.turns
         if let slot = turns.firstIndex(where: { $0.request?.id == id }) {
-            guard turns[slot].retentionTier == .full, turns[slot].request == AgentTranscriptRequestAnchor(from: item),
+            // The composer's mark reaches the saved request only with the next refresh.
+            var request = turns[slot].request
+            request?.userInputOrigin = item.userInputOrigin
+            guard turns[slot].retentionTier == .full, request == AgentTranscriptRequestAnchor(from: item),
                   !turns.dropFirst(slot + 1).contains(where: { $0.request?.id == id }) else { return }
             if slot == turns.firstIndex(where: { $0.retentionTier == .full }),
                let reply = leadingResponse(in: session, excluding: id)
@@ -892,7 +898,7 @@ extension CodexAgentModeCoordinator {
                 disposition: .keepFiles
             )
             session.codexFallbackDispatchInFlight = nil
-            if mode == .restoreInput {
+            if mode != .discardInput {
                 session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
             }
         }

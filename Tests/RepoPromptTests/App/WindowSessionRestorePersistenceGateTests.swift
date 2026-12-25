@@ -2434,7 +2434,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             owner.restoreCoordinator.finishLoading(entries: entries)
             _ = NSApplication.shared
             let windows = entries.map { entry in
-                let host = WindowContentView.makeSceneHost(
+                let host = MainWindowSceneHost(
                     sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID), windowStatesManager: owner
                 )
                 let window = makeMiniaturizedWindow()

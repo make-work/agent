@@ -281,6 +281,79 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(send.viewModel.draftRuntime.text(for: send.source.tabID), send.text)
     }
 
+    func testRefusedSendReturnsItsTextAboveNewerTypingOnce() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel, tabID = send.source.tabID
+        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "", "The composer clears before any async work")
+        XCTAssertEqual(viewModel.ui.composer.pendingSubmissions[send.claim.attempt.id]?.text, send.text)
+        XCTAssertTrue(send.source.items.isEmpty)
+        viewModel.storeDraftText(for: tabID, "New typing")
+
+        for _ in 0 ..< 2 {
+            let result = await viewModel.executePresentedComposerSubmitAttempt(text: send.text, claim: send.claim) { nil }
+            guard case .blocked = result else { return XCTFail("A send without a chat must be refused") }
+            XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "\(send.text)\nNew typing")
+        }
+        XCTAssertTrue(viewModel.ui.composer.pendingSubmissions.isEmpty)
+        XCTAssertNil(send.source.activeComposerSubmitAttempt)
+        XCTAssertTrue(send.controller.submittedTurns.isEmpty)
+    }
+
+    func testLateExecutorOfACancelledSendKeepsTheRetrysClaim() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel, tabID = send.source.tabID
+        viewModel.storeDraftText(for: tabID, "Next draft")
+        viewModel.cancelPresentedComposerSubmission(id: send.claim.attempt.id)
+        XCTAssertFalse(viewModel.composerSubmitRuntime.isCurrent(send.claim))
+        XCTAssertFalse(viewModel.ui.composer.hasPendingSubmission(tabID: tabID))
+
+        // The editor loads the returned text before the user can send it again.
+        let returned = viewModel.draftRuntime.loadSnapshot(tabID: tabID).text
+        XCTAssertEqual(returned, "\(send.text)\nNext draft")
+        let retry = try composerClaim(viewModel: viewModel, session: send.source, text: returned, presented: true)
+
+        let late = await viewModel.executePresentedComposerSubmitAttempt(text: send.text, claim: send.claim) {
+            send.destination.tabID
+        }
+        guard case .blocked = late else { return XCTFail("A cancelled send was dispatched") }
+        let stale = await viewModel.submitClaimedComposerUserTurn(
+            text: send.text, claim: send.claim, session: send.source, destinationTabID: tabID
+        )
+        guard case .blocked = stale else { return XCTFail("A cancelled claim reached the chat") }
+        XCTAssertTrue(viewModel.composerSubmitRuntime.isCurrent(retry), "The late executor released the retry's claim")
+        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "", "The cancelled text came back twice")
+        XCTAssertEqual(viewModel.ui.composer.pendingSubmissions[retry.attempt.id]?.text, returned)
+        XCTAssertTrue(send.source.items.isEmpty)
+        XCTAssertTrue(send.destination.items.isEmpty)
+        viewModel.releaseComposerSubmitClaim(retry)
+    }
+
+    func testCompletedSendKeepsNewerTypingAndShowsItsPreviewInTheNewChat() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel, composer = send.viewModel.ui.composer
+        var previews: [UUID] = []
+        let observation = composer.$pendingSubmissions.sink { previews += $0.values.map(\.destinationTabID) }
+        defer { observation.cancel() }
+
+        // A preview is not a claim, so the chat that shows it can still send.
+        let other = viewModel.session(for: UUID())
+        viewModel.movePendingComposerSubmission(send.claim, to: other.tabID)
+        XCTAssertTrue(composer.hasPendingSubmission(tabID: other.tabID))
+        try viewModel.releaseComposerSubmitClaim(composerClaim(viewModel: viewModel, session: other, text: "Second send"))
+
+        let result = await viewModel.executePresentedComposerSubmitAttempt(text: send.text, claim: send.claim) {
+            viewModel.storeDraftText(for: send.source.tabID, "Next message")
+            return send.destination.tabID
+        }
+
+        XCTAssertEqual(result, .submitted)
+        XCTAssertEqual(previews, [send.source.tabID, other.tabID, send.destination.tabID])
+        XCTAssertTrue(composer.pendingSubmissions.isEmpty)
+        XCTAssertEqual(send.destination.items.filter { $0.kind == .user }.map(\.text), [send.text])
+        XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "Next message")
+        XCTAssertNil(send.source.activeComposerSubmitAttempt)
+    }
+
     func testLocalInputOnlyComposerClaimGivesRetainedQueuedRowPositiveOrigin() async throws {
         let viewModel = try makeSendingViewModel()
         let tabID = UUID()
@@ -363,7 +436,7 @@ extension AgentComposerSubmissionAttemptTests {
     }
 
     /// A draft in an unbound tab, and the already bound chat that its first send will open.
-    private func makeFirstSend() throws -> FirstSend {
+    private func makeFirstSend(presented: Bool = false) throws -> FirstSend {
         let controller = RecordingComposerCodexController()
         let viewModel = try makeSendingViewModel(codexController: controller)
         let source = viewModel.session(for: UUID())
@@ -376,7 +449,7 @@ extension AgentComposerSubmissionAttemptTests {
         viewModel.storeDraftText(for: source.tabID, text)
         return try .init(
             viewModel: viewModel, controller: controller, source: source, destination: destination,
-            claim: composerClaim(viewModel: viewModel, session: source, text: text), text: text
+            claim: composerClaim(viewModel: viewModel, session: source, text: text, presented: presented), text: text
         )
     }
 
@@ -420,7 +493,8 @@ extension AgentComposerSubmissionAttemptTests {
     private func composerClaim(
         viewModel: AgentModeViewModel,
         session: AgentModeViewModel.TabSession,
-        text: String
+        text: String,
+        presented: Bool = false
     ) throws -> AgentModeViewModel.AgentComposerSubmitClaim {
         let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: session.tabID, session: session))
         let attempt = AgentComposerSubmitAttempt(
@@ -430,10 +504,10 @@ extension AgentComposerSubmissionAttemptTests {
             noticeRevision: 0,
             rawDraftSnapshot: text
         )
-        guard case let .claimed(claim) = viewModel.claimComposerSubmitAttempt(
-            attempt,
-            requireActiveTabOwnership: false
-        ) else {
+        let result = presented
+            ? viewModel.claimComposerSubmitForImmediatePresentation(attempt, requireActiveTabOwnership: false)
+            : viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+        guard case let .claimed(claim) = result else {
             throw NSError(domain: "AgentComposerSubmissionAttemptTests", code: 1)
         }
         return claim
@@ -764,7 +838,7 @@ private actor SlashSuggestionRuntime: NativeAgentRuntimeControlling {
 @MainActor
 final class WorkflowAvailabilityTests: XCTestCase {
     func testUnavailableWorkflowPreservesManualSelectionAndDraft() async throws {
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(presented: false)
         let vm = fixture.viewModel
         fixture.session.selectedWorkflow = AgentWorkflow.review.definition
         let network = ServerNetworkManager.shared
@@ -946,7 +1020,8 @@ final class WorkflowAvailabilityTests: XCTestCase {
         let claim: AgentModeViewModel.AgentComposerSubmitClaim
     }
 
-    private func makeFixture() throws -> Fixture {
+    /// - Parameter presented: moves the draft into a pending send, as pressing Return does.
+    private func makeFixture(presented: Bool = true) throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let viewModel = AgentModeViewModel(
@@ -966,7 +1041,10 @@ final class WorkflowAvailabilityTests: XCTestCase {
         viewModel.storeDraftText(for: tabID, Self.text)
         let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: tabID, session: session))
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: Self.text)
-        guard case let .claimed(claim) = viewModel.claimComposerSubmitForImmediatePresentation(attempt) else {
+        let result = presented
+            ? viewModel.claimComposerSubmitForImmediatePresentation(attempt)
+            : viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+        guard case let .claimed(claim) = result else {
             throw NSError(domain: "WorkflowAvailabilityTests", code: 1)
         }
         addTeardownBlock { @MainActor in

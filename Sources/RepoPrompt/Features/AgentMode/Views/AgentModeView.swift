@@ -6,10 +6,6 @@ import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-extension EnvironmentValues {
-    @Entry var isAgentDetailDeferred = false
-}
-
 /// Agent Mode view - a chat-style interface for long-running agent interactions
 /// with per-tab session management, markdown message rendering, and tool call display
 struct AgentModeView: View {
@@ -20,7 +16,6 @@ struct AgentModeView: View {
     /// `rootsSidebarStore` publishes the active workspace's changes.
     private let workspaceManager: WorkspaceManagerViewModel
 
-    @Environment(\.isAgentDetailDeferred) private var isAgentDetailDeferred
     @ObservedObject private var sharedSession: AgentWindowSessionStore
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
@@ -98,9 +93,7 @@ struct AgentModeView: View {
                     max: sidebarMaxWidth
                 )
             } detail: {
-                if isAgentDetailDeferred {
-                    Color.clear.allowsHitTesting(false).accessibilityHidden(true)
-                } else if let tabID = sharedSession.unavailableTabID, tabID == currentTabID {
+                if let tabID = sharedSession.unavailableTabID, tabID == currentTabID {
                     ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
                         .tracingAgentColumn(.unavailable, in: windowState)
                 } else if let projection = sharedSession.current, projection.tabID == currentTabID {

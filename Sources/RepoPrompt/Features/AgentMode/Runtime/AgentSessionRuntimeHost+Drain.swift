@@ -117,6 +117,12 @@ extension AgentSessionRuntimeHost {
                       participant.session.runID == participant.runID,
                       participant.session.activeRunAttemptID == participant.attemptID else { continue }
                 participant.session.stopState.invalidateScheduledStarts()
+                // An ACP batch still being prepared goes back to its queue, where cancelling the run finds it.
+                if participant.session.runState.isActive, let ledger = participant.session.acpSteeringAttemptLedger,
+                   let unwritten = ledger.close(ownership: ledger.ownership, reason: "retirement")
+                {
+                    participant.session.pendingACPSteeringInstructions.insert(contentsOf: unwritten, at: 0)
+                }
             }
         }) { [self] in
             await withTaskGroup(of: Void.self) { group in
@@ -137,7 +143,7 @@ extension AgentSessionRuntimeHost {
                         AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
                         if session.runState.isActive {
                             await scope.execution?.cancelRun(
-                                tabID: session.tabID, session: session,
+                                tabID: session.tabID, session: session, intent: .runtimeShutdown,
                                 completion: .terminalTeardownCompleted, origin: .internalLifecycle
                             )
                         }

@@ -30,11 +30,7 @@ struct MCPConnectionsCounter: View {
 
     var body: some View {
         Button {
-            NotificationCenter.default.post(
-                name: .showMCPStatusWindow,
-                object: nil,
-                userInfo: ["windowID": windowID]
-            )
+            MCPBackgroundModeCoordinator.shared.showConnectionsDashboard(windowID: windowID)
             onDismiss?()
         } label: {
             HStack(spacing: 5) {

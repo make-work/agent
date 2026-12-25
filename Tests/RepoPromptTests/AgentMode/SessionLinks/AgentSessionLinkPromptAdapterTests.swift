@@ -3779,6 +3779,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
     private func makeFixture(
         agent: AgentProviderKind,
         claudeController: MonitorFakeNativeController? = nil,
+        replacementClaudeController: MonitorFakeNativeController? = nil,
         codexController: MonitorFakeCodexController? = nil,
         acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         withMCPServer: Bool = false,
@@ -3852,6 +3853,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             nil
         }
 
+        var claudeControllers = [claudeController, replacementClaudeController].compactMap(\.self)
         let viewModel = AgentModeViewModel(
             testWindowID: 1,
             testWorkspacePath: FileManager.default.currentDirectoryPath,
@@ -3864,7 +3866,9 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             // A session may recycle a pre-seeded fake when its launch metadata is absent.
             // Never let that replacement fall through to the real provider factory.
             claudeControllerFactory: { _, _, _, _ in
-                claudeController ?? MonitorFakeNativeController()
+                claudeControllers.count > 1
+                    ? claudeControllers.removeFirst()
+                    : claudeControllers.first ?? MonitorFakeNativeController()
             },
             acpProviderFactory: { agent, modelString in
                 if let acpProvider { return acpProvider }
@@ -4572,7 +4576,11 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
     private func assertReusedClaudeProcess(_ scenario: ReusedProcessScenario, isReplaced: Bool) async throws {
         #if DEBUG
             let controller = MonitorFakeNativeController()
-            let fixture = try await makeFixture(agent: .claudeCode, claudeController: controller)
+            // As in the app, a new process: a shut down one has ended its event stream for good.
+            let replacement = MonitorFakeNativeController()
+            let fixture = try await makeFixture(
+                agent: .claudeCode, claudeController: controller, replacementClaudeController: replacement
+            )
             fixture.inventory.publish(revision: 0, targetCount: 0)
             fixture.session.installRunID(UUID())
             let intent = try claudeRunIntent(for: fixture.session, source: "test.claude.reused-process")
@@ -4616,9 +4624,11 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             }
 
             let sent = await controller.sentMessages
+            let sentToReplacement = await replacement.sentMessages
             let shutdowns = await controller.shutdownCount - shutdownsBefore
-            let lastResumeID = await controller.startOrResumeExistingSessionIDs.last
-            XCTAssertEqual(sent, ["seed", "next turn"], "\(scenario): the prompt is sent once")
+            let lastResumeID = await (isReplaced ? replacement : controller).startOrResumeExistingSessionIDs.last
+            XCTAssertEqual(sent, isReplaced ? ["seed"] : ["seed", "next turn"], "\(scenario): the prompt is sent once")
+            XCTAssertEqual(sentToReplacement, isReplaced ? ["next turn"] : [], "\(scenario): the prompt is sent once")
             XCTAssertEqual(shutdowns, isReplaced ? 1 : 0, "\(scenario)")
             XCTAssertEqual(policyReinstalls, isReplaced ? 1 : 0, "\(scenario)")
             XCTAssertEqual(lastResumeID, "monitor-native-session", "\(scenario): the conversation continues")
@@ -4756,7 +4766,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 let refused = await MainActor.run {
                     fixture.session.items.contains {
                         $0.kind == .error && $0.text.contains("[route:configuration-fence]")
-                    }
+                    } && !fixture.viewModel.draftRuntime.text(for: fixture.tabID).isEmpty
                 }
                 if refused {
                     return true
@@ -4767,8 +4777,12 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             XCTAssertEqual(sent, ["seed"], "removal must cause definite no-call, not an uncertain write")
             XCTAssertEqual(
                 fixture.session.items.filter { $0.kind == .user }.map(\.text),
-                [confirmed.text, rawDraft],
-                "native refusal preserves the unsent message in the transcript for retry"
+                [confirmed.text],
+                "the unsent row is withdrawn so a resend cannot duplicate it"
+            )
+            XCTAssertEqual(
+                fixture.viewModel.draftRuntime.text(for: fixture.tabID), rawDraft,
+                "native refusal returns the unsent message to the composer for retry"
             )
             XCTAssertTrue(fixture.session.items.contains {
                 $0.kind == .error && $0.text.contains("No provider message was sent")
@@ -5472,6 +5486,9 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             let session = fixture.session
             XCTAssertEqual(viewModel.submitUserTurn(text: "first", tabID: fixture.tabID), .submitted)
             viewModel.storeDraftText(for: fixture.tabID, "newer draft")
+            try await AsyncTestWait.waitUntil("the unsent message to return", timeout: 10) {
+                !session.items.contains { $0.kind == .user && $0.text == "first" }
+            }
             await session.agentTask?.value
 
             let starts = await controller.startOrResumeExistingSessionIDs

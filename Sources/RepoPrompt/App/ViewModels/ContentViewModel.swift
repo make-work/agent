@@ -164,8 +164,20 @@ class ContentViewModel: ObservableObject {
         return selection.activeID
     }
 
-    /// Shows the workspace entry flow with the setup guide tab (user-invoked from Help menu / notification).
-    func presentSetupGuide() {
+    /// Waits its turn behind this model's first route update, which would otherwise close the guide again.
+    func showSetupGuideIfWanted() {
+        guard state.wantsSetupGuide else { return }
+        RunLoop.main.perform { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.state.wantsSetupGuide else { return }
+                self.state.wantsSetupGuide = false
+                self.presentSetupGuide()
+            }
+        }
+    }
+
+    /// Shows the workspace entry flow with the setup guide tab.
+    private func presentSetupGuide() {
         ensureOnboardingViewModel()
         onboardingViewModel?.resetToStart()
         workspaceEntryTab = .setupGuide
