@@ -558,6 +558,39 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
+    func testRefusedKeychainWriteLeavesCustomEndpointAndKeyUnchanged() async throws {
+        let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old-key"])
+        let keys = settings.model.keyManager
+        let old = try CustomProviderConfiguration(url: "https://old.example", defaultModel: "test", headers: [:], name: "Custom")
+        let new = try CustomProviderConfiguration(url: "https://new.example", defaultModel: "test", headers: [:], name: "Custom")
+        try CustomProviderConfiguration.save(old)
+        settings.storage.saveErrors[.customProviderAPI] = .invalidOwnerEdit
+        settings.storage.deleteErrors[.customProviderAPI] = .invalidOwnerEdit
+
+        let changes: [(name: String, run: () async throws -> Void)] = [
+            ("save", { try await CustomProviderConfiguration.save(new, apiKey: "new-key", keyManager: keys) }),
+            ("clear key", { try await CustomProviderConfiguration.save(new, apiKey: "", keyManager: keys) }),
+            ("delete provider", { try await settings.model.deleteCustomProvider() })
+        ]
+        for change in changes {
+            do {
+                try await change.run()
+                XCTFail("\(change.name) must report the refused write")
+            } catch {
+                XCTAssertEqual(error as? KeychainService.KeychainError, .invalidOwnerEdit, change.name)
+            }
+            let key = try await keys.getAPIKey(for: .customProvider)
+            XCTAssertEqual(key, "old-key", change.name)
+            XCTAssertEqual(try CustomProviderConfiguration.load().url, old.url, change.name)
+        }
+
+        settings.storage.saveErrors = [:]
+        try await CustomProviderConfiguration.save(new, apiKey: "new-key", keyManager: keys)
+        let key = try await keys.getAPIKey(for: .customProvider)
+        XCTAssertEqual(key, "new-key")
+        XCTAssertEqual(try CustomProviderConfiguration.load().url, new.url)
+    }
+
     /// Every provider is switched off unless it is listed.
     private func makeSettings(
         on: Set<OptionalFeature> = [],

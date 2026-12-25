@@ -134,8 +134,12 @@ struct CustomProviderSettingsView: View {
 
                 Button("Delete Provider") {
                     Task {
-                        try? await viewModel.deleteCustomProvider()
-                        alertMessage = "Custom provider deleted"
+                        do {
+                            try await viewModel.deleteCustomProvider()
+                            alertMessage = "Custom provider deleted"
+                        } catch {
+                            alertMessage = "Failed to delete custom provider: \(error.localizedDescription)"
+                        }
                         showAlert = true
                     }
                 }

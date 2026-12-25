@@ -543,21 +543,14 @@ extension APISettingsViewModel {
             apiVersion: detectedVersion,
             httpCredentialConsentEndpoint: consentEndpoint
         )
-        try CustomProviderConfiguration.save(config)
+        try await CustomProviderConfiguration.save(config, apiKey: apiKey, keyManager: keyManager)
 
         // Refresh the cached sets so look-ups are instant
         await MainActor.run {
             setCustomEnabledModelSet(config.enabledModels)
         }
 
-        // 5️⃣ Persist / clear API key like the old implementation --------------
-        if apiKey.isEmpty {
-            try? await keyManager.deleteAPIKey(for: .customProvider)
-        } else {
-            try await keyManager.saveAPIKey(apiKey, for: .customProvider)
-        }
-
-        // 6️⃣ Update in-memory / UserDefaults ----------------------------------
+        // 5️⃣ Update in-memory / UserDefaults ----------------------------------
         await MainActor.run {
             self.customProviderApiKey = apiKey
             self.customProviderUserModel = userModel // keep UI in sync
@@ -736,8 +729,8 @@ extension APISettingsViewModel {
     }
 
     func deleteCustomProvider() async throws {
-        CustomProviderConfiguration.delete()
         try await keyManager.deleteAPIKey(for: .customProvider)
+        CustomProviderConfiguration.delete()
 
         UserDefaults.standard.removeObject(forKey: "customProviderUserModel")
         customProviderUserModel = ""
