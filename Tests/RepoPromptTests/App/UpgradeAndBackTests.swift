@@ -60,8 +60,11 @@ import XCTest
             func resolved(_ url: URL) -> String {
                 url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased() + "/"
             }
+            // The script gives this process an empty home folder, so ask for the account's own.
+            guard let account = getpwuid(getuid()) else { throw Failure.protectedFolder }
+            let home = URL(fileURLWithPath: String(cString: account.pointee.pw_dir), isDirectory: true)
             let folder = URL(fileURLWithPath: path, isDirectory: true)
-            let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+            let support = home.appendingPathComponent("Library/Application Support")
             for name in ["Minibrain Agent", "RepoPrompt CE"] {
                 let protected = resolved(support.appendingPathComponent(name))
                 guard !resolved(folder).hasPrefix(protected), !protected.hasPrefix(resolved(folder)) else {
@@ -188,7 +191,10 @@ import XCTest
 
             if case .ready = await stores.links.loadForLaunch() {
                 for link in await stores.links.allLinkIntents() {
-                    items[Self.key(for: link)] = try Self.digest(encoding: link)
+                    items[Self.key(for: link)] = Self.digest(json: [
+                        link.observerSessionID.uuidString, link.targetSessionID.uuidString, link.level.rawValue,
+                        link.level.capabilities.map(\.rawValue).sorted(), link.sourceScopeID?.uuidString ?? ""
+                    ] as [Any])
                 }
             } else {
                 items["link/unreadable"] = "1"
