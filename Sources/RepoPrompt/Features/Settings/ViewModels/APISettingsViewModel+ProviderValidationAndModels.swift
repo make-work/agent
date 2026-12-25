@@ -29,7 +29,13 @@ extension APISettingsViewModel {
         {
             throw ProviderEndpointConsent.ValidationError.invalidEndpoint
         }
-        let base = normalizedOpenAIBaseURL(openAIBaseURL)
+        let (base, version) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
+        let saved = normalizedOpenAIBaseURLAndVersion(UserDefaults.standard.string(forKey: "customBaseURLOpenAI"))
+        let savedVersion = UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? saved.1
+        // Only the key is saved here, and chats send it to the saved address. The field shows no saved version.
+        guard base == saved.0, version == nil || version == savedVersion else {
+            throw AIProviderError.invalidConfiguration(detail: "Save the new Base URL first, then the key.")
+        }
         let ok = try await aiQueriesService.testOpenAIAPI(
             with: trimmed,
             baseURL: base.isEmpty ? nil : base,
@@ -845,11 +851,6 @@ extension APISettingsViewModel {
     // MARK: - Remote-model fetch helpers
 
     // SEARCH-HELPER: OpenAI Base URL, Custom Base URL, Normalization
-    func normalizedOpenAIBaseURL(_ raw: String) -> String {
-        let (base, _) = normalizedOpenAIBaseURLAndVersion(raw)
-        return base
-    }
-
     func normalizedOpenAIBaseURLAndVersion(_ raw: String?) -> (String, String?) {
         let (u, v) = OpenAIURLHelper.splitBaseURLAndVersion(raw)
         return (u?.absoluteString ?? "", v)

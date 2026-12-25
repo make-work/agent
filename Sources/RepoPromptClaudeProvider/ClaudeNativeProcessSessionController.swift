@@ -454,10 +454,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         model: String?,
         effortLevel: ClaudeCodeEffortLevel?
     ) async throws -> NativeAgentRuntimeConfigurationApplication {
-        if hasActiveSession, launchKeyWasDeleted {
-            throw NativeAgentRuntimeConfigurationFailure(underlyingError: AIProviderError.invalidConfiguration(
-                detail: "The API key this chat was using has been deleted. Save a key in Settings and restart the app to continue."
-            ))
+        if launchKeyWasDeleted {
+            throw NativeAgentRuntimeConfigurationFailure(underlyingError: ControllerError.launchKeyDeleted)
         }
         let selection = ConfigurationSelection(
             model: model,
@@ -583,7 +581,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     /// Such a process takes no more input. It is not restarted, because the address saved now need not
     /// belong to the key saved now.
     private var launchKeyWasDeleted: Bool {
-        environmentResolver.keyDeletions(for: config.runtimeVariant) != launchKeyDeletions
+        hasActiveSession && environmentResolver.keyDeletions(for: config.runtimeVariant) != launchKeyDeletions
     }
 
     private func writeUserMessage(
@@ -592,7 +590,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         isolatedCompactConversation: String? = nil
     ) throws -> UUID {
         // Only these guards prove no write occurred. A transport error from sendLine can be ambiguous.
-        guard hasActiveSession, !launchKeyWasDeleted, !correlationFailed, !isShuttingDown,
+        guard !launchKeyWasDeleted else { throw ControllerError.launchKeyDeleted }
+        guard hasActiveSession, !correlationFailed, !isShuttingDown,
               permissionIntent.withLock({ $0.revision }) == appliedPermissionRevision
         else {
             throw ControllerError.configurationNotCurrent

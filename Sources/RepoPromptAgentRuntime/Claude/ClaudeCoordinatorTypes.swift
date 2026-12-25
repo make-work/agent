@@ -47,6 +47,16 @@ package enum ClaudeAdoptedRunRoutePreparation: Equatable {
 
 package enum ClaudeCoordinatorPolicy {
     package static let inputNotSentMessage = "Claude dispatch was cancelled or its configuration changed. No message was sent; retry the turn."
+
+    /// What to say if `error` proves that nothing was written, otherwise nil.
+    package static func unsentMessage(for error: any Error) -> String? {
+        switch error as? NativeAgentRuntimeControllerError {
+        case .launchKeyDeleted?: error.localizedDescription
+        case .configurationNotCurrent?, .cancelledBeforeWrite?, .cooperativeSteeringUnsupported?: inputNotSentMessage
+        default: nil
+        }
+    }
+
     package static let fullAccessWaitsMessage = "This turn keeps its current permission level. Full Access starts with your first message after it ends."
     package static let unexpectedStreamEndMessage = "Claude events stream ended unexpectedly. The run may need to be restarted."
 
@@ -80,7 +90,7 @@ package enum ClaudeCoordinatorPolicy {
              .invalidControlResponse,
              .controlRequestTimedOut:
             return true
-        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .cancelledBeforeWrite, .cooperativeSteeringUnsupported:
+        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .launchKeyDeleted, .cancelledBeforeWrite, .cooperativeSteeringUnsupported:
             // Configuration/pre-write refusals are not evidence of a missing conversation.
             return false
         }

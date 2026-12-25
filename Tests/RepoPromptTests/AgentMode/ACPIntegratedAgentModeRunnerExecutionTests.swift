@@ -2160,6 +2160,53 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         }
     }
 
+    /// The checks before the start don't cover a key that is deleted while the process starts.
+    func testMessageGoesBackIfTheKeyChangesBeforeItIsWritten() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let rpcLog = directory.appendingPathComponent("requests.jsonl")
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .devin, commandPath: script.path, environment: ["ACP_RPC_LOG": rpcLog.path]
+        )
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            acpProviderFactory: { _, _ in provider },
+            workspacePath: directory.path
+        )
+        let session = try harness.makeBoundSession(agent: .devin)
+        func run(_ row: AgentChatItem) async throws {
+            session.appendItem(row)
+            let origin = try harness.startCommand(for: session)
+            let launch = try AgentProviderLaunchInput(
+                origin: origin, workspace: harness.workspace, bindings: [], resourcesAreCurrent: { true }
+            )
+            _ = await harness.composition.startRun(
+                tabID: session.tabID, session: session, origin: origin, providerLaunchInput: launch,
+                initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [], initialUserItemID: row.id
+            )
+            await session.agentTask?.value
+        }
+
+        provider.launchKeyIsCurrent = false
+        let unsent = AgentChatItem.user("unsent")
+        try await run(unsent)
+        XCTAssertEqual(session.runState, .failed)
+        XCTAssertNil(session.acpController)
+        XCTAssertEqual(harness.returnedRowIDs, [unsent.id])
+        let written = try String(contentsOf: rpcLog, encoding: .utf8)
+        XCTAssertTrue(written.contains("session/new"))
+        XCTAssertFalse(written.contains("session/prompt"))
+
+        provider.launchKeyIsCurrent = true
+        try await run(.user("sent"))
+        XCTAssertEqual(session.runState, .completed)
+        XCTAssertEqual(harness.returnedRowIDs, [unsent.id])
+        await session.acpController?.shutdown()
+        session.saveDebounceTask?.cancel()
+    }
+
     func testCompletedTerminalUsesSharedExecutionClassification() async {
         let classification = await ACPIntegratedAgentModeRunner.testClassifyTransientTerminal(
             state: .completed,

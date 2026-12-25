@@ -161,7 +161,7 @@ package actor ACPAgentSessionController {
         }
     }
 
-    /// Why an advertised provider command was refused before anything was written to the provider.
+    /// Why a prompt or an advertised command was refused before anything was written to the provider.
     package struct ProviderCommandRefusal: LocalizedError, Equatable {
         package let reason: String
         /// False when the refusal is because this controller can no longer run turns (not open, no

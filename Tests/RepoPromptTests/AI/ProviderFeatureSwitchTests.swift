@@ -608,6 +608,24 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(key(of: after), "")
     }
 
+    /// The next chat would send the new key to the address that is saved, not to the tested one.
+    func testNewOpenAIKeyIsNotSavedBeforeItsAddress() async throws {
+        preserveDefaults(["customBaseURLOpenAI", "customOpenAIVersionOverride"])
+        UserDefaults.standard.set("https://saved.invalid", forKey: "customBaseURLOpenAI")
+        UserDefaults.standard.set("v1", forKey: "customOpenAIVersionOverride")
+        let settings = try makeSettings(values: [.openAIAPI: "old-value"])
+        settings.model.openAIApiKey = "new-value"
+
+        for typed in ["https://typed.invalid", "https://saved.invalid/v2", ""] {
+            settings.model.openAIBaseURL = typed
+            do {
+                _ = try await settings.model.validateOpenAIKey()
+                XCTFail("\(typed) is not the saved address")
+            } catch AIProviderError.invalidConfiguration {}
+        }
+        XCTAssertEqual(settings.storage.value(for: .openAIAPI), "old-value")
+    }
+
     func testAKeyChangeEndsTheUseOfTheGrokProcessStartedBeforeIt() async throws {
         turn(.grokBuild, on: true)
         let keys = SecureKeysService(secureStorage: TestSecureStorageBackend())
@@ -618,12 +636,12 @@ final class ProviderFeatureSwitchTests: XCTestCase {
 
         let first = try await launchedProvider()
         XCTAssertTrue(first.launchKeyIsCurrent)
-        try account.saveAPIKey("changed-value", for: .grokAPI)
+        try keys.saveAPIKey("changed-value", for: .grokAPI)
         XCTAssertFalse(first.launchKeyIsCurrent)
 
         let second = try await launchedProvider()
         XCTAssertTrue(second.launchKeyIsCurrent)
-        try account.deleteAPIKey(for: .grokAPI)
+        try keys.deleteAPIKey(for: .grokAPI)
         XCTAssertFalse(second.launchKeyIsCurrent)
     }
 

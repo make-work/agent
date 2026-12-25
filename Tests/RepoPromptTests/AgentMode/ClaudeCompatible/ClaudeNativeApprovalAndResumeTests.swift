@@ -427,7 +427,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             XCTFail("The next turn must be refused")
         } catch let failure as NativeAgentRuntimeConfigurationFailure {
             // Not `liveModelSwitchRequiresRestart`: a new process could pair the new key with the old address.
-            guard case AIProviderError.invalidConfiguration = failure.underlyingError else {
+            guard case NativeAgentRuntimeControllerError.launchKeyDeleted = failure.underlyingError else {
                 return XCTFail("\(failure.underlyingError)")
             }
         }
@@ -435,11 +435,11 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         do {
             _ = try await controller.sendUserMessage("steer", configuration: proof)
             XCTFail("The steer must be refused")
-        } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+        } catch NativeAgentRuntimeControllerError.launchKeyDeleted {}
         do {
             _ = try await controller.sendUserMessage("/compact")
             XCTFail("The compaction must be refused")
-        } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+        } catch NativeAgentRuntimeControllerError.launchKeyDeleted {}
         XCTAssertEqual(writes.count, 0)
     }
 

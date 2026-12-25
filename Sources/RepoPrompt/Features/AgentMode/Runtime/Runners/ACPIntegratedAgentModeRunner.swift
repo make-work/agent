@@ -1046,7 +1046,7 @@ final class ACPIntegratedAgentModeRunner {
         return true
     }
 
-    private func settleBeforeProviderSend(
+    func settleBeforeProviderSend(
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,

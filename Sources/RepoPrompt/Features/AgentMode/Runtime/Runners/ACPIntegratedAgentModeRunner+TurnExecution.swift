@@ -316,6 +316,14 @@ extension ACPIntegratedAgentModeRunner {
                 return .unwrittenProviderSwitch(errorText: AgentProviderHandover.antigravityBudgetRefusalMessage)
             }
             return .failed(errorText: "Prompt is too long for Antigravity's \(AgentProviderHandover.antigravityMaximumPromptBytes)-byte limit.")
+        } catch let refusal as ACPAgentSessionController.ProviderCommandRefusal {
+            // The message goes back. Its next send starts a new process.
+            _ = await settleBeforeProviderSend(
+                session: session, runID: runID, runAttemptID: runAttemptID, attachmentReservationID: attachmentReservationID,
+                errorText: refusal.reason, opening: providerLaunchInput?.opening
+            )
+            await controller.shutdown()
+            return .superseded
         } catch {
             let normalizedError = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalizedError)
