@@ -18,7 +18,7 @@ import XCTest
     @MainActor
     final class ConcurrentSameWorkspaceAgentRunAdmissionTests: XCTestCase {
         private var cleanupOperation: (@MainActor () async -> Void)?
-        private var mainThreadLoadSaves = 0
+        private var loadTimings = LoadTimings()
 
         override func setUp() async throws {
             try await super.setUp()
@@ -1596,32 +1596,32 @@ import XCTest
             let answers: AgentChatStressHarness
         }
 
+        /// What one run of the load collects besides the main-thread numbers.
+        private struct LoadTimings {
+            var isReplaying = true
+            var saveStartedAt: [UUID: UInt64] = [:]
+            var saveMS: [Double] = []
+            var typingMS: [Double] = []
+            var switchMS: [Double] = []
+
+            static func now() -> UInt64 {
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            }
+
+            static func milliseconds(since start: UInt64, until end: UInt64 = LoadTimings.now()) -> Double {
+                Double(end - start) / 1_000_000
+            }
+        }
+
         /// Opt-in measurement, not a pass/fail gate. It shows three windows on screen for several minutes.
-        /// `RPCE_RUN_SCALE_TESTS=1 ./conductor test --scratch main-thread-load --swiftc-flag=-O --filter ConcurrentSameWorkspaceAgentRunAdmissionTests/testMeasuresMainThreadLoadWithAndWithoutDrawing`
+        /// `RPCE_RUN_SCALE_TESTS=1 ./conductor test --scratch main-thread-load --swiftc-flag=-O --swiftc-flag=-DMINIBRAIN_AGENT --timeout 7200 --filter ConcurrentSameWorkspaceAgentRunAdmissionTests/testMeasuresMainThreadLoadWithAndWithoutDrawing`
         ///
         /// 50 windows, 38 streaming, 4,000 saved chats and 10 Git worktrees. Prints a `MAIN_THREAD_RUN`
         /// line per run, then medians and ranges, then the path of a `sample` report of one more normal run,
         /// which separates transcript refresh, saving and drawing. Chat links and provider event decoding
         /// are not included.
         func testMeasuresMainThreadLoadWithAndWithoutDrawing() async throws {
-            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1", "Opt-in measurement")
-            let app = NSApplication.shared
-            let previousPolicy = app.activationPolicy()
-            app.setActivationPolicy(.accessory) // Shows windows without taking focus.
-            defer { app.setActivationPolicy(previousPolicy) }
-            // In the build folder, because Git worktrees do not belong in a temporary folder.
-            let git = try ReviewGitRepositoryFixture(
-                name: "MainThreadLoad",
-                parentDirectory: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build")
-            )
-            defer { git.cleanup() }
-            let fixture = try await DurableAgentAdmissionFixture.make()
-            trackCleanup { await fixture.cleanup() }
-            let setupLimit = limitMainThreadLoadStep(seconds: 600)
-            let windows = try await openLoadWindows(fixture: fixture, git: git)
-            setupLimit.cancel()
-            print("MAIN_THREAD_READY pid=\(getpid())")
-
+            let windows = try await openMainThreadLoad()
             let modes = MainThreadLoadMode.allCases
             var runs: [MainThreadLoadMode: [[String: Double]]] = [:]
             _ = try await measureMainThreadLoad(.normal, windows: windows) // Discarded: pays first-use costs.
@@ -1645,9 +1645,115 @@ import XCTest
                 }
             }
             // Not counted above, because sampling slows the process.
-            let report = git.sandbox.deletingLastPathComponent().appendingPathComponent("main-thread-load-sample.txt")
+            let report = Self.buildFolder.appendingPathComponent("main-thread-load-sample.txt")
             _ = try await measureMainThreadLoad(.normal, windows: windows, sampleReport: report)
             print("MAIN_THREAD_SAMPLE \(report.path)")
+        }
+
+        /// Opt-in release check. Replays the same load and prints a `RELEASE_LIMIT` line per limit. A missed limit
+        /// fails the test. If other processes keep the Mac busy, nothing is judged and the test is skipped.
+        /// `RPCE_RUN_SCALE_TESTS=1 ./conductor test --scratch main-thread-load --swiftc-flag=-O --swiftc-flag=-DMINIBRAIN_AGENT --timeout 7200 --full-log --filter ConcurrentSameWorkspaceAgentRunAdmissionTests/testReportsReleaseLimitsUnderLoad`
+        func testReportsReleaseLimitsUnderLoad() async throws {
+            let windows = try await openMainThreadLoad()
+            _ = try await measureMainThreadLoad(.normal, windows: windows) // Discarded: pays first-use costs.
+            var rounds: [[String: Double]] = []
+            var saveMS: [Double] = []
+            var typingMS: [Double] = []
+            var switchMS: [Double] = []
+            for attempt in 1 ... 10 where rounds.count < 5 {
+                let run = try await measureMainThreadLoad(.normal, windows: windows)
+                let runSaveMS = loadTimings.saveMS
+                // Typing and switching get their own run, because a switch may take longer than a stall may.
+                let usedRun = try await measureMainThreadLoad(.normal, windows: windows, usesFirstWindow: true)
+                let isQuiet = Self.wasMacQuiet(during: run) && Self.wasMacQuiet(during: usedRun)
+                print("RELEASE_ROUND \(attempt) counted=\(isQuiet) other_cores=\(run["other_cores"] ?? 0),\(usedRun["other_cores"] ?? 0) longest_ms=\(run["longest_ms"] ?? 0)")
+                fflush(stdout)
+                guard isQuiet else { continue }
+                rounds.append(run)
+                saveMS += runSaveMS
+                typingMS += loadTimings.typingMS
+                switchMS += loadTimings.switchMS
+            }
+            guard rounds.count == 5 else {
+                print("RELEASE_LIMIT NOT JUDGED all limits: the Mac was busy, only \(rounds.count) of 5 rounds count")
+                throw XCTSkip("The Mac was too busy to judge the release limits")
+            }
+
+            func report(_ passed: Bool?, _ limit: String, _ measured: String) {
+                let result = passed.map { $0 ? "PASS" : "FAIL" } ?? "NOT JUDGED"
+                print("RELEASE_LIMIT \(result) \(limit): \(measured)")
+                if passed == false { XCTFail("\(limit): \(measured)") }
+            }
+            func percentile(_ values: [Double], _ p: Double) -> Double {
+                AgentM10DResponsivenessDiagnosticsTests.percentile(values, p)
+            }
+            func text(_ value: Double) -> String {
+                String(format: "%.1f", value)
+            }
+            XCTAssertGreaterThanOrEqual(typingMS.count, 100)
+            XCTAssertGreaterThanOrEqual(switchMS.count, 20)
+            let refreshMS = 1000 / Double(NSScreen.screens.first?.maximumFramesPerSecond ?? 60)
+            let typing95 = percentile(typingMS, 0.95)
+            let typing99 = percentile(typingMS, 0.99)
+            let switch95 = percentile(switchMS, 0.95)
+            let stalls = rounds.reduce(0) { $0 + ($1["stalls_50ms"] ?? 0) }
+            let longest = rounds.compactMap { $0["longest_ms"] }.max() ?? 0
+            let turnsPerSecond = percentile(rounds.compactMap { $0["replay_ms"].map { 380_000 / $0 } }, 0.5)
+            let cpu = percentile(rounds.compactMap { $0["process_cpu_ms"] }, 0.5)
+            report(typing95 <= refreshMS, "typing drawn within one display refresh, p95", "\(text(typing95)) of \(text(refreshMS)) ms, \(typingMS.count) keys")
+            report(typing99 <= 2 * refreshMS, "typing drawn within two display refreshes, p99", "\(text(typing99)) of \(text(2 * refreshMS)) ms")
+            report(switch95 <= 100, "chat switch within 100 ms, p95", "\(text(switch95)) ms, \(switchMS.count) switches")
+            report(stalls == 0, "no stall of 50 ms or more", "\(Int(stalls)) stalls, longest \(text(longest)) ms")
+            report(nil, "save time within 10% of baseline", "median \(text(percentile(saveMS, 0.5))) ms, p95 \(text(percentile(saveMS, 0.95))) ms, no baseline yet")
+            report(nil, "throughput within 10% of baseline", "\(text(turnsPerSecond)) chat turns a second, no baseline yet")
+            report(nil, "total CPU 25% below build 71", "\(text(cpu)) ms a run, needs the installed app")
+            report(nil, "memory growth under 200 MB from minute 30 to 90", "needs the installed app")
+            report(nil, "memory under 4 GB after an hour", "\(Int(rounds[4]["footprint_mb"] ?? 0)) MB now, needs the installed app")
+        }
+
+        private static var buildFolder: URL {
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build")
+        }
+
+        /// Another process can delay the main thread as much as slow code can. The window server draws for this
+        /// test too, so a quarter of the processors is allowed.
+        private static func wasMacQuiet(during run: [String: Double]) -> Bool {
+            let isCool = (run["thermal_state"] ?? 0) < Double(ProcessInfo.ThermalState.serious.rawValue)
+            return isCool && run["low_power"] == 0
+                && (run["other_cores"] ?? .infinity) <= Double(ProcessInfo.processInfo.activeProcessorCount) / 4
+        }
+
+        /// Processor time used by the whole Mac since it started, in ticks. Wraps around.
+        private static func machineBusyTicks() throws -> UInt32 {
+            var info = host_cpu_load_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+            let result = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+                }
+            }
+            guard result == KERN_SUCCESS else { throw AdmissionTestError.fixtureSetup("the Mac's processor use is unavailable") }
+            return info.cpu_ticks.0 &+ info.cpu_ticks.1 &+ info.cpu_ticks.3 // User, system and nice; 2 is idle.
+        }
+
+        private func openMainThreadLoad() async throws -> [LoadWindow] {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1", "Opt-in measurement")
+            let app = NSApplication.shared
+            let previousPolicy = app.activationPolicy()
+            app.setActivationPolicy(.accessory) // Shows windows without taking focus.
+            // In the build folder, because Git worktrees do not belong in a temporary folder.
+            let git = try ReviewGitRepositoryFixture(name: "MainThreadLoad", parentDirectory: Self.buildFolder)
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup {
+                await fixture.cleanup()
+                git.cleanup()
+                app.setActivationPolicy(previousPolicy)
+            }
+            let setupLimit = limitMainThreadLoadStep(seconds: 600)
+            let windows = try await openLoadWindows(fixture: fixture, git: git)
+            setupLimit.cancel()
+            print("MAIN_THREAD_READY pid=\(getpid())")
+            return windows
         }
 
         /// Runs off the main thread, so it also ends a step that has blocked the main thread.
@@ -1658,7 +1764,8 @@ import XCTest
         }
 
         /// 40 windows share one workspace of 350 tabs and about 3.4 MB, each showing its own chat, because every
-        /// save reads that whole file. The other 10 each show a Git worktree workspace with 365 saved chats.
+        /// save reads that whole file. "Saved chat 40" is open too, long and idle, to switch to. The other 10
+        /// each show a Git worktree workspace with 365 saved chats.
         private func openLoadWindows(
             fixture: DurableAgentAdmissionFixture,
             git: ReviewGitRepositoryFixture
@@ -1667,6 +1774,10 @@ import XCTest
             let savedItems = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: 3)
             let savedTranscript = AgentTranscriptIO.buildTranscript(
                 from: savedItems.items, terminalState: .completed, nextSequenceIndex: savedItems.nextSequenceIndex, compact: true
+            )
+            let longItems = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: 100)
+            let longTranscript = AgentTranscriptIO.buildTranscript(
+                from: longItems.items, terminalState: .completed, nextSequenceIndex: longItems.nextSequenceIndex, compact: true
             )
             let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: fixture.window.windowID)
             var placements: [(workspaceID: UUID, tabID: UUID)] = []
@@ -1678,10 +1789,12 @@ import XCTest
                     try git.runGit(["worktree", "add", "--detach", root.path, "HEAD"], at: repository)
                 }
                 let saved = (0 ..< (isShared ? 350 : 365)).map {
-                    AgentSession(id: UUID(), name: "Saved chat \($0)", transcript: savedTranscript)
+                    AgentSession(
+                        id: UUID(), name: "Saved chat \($0)", transcript: isShared && $0 == 40 ? longTranscript : savedTranscript
+                    )
                 }
                 let tabs = saved.enumerated().map { offset, session in
-                    let isOpen = offset < (isShared ? 40 : 1)
+                    let isOpen = offset < (isShared ? 41 : 1)
                     // A fixed folder keeps the file size the same wherever the test runs. These tabs stay closed.
                     let folder = "/Users/developer/projects/example/Sources/Feature\(offset % 20)"
                     let paths = isShared && !isOpen ? (0 ..< 46).map { "\(folder)/Component\($0).swift" } : []
@@ -1692,7 +1805,7 @@ import XCTest
                         selection: StoredSelection(selectedPaths: paths, slices: Dictionary(uniqueKeysWithValues: paths.map { ($0, ranges) }))
                     )
                 }
-                let open = Array(tabs.prefix(isShared ? 40 : 1))
+                let open = Array(tabs.prefix(isShared ? 41 : 1))
                 let workspace = WorkspaceModel(
                     name: "Load \(index)",
                     repoPaths: [root.path],
@@ -1719,7 +1832,7 @@ import XCTest
                         session, for: workspace, preparation: .alreadyCanonicalTranscript
                     )
                 }
-                placements += open.map { (workspaceID: workspace.id, tabID: $0.id) }
+                placements += open.prefix(40).map { (workspaceID: workspace.id, tabID: $0.id) }
             }
 
             var windows: [LoadWindow] = []
@@ -1730,10 +1843,18 @@ import XCTest
                 XCTAssertEqual(state.promptManager.activeComposeTabID, tabID)
                 let persistence = state.agentModeViewModel.persistenceRuntime
                 XCTAssertNotNil(persistence.composition?.canonicalStorage, "Saves must read the workspace as the app does")
+                // A save is timed from the end of the app's own delay until its file is written.
+                let delay = persistence.debounce
+                persistence.debounce = { [weak self] in
+                    try await delay()
+                    self?.loadTimings.saveStartedAt[tabID] = LoadTimings.now()
+                }
                 let save = persistence.saver
                 persistence.saver = { [weak self] session, workspace, itemCount in
                     let url = try await save(session, workspace, itemCount)
-                    self?.mainThreadLoadSaves += 1
+                    if let start = self?.loadTimings.saveStartedAt.removeValue(forKey: tabID) {
+                        self?.loadTimings.saveMS.append(LoadTimings.milliseconds(since: start))
+                    }
                     return url
                 }
                 func makeHarness(_ scenario: AgentChatStressLaunchConfiguration.Scenario) -> AgentChatStressHarness {
@@ -1806,12 +1927,67 @@ import XCTest
             }
         }
 
+        /// Types in the first window, and switches it between its streaming chat and a long idle one, until the load ends.
+        private func useFirstWindow(_ load: LoadWindow, window: NSWindow) async throws {
+            let state = load.state
+            let idleTabID = try XCTUnwrap(state.workspaceManager.activeWorkspace?.composeTabs.first { $0.name == "Saved chat 40" }?.id)
+            var showsIdleChat = false
+            var step = 0
+            while loadTimings.isReplaying || showsIdleChat {
+                step += 1
+                let composer = try XCTUnwrap(AgentM10DResponsivenessDiagnosticsTests.findComposerTextView(in: window.contentView))
+                // Read off the main thread, so that waiting for the main thread counts.
+                let arrivedAt = try await Task.detached {
+                    try await Task.sleep(for: .milliseconds(60))
+                    return LoadTimings.now()
+                }.value
+                if step.isMultiple(of: 20) || !loadTimings.isReplaying {
+                    showsIdleChat.toggle()
+                    let target = showsIdleChat ? idleTabID : load.tabID
+                    let change = Task { await state.promptManager.switchComposeTab(target, focusIntent: .preservesLiveText) }
+                    let drawnAt = await nextScreenPass {
+                        let shown = state.agentModeViewModel.activeTranscriptPresentation
+                        return shown.tabID == target && !shown.visibleRows.isEmpty
+                    }
+                    await change.value
+                    XCTAssertEqual(state.agentModeViewModel.activeTranscriptPresentation.tabID, target, "The chat did not switch")
+                    loadTimings.switchMS.append(LoadTimings.milliseconds(since: arrivedAt, until: drawnAt))
+                } else {
+                    // Starts the message again at 200 characters, so that every round types in the same length.
+                    let length = composer.string.utf16.count
+                    let kept = length < 200 ? length : 0
+                    composer.insertText("a", replacementRange: NSRange(location: kept, length: length - kept))
+                    XCTAssertEqual(composer.string.utf16.count, kept + 1, "The composer refused a key")
+                    XCTAssertTrue(composer.window === window, "The composer left the window")
+                    let drawnAt = await nextScreenPass { !composer.needsDisplay }
+                    loadTimings.typingMS.append(LoadTimings.milliseconds(since: arrivedAt, until: drawnAt))
+                }
+            }
+        }
+
+        /// The end of the first main run-loop pass that leaves `isReady` true. Core Animation has then sent the
+        /// pass's drawing to the window server; the wait for the display itself is not included. Gives up after a minute.
+        private func nextScreenPass(_ isReady: @escaping @MainActor () -> Bool) async -> UInt64 {
+            let startedAt = LoadTimings.now()
+            return await withCheckedContinuation { continuation in
+                let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, .max) { observer, _ in
+                    MainActor.assumeIsolated {
+                        guard isReady() || LoadTimings.milliseconds(since: startedAt) > 60000 else { return }
+                        CFRunLoopObserverInvalidate(observer)
+                        continuation.resume(returning: LoadTimings.now())
+                    }
+                }
+                CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+            }
+        }
+
         /// Every streaming chat starts with 100 earlier turns and 400 tool results, then gets the same ten turns,
         /// each with one tool batch and one streamed answer.
         private func measureMainThreadLoad(
             _ mode: MainThreadLoadMode,
             windows: [LoadWindow],
-            sampleReport: URL? = nil
+            sampleReport: URL? = nil,
+            usesFirstWindow: Bool = false
         ) async throws -> [String: Double] {
             let limit = limitMainThreadLoadStep(seconds: 300)
             defer { limit.cancel() }
@@ -1854,33 +2030,41 @@ import XCTest
                 XCTAssertFalse(entry.window.toolbar?.items.isEmpty ?? true, "Window \(index) has no toolbar items")
             }
 
-            var load = 0.0
-            getloadavg(&load, 1)
             let sampler = Process()
             if let sampleReport {
                 sampler.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
                 sampler.arguments = [String(getpid()), "8", "10", "-file", sampleReport.path]
                 try sampler.run()
             }
-            mainThreadLoadSaves = 0
+            loadTimings = LoadTimings()
             let recorder = MainRunLoopBusyRecorder()
             let mainStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             let processStart = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+            let machineStart = try Self.machineBusyTicks()
+            let startedAt = LoadTimings.now()
             recorder.start()
+            let user = usesFirstWindow ? Task { try await useFirstWindow(windows[0], window: shown[0].window) } : nil
             if mode == .withoutEvents {
                 try await Task.sleep(for: .seconds(10))
             } else {
                 await replayLoad(streaming, isWarmup: false)
             }
+            let replayMS = LoadTimings.milliseconds(since: startedAt)
+            loadTimings.isReplaying = false
+            try await user?.value
             try await Task.sleep(for: .seconds(2)) // Includes refreshes and saves the last turn left pending.
             recorder.stop()
             let mainEnd = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             let processEnd = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+            let machineSeconds = try Double(Self.machineBusyTicks() &- machineStart) / Double(sysconf(_SC_CLK_TCK))
+            let processMS = Double(processEnd - processStart) / 1_000_000
+            if mode != .withoutEvents {
+                // A busy Mac needs longer, which is not a failure.
+                try await waitUntil("each saving chat to save", timeout: .seconds(60)) { self.loadTimings.saveMS.count >= 19 }
+            }
 
             let expectedTurns = mode == .withoutEvents ? 10 : 20
             XCTAssertTrue(streaming.allSatisfy { $0.answers.scenarioCursors[$0.tabID] == expectedTurns })
-            let saves = mainThreadLoadSaves
-            if mode != .withoutEvents { XCTAssertGreaterThanOrEqual(saves, 19, "Each saving chat must save") }
             if sampleReport != nil {
                 try await waitUntil("the sample report", timeout: .seconds(120)) { !sampler.isRunning }
                 XCTAssertEqual(sampler.terminationStatus, 0)
@@ -1888,10 +2072,11 @@ import XCTest
             let recorded = recorder.snapshot()
             var run: [String: Double] = [
                 "main_cpu_ms": Double(mainEnd - mainStart) / 1_000_000,
-                "process_cpu_ms": Double(processEnd - processStart) / 1_000_000,
+                "process_cpu_ms": processMS,
+                "replay_ms": replayMS,
+                "other_cores": max(0, machineSeconds * 1000 - processMS) / LoadTimings.milliseconds(since: startedAt),
                 "footprint_mb": Double(AgentM10DResponsivenessDiagnosticsTests.currentProcessFootprintBytes()) / 1_048_576,
-                "saves": Double(saves),
-                "load_1m": load,
+                "saves": Double(loadTimings.saveMS.count),
                 "thermal_state": Double(ProcessInfo.processInfo.thermalState.rawValue),
                 "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0
             ]

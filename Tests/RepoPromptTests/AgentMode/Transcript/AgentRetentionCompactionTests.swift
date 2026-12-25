@@ -1240,7 +1240,7 @@ import RepoPromptAgentRuntime
             return info.phys_footprint
         }
 
-        private nonisolated static func percentile(_ values: [Double], _ p: Double) -> Double {
+        nonisolated static func percentile(_ values: [Double], _ p: Double) -> Double {
             guard !values.isEmpty else { return 0 }
             let sorted = values.sorted()
             let rank = Int(ceil(p * Double(sorted.count))) - 1
