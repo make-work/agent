@@ -541,6 +541,32 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         try await AsyncTestWait.waitUntil("parent board observed child cleanup") { observedEmpty }
     }
 
+    func testStreamingReachesLinkObserversRarelyWhileStatusArrivesAtOnceAndNothingIsLost() async throws {
+        let session = AgentTabSession(tabID: UUID())
+        var updates = 0
+        var observed: (items: Int, state: AgentSessionRunState)?
+        let token = WindowStatesManager.makeSessionObservationToken(for: session) {
+            updates += 1
+            observed = (session.items.count, session.runState)
+        }
+        defer { token.invalidate() }
+        try await AsyncTestWait.waitUntil("current values delivered") { observed != nil }
+        // Subscribing delivers every publisher's current value; let those callbacks finish first.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+
+        updates = 0
+        for index in 0 ..< 50 {
+            session.appendItem(.assistant("chunk \(index)"))
+        }
+        session.runState = .running
+        try await AsyncTestWait.waitUntil("status change delivered") { observed?.state == .running }
+        XCTAssertEqual(observed?.items, 50, "A status change carries the newest items with it")
+        XCTAssertLessThan(updates, 10, "Observers must not run once per streamed change")
+
+        session.appendItem(.assistant("last"))
+        try await AsyncTestWait.waitUntil("last streamed change delivered") { observed?.items == 51 }
+    }
+
     func testWindowCensusAdmitsOnlyLocalCarrierlessChildrenAlongsideWorkspaceWriters() throws {
         let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
             preconditionFailure("Census tests must not start a provider")
