@@ -7,6 +7,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 @testable import RepoPromptMCPToolOutput
@@ -753,7 +754,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 RoutedDiscoveryProvider(registration: receipt, name: agent.mcpClientNameHint ?? "") { helper in
                     func call(_ name: String, _ args: [String: Value]) async throws -> String {
                         let reply = try await helper.client.callTool(name: name, arguments: args)
-                        let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
+                        let text = await ContextBuilderMultiRootDiscoveryDriver.text(reply)
                         XCTAssertNotEqual(reply.isError, true, text)
                         return text
                     }
@@ -1046,7 +1047,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
 
                 let connectionID = UUID()
                 func boundTabID() -> UUID? { fixture.route.runRouteBindings.tabContextByConnectionID[connectionID]?.tabID }
-                func retire(_ id: UUID) throws -> AgentTabSession {
+                @MainActor func retire(_ id: UUID) throws -> AgentTabSession {
                     guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id),
                           let host = writer.scope.executableHost else { throw NotATabClient() }
                     addTeardownBlock { @MainActor in
@@ -2179,7 +2180,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     for window in windows.reversed() {
                         await window.agentModeViewModel.test_retireAndCancelFixture()
                         await window.tearDown()
-                        WindowStatesManager.shared.unregisterWindowState(window)
+                        await WindowStatesManager.shared.unregisterWindowState(window)
                     }
                     _ = await authority.delete(workspaceID: workspace.id, expectedCatalogRevision: nil, expectedWorkspaceRevision: nil)
                     try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())

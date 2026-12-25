@@ -629,6 +629,7 @@ extension MCPServerViewModel {
             let agentSessionID: UUID?
             let workspaceID: UUID?
             let tabID: UUID
+            let bindingGeneration: UInt64
         }
 
         @MainActor
@@ -656,7 +657,8 @@ extension MCPServerViewModel {
                 }
                 return DebugTabTarget(
                     connectionID: connectionID, runID: context.runID, agentSessionID: context.activeAgentSessionID,
-                    workspaceID: context.workspaceID, tabID: context.tabID
+                    workspaceID: context.workspaceID, tabID: context.tabID,
+                    bindingGeneration: context.bindingGeneration
                 )
             }.sorted { $0.connectionID.uuidString < $1.connectionID.uuidString }
         }

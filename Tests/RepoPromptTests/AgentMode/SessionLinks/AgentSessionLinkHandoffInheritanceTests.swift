@@ -6806,9 +6806,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         #if DEBUG
             if computerUseReady || pickerProviderConstruction != nil {
                 window = WindowState(agentModeViewModelFactory: { windowID, prompt, manager, server in
-                    let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = pickerProviderConstruction == nil ? nil : { _, _, _, _ in
-                        pickerProviderConstruction?()
-                        preconditionFailure("Picker must never construct a native provider")
+                    let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?
+                    if let pickerProviderConstruction {
+                        claudeFactory = { _, _, _, _ in
+                            pickerProviderConstruction()
+                            preconditionFailure("Picker must never construct a native provider")
+                        }
+                    } else {
+                        claudeFactory = nil
                     }
                     let vm = AgentModeViewModel(
                         testWindowID: windowID,

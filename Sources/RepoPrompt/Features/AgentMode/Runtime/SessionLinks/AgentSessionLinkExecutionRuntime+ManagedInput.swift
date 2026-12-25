@@ -316,7 +316,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 command.isCurrent && environment.resourcesAreCurrent() && (turn.turnBudgetReleaseIsCurrent?() ?? true)
                     && (capturedWorkspace?.isCurrent() ?? true)
                     && stopFence.permitsStart(of: session)
@@ -505,7 +505,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 guard let waitID else { return false }
                 return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (releaseIsCurrent?() ?? true)
                     && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
@@ -518,7 +518,7 @@ extension AgentSessionLinkExecutionRuntime {
                     && session.codexController.map(ObjectIdentifier.init) == controllerID
             }
             var ownsDispatchClaim = false
-            func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
+            @MainActor func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
                 if ownsDispatchClaim { agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID) }
                 rejectInput(message)
             }

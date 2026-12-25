@@ -1526,7 +1526,7 @@ import XCTest
                 try await self.assertCanonicalAndDiskRemain(before, in: fixture)
 
                 // An emptied tree, as during a switch or unload, changes nothing that is saved.
-                folders.forEach { $0.isExpanded = false }
+                folders.forEach { manager.fileManager.detachRootShell(id: $0.id) }
                 manager.markWorkspaceDirty(workspaceID: baseline.id)
                 await manager.debugPerformPollTimerSave()
                 XCTAssertEqual(manager.workspace(withID: baseline.id), baseline)

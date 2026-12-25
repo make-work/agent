@@ -1221,6 +1221,10 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             )
         }
 
+        nonisolated var test_hasPendingDebounceTimer: Bool {
+            pendingQueue.hasPendingTimer
+        }
+
         nonisolated func test_flushWorkerDispatches() async {
             await pendingQueue.waitUntilFlushesIdle()
             await workerDispatch.waitUntilDrained()

@@ -2916,7 +2916,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 liveness: { Self.liveLiveness }
             )
         ) {
-            sendFixture.session.bindingTransitionGeneration += 1
+            sendFixture.session.bindingRestoration.bindingTransitionGeneration += 1
             return .committed
         }
         XCTAssertEqual(sendOutcome, .blocked(.endpointPostSession))
@@ -2933,7 +2933,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 liveness: { Self.liveLiveness }
             )
         ) {
-            steerFixture.session.bindingTransitionGeneration += 1
+            steerFixture.session.bindingRestoration.bindingTransitionGeneration += 1
             return .committed
         }
         XCTAssertEqual(steerOutcome, .blocked(.endpointPostSession))
@@ -2958,7 +2958,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 withdrawInbound: { true }
             )
         ) {
-            stopFixture.session.bindingTransitionGeneration += 1
+            stopFixture.session.bindingRestoration.bindingTransitionGeneration += 1
             return .committed
         }
         XCTAssertEqual(stopOutcome, .blocked(.endpointInvalidated))
@@ -2980,7 +2980,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 liveness: { Self.liveLiveness }
             )
         ) {
-            compactFixture.session.bindingTransitionGeneration += 1
+            compactFixture.session.bindingRestoration.bindingTransitionGeneration += 1
             return .committed
         }
         XCTAssertEqual(compactOutcome, .blocked(.endpointInvalidated))

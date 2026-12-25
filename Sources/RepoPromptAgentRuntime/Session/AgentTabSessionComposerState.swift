@@ -6,12 +6,12 @@ import RepoPromptDomainRuntime
 /// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
 @MainActor
 package struct AgentTabSessionComposerState {
-    var hasDraft: Bool {
+    package var hasDraft: Bool {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
     }
 
     /// What a restart would lose, or `nil` when there is nothing to keep.
-    var unsentDraft: AgentQueuedDraft? {
+    package var unsentDraft: AgentQueuedDraft? {
         let draft = AgentQueuedDraft(
             text: draftText, attachments: pendingFileAttachments, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow
         )

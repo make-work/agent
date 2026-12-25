@@ -1134,8 +1134,7 @@ import XCTest
                 let before = try await fixture.capturePassive()
                 let desiredIDs = before.readinessObservation.requestedRoots.map(\.id)
                 // Detach only B's UI shell: its Store lifetime and ID stay desired and actor-only.
-                let detached = await fixture.files.detachRootShell(forRootPath: desired[1], unloadStoreRoot: false)
-                XCTAssertTrue(detached)
+                fixture.files.detachRootShell(id: desiredIDs[1])
                 XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [desired[0]])
                 let unwanted = try await self.installActorOnlyRoot(fixture, path: fixture.rootPaths[2])
                 let ready = try await self.attempt(fixture, paths: desired)

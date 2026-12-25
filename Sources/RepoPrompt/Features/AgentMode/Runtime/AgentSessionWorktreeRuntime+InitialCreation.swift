@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 extension AgentSessionWorktreeRuntime {
     enum InitialPreparationError: LocalizedError {

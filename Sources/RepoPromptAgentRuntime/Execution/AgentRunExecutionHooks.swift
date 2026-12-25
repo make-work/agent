@@ -138,17 +138,6 @@ package struct AgentRunBindingObservationHooks {
         self.updateBindings = updateBindings
         self.providerResolvedDefaultModel = providerResolvedDefaultModel
     }
-
-    @_disfavoredOverload
-    package init(
-        updateBindings: @escaping @MainActor (AgentTabSession) -> Void,
-        providerResolvedDefaultModel: @escaping (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
-    ) {
-        self.updateBindings = updateBindings
-        self.providerResolvedDefaultModel = { @MainActor session, sourceRowID, previousModel, ownership in
-            providerResolvedDefaultModel(session, sourceRowID, previousModel, ownership)
-        }
-    }
 }
 
 /// Transcript projection of provider stream events and terminal finalization.

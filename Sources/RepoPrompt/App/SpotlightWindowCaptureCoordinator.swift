@@ -357,6 +357,10 @@ final class SpotlightPendingDirtyQueue: @unchecked Sendable {
         }
     }
 
+    var hasPendingTimer: Bool {
+        lock.withLock { flushTimer != nil }
+    }
+
     func freezeAndCancelTimerSynchronously() {
         let pendingTimer: (any SpotlightScheduledWork)? = lock.withLock {
             let timer = flushTimer

@@ -184,7 +184,7 @@ extension AgentSessionComposerSubmitRuntime {
         var transferred = false
         return owner.messageDelivery.submit(
             publicationFailure: stale,
-            publish: {
+            publish: { () -> PreparedTurn? in
                 if session.runState.isActive, session.runState != .waitingForUser {
                     owner.stream.flushPendingAssistantDelta(session)
                 }

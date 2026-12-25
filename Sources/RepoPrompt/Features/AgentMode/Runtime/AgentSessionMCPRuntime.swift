@@ -591,7 +591,7 @@ final class AgentSessionMCPRuntime {
     }
 
     func makeBindingObservationHooks(
-        providerResolvedDefaultModel: @escaping (AgentTabSession, UUID, String, AgentRunOwnership) -> Void
+        providerResolvedDefaultModel: @escaping @MainActor (AgentTabSession, UUID, String, AgentRunOwnership) -> Void
     ) -> AgentModeRunService.RunBindingObservationHooks {
         .init(
             updateBindings: { [self] session in

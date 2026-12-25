@@ -31,7 +31,7 @@ final class MCPHistoryToolProvider {
         self.init(workspaceLocations: .init(workspaceStore: workspaceStore), scannerFactory: scannerFactory)
     }
 
-    init(
+    nonisolated init(
         workspaceLocations: HistoryWorkspaceLocationResolver,
         scannerFactory: (@Sendable () -> any HistorySessionScanning)? = nil
     ) {

@@ -4669,10 +4669,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let thirdWait = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(thirdWait) {} }
             let approval = AgentApprovalRequest(
-                requestID: .string("req-1"), method: "exec", kind: .commandExecution,
+                requestID: .acp("req-1"), method: "exec", kind: .commandExecution,
                 threadID: "t", turnID: "u", itemID: "i", reason: "Run shell command"
             )
-            session.pendingApproval = approval
+            session.enqueuePendingApproval(approval)
             let blockedByApproval = await fixture.service.handle(
                 .request(.submit(id: UUID(), target: windowTarget, text: "bypass?"), bearerToken: token)
             )
@@ -4681,7 +4681,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(approvalReason.code, .protectedPrompt)
             XCTAssertEqual(session.pendingApproval?.id, approval.id)
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
 
             let askInteraction = AgentAskUserInteraction(questions: [
                 AgentAskUserQuestion(id: "q1", question: "Proceed?", options: [AgentAskUserOption(label: "Yes")])
@@ -4745,7 +4745,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 await fixture.service.handle(.request(.submit(id: UUID(), target: windowTarget, text: "raced approval"), bearerToken: token))
             }
             try await waitForRow("raced approval", in: session)
-            session.pendingApproval = approval
+            session.enqueuePendingApproval(approval)
             session.codexDispatchSerialGate.finish(ticket)
             let fencedReply = await fencedSend.value
             guard case let .receipt(_, .error, false, false, false, _, _, fencedReason?) = fencedReply else {
@@ -4753,7 +4753,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(fencedReason.code, .outcomeUnknown)
             XCTAssertEqual(session.pendingApproval?.id, approval.id)
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
 
             // 4. Loaded project without a window delivers trusted frame.
             await close(window)
@@ -4958,10 +4958,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             // Protected approval cards stay strictly manual-only in the Mac app (manual_approval_required).
             let approval = AgentApprovalRequest(
-                requestID: .string("cmd-1"), method: "exec", kind: .commandExecution,
+                requestID: .acp("cmd-1"), method: "exec", kind: .commandExecution,
                 threadID: "t", turnID: "u", itemID: "i", reason: "Run rm -rf"
             )
-            session.pendingApproval = approval
+            session.enqueuePendingApproval(approval)
             let pendingApproval = await fixture.service.handle(.request(.pending(.lookup(lookup)), bearerToken: token))
             guard case let .pending(.waiting, _, approvalInteraction?, nil) = pendingApproval else {
                 return XCTFail("Expected pending approval, got \(pendingApproval)")
@@ -4984,7 +4984,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 XCTAssertEqual(manualReason.code, .manualApprovalRequired)
                 XCTAssertEqual(session.pendingApproval?.id, approval.id)
             }
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
 
             let editReview = PendingApplyEditsReview(
                 scope: .init(windowID: window.windowID, tabID: session.tabID), path: "secret.swift", unifiedDiff: "@@ -1 +1 @@"

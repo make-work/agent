@@ -31,6 +31,15 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
         // Fixed-size host: transcript row growth stays inside this view and must not
         // invalidate ancestor AppKit constraints or window minimum size.
     }
+
+    override var needsUpdateConstraints: Bool {
+        get { false }
+        set {
+            // `NSHostingView` marks `needsUpdateConstraints` on every graph transaction even
+            // with `sizingOptions = []`, which causes the enclosing `AppKitPlatformViewHost`
+            // to schedule an outer `NSHostingView` layout pass on macOS 26+.
+        }
+    }
 }
 
 /// Explicit value bridge for SwiftUI environment entries needed inside the hosted transcript.
@@ -141,6 +150,7 @@ private struct AgentTranscriptFixedSizeRepresentable<Inputs: Equatable, Content:
         context.coordinator.lastEnvironment = environment
         let hostingView = AgentTranscriptHostingView(rootView: content(environment))
         hostingView.sizingOptions = []
+        hostingView.sceneBridgingOptions = []
         return hostingView
     }
 

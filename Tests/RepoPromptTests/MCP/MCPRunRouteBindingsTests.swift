@@ -1,6 +1,7 @@
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import XCTest
 
 private actor OffMainRouteBarrier {
@@ -49,8 +50,7 @@ private actor OffMainRouteBarrier {
     }
 }
 
-final class MCPRunRouteBindingsTests: XCTestCase {
-    @MainActor
+extension MCPRunRouteBindingsTests {
     func testRouteBindingLookupTransferRollbackAndPendingTablesFinishWithMainThreadBlocked() throws {
         let routeIdentity = MCPRouteIdentityAllocator.allocateHost()
         let workspaceID = UUID()
@@ -167,7 +167,7 @@ final class MCPRunRouteBindingsTests: XCTestCase {
                 runID: runID,
                 windowID: windowID
             ) else { return false }
-            guard bindings.rollback(rollbackToken),
+            guard bindings.rollback(rollbackToken, removingContext: {}),
                   bindings.connectionID(forRunID: runID) == firstConnectionID
             else { return false }
 

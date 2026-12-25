@@ -1,6 +1,9 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
+import RepoPromptInstrumentation
 import RepoPromptMCPServer
 import RepoPromptMCPToolOutput
 import RepoPromptWorkspaceContext

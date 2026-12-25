@@ -190,7 +190,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 return (workspace as? WorkspaceModel)?.composeTabs.first { $0.id == tabID }?.name
             }
             f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id, snapshot: { _ in
-                let snapshot = try? f.placement.snapshot()
+                let snapshot = try? await f.placement.snapshot()
                 if preparedFlag.get(), !hasHeldASave {
                     hasHeldASave = true
                     await read.enterAndWait()

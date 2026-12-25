@@ -18,7 +18,7 @@ struct AgentAttentionSessionSnapshot: Equatable {
     let tabID: UUID
     let activeAgentSessionID: UUID?
     let interaction: AgentPendingInteractionDescriptor?
-    let turnMarker: AgentNotificationTurnMarker?
+    let turnMarker: String?
 }
 
 @MainActor

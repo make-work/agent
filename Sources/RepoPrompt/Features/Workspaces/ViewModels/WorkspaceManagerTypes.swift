@@ -111,10 +111,7 @@ enum PersistentFolderOpenResolution {
 @MainActor
 final class PendingPersistentWorkspaceCreation {
     let workspace: WorkspaceModel
-    var workspaceID: UUID {
-        workspace.id
-    }
-
+    let workspaceID: UUID
     let operationID: UUID
     private let creationTask: Task<DomainCommandOutcome, Error>
     private var joinWaiters: [UUID: CheckedContinuation<DomainCommandOutcome, Error>] = [:]
@@ -125,6 +122,7 @@ final class PendingPersistentWorkspaceCreation {
         creationTask: Task<DomainCommandOutcome, Error>
     ) {
         self.workspace = workspace
+        workspaceID = workspace.id
         self.operationID = operationID
         self.creationTask = creationTask
     }

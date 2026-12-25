@@ -412,7 +412,7 @@ struct AgentHostWorkspaceResources {
             let owner = rootOwner ?? self
             if let held = owner.holdings.withLock({ $0.gitData }), held.retention.rootLifetimesAreCurrent { return held.root }
             let loaded = try await resources.files.loadOrJoinGitDataRoot(path: path, fileSystemSettings: fileSystemSettings)
-            let (isHeld, replaced) = owner.holdings.withLock { holdings in
+            let (isHeld, replaced) = owner.holdings.withLock { holdings -> (Bool, WorkspaceFileContextStore.RootRetention?) in
                 guard !holdings.isReleased else { return (false, loaded.retention) }
                 let previous = holdings.gitData
                 holdings.gitData = loaded

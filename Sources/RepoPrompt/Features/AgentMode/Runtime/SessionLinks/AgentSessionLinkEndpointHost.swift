@@ -602,7 +602,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
 }
 
 /// Composed host surface for `AgentSessionLinkRuntimeBridge` and test doubles.
-/// Inherits actor isolation from `AgentSessionLinkPresentationHost` and `AgentSessionLinkRuntimeHost`.
+@MainActor
 protocol AgentSessionLinkEndpointHost: AgentSessionLinkPresentationHost, AgentSessionLinkRuntimeHost {}
 
 /// Defaults for the launch-restoration surface.

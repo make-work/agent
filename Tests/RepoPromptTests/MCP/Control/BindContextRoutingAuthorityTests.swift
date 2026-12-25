@@ -767,8 +767,8 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
             return (manager, first, second)
         }
         let (owner, windowA, windowB) = try await setup()
-        let windowAID = windowA.windowID
-        let windowBID = windowB.windowID
+        let windowAID = await windowA.windowID
+        let windowBID = await windowB.windowID
         addTeardownBlock { @MainActor in
             windowA.mcpServer.updateWindowToolsEnabled(false)
             await windowA.tearDown()

@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared

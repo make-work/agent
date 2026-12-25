@@ -192,7 +192,12 @@ final class WorkspaceFilesViewModel: ObservableObject {
     @Published var codemapAutoEnabled: Bool = true {
         didSet {
             guard codemapAutoEnabled != storedSelection.codemapAutoEnabled else { return }
-            storedSelection.codemapAutoEnabled = codemapAutoEnabled
+            storedSelection = StoredSelection(
+                selectedPaths: storedSelection.selectedPaths,
+                manualCodemapPaths: storedSelection.manualCodemapPaths,
+                slices: storedSelection.slices,
+                codemapAutoEnabled: codemapAutoEnabled
+            )
             bumpSelectionStateRevision()
         }
     }
@@ -326,7 +331,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
     // MARK: - Settings
 
     private func syncFileSystemPreferencesFromGlobalSettings() {
-        let settings = settingsStore.fileSystemSettings()
+        let settings = settingsStore.fileSystemSettingsSnapshot()
         respectRepoIgnore = settings.respectRepoIgnore
         respectCursorignore = settings.respectCursorignore
         skipSymlinks = settings.skipSymlinks
@@ -335,7 +340,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
 
     private func subscribeToFileSystemPreferenceChanges() {
         fileSystemSettingsCancellable = NotificationCenter.default
-            .publisher(for: GlobalSettingsStore.didChangeNotification)
+            .publisher(for: .appSettingsFileSystemPreferencesDidChange)
             .sink { [weak self] _ in
                 Task { [weak self] in
                     self?.syncFileSystemPreferencesFromGlobalSettings()
@@ -876,16 +881,25 @@ final class WorkspaceFilesViewModel: ObservableObject {
         guard !storedSelection.selectedPaths.contains(where: { StandardizedPath.absolute($0) == standardized }) else {
             return
         }
-        var next = storedSelection
-        next.selectedPaths.append(standardized)
+        let next = StoredSelection(
+            selectedPaths: storedSelection.selectedPaths + [standardized],
+            manualCodemapPaths: storedSelection.manualCodemapPaths,
+            slices: storedSelection.slices,
+            codemapAutoEnabled: storedSelection.codemapAutoEnabled
+        )
         installStoredSelection(next)
     }
 
     func deselectPath(_ path: String, kind _: MentionKind?) {
         let standardized = StandardizedPath.absolute(path)
-        var next = storedSelection
-        next.selectedPaths.removeAll { StandardizedPath.absolute($0) == standardized }
-        next.slices.removeValue(forKey: standardized)
+        var slices = storedSelection.slices
+        slices.removeValue(forKey: standardized)
+        let next = StoredSelection(
+            selectedPaths: storedSelection.selectedPaths.filter { StandardizedPath.absolute($0) != standardized },
+            manualCodemapPaths: storedSelection.manualCodemapPaths,
+            slices: slices,
+            codemapAutoEnabled: storedSelection.codemapAutoEnabled
+        )
         installStoredSelection(next)
     }
 

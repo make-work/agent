@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
@@ -387,7 +388,9 @@ enum AgentsMapDirectSendRouting {
         let session = created.command.writer.session
         if let preferredAgent = createOverlay?.preferredAgent {
             session.selectedAgent = preferredAgent
-            session.selectedModelRaw = createOverlay?.preferredModelRaw
+            if let preferredModelRaw = createOverlay?.preferredModelRaw {
+                session.selectedModelRaw = preferredModelRaw
+            }
         } else if let models = activation.modelAvailability {
             let normalized = AgentModelCatalog.normalizeSelection(agentRaw: nil, modelRaw: nil, availability: models)
             session.selectedAgent = normalized.agent
@@ -475,7 +478,7 @@ enum AgentsMapDirectSendRouting {
             return nil
         case .hookApproval, .approval, .mcpElicitation:
             let promptText = interaction.prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let text = (promptText?.isEmpty == false ? promptText : nil) ?? interaction.title
+            let text = (promptText?.isEmpty == false ? promptText : nil) ?? interaction.title ?? ""
             return .init(
                 id: interaction.id,
                 kind: .approval,
@@ -493,7 +496,7 @@ enum AgentsMapDirectSendRouting {
                 return .init(
                     id: interaction.id,
                     kind: .approval,
-                    text: interaction.prompt ?? interaction.title,
+                    text: interaction.prompt ?? interaction.title ?? "",
                     freeText: false,
                     multiple: false,
                     options: (interaction.fields.first?.options ?? []).map {
@@ -505,7 +508,7 @@ enum AgentsMapDirectSendRouting {
             let text = if let request, request.questions.count > 1 {
                 request.questions.map(\.question).joined(separator: "\n")
             } else {
-                firstField?.prompt ?? interaction.prompt ?? interaction.title
+                firstField?.prompt ?? interaction.prompt ?? interaction.title ?? ""
             }
             let freeText = (firstField?.allowsOther ?? false) || (firstField?.options.isEmpty ?? true)
             let options = (firstField?.options ?? []).map {
@@ -543,15 +546,19 @@ enum AgentsMapDirectSendRouting {
                 )
             }
             let firstField = interaction.fields.first
+            let text = firstField?.prompt ?? interaction.prompt ?? interaction.title ?? ""
+            let freeText = firstField?.allowsCustom ?? firstField?.allowsOther ?? false
+            let multiple = firstField?.allowsMultiple ?? false
+            let options = (firstField?.options ?? []).map {
+                Wire.PendingInteractionOption(id: $0.label, label: $0.label, description: $0.description)
+            }
             return .init(
                 id: interaction.id,
                 kind: .question,
-                text: firstField?.prompt ?? interaction.prompt ?? interaction.title,
-                freeText: firstField?.allowsCustom ?? firstField?.allowsOther ?? false,
-                multiple: firstField?.allowsMultiple ?? false,
-                options: (firstField?.options ?? []).map {
-                    .init(id: $0.label, label: $0.label, description: $0.description)
-                }
+                text: text,
+                freeText: freeText,
+                multiple: multiple,
+                options: options
             )
         }
     }
@@ -588,7 +595,7 @@ enum AgentsMapDirectSendRouting {
         let session: AgentTabSession
         let resolvedWorkspaceID: UUID
         switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
-        case .ambiguous:
+        case .conflicting:
             return .failure(.init(.ambiguousTarget))
         case .unavailable:
             return .failure(.init(.targetUnavailable))

@@ -4997,9 +4997,8 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
 
             // A snapshot captured before an activation generation change must not overwrite newer state.
             fixture.viewModel.test_beforeVisibleTabSnapshotFetchCommit = nil
-            let stale = try XCTUnwrap(
-                await fixture.viewModel.fetchVisibleTabPresentationSnapshot(for: fixture.tabID)
-            )
+            let staleSnapshot = await fixture.viewModel.fetchVisibleTabPresentationSnapshot(for: fixture.tabID)
+            let stale = try XCTUnwrap(staleSnapshot)
             _ = fixture.viewModel.advanceSessionActivationGeneration()
             session.appendItem(.user("After generation advance", sequenceIndex: session.nextSequenceIndex))
             fixture.viewModel.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
@@ -5127,9 +5126,8 @@ extension AgentTranscriptRestorationLifecycleTests {
                 isCompressedHistoryRevealed: false,
                 initialPerformanceSnapshot: .empty
             )
-            let payload = try XCTUnwrap(
-                await AgentSessionDataService.shared.preparePersistedHydration(request)
-            )
+            let preparedPayload = try await AgentSessionDataService.shared.preparePersistedHydration(request)
+            let payload = try XCTUnwrap(preparedPayload)
             let attempt = try XCTUnwrap(
                 AgentSessionHydrationRuntime.Attempt.capture(
                     reopened,

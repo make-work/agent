@@ -89,7 +89,7 @@ actor AgentsMapDirectSendService {
         case terminal(Wire.Response, expires: ContinuousClock.Instant)
     }
 
-    let epoch: UUID
+    nonisolated let epoch: UUID
     private let now: @Sendable () -> ContinuousClock.Instant
     private let connection: AgentsMapConnection
     private let backend: any AgentsMapDirectSendBackend

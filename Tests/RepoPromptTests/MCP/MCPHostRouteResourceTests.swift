@@ -4,6 +4,7 @@ import os
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import XCTest
 
 private actor OffMainExecutionGate {
@@ -52,8 +53,7 @@ private actor OffMainExecutionGate {
     }
 }
 
-final class MCPHostRouteResourceTests: XCTestCase {
-    @MainActor
+extension MCPHostRouteResourceTests {
     func testToolExecutionRuntimeDispatchWindowIndexingAndIdleWaitFinishWithMainThreadBlocked() throws {
         let ownerIdentity = ObjectIdentifier(self)
         let routeWindowID = 101

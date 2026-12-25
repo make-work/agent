@@ -740,7 +740,7 @@ extension PromptViewModel {
     func clearPrompt() {
         promptText = ""
         Task {
-            await fileManager.clearSelection(persistWorkspace: true)
+            await fileManager.clearSelection()
             // Selection cleared - heavy recalculation
             tokenCountingViewModel.markDirty(.selection)
         }

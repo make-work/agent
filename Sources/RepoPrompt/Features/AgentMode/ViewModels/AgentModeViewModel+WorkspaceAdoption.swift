@@ -567,8 +567,8 @@ extension AgentModeViewModel {
         }
         if let destination {
             if destination !== outgoing {
-                for (tabID, text) in retryDrafts() {
-                    destination.scope.drafts.write(tabID: tabID, text: text)
+                for (tabID, draft) in retryDrafts() {
+                    destination.scope.drafts.write(tabID: tabID, text: draft.text)
                 }
             }
             destination.scope.retainExecutableHost()

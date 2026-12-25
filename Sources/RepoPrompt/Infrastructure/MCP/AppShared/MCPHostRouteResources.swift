@@ -230,7 +230,7 @@ final class MCPHostRouteResources {
         /// Nil for a call that brought its own tab.
         fileprivate let registration: DomainConnectionRegistration?
         fileprivate let policyID: UUID?
-        fileprivate let tab: MCPTabContextSnapshot
+        let tab: MCPTabContextSnapshot
 
         var savedCarrierSessionID: UUID? {
             tab.savedCarrierSessionID
@@ -411,15 +411,18 @@ final class MCPHostRouteResources {
         initialState.ownerLifetime = lifetime
         routeState = OSAllocatedUnfairLock(uncheckedState: initialState)
         runRouteBindings = MCPRunRouteBindings(ownerLifetime: lifetime)
-        let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = identity.kind == .legacyWindow
-            ? { notify in
+        let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)?
+        if identity.kind == .legacyWindow {
+            scheduleChange = { notify in
                 if Thread.isMainThread {
                     notify()
                 } else {
                     Task { @MainActor in notify() }
                 }
             }
-            : nil
+        } else {
+            scheduleChange = nil
+        }
         toolExecutionRuntime = MCPToolExecutionRuntime(scheduleChange: scheduleChange)
     }
 

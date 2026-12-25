@@ -4278,18 +4278,23 @@ final class SpotlightOffMainTests: XCTestCase {
         }
         await first.test_drainWorker()
         first.noteOffMainWindowDirty(7, sceneID: sceneID, fullSessionScan: true)
+        XCTAssertTrue(first.test_hasPendingDebounceTimer)
         XCTAssertEqual(scheduler.pendingTimerCount, 1)
         scheduler.advance(by: 0.25)
         await first.test_drainWorker()
         XCTAssertEqual(adapter.liveItems.count, 1)
+        XCTAssertFalse(first.test_hasPendingDebounceTimer)
+        XCTAssertEqual(scheduler.pendingTimerCount, 1, "Worker arms its renewal timer once an item is indexed")
 
         first.noteOffMainWindowDirty(7, sceneID: sceneID, fullSessionScan: true)
-        XCTAssertEqual(scheduler.pendingTimerCount, 1)
+        XCTAssertTrue(first.test_hasPendingDebounceTimer)
+        XCTAssertEqual(scheduler.pendingTimerCount, 2, "Pending off-main debounce timer plus worker renewal timer")
         let removal = await MainActor.run { first.stop() }
-        XCTAssertEqual(scheduler.pendingTimerCount, 0, "stop() must cancel pending off-main debounce timer synchronously")
+        XCTAssertFalse(first.test_hasPendingDebounceTimer, "stop() must cancel pending off-main debounce timer synchronously")
         let observerCleared = await MainActor.run { manager.spotlightObserver == nil }
         XCTAssertTrue(observerCleared)
         await removal.value
+        XCTAssertEqual(scheduler.pendingTimerCount, 0, "stop() teardown must also cancel worker renewal timer")
         XCTAssertTrue(adapter.liveItems.isEmpty)
         XCTAssertEqual(adapter.operations.last, .deleteDomain([domain]))
 

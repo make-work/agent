@@ -936,7 +936,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     // Direct sends need the original writer, a live tab and a fresh idle submission.
     // PendingInstruction cannot retain that proof and may be consumed by a running agent.
-    package typealias DirectFollowUp = @Sendable () async -> Void
+    package typealias DirectFollowUp = @MainActor @Sendable () async -> Void
     private var directFollowUps: [(message: AgentChatItem, binding: AgentPersistentSessionBindingIdentity?, submit: DirectFollowUp)] = []
 
     var directFollowUpDrafts: [AgentQueuedDraft] {

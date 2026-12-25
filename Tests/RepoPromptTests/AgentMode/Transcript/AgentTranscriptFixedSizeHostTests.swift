@@ -101,9 +101,6 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
                     .frame(height: composerHeight)
             }
             .environment(\.windowIsPresentationVisible, outer.presentationVisible)
-            .onPreferenceChange(TestTranscriptPreferenceKey.self) { value in
-                recorder.observedOuterPreference = value
-            }
         }
     }
 
@@ -139,7 +136,7 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
         )
     }
 
-    func testGrowingTranscriptRowsAndPreferencesDoNotInvalidateOuterHostOrMinSize() throws {
+    func testGrowingTranscriptRowsDoNotInvalidateOuterHostOrMinSize() throws {
         _ = NSApplication.shared
         let outer = OuterShellModel()
         let transcriptStore = GrowingTranscriptStore()
@@ -195,6 +192,155 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
         XCTAssertEqual(outerHost.layoutCount, outerLayoutBefore)
         XCTAssertEqual(outerHost.fittingSize, baselineFittingSize)
         XCTAssertEqual(recorder.observedOuterPreference, 0)
+    }
+
+    func testHostedPreferencesDoNotBridgeToOuterHostBeforeMacOS26() throws {
+        // On macOS 26+, SwiftUI unconditionally bridges PreferenceKey across NSViewRepresentable's
+        // AppKitPlatformViewHost into descendant NSHostingViews via inheritedGraphTraits with no public opt-out.
+        guard #unavailable(macOS 26.0) else {
+            return
+        }
+
+        _ = NSApplication.shared
+        let outer = OuterShellModel()
+        let transcriptStore = GrowingTranscriptStore()
+        let recorder = ProbeRecorder()
+        let composerHeight: CGFloat = 60
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 480),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let outerHost = CountingOuterHostingView(
+            rootView: OuterDetailHarness(
+                outer: outer,
+                transcriptStore: transcriptStore,
+                recorder: recorder,
+                composerHeight: composerHeight
+            )
+            .onPreferenceChange(TestTranscriptPreferenceKey.self) { value in
+                recorder.observedOuterPreference = value
+            }
+        )
+        outerHost.frame = window.contentLayoutRect
+        outerHost.autoresizingMask = [.width, .height]
+        window.contentView = outerHost
+        outerHost.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+
+        let innerHost = try XCTUnwrap(findInnerTranscriptHostingView(in: outerHost))
+        XCTAssertEqual(recorder.observedOuterPreference, 0)
+
+        let outerLayoutBefore = outerHost.layoutCount
+        transcriptStore.rowCount = 25
+        transcriptStore.preferenceToken = 99
+        innerHost.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+
+        XCTAssertEqual(outerHost.layoutCount, outerLayoutBefore)
+        XCTAssertEqual(recorder.observedOuterPreference, 0)
+    }
+
+    func testHostedChildAutoLayoutViewUpdatesInsideFixedSizeHost() throws {
+        final class AutoLayoutChildView: NSView {
+            let label = NSTextField(labelWithString: "Initial")
+            let widthConstraint: NSLayoutConstraint
+            var updateConstraintsCalls = 0
+
+            override init(frame: NSRect) {
+                widthConstraint = label.widthAnchor.constraint(equalToConstant: 100)
+                super.init(frame: frame)
+                label.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(label)
+                NSLayoutConstraint.activate([
+                    label.leadingAnchor.constraint(equalTo: leadingAnchor),
+                    label.topAnchor.constraint(equalTo: topAnchor),
+                    widthConstraint,
+                    label.heightAnchor.constraint(equalToConstant: 24)
+                ])
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) {
+                fatalError("init(coder:) has not been implemented")
+            }
+
+            override func updateConstraints() {
+                updateConstraintsCalls += 1
+                super.updateConstraints()
+            }
+        }
+
+        struct ChildRepresentable: NSViewRepresentable {
+            let width: CGFloat
+            let view: AutoLayoutChildView
+
+            func makeNSView(context _: Context) -> AutoLayoutChildView {
+                view
+            }
+
+            func updateNSView(_ nsView: AutoLayoutChildView, context _: Context) {
+                nsView.widthConstraint.constant = width
+                nsView.needsUpdateConstraints = true
+                nsView.needsLayout = true
+            }
+        }
+
+        @MainActor
+        final class ChildWidthStore: ObservableObject {
+            @Published var width: CGFloat = 100
+        }
+
+        struct ChildHostContent: View {
+            @ObservedObject var store: ChildWidthStore
+            let childView: AutoLayoutChildView
+
+            var body: some View {
+                ScrollView {
+                    ChildRepresentable(width: store.width, view: childView)
+                        .frame(width: 400, height: 40)
+                }
+            }
+        }
+
+        _ = NSApplication.shared
+        let store = ChildWidthStore()
+        let childView = AutoLayoutChildView(frame: .zero)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 480),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let outerHost = CountingOuterHostingView(
+            rootView: VStack(spacing: 0) {
+                AgentTranscriptFixedSizeHost(inputs: 0) { environment in
+                    ChildHostContent(store: store, childView: childView)
+                        .applyingTranscriptHostEnvironment(environment)
+                }
+                Color.clear.frame(height: 60)
+            }
+        )
+        outerHost.frame = window.contentLayoutRect
+        outerHost.autoresizingMask = [.width, .height]
+        window.contentView = outerHost
+        outerHost.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+
+        let initialWidth = childView.label.frame.width
+        let initialUpdateCalls = childView.updateConstraintsCalls
+        XCTAssertGreaterThan(initialWidth, 90)
+        XCTAssertLessThan(initialWidth, 120)
+
+        store.width = 250
+        pumpRunLoop()
+
+        XCTAssertGreaterThan(childView.updateConstraintsCalls, initialUpdateCalls)
+        XCTAssertGreaterThan(childView.label.frame.width, 240)
     }
 
     func testOuterResizeAndInputUpdatesPropagateWithoutResettingInnerState() throws {

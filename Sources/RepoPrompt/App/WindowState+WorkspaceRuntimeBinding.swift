@@ -6,20 +6,18 @@ import RepoPromptWorkspaceContext
 extension WindowState {
     // MARK: - Process-Owned WorkspaceRuntime Viewport Binding
 
-    @discardableResult
-    func installFileResources(runtime: WorkspaceRuntime?) -> [Task<Void, Never>] {
+    func installFileResources(runtime: WorkspaceRuntime?) {
         let store = runtime?.fileContextStore ?? chooserResources.files
         let viewportID: DomainWorkspaceViewportID? = runtime == nil ? nil : .window(windowID)
         guard store !== workspaceFileContextStore else {
             _ = workspaceFilesViewModel.bindFileStore(store, viewportID: viewportID)
-            return []
+            return
         }
         let search = runtime?.searchService ?? chooserSearchService
-        let previous = workspaceFilesViewModel.bindFileStore(store, viewportID: viewportID)
+        _ = workspaceFilesViewModel.bindFileStore(store, viewportID: viewportID)
         selectionCoordinator.bindFileStore(store)
         workspaceManager.workspaceSearchService = search
         workspaceManager.checkoutRefreshService = WorkspaceCheckoutRefreshService(store: store, searchService: search)
-        return previous
     }
 
     func syncWorkspaceRuntimeAttachment(workspaceID: UUID?) {
@@ -32,7 +30,7 @@ extension WindowState {
         let outgoingStore = workspaceFileContextStore
         let outgoingViewport = workspaceFilesViewModel.runtimeViewportID
         let bindsFileResources = workspaceManager.awaitWorkspaceFileResources != nil
-        let oldSubscriptions = bindsFileResources ? installFileResources(runtime: nil) : []
+        if bindsFileResources { installFileResources(runtime: nil) }
         activeWorkspaceRuntimeLease = nil
         setActiveWorkspaceRuntime(nil)
 
@@ -41,9 +39,6 @@ extension WindowState {
         let roots = target?.repoPaths ?? []
         workspaceRuntimeSyncTask = Task { [weak self] in
             await priorTask?.value
-            for task in oldSubscriptions {
-                await task.value
-            }
             if let outgoingViewport { await outgoingStore.detachAllRootPresentations(viewportID: outgoingViewport) }
             guard let self, workspaceRuntimeSyncGeneration == generation else { return }
             guard !isClosing, let workspaceID else {
