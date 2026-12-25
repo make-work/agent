@@ -4134,6 +4134,10 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             target.session.items.contains { $0.text == marker && $0.userInputOrigin == .localComposer }
         }
         XCTAssertEqual(codex.startedTurns.count, 1, "actual native Codex physical start")
+        // The transcript is rebuilt in the background, and the old rows go when the result is applied.
+        try await AsyncTestWait.waitUntil("the old rows are trimmed", timeout: 5) {
+            !workingBefore.isSubset(of: target.session.items.map(\.id))
+        }
         let row = try XCTUnwrap(target.session.items.first { $0.text == marker })
         XCTAssertEqual(row.userInputOrigin, .localComposer)
         let after = try XCTUnwrap(target.viewModel.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))

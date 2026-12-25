@@ -2876,11 +2876,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
-        func sendFile() throws -> Data {
+        func sendFile() throws -> (file: AgentFileAttachment, data: Data) {
             let image = try managedFile(fixture, .image)
             session.pendingFileAttachments = [image.file]
             XCTAssertEqual(vm.submitUserTurn(text: "", tabID: tabID), .submitted)
-            return image.data
+            return image
         }
         let first = try sendFile()
         _ = try await fixture.scheduler.waitForPrompt(1)
@@ -2888,17 +2888,24 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         // The first prompt has files and no text, and so does the message that interrupts it.
         let second = try sendFile()
         let replay = try await fixture.scheduler.waitForPrompt(2)
-        XCTAssertEqual(try imagePayloads(fixture, prompt: 2), [first, second])
-        XCTAssertEqual(replay.text.components(separatedBy: "(attached files)").count - 1, 2)
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 2), [first.data, second.data])
+        // Both messages are listed. The first was sent with its file's path as its text, so it is replayed that way.
+        XCTAssertEqual(replay.text.components(separatedBy: "<message index=").count - 1, 2)
+        let sections = replay.text.components(separatedBy: "</interrupted_user_messages>")
+        XCTAssertEqual(sections.count, 2)
+        let interrupted = try XCTUnwrap(sections.first?.components(separatedBy: "<interrupted_user_messages>").last)
+        XCTAssertTrue(try interrupted.contains(path(of: first.file)), interrupted)
+        XCTAssertFalse(try interrupted.contains(path(of: second.file)), interrupted)
+        XCTAssertTrue(sections.last?.contains("(attached files)") == true, replay.text)
 
         // A message sent behind that one starts the next turn, which is then interrupted in its place.
         let third = try sendFile()
         fixture.scheduler.complete(2, stopReason: "end_turn")
         _ = try await fixture.scheduler.waitForPrompt(3)
-        XCTAssertEqual(try imagePayloads(fixture, prompt: 3), [third])
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 3), [third.data])
         XCTAssertEqual(vm.submitUserTurn(text: "What is this?", tabID: tabID), .submitted)
         let last = try await fixture.scheduler.waitForPrompt(4)
-        XCTAssertEqual(try imagePayloads(fixture, prompt: 4), [third])
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 4), [third.data])
         XCTAssertTrue(last.text.contains("(attached files)"))
         XCTAssertTrue(last.text.contains("What is this?"))
         fixture.scheduler.complete(4, stopReason: "end_turn")
@@ -2972,33 +2979,34 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         vm.submitUserTurn(text: "Start working", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
-        // Reading a pipe holds the check open; the missing file behind it then makes the check fail.
-        let held = try managedFile(fixture, .image).file
+        let present = try managedFile(fixture, .image).file
         let missing = try managedFile(fixture, .image).file
-        for file in [held, missing] {
-            try FileManager.default.removeItem(atPath: path(of: file))
+        try FileManager.default.removeItem(atPath: path(of: missing))
+        // The check first asks the controller about the provider. Holding that answer keeps the check open,
+        // and the missing file makes it fail once Stop has returned the message.
+        let checking = expectation(description: "the check has started")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        vm.test_afterProviderInputAugmentation = {
+            fixture.provider.holdNextProviderIDRead {
+                checking.fulfill()
+                release.wait()
+            }
         }
-        let heldPath = try path(of: held)
-        XCTAssertEqual(mkfifo(heldPath, 0o600), 0)
-        session.pendingFileAttachments = [held, missing]
+        defer { vm.test_afterProviderInputAugmentation = nil }
+        session.pendingFileAttachments = [present, missing]
         XCTAssertEqual(vm.submitUserTurn(text: "Look at this", tabID: tabID), .submitted)
-        var writer: Int32 = -1
-        defer { if writer >= 0 { close(writer) } }
-        try await AsyncTestWait.waitUntil("the check is reading the first file", timeout: 4.0) {
-            // Opening a pipe for writing without blocking succeeds only once something is reading it.
-            writer = open(heldPath, O_WRONLY | O_NONBLOCK)
-            return writer >= 0
-        }
+        await fulfillment(of: [checking], timeout: 4.0)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
 
         let flush = try XCTUnwrap(session.acpSteeringFlushTask, "Stop clears the task, so hold it first")
         let stop = Task { await vm.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted) }
         try await AsyncTestWait.waitUntil("Stop returns the message", timeout: 4.0) { !session.pendingFileAttachments.isEmpty }
-        close(writer)
-        writer = -1
+        release.signal()
         await stop.value
         await flush.value
         XCTAssertEqual(session.draftText, "Look at this")
-        XCTAssertEqual(session.pendingFileAttachments, [held, missing])
+        XCTAssertEqual(session.pendingFileAttachments, [present, missing])
         XCTAssertFalse(session.items.contains { $0.kind == .error && $0.text.contains("Unable to read attachment") })
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
     }
@@ -3213,15 +3221,26 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         await fulfillment(of: [idleEntered], timeout: 4.0)
         try await AsyncTestWait.waitUntil("the second message follows", timeout: 4.0) { session.pendingACPSteeringInstructions.count == 2 }
         XCTAssertTrue(session.pendingInstructions.isEmpty)
+        vm.test_beforeACPToolIdleWait = nil
         releaseIdle?.resume()
 
-        let prompt = try await fixture.scheduler.waitForPrompt(2)
-        let first = try XCTUnwrap(prompt.text.range(of: "Read this"))
-        let second = try XCTUnwrap(prompt.text.range(of: "Then fix it"))
-        XCTAssertLessThan(first.lowerBound, second.lowerBound)
-        XCTAssertTrue(prompt.text.contains("contents of the queued note"))
+        // A message with a tagged file is sent on its own. The next one waits for its answer.
+        let first = try await fixture.scheduler.waitForPrompt(2).text
         fixture.scheduler.complete(2, stopReason: "end_turn")
+        let second = try await fixture.scheduler.waitForPrompt(3).text
+        func count(_ text: String) -> [Int] {
+            [first, second].map { $0.components(separatedBy: text).count - 1 }
+        }
+        XCTAssertEqual(count("Read this"), [1, 0])
+        XCTAssertEqual(count("contents of the queued note"), [1, 0])
+        XCTAssertEqual(count("Then fix it"), [0, 1])
+        fixture.scheduler.complete(3, stopReason: "end_turn")
         try await AsyncTestWait.waitUntil("the turn completes", timeout: 4.0) { session.runState == .completed }
+        XCTAssertFalse(fixture.scheduler.hasPrompt(4))
+        XCTAssertEqual(readRPCMethods(from: fixture.rpcLogURL).count(where: { $0 == "session/cancel" }), 1)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Start working", "Read this", "Then fix it"])
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
     }
 
     func testShutdownKeepsUnsentLocalSteerFilesForRecovery() async throws {
