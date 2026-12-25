@@ -107,6 +107,8 @@ package final class AgentSessionDraftRuntime {
         scope.presentation.bindingChanged(session)
         if !session.composerState.recoveredQueue.isEmpty {
             Self.preserveQueuedEditor(session)
+            // This can run again before the save. The parts taken above would then look like more unsent text.
+            unsentTextStore.record(session.composerState.unsentDraft, for: session.tabID, in: workspaceID, by: self)
             scope.persistence.scheduleSave(for: session)
         }
     }
