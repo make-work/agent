@@ -433,6 +433,26 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
         }
         XCTAssertEqual(ended, 1, "The caller is answered only after the request has ended")
 
+        settings.setFeatures([.contextBuilder: true])
+        let finishing = ContextBuilderTestGate()
+        let release = ContextBuilderTestGate()
+        let ignoring = Task {
+            try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) {
+                await finishing.open()
+                await release.wait()
+                return "answer"
+            }
+        }
+        await finishing.wait()
+        settings.setFeatures([.contextBuilder: false])
+        await release.open()
+        do {
+            let answer = try await ignoring.value
+            XCTFail("A request that finishes after the switch-off must be refused, not answered: \(answer)")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(refusal), error.localizedDescription)
+        }
+
         do {
             try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) { calls += 1 }
             XCTFail("A new request must be refused")

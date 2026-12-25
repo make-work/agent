@@ -284,7 +284,10 @@ extension HostContextBuilderRun {
         }
         var export: OracleExportFile?
         if let destination, let reply {
-            let writer = GeneratedOracleExportFileWriter(store: files, requireCreateAuthority: { try await validateCommit(exact) })
+            let writer = GeneratedOracleExportFileWriter(store: files, requireCreateAuthority: {
+                try Task.checkCancellation()
+                try await validateCommit(exact)
+            })
             let path = try writer.resolvedDefaultOracleExportPath(mode: request.responseType?.rawValue ?? reply.mode, chatID: reply.shortId, destination: destination)
             let markdown = ToolOutputFormatter.formatDiscoverContext(value: result(nil)).compactMap { block -> String? in
                 if case let .text(text, _, _) = block { return text }
