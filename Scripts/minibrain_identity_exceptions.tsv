@@ -113,12 +113,12 @@ preference	Sources/RepoPrompt/App/Sparkle/SparkleUpdateManager.swift	1	private n
 preference	Sources/RepoPrompt/Features/Settings/Views/SettingsWindowCoordinator.swift	1	private static let frameAutosaveName =	RepoPrompt.SettingsWindow
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteAvailabilityController.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.launchAtLogin
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.defaultAuthority
-preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.gatewayEnabled
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.workspaceVoiceOpenAIDataSharing
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGatewaySecurity.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.desktopInstanceID
 preference	Sources/RepoPromptDesignSystem/Components/NotificationsButtonView.swift	1	AppStorage(	RepoPrompt101ButtonDismissed
 preference	Sources/RepoPromptDesignSystem/Components/NotificationsButtonView.swift	1	AppStorage(	RepoPrompt101ButtonMuted
 preference	Sources/RepoPromptSecureStorage/IdentityTransitionDiagnostics.swift	1	package static let updateChannelUserDefaultsKey =	RepoPromptUpdateChannel
+preference	Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.gatewayEnabled
 preference	Sources/RepoPromptShared/MCP/MCPFilesystemIdentity+Product.swift	1	static let authorityPreferencePrefix =	b15.
 quota	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityCLIUsageSource.swift	1	static let flag =	--rpce-antigravity-usage-collector
 quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	ProviderQuotaBucketID(rawValue:	rpce.claude.account-plan
