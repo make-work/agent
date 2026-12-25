@@ -35,7 +35,7 @@ extension AgentModeViewModel {
         @discardableResult
         func debugBeginSidebarDeleteRequest(tabID: UUID, source: String, reason: String? = nil) -> UUID {
             let sessionID = boundSessionID(for: tabID)
-            let wasRunning = sessions[tabID]?.runState.isActive == true
+            let wasRunning = tabsWithActiveAgentRun.contains(tabID)
             return perfRecorder.beginSidebarDelete(
                 AgentPerfSidebarDeleteBeginContext(
                     tabID: tabID,
@@ -75,7 +75,7 @@ extension AgentModeViewModel {
             ?? activeTranscriptPresentation.tabID
             ?? currentTabID
         guard let resolvedTabID else { return nil }
-        return runtimeSessionStore.administration.rawToolResultPayloadForRendering(
+        return runtimeHost.w25_rawToolResultPayloadForRendering(
             tabID: resolvedTabID,
             itemID: itemID
         )
@@ -97,7 +97,7 @@ extension AgentModeViewModel {
     }
 
     var activeTranscriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot {
-        runtimeSessionStore.administration.activeTranscriptAnalyticsSnapshot(
+        runtimeHost.w25_activeTranscriptAnalyticsSnapshot(
             tabID: currentTabID,
             fallbackAgent: selectedAgent
         )
@@ -108,7 +108,7 @@ extension AgentModeViewModel {
         includeClaudeEffortVariants: Bool = true
     ) -> [AgentModelOption] {
         guard AgentModelCatalog.isAgentAvailable(agentKind, availability: agentAvailabilityContext) else { return [] }
-        return codexCoordinator.modelOptions(
+        return W25CodexModelCatalogProjection.modelOptions(
             for: agentKind,
             availability: agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels,
@@ -127,9 +127,14 @@ extension AgentModeViewModel {
     }
 
     func canMutateCursorComposerModel(expectedSession: TabSession?, expectedTabID: UUID?) -> Bool {
-        guard let expectedSession, let session = activeSession,
-              session === expectedSession, session.tabID == expectedTabID,
-              !session.runState.isActive, !isMCPControlled(tabID: session.tabID)
+        guard let expectedSession,
+              let expectedTabID,
+              currentTabID == expectedTabID,
+              !isMCPControlled(tabID: expectedTabID),
+              runtimeHost.w25_canMutateCursorComposerModel(
+                  tabID: expectedTabID,
+                  expectedSessionObjectID: ObjectIdentifier(expectedSession)
+              )
         else { return false }
         return canSelectAgentInCurrentChat(.cursor)
     }
@@ -168,7 +173,7 @@ extension AgentModeViewModel {
             resolvedWorkspacePath = (try? effectiveWorkspacePath(for: session)) ?? workspacePathProvider()
         }
 
-        guard runtimeSessionStore.administration.selectACPModelParameter(
+        guard runtimeHost.w25_selectACPModelParameter(
             target,
             tabID: tabID,
             selectedAgent: selectedAgent,
@@ -183,7 +188,7 @@ extension AgentModeViewModel {
 
     func clearCursorModelParameter(_ identity: ACPModelParameterIdentity) {
         guard let tabID = currentTabID,
-              let result = runtimeSessionStore.administration.clearCursorModelParameter(
+              let result = runtimeHost.w25_clearCursorModelParameter(
                   identity,
                   tabID: tabID,
                   selectedAgent: selectedAgent,
@@ -282,7 +287,7 @@ extension AgentModeViewModel {
     }
 
     func reasoningEffortOptionsForCurrentSelection() -> [CodexReasoningEffort] {
-        codexCoordinator.reasoningEffortOptions(
+        W25CodexModelCatalogProjection.reasoningEffortOptions(
             forModelRaw: selectedModelRaw,
             agentKind: selectedAgent,
             precomputedOptions: cachedCollapsedCodexOptions.isEmpty ? nil : cachedCollapsedCodexOptions
@@ -294,7 +299,7 @@ extension AgentModeViewModel {
             codexDynamicModels = models
             // Rebuild the collapsed option cache eagerly (off the render path) so
             // that reasoningEffortOptionsForCurrentSelection() is cheap in SwiftUI bodies.
-            cachedCollapsedCodexOptions = codexCoordinator.modelOptions(
+            cachedCollapsedCodexOptions = W25CodexModelCatalogProjection.modelOptions(
                 for: .codexExec,
                 codexDynamicModels: models
             )
@@ -314,12 +319,11 @@ extension AgentModeViewModel {
     }
 
     func setAgentRunActive(_ tabID: UUID, isActive: Bool) {
-        let session = session(for: tabID, createIfNeeded: false)
-        if let session { AgentSessionPresentationRuntime.applyRunActivity(to: session, isActive: isActive) }
-        publishAgentRunActivity(tabID: tabID, session: session, isActive: isActive)
+        let startedAt = runtimeHost.w25_applyRunActivity(tabID: tabID, isActive: isActive)
+        publishAgentRunActivity(tabID: tabID, startedAt: startedAt, isActive: isActive)
     }
 
-    private func publishAgentRunActivity(tabID: UUID, session: TabSession?, isActive: Bool) {
+    private func publishAgentRunActivity(tabID: UUID, startedAt: Date?, isActive: Bool) {
         if isActive {
             tabsWithActiveAgentRun.insert(tabID)
             // A new/resumed run clears any stale "completed in background"
@@ -336,265 +340,255 @@ extension AgentModeViewModel {
             // happen from the run-state transition observer instead, which
             // runs when the new runState is actually visible on the session.
         }
-        publishActiveAgentRunStartedAt(for: tabID, session: session)
+        publishActiveAgentRunStartedAt(for: tabID, startedAt: startedAt)
         syncComposerUIState()
     }
 
     /// Applies run-activity projection only to the exact supplied session.
     /// A recycled tab identifier must not let a predecessor update its successor.
     func setAgentRunActive(_ session: TabSession, isActive: Bool) {
-        AgentSessionPresentationRuntime.applyRunActivity(to: session, isActive: isActive)
-        guard sessions[session.tabID] === session else { return }
-        publishAgentRunActivity(tabID: session.tabID, session: session, isActive: isActive)
+        let result = runtimeHost.w25_applyRunActivityForExactSession(session, isActive: isActive)
+        guard result.isCurrentSlot else { return }
+        publishAgentRunActivity(tabID: result.tabID, startedAt: result.startedAt, isActive: isActive)
     }
 
     func synchronizeRunPresentationAttachments(previous: [UUID: TabSession]) {
-        for (tabID, session) in previous where sessions[tabID] !== session {
-            if let attachment = runPresentationAttachments.removeValue(forKey: ObjectIdentifier(session)) {
-                runtimeSessionStore.presentation.detach(attachment)
-            }
-        }
-        guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
         let host = runtimeHost
-        host.scope.installDetachedNotificationSink(routeID: host.routeID)
-        attachRunPresentations(sessions.values.lazy.filter { previous[$0.tabID] !== $0 }, host: host)
+        let previousObjectIDs = previous.mapValues(ObjectIdentifier.init)
+        host.w25_synchronizeRunPresentationAttachments(
+            previousSessionObjectIDs: previousObjectIDs,
+            attachments: &runPresentationAttachments,
+            canAttach: !hasPreparedForWindowClose && !hasDetachedClosingPresentation,
+            callbacks: makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
+        )
     }
 
     /// A managed lane or saved writer can be installed directly in the host between
     /// workspace adoptions. Only a local visit to its own carrier may pick it up.
     func attachSelectedHostWriterIfNeeded(_ session: TabSession) {
         let host = runtimeHost
-        guard runPresentationAttachments[ObjectIdentifier(session)] == nil,
-              isAgentModeActive, currentTabID == session.tabID, sessions[session.tabID] === session,
+        guard isAgentModeActive,
+              let tabID = currentTabID,
+              sessions[tabID] === session,
               !hasPreparedForWindowClose, !hasDetachedClosingPresentation, !isAwaitingWorkspaceAdoption,
-              !host.scope.isRetiring, let activation = host.workspaceActivation, activation.retainedCarrierSessionID == nil,
-              session.parentSessionID == nil, let sessionID = session.activeAgentSessionID,
-              let workspaceID = workspaceManager?.activeWorkspaceID, workspaceID == activation.key.owner.workspaceID,
-              session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
-              let carrier = workspaceManager?.uniqueSessionCarrier(tabID: session.tabID, workspaceID: workspaceID),
-              carrier.stashedTabID == nil, carrier.tab.activeAgentSessionID == sessionID,
-              session.qualifiedRestorationReadiness.isAuthoritative,
-              (try? host.scope.admit(session: session, expectedWorkspaceID: workspaceID)) != nil else { return }
-        attachRunPresentations([session], host: host)
+              let workspaceID = workspaceManager?.activeWorkspaceID,
+              let carrier = workspaceManager?.uniqueSessionCarrier(tabID: tabID, workspaceID: workspaceID),
+              carrier.stashedTabID == nil
+        else { return }
+        host.w25_attachSelectedHostWriterIfNeeded(
+            tabID: tabID,
+            expectedSessionObjectID: ObjectIdentifier(session),
+            workspaceID: workspaceID,
+            carrierSessionID: carrier.tab.activeAgentSessionID,
+            attachments: &runPresentationAttachments,
+            callbacks: makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
+        )
     }
 
-    private func attachRunPresentations(_ candidates: some Sequence<TabSession>, host: AgentSessionRuntimeHost) {
-        for session in candidates {
-            let tabID = session.tabID
-            let workspaceOwner = sessionIndexOwner
-            let sink = AgentSessionPresentationRuntime.Sink(
-                activityChanged: { [weak self] session, isActive in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishAgentRunActivity(tabID: session.tabID, session: session, isActive: isActive)
-                },
-                refresh: { [weak self] session, urgent, scope in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    requestUIRefresh(tabID: session.tabID, urgent: urgent, scope: scope)
-                },
-                turnComplete: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    notifyAgentTurnComplete(for: session)
-                },
-                turnFailed: { [weak self] session, error in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    notifyAgentTurnFailed(for: session, errorText: error)
-                },
-                assistantDelta: { [weak self] session, revision, generation in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    requestAssistantPresentationRefresh(session: session, sourceItemsRevision: revision, flushGeneration: generation)
-                },
-                derivedTranscript: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    // While text streams, rebuilt rows wait like the text itself. A refresh in
-                    // progress reads the result right away.
-                    if session.runState == .running, ui.screenUpdates.hasWindow, !isActiveUISyncSuppressed,
-                       activeTranscriptIdentifies(session)
-                    {
-                        requestUIRefresh(tabID: session.tabID)
-                    } else {
-                        publishDerivedTranscriptState(for: session)
-                    }
-                },
-                prepareTerminal: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    removePendingUIRefresh(for: session.tabID)
-                },
-                composerClaim: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    syncComposerUIState(tabID: session.tabID)
-                },
-                composerStartWithdrawal: { [weak self] session, attemptID in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
-                },
-                steerReady: { [weak self] session in
-                    self?.sendReadyMessages(in: session, mayInterrupt: false)
-                },
-                binding: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    updateBindingsFromSession(session)
-                },
-                interaction: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    syncRunInteractionUIState()
-                },
-                elapsedTime: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishActiveAgentRunStartedAt(for: session.tabID, session: session)
-                },
-                runState: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    republishTranscriptPresentationForRunStateChangeIfNeeded(session)
-                },
-                oversightBinding: { [weak self] session in
-                    self?.agentSessionLinkRepaintCurrentPillIfOwned(session)
-                },
-                oversightProjection: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    agentSessionLinkProjectionDidChange()
-                },
-                oversightPolicy: { [weak self] session in
-                    self?.agentSessionLinkWakePolicyDidChange(session)
-                },
-                providerSwitchSummary: { [weak self] tabID in
-                    guard let self, let session = sessions[tabID] else { return }
-                    providerSwitchGenerationSettled(session)
-                },
-                worktreeOperations: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishWorktreeMergeOperationsChange(in: session)
-                },
-                draftChanged: { [weak self] session, previousText in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishDraftTextChange(tabID: session.tabID, previousText: previousText, session: session)
-                },
-                draftRestored: { [weak self] session, event in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishDraftRestoration(event)
-                },
-                modelConfiguration: { [weak self] session, selection in
-                    self?.publishSessionLinkModelConfiguration(session, selection: selection)
-                },
-                reasoningEffort: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    let restoring = isRestoringState
-                    isRestoringState = true
-                    defer { isRestoringState = restoring }
-                    selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
-                },
-                mcpControl: { [weak self] session, controlled in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    if controlled { mcpControlledTabIDs.insert(session.tabID) }
-                    else { mcpControlledTabIDs.remove(session.tabID) }
-                    if session.tabID == currentTabID { updateBindingsFromSession(session) }
-                },
-                hydration: { [weak self] session, event in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    switch event {
-                    case let .sortDate(date):
-                        if let date { sessionIndexStore.setSortDate(date, forTabID: session.tabID) }
-                        else { sessionIndexStore.removeSortDate(forTabID: session.tabID) }
-                    case let .restored(entry):
-                        if session.tabID == currentTabID {
-                            applyCodexSelectionToBindings(
-                                modelRaw: session.selectedModelRaw,
-                                reasoningEffortRaw: session.selectedReasoningEffortRaw
-                            )
-                        }
-                        applyLocalSessionIndexUpsert(entry)
-                    }
-                },
-                saveCommitted: { [weak self, weak host] session, receipt, count in
-                    guard let self, let host, runtimeHost === host, sessions[session.tabID] === session,
-                          !hasDetachedClosingPresentation, !hasPreparedForWindowClose else { return }
-                    publishSessionSave(session, receipt: receipt, canonicalItemCount: count)
-                },
-                isAvailable: { [weak self, weak host, weak session] in
-                    guard let self, let host, let session, runtimeHost === host,
-                          !hasDetachedClosingPresentation,
-                          host.scope.sessions[tabID] === session else { return false }
-                    guard let activation = host.workspaceActivation else { return true }
-                    guard let workspaceOwner, workspaceOwner.workspaceID == activation.key.owner.workspaceID else { return false }
-                    return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
-                        && activation.owns(scope: host.scope, route: host.route)
-                },
-                admitsNewWork: { [weak self, weak host, weak session] in
-                    guard let self, let host, let session, !hasPreparedForWindowClose else { return false }
-                    // A draining writer still receives terminal updates. It cannot start new work.
-                    guard let activation = host.workspaceActivation, session.activeAgentSessionID != nil else { return true }
-                    return (try? host.scope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)) != nil
-                },
-                isActivelyPresenting: { [weak self] session in self?.currentTabID == session.tabID },
-                canPublishActiveTranscriptBindings: { [weak self] session in
-                    self?.canBuildOrPublishActiveTranscriptBindings(for: session) == true
-                },
-                codexSelection: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    applyCodexSelectionToBindings(
-                        modelRaw: session.selectedModelRaw,
-                        reasoningEffortRaw: session.selectedReasoningEffortRaw
-                    )
-                },
-                sessionDisplayName: { [weak self] session in
-                    self?.codexThreadDisplayName(for: session.tabID)
-                }
-            )
-            let identity = ObjectIdentifier(session)
-            if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
-                guard let destination = sessionIndexOwner,
-                      destination.workspaceID == activation.key.owner.workspaceID,
-                      !host.scope.presentation.hasPresenter(for: session),
-                      case let .unique(writer) = host.scope.resolveWriter(sessionID: sessionID),
-                      writer.scope === host.scope, writer.session === session
-                else { continue }
-                let writerIdentity = writer.identity
-                if let attachment = host.scope.presentation.attachCurrent(
-                    session, sink: sink, isDestinationCurrent: { [weak self, weak host, weak session] in
-                        guard let self, let host, let session, runtimeHost === host,
-                              !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
-                              sessions[tabID] === session, sessionIndexStore.isOwnerCurrent(destination),
-                              host.workspaceActivation?.owns(scope: host.scope, route: host.route) == true,
-                              host.scope.holdsPresentationIncarnation(of: writerIdentity, session: session)
-                        else { return false }
-                        return true
-                    }, seed: { [weak self] session in
-                        self?.seedAttachedRunPresentation(session)
-                    }
-                ) {
-                    runPresentationAttachments[identity] = attachment
-                }
-            } else {
-                runPresentationAttachments[identity] = host.scope.presentation.attach(session, sink: sink)
-            }
+    private func makeRunPresentationCallbacks(
+        host: AgentSessionRuntimeHost,
+        workspaceOwner: SessionIndexOwner?
+    ) -> AgentSessionRuntimeHost.W25RunPresentationCallbacks {
+        func currentSession(tabID: UUID, objectID: ObjectIdentifier) -> TabSession? {
+            guard let session = sessions[tabID], ObjectIdentifier(session) == objectID else { return nil }
+            return session
         }
-    }
-
-    private func seedAttachedRunPresentation(_ session: TabSession) {
-        let tabID = session.tabID
-        if session.runState.isActive { tabsWithActiveAgentRun.insert(tabID) }
-        else { tabsWithActiveAgentRun.remove(tabID) }
-        if session.mcpControlContext != nil { mcpControlledTabIDs.insert(tabID) }
-        else { mcpControlledTabIDs.remove(tabID) }
-        publishActiveAgentRunStartedAt(for: tabID, session: session)
-        publishDerivedTranscriptState(for: session)
+        return AgentSessionRuntimeHost.W25RunPresentationCallbacks(
+            activityChanged: { [weak self] tabID, objectID, isActive, startedAt in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                publishAgentRunActivity(tabID: tabID, startedAt: startedAt, isActive: isActive)
+            },
+            refresh: { [weak self] tabID, objectID, urgent, scope in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                requestUIRefresh(tabID: tabID, urgent: urgent, scope: scope)
+            },
+            turnComplete: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                notifyAgentTurnComplete(for: session)
+            },
+            turnFailed: { [weak self] tabID, objectID, error in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                notifyAgentTurnFailed(for: session, errorText: error)
+            },
+            assistantDelta: { [weak self] tabID, objectID, revision, generation in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                requestAssistantPresentationRefresh(session: session, sourceItemsRevision: revision, flushGeneration: generation)
+            },
+            derivedTranscript: { [weak self] tabID, objectID, isRunning in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                // While text streams, rebuilt rows wait like the text itself. A refresh in
+                // progress reads the result right away.
+                if isRunning, ui.screenUpdates.hasWindow, !isActiveUISyncSuppressed,
+                   activeTranscriptIdentifies(session)
+                {
+                    requestUIRefresh(tabID: tabID)
+                } else {
+                    publishDerivedTranscriptState(for: session)
+                }
+            },
+            prepareTerminal: { [weak self] tabID, objectID in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                removePendingUIRefresh(for: tabID)
+            },
+            composerClaim: { [weak self] tabID, objectID in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                syncComposerUIState(tabID: tabID)
+            },
+            composerStartWithdrawal: { [weak self] tabID, objectID, attemptID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
+            },
+            steerReady: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                sendReadyMessages(in: session, mayInterrupt: false)
+            },
+            binding: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                updateBindingsFromSession(session)
+            },
+            interaction: { [weak self] tabID, objectID in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                syncRunInteractionUIState()
+            },
+            elapsedTime: { [weak self] tabID, objectID, startedAt in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                publishActiveAgentRunStartedAt(for: tabID, startedAt: startedAt)
+            },
+            runState: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                republishTranscriptPresentationForRunStateChangeIfNeeded(session)
+            },
+            oversightBinding: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                agentSessionLinkRepaintCurrentPillIfOwned(session)
+            },
+            oversightProjection: { [weak self] tabID, objectID in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                agentSessionLinkProjectionDidChange()
+            },
+            oversightPolicy: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                agentSessionLinkWakePolicyDidChange(session)
+            },
+            providerSwitchSummary: { [weak self] tabID in
+                guard let self, let session = sessions[tabID] else { return }
+                providerSwitchGenerationSettled(session)
+            },
+            worktreeOperations: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                publishWorktreeMergeOperationsChange(in: session)
+            },
+            draftChanged: { [weak self] tabID, objectID, previousText in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                publishDraftTextChange(tabID: tabID, previousText: previousText, session: session)
+            },
+            draftRestored: { [weak self] tabID, objectID, event in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                publishDraftRestoration(event)
+            },
+            modelConfiguration: { [weak self] tabID, objectID, selection in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                publishSessionLinkModelConfiguration(session, selection: selection)
+            },
+            reasoningEffort: { [weak self] tabID, objectID, reasoningEffortRaw in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                let restoring = isRestoringState
+                isRestoringState = true
+                defer { isRestoringState = restoring }
+                selectedReasoningEffortRaw = reasoningEffortRaw
+            },
+            mcpControl: { [weak self] tabID, objectID, controlled in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                if controlled { mcpControlledTabIDs.insert(tabID) }
+                else { mcpControlledTabIDs.remove(tabID) }
+                if tabID == currentTabID { updateBindingsFromSession(session) }
+            },
+            hydration: { [weak self] tabID, objectID, event, modelRaw, reasoningEffortRaw in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                switch event {
+                case let .sortDate(date):
+                    if let date { sessionIndexStore.setSortDate(date, forTabID: tabID) }
+                    else { sessionIndexStore.removeSortDate(forTabID: tabID) }
+                case let .restored(entry):
+                    if tabID == currentTabID {
+                        applyCodexSelectionToBindings(
+                            modelRaw: modelRaw,
+                            reasoningEffortRaw: reasoningEffortRaw
+                        )
+                    }
+                    applyLocalSessionIndexUpsert(entry)
+                }
+            },
+            saveCommitted: { [weak self, weak host] tabID, objectID, receipt, count in
+                guard let self, let host, runtimeHost === host,
+                      let session = currentSession(tabID: tabID, objectID: objectID),
+                      !hasDetachedClosingPresentation, !hasPreparedForWindowClose else { return }
+                publishSessionSave(session, receipt: receipt, canonicalItemCount: count)
+            },
+            codexSelection: { [weak self] tabID, objectID, modelRaw, reasoningEffortRaw in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                applyCodexSelectionToBindings(
+                    modelRaw: modelRaw,
+                    reasoningEffortRaw: reasoningEffortRaw
+                )
+            },
+            seed: { [weak self] seed in
+                guard let self else { return }
+                if seed.isActive { tabsWithActiveAgentRun.insert(seed.tabID) }
+                else { tabsWithActiveAgentRun.remove(seed.tabID) }
+                if seed.isMCPControlled { mcpControlledTabIDs.insert(seed.tabID) }
+                else { mcpControlledTabIDs.remove(seed.tabID) }
+                publishActiveAgentRunStartedAt(for: seed.tabID, startedAt: seed.activeAgentRunStartedAt)
+                if let session = currentSession(tabID: seed.tabID, objectID: seed.sessionObjectID) {
+                    publishDerivedTranscriptState(for: session)
+                }
+            },
+            isWindowPresentationCurrent: { [weak self] expectedWorkspaceID in
+                guard let self, let workspaceOwner, workspaceOwner.workspaceID == expectedWorkspaceID else {
+                    return false
+                }
+                return sessionIndexStore.isOwnerCurrent(workspaceOwner)
+            },
+            isPresenterHostCurrent: { [weak self, weak host] in
+                guard let self, let host else { return false }
+                return runtimeHost === host
+            },
+            hasPreparedForWindowClose: { [weak self] in
+                self?.hasPreparedForWindowClose ?? true
+            },
+            hasDetachedClosingPresentation: { [weak self] in
+                self?.hasDetachedClosingPresentation ?? true
+            },
+            isActivelyPresenting: { [weak self] tabID in
+                self?.currentTabID == tabID
+            },
+            canPublishActiveTranscriptBindings: { [weak self] tabID, objectID in
+                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return false }
+                return canBuildOrPublishActiveTranscriptBindings(for: session)
+            },
+            sessionDisplayName: { [weak self] tabID in
+                self?.codexThreadDisplayName(for: tabID)
+            }
+        )
     }
 
     /// Window close and project switch both leave through here, while the window's own tools
     /// setting is still installed.
     func detachRunPresentation() {
-        if let mcpServer {
-            runtimeHost.workspaceActivation?.recordDepartingWindow(toolsEnabled: !mcpServer.windowToolsExplicitlyDisabled)
-        }
-        for attachment in runPresentationAttachments.values {
-            runtimeSessionStore.presentation.detach(attachment)
-        }
-        runPresentationAttachments.removeAll()
+        runtimeHost.w25_detachRunPresentation(
+            toolsEnabled: mcpServer.map { !$0.windowToolsExplicitlyDisabled },
+            attachments: &runPresentationAttachments
+        )
     }
 
     func publishActiveAgentRunStartedAt(for tabID: UUID, session: TabSession?) {
-        let nextStartedAt = session?.activeAgentRunStartedAt
-        if tabID == currentTabID, activeAgentRunStartedAt != nextStartedAt {
-            activeAgentRunStartedAt = nextStartedAt
+        let nextStartedAt = session != nil ? runtimeHost.w25_activeAgentRunStartedAt(tabID: tabID) : nil
+        publishActiveAgentRunStartedAt(for: tabID, startedAt: nextStartedAt)
+    }
+
+    private func publishActiveAgentRunStartedAt(for tabID: UUID, startedAt: Date?) {
+        if tabID == currentTabID, activeAgentRunStartedAt != startedAt {
+            activeAgentRunStartedAt = startedAt
         }
     }
 
@@ -602,7 +596,7 @@ extension AgentModeViewModel {
         rawModel: String,
         agentKind: AgentProviderKind
     ) -> String {
-        codexCoordinator.selectedModelDisplayName(
+        W25CodexModelCatalogProjection.selectedModelDisplayName(
             rawModel: rawModel,
             agentKind: agentKind,
             availability: agentAvailabilityContext,
@@ -690,7 +684,7 @@ extension AgentModeViewModel {
 
     func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
-        guard runtimeSessionStore.administration.canNormalizeProviderAvailability(forTabID: currentTabID) else {
+        guard runtimeHost.w25_canNormalizeProviderAvailability(forTabID: currentTabID) else {
             return
         }
         let normalized = normalizedSelection(agentRaw: selectedAgent.rawValue, modelRaw: selectedModelRaw)
@@ -701,11 +695,10 @@ extension AgentModeViewModel {
         selectedAgent = normalized.agent
         selectedModelRaw = normalized.modelRaw
         isRestoringState = false
-        runtimeSessionStore.administration.applyProviderAvailabilityNormalization(
+        runtimeHost.w25_applyProviderAvailabilityNormalization(
             tabID: currentTabID,
             agent: normalized.agent,
-            modelRaw: normalized.modelRaw,
-            codexCoordinator: codexCoordinator
+            modelRaw: normalized.modelRaw
         )
         updateDynamicModelPolling()
         syncAllActiveUIState()
@@ -734,11 +727,17 @@ extension AgentModeViewModel {
                 guard !Task.isCancelled, let self else { return }
                 guard snapshot.isAuthorizedForPublication, selectedAgent == .codexExec else { continue }
                 updateCodexDynamicModels(snapshot.models)
-                if let session = activeSession, session.selectedAgent == .codexExec {
-                    codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true) { model, effort in
-                        guard self.activeSession === session else { return }
-                        self.applyCodexSelectionToBindings(modelRaw: model, reasoningEffortRaw: effort)
-                    }
+                if let tabID = currentTabID,
+                   let selection = await runtimeHost.w25_normalizeCodexSelectionIfNeeded(
+                       tabID: tabID,
+                       preservingExplicitEffort: true
+                   ),
+                   currentTabID == tabID
+                {
+                    applyCodexSelectionToBindings(
+                        modelRaw: selection.modelRaw,
+                        reasoningEffortRaw: selection.reasoningEffortRaw
+                    )
                 }
             }
         }
@@ -767,7 +766,7 @@ extension AgentModeViewModel {
             for await _ in stream {
                 guard !Task.isCancelled, let self else { return }
                 acpDynamicModelRevision &+= 1
-                syncSelectedACPModelFromRegistryIfNeeded(for: agent)
+                await syncSelectedACPModelFromRegistryIfNeeded(for: agent)
                 syncComposerUIState()
             }
         }
@@ -963,7 +962,7 @@ extension AgentModeViewModel {
         }
     }
 
-    private func syncSelectedACPModelFromRegistryIfNeeded(for agent: AgentProviderKind) {
+    private func syncSelectedACPModelFromRegistryIfNeeded(for agent: AgentProviderKind) async {
         guard Self.shouldAdoptDiscoveredPreferredModel(for: agent) else { return }
         guard selectedAgent == agent,
               let providerID = agent.acpProviderID,
@@ -983,13 +982,12 @@ extension AgentModeViewModel {
 
         isRestoringState = true
         selectedModelRaw = preferredModelRaw
-        runtimeSessionStore.administration.adoptDiscoveredACPPreferredModel(
+        isRestoringState = false
+        await runtimeHost.w25_adoptDiscoveredACPPreferredModel(
             tabID: currentTabID,
             agent: agent,
-            preferredModelRaw: preferredModelRaw,
-            codexCoordinator: codexCoordinator
+            preferredModelRaw: preferredModelRaw
         )
-        isRestoringState = false
         persistLastUsedModelIfNeeded(agent: agent, modelRaw: preferredModelRaw)
     }
 
@@ -1009,4 +1007,185 @@ extension AgentModeViewModel {
             shouldAdoptDiscoveredPreferredModel(for: agent)
         }
     #endif
+}
+
+private enum W25CodexModelCatalogProjection {
+    static func modelOptions(
+        for agentKind: AgentProviderKind,
+        availability: AgentModelCatalog.AvailabilityContext = .current,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
+        includeClaudeEffortVariants: Bool = true
+    ) -> [AgentModelOption] {
+        let options = AgentModelCatalog.options(
+            for: agentKind,
+            availability: availability,
+            codexDynamicModels: codexDynamicModels,
+            includeClaudeEffortVariants: includeClaudeEffortVariants
+        )
+        guard agentKind == .codexExec else { return options }
+        return collapseCodexModelOptions(options)
+    }
+
+    static func selectedModelDisplayName(
+        rawModel: String,
+        agentKind: AgentProviderKind,
+        availability: AgentModelCatalog.AvailabilityContext = .current,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+    ) -> String {
+        if agentKind == .codexExec,
+           let option = modelOptions(
+               for: .codexExec,
+               availability: availability,
+               codexDynamicModels: codexDynamicModels
+           ).first(where: {
+               $0.rawValue.caseInsensitiveCompare(rawModel) == .orderedSame
+           })
+        {
+            return option.displayName
+        }
+        return AgentModelCatalog.displayName(
+            for: rawModel,
+            agentKind: agentKind,
+            availability: availability,
+            codexDynamicModels: codexDynamicModels
+        )
+    }
+
+    static func reasoningEffortOptions(
+        forModelRaw rawModel: String,
+        agentKind: AgentProviderKind,
+        precomputedOptions: [AgentModelOption]? = nil
+    ) -> [CodexReasoningEffort] {
+        guard agentKind == .codexExec else { return [] }
+        let options = precomputedOptions ?? modelOptions(for: .codexExec)
+        let normalizedRaw = AgentCodexSelectionPolicy.normalizedModelRaw(from: rawModel)
+        let option = options.first(where: {
+            $0.rawValue.caseInsensitiveCompare(normalizedRaw) == .orderedSame
+        }) ?? defaultCodexModelOption(from: options)
+        return option?.supportedReasoningEfforts ?? []
+    }
+
+    private static func defaultCodexModelOption(from options: [AgentModelOption]) -> AgentModelOption? {
+        options.first(where: {
+            $0.rawValue.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame && $0.isProviderDefault
+        }) ?? options.first(where: {
+            $0.rawValue.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
+        })
+    }
+
+    private static func collapseCodexModelOptions(_ options: [AgentModelOption]) -> [AgentModelOption] {
+        struct Collapsed {
+            var rawValue: String
+            var displayName: String
+            var description: String?
+            var isPlaceholderDefault: Bool
+            var isProviderDefault: Bool
+            var supported: Set<CodexReasoningEffort>
+            var defaultEffort: CodexReasoningEffort?
+        }
+
+        var byRaw: [String: Collapsed] = [:]
+        var order: [String] = []
+
+        for option in options {
+            let specifier = CodexModelSpecifier(raw: option.rawValue)
+            let normalizedRaw = option.isPlaceholderDefault
+                ? AgentModel.defaultModel.rawValue
+                : CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: option.rawValue)
+            let key = normalizedRaw.lowercased()
+            if byRaw[key] == nil {
+                let isDefaultPlaceholder =
+                    normalizedRaw.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) == .orderedSame
+                order.append(key)
+                byRaw[key] = Collapsed(
+                    rawValue: normalizedRaw,
+                    displayName: isDefaultPlaceholder
+                        ? AgentModel.defaultModel.displayName
+                        : codexDisplayName(forBaseModel: normalizedRaw),
+                    description: option.description,
+                    isPlaceholderDefault: option.isPlaceholderDefault,
+                    isProviderDefault: option.isProviderDefault,
+                    supported: [],
+                    defaultEffort: option.defaultReasoningEffort
+                )
+            }
+            if option.isPlaceholderDefault { byRaw[key]?.isPlaceholderDefault = true }
+            if option.isProviderDefault { byRaw[key]?.isProviderDefault = true }
+            if byRaw[key]?.description?.isEmpty ?? true { byRaw[key]?.description = option.description }
+            if let explicitDefault = option.defaultReasoningEffort { byRaw[key]?.defaultEffort = explicitDefault }
+            if let parsedEffort = specifier.reasoningEffort {
+                byRaw[key]?.supported.insert(parsedEffort)
+                if option.isProviderDefault { byRaw[key]?.defaultEffort = parsedEffort }
+            }
+            for supported in option.supportedReasoningEfforts {
+                byRaw[key]?.supported.insert(supported)
+            }
+        }
+
+        var collapsed: [AgentModelOption] = []
+        for key in order {
+            guard let record = byRaw[key] else { continue }
+            let orderedEfforts = CodexReasoningEffort.displayOrder.filter { record.supported.contains($0) }
+            collapsed.append(
+                AgentModelOption(
+                    rawValue: record.rawValue,
+                    displayName: record.displayName,
+                    description: record.description,
+                    isPlaceholderDefault: record.isPlaceholderDefault,
+                    isProviderDefault: record.isProviderDefault,
+                    supportedReasoningEfforts: orderedEfforts,
+                    defaultReasoningEffort: record.defaultEffort
+                )
+            )
+        }
+        let insertionOrderByRaw = Dictionary(
+            collapsed.enumerated().map { index, option in
+                (option.rawValue.lowercased(), index)
+            },
+            uniquingKeysWith: { existing, _ in existing }
+        )
+        return collapsed.sorted { lhs, rhs in
+            if lhs.isPlaceholderDefault != rhs.isPlaceholderDefault {
+                return lhs.isPlaceholderDefault && !rhs.isPlaceholderDefault
+            }
+            if AIModel.codexBaseModelPrecedes(lhs.rawValue, rhs.rawValue) { return true }
+            if AIModel.codexBaseModelPrecedes(rhs.rawValue, lhs.rawValue) { return false }
+            let leftInsertionOrder = insertionOrderByRaw[lhs.rawValue.lowercased()] ?? Int.max
+            let rightInsertionOrder = insertionOrderByRaw[rhs.rawValue.lowercased()] ?? Int.max
+            if leftInsertionOrder != rightInsertionOrder {
+                return leftInsertionOrder < rightInsertionOrder
+            }
+            return ModelPickerStringOrdering.precedes(lhs.displayName, rhs.displayName)
+        }
+    }
+
+    private static func codexDisplayName(forBaseModel rawModel: String) -> String {
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rawModel }
+        let normalized = trimmed
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "/", with: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let tokens = normalized.split(separator: " ").map { token -> String in
+            let value = String(token)
+            let lower = value.lowercased()
+            switch lower {
+            case "gpt": return "GPT"
+            case "codex": return "Codex"
+            case "openai": return "OpenAI"
+            case "max": return "Max"
+            default:
+                if lower.range(of: "^[0-9]+(\\.[0-9]+)*$", options: .regularExpression) != nil {
+                    return value
+                }
+                return lower.capitalized
+            }
+        }
+        return tokens.joined(separator: " ").replacingOccurrences(
+            of: "(?i)\\bGPT ([0-9]+(?:\\.[0-9]+)*)\\b",
+            with: "GPT-$1",
+            options: .regularExpression
+        )
+    }
 }

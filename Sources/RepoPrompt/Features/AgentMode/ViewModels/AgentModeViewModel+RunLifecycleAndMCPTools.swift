@@ -38,48 +38,60 @@ extension AgentModeViewModel {
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
         let host = runtimeHost
         guard !isAwaitingWorkspaceAdoption else {
-            startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+            await host.w25_recordStartFailure(
+                outcome: startOutcome,
+                message: Self.staleComposerSubmitTargetMessage
+            )
             return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
         }
-        if let activation = host.workspaceActivation {
-            guard let session = host.scope.sessions[tabID],
-                  let command = try? host.scope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)
-            else {
-                startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
-                return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
-            }
-            return await host.startCanonicalRequest(
-                command: command, message: initialMessage, attachments: attachments, taggedFileAttachments: taggedFileAttachments,
-                codexFallbackContext: codexFallbackContext,
-                options: directStartOptions, outcome: startOutcome, providerSwitchPreparation: providerSwitchPreparation
-            )
+        switch await host.w25_startCanonicalAgentRunIfActive(
+            tabID: tabID,
+            initialMessage: initialMessage,
+            attachments: attachments,
+            taggedFileAttachments: taggedFileAttachments,
+            codexFallbackContext: codexFallbackContext,
+            directStartOptions: directStartOptions,
+            startOutcome: startOutcome,
+            providerSwitchPreparation: providerSwitchPreparation,
+            staleMessage: Self.staleComposerSubmitTargetMessage
+        ) {
+        case let .canonical(outcome):
+            return outcome
+        case .nonCanonical:
+            break
         }
         #if DEBUG
             guard canonicalWorkspaceHostPreparation == nil else {
-                startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+                await host.w25_recordStartFailure(
+                    outcome: startOutcome,
+                    message: Self.staleComposerSubmitTargetMessage
+                )
                 return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
             }
-            let session: TabSession
             if directStartOptions.periodicWakeID != nil {
-                guard let existing = sessions[tabID] else { return nil }
-                session = existing
+                guard sessions[tabID] != nil else { return nil }
             } else {
-                session = self.session(for: tabID)
+                _ = self.session(for: tabID)
             }
-            if let sessionID = session.activeAgentSessionID,
-               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
-               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
-            { return nil }
-            return await runtimeSessionStore.startup.start(
-                session: session, initialMessage: initialMessage, attachments: attachments,
-                taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
+            _ = linkExecutionRuntime
+            let environment = makeRunStartEnvironment()
+            return await host.w25_startDebugAgentRun(
+                tabID: tabID,
+                initialMessage: initialMessage,
+                attachments: attachments,
+                taggedFileAttachments: taggedFileAttachments,
+                codexFallbackContext: codexFallbackContext,
                 appliedWorkflow: appliedWorkflow,
-                directStartOptions: directStartOptions, startOutcome: startOutcome,
+                directStartOptions: directStartOptions,
+                startOutcome: startOutcome,
                 providerSwitchPreparation: providerSwitchPreparation,
-                claudeCoordinator: claudeCoordinator, links: linkExecutionRuntime, environment: makeRunStartEnvironment()
+                environment: environment
             )
         #else
-            startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+            await host.w25_recordStartFailure(
+                outcome: startOutcome,
+                message: Self.staleComposerSubmitTargetMessage
+            )
             return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
         #endif
     }
@@ -94,45 +106,43 @@ extension AgentModeViewModel {
     func runtimeInputWorkspaceSource(session: TabSession) -> AgentSessionProviderInputRuntime.WorkspaceSource? {
         guard workspaceManager?.activeWorkspaceID != nil,
               let store = promptManager?.workspaceFileContextStore else { return nil }
-        let lookupSource: AgentWorkspaceLookupContextSource? = session.worktreeBindingTransitionInProgress ? nil : .init(
-            activeAgentSessionID: session.activeAgentSessionID, worktreeBindings: session.worktreeBindings
+        return .init(
+            store: store,
+            lookupSource: runtimeHost.w25_workspaceLookupContextSource(for: session)
         )
-        return .init(store: store, lookupSource: lookupSource)
     }
 
     /// Visual starts borrow the window's existing workspace, not a prepared-host lease.
     /// Freeze its launch path and bindings so an external input cannot follow a later projection.
-    private func captureVisualProviderLaunchInput(for command: AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput {
-        try command.requireCurrent()
-        let session = command.writer.session
-        let workspaceID = command.identity.workspaceID
-        guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
-              !session.worktreeBindingTransitionInProgress
-        else {
-            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+    private func captureVisualWorkspaceSnapshot(
+        workspaceID: UUID
+    ) -> AgentSessionRuntimeHost.W25VisualWorkspaceSnapshot? {
+        guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID else {
+            return nil
         }
         let fallback = workspacePathProvider()
         let roots = manager.activeWorkspace?.repoPaths
         let contextStore = promptManager?.workspaceFileContextStore
-        let bindings = session.worktreeBindings
-        return try .init(
-            origin: command, workspace: .init(fallbackWorkspacePath: fallback), bindings: bindings,
-            resourcesAreCurrent: { [weak self, weak manager, weak session] in
-                guard let self, let manager, let session else { return false }
-                return workspaceManager === manager && manager.activeWorkspaceID == workspaceID
+        return .init(
+            fallbackWorkspacePath: fallback,
+            isCurrent: { [weak self, weak manager] in
+                guard let self, let manager else { return false }
+                return workspaceManager === manager
+                    && manager.activeWorkspaceID == workspaceID
                     && manager.activeWorkspace?.repoPaths == roots
                     && promptManager?.workspaceFileContextStore === contextStore
-                    && workspacePathProvider() == fallback && !session.worktreeBindingTransitionInProgress
-                    && session.worktreeBindings == bindings
+                    && workspacePathProvider() == fallback
             }
         )
     }
 
     func makeRunStartEnvironment() -> AgentSessionRunStartRuntime.Environment {
         _ = persistenceRuntime
-        var environment = AgentSessionRunStartRuntime.Environment(
+        let callbacks = AgentSessionRuntimeHost.W25RunStartEnvironmentCallbacks(
             currentWorkspaceID: { self.workspaceManager?.activeWorkspaceID },
-            prepareSession: { await self.prepareSessionForRunStart(tabID: $0.tabID, session: $0) },
+            prepareSession: { tabID, session in
+                await self.prepareSessionForRunStart(tabID: tabID, session: session)
+            },
             availabilityFailure: { agent in
                 AgentModelCatalog.isAgentAvailable(agent, availability: self.agentAvailabilityContext)
                     ? nil : self.unavailableAgentMessage(for: agent)
@@ -142,25 +152,32 @@ extension AgentModeViewModel {
                 guard let id = self.ensureSessionBoundToTab(session, onCreated: { creation = $0 }) else { return nil }
                 return .init(sessionID: id, creation: creation)
             },
-            providerSwitchRefusal: { AgentSessionLinkExecutionRuntime.providerSwitchStartRefusal($0).message },
-            input: providerInputRuntime,
             workspacePaths: { self.runtimeInputWorkspacePaths() },
             inputWorkspace: { self.runtimeInputWorkspaceSource(session: $0) },
-            initialThreadInput: { session in
-                self.captureInitialThreadInput(tabID: session.tabID, workspace: self.runtimeInputWorkspaceSource(session: session))
+            initialThreadInput: { tabID, session in
+                self.captureInitialThreadInput(
+                    tabID: tabID,
+                    workspace: self.runtimeInputWorkspaceSource(session: session)
+                )
             },
             composition: { self.runComposition },
-            captureVisualProviderLaunchInput: { try self.captureVisualProviderLaunchInput(for: $0) },
-            workspaceCaptureOrder: .afterSkillExpansion
+            captureVisualWorkspace: { self.captureVisualWorkspaceSnapshot(workspaceID: $0) },
+            testStartOverride: {
+                #if DEBUG
+                    return { session, user, initial in
+                        guard let hook = self.test_providerSwitchStart else { return false }
+                        await hook(session, user, initial)
+                        return true
+                    }
+                #else
+                    return nil
+                #endif
+            }()
         )
-        #if DEBUG
-            environment.test_startOverride = { session, user, initial in
-                guard let hook = self.test_providerSwitchStart else { return false }
-                await hook(session, user, initial)
-                return true
-            }
-        #endif
-        return environment
+        return runtimeHost.w25_makeRunStartEnvironment(
+            providerInput: providerInputRuntime,
+            callbacks: callbacks
+        )
     }
 
     #if DEBUG
@@ -174,13 +191,51 @@ extension AgentModeViewModel {
         }
 
         static func test_claudeReasoningStatusPreview(from rawBuffer: String) -> String? {
-            AgentSessionStreamRuntime.claudeReasoningStatusPreview(from: rawBuffer)
+            let trimmed = rawBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let normalized = ReasoningTextFormatter.normalize(trimmed)
+            let candidateLine = normalized
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .last(where: { !$0.isEmpty })
+                ?? normalized
+            var cleaned = candidateLine
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            while cleaned.hasPrefix("#") {
+                cleaned.removeFirst()
+                cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            for marker in ["- ", "* ", "• "] where cleaned.hasPrefix(marker) {
+                cleaned.removeFirst(marker.count)
+                cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if cleaned.hasPrefix("**"), cleaned.hasSuffix("**"), cleaned.count > 4 {
+                cleaned.removeFirst(2)
+                cleaned.removeLast(2)
+                cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !cleaned.isEmpty else { return nil }
+            let limit = 128
+            guard cleaned.count > limit else { return cleaned }
+            let suffixLimit = max(1, limit - 1)
+            var suffix = String(cleaned.suffix(suffixLimit))
+            if let firstWhitespace = suffix.firstIndex(where: { $0.isWhitespace }),
+               firstWhitespace != suffix.startIndex
+            {
+                suffix = String(suffix[suffix.index(after: firstWhitespace)...])
+            }
+            if suffix.count > suffixLimit {
+                suffix = String(suffix.suffix(suffixLimit))
+            }
+            return "…" + suffix
         }
     #endif
 
     private func handleStreamResult(_ result: AIStreamResult, session: TabSession, runID: UUID, runAttemptID: UUID) async {
         if result.type == "tool_call" || result.type == "tool_result" { _ = runService }
-        await streamRuntime.handleStreamResult(result, session: session, runID: runID, runAttemptID: runAttemptID)
+        await runtimeHost.w25_handleStreamResult(result, session: session, runID: runID, runAttemptID: runAttemptID)
     }
 
     // MARK: - Tool Event Filtering
@@ -198,8 +253,10 @@ extension AgentModeViewModel {
         session: TabSession,
         expectedPendingUserInputReceipt: CodexServerRequestReceipt? = nil
     ) -> AgentRunCancelTarget {
-        AgentRunCancelTarget.capture(
-            tabID: tabID, session: session, expectedPendingUserInputReceipt: expectedPendingUserInputReceipt
+        runtimeHost.w25_makeRunCancelTarget(
+            tabID: tabID,
+            session: session,
+            expectedPendingUserInputReceipt: expectedPendingUserInputReceipt
         )
     }
 
@@ -212,18 +269,20 @@ extension AgentModeViewModel {
         completion: AgentModeRunService.CancellationCompletion = .terminalPublished,
         origin: AgentModeRunService.CancellationOrigin = .explicitStop
     ) async {
-        guard let session = sessions[tabID] else { return }
-        if origin == .explicitStop, let start = AgentSessionRunStartRuntime.withdrawPendingComposerStart(
-            for: session,
-            prepareStop: { _ = prepareAgentRunCancellation(session: session, intent: .userStop, origin: origin) },
-            execution: { runService }
-        ) {
-            if completion == .terminalTeardownCompleted { _ = await start.awaitFinalization() }
-            _ = await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: session)
-            return
-        }
-        retireTimedOutManagedStopIfEligible(session)
-        await runService.cancelRun(tabID: tabID, session: session, completion: completion, origin: origin)
+        _ = persistenceRuntime
+        _ = linkExecutionRuntime
+        await runtimeHost.w25_cancelAgentRun(
+            tabID: tabID,
+            completion: completion,
+            origin: origin,
+            approvalStore: applyEditsApprovalStore,
+            ensureRunService: { [weak self] in
+                _ = self?.runService
+            },
+            onRetiredManagedStop: { [weak self] retiredTabID in
+                self?.requestUIRefresh(tabID: retiredTabID, urgent: true)
+            }
+        )
     }
 
     /// Releases a managed-Stop gate whose cleanup never started, or whose started teardown
@@ -232,8 +291,10 @@ extension AgentModeViewModel {
     /// because a settled run no longer shows a Stop control.
     @discardableResult
     func retireTimedOutManagedStopIfEligible(_ session: TabSession) -> Bool {
-        guard AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session) else { return false }
-        requestUIRefresh(tabID: session.tabID, urgent: true)
+        guard let tabID = runtimeHost.w25_retireTimedOutManagedStopIfEligible(for: session) else {
+            return false
+        }
+        requestUIRefresh(tabID: tabID, urgent: true)
         return true
     }
 
@@ -244,83 +305,54 @@ extension AgentModeViewModel {
         target: AgentRunCancelTarget,
         completion: AgentModeRunService.CancellationCompletion = .terminalPublished
     ) async -> Bool {
-        guard let session = sessions[target.tabID] else {
-            logRejectedCancelTarget(target, session: nil, reason: "missing_session")
-            resyncAfterRejectedCancelTarget(target)
-            return false
-        }
-        if let attemptID = target.expectedPendingComposerAttemptID {
-            guard AgentSessionRunStartRuntime.matchesPendingComposerStop(target, attemptID: attemptID, session: session)
-            else {
-                resyncAfterRejectedCancelTarget(target)
-                return false
+        _ = persistenceRuntime
+        _ = linkExecutionRuntime
+        let outcome = await runtimeHost.w25_cancelAgentRun(
+            target: target,
+            completion: completion,
+            approvalStore: applyEditsApprovalStore,
+            ensureRunService: { [weak self] in
+                _ = self?.runService
+            },
+            onRetiredManagedStop: { [weak self] retiredTabID in
+                self?.requestUIRefresh(tabID: retiredTabID, urgent: true)
             }
-            await cancelAgentRun(tabID: target.tabID, completion: completion, origin: .explicitStop)
+        )
+        switch outcome {
+        case .cancelled:
             return true
-        }
-        retireTimedOutManagedStopIfEligible(session)
-        if !session.runState.isActive,
-           target.expectedActiveAgentSessionID == session.activeAgentSessionID,
-           let revision = session.lastTerminalCommitRevision,
-           revision.expectedRunID == target.expectedRunID,
-           revision.ownership.attemptID == target.expectedRunAttemptID,
-           let owner = session.oracleBackgroundOwner,
-           OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner)
-        {
-            prepareAgentRunCancellation(session: session, intent: .userStop, origin: .explicitStop)
-            _ = await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: session)
-            return true
-        }
-        if let rejectionReason = cancelTargetRejectionReason(target, session: session) {
-            logRejectedCancelTarget(target, session: session, reason: rejectionReason)
+        case .rejectedPendingStop:
+            resyncAfterRejectedCancelTarget(target)
+            return false
+        case let .rejected(snapshot):
+            logRejectedCancelTarget(target, snapshot: snapshot)
             resyncAfterRejectedCancelTarget(target)
             return false
         }
-        await runService.cancelRun(
-            tabID: target.tabID, session: session, completion: completion, origin: .explicitStop
-        )
-        return true
     }
 
-    private func cancelTargetRejectionReason(_ target: AgentRunCancelTarget, session: TabSession) -> String? {
-        guard session.runState.isActive else { return "inactive_run" }
-        guard let expectedRunID = target.expectedRunID else { return "missing_expected_run_id" }
-        if session.runID != expectedRunID {
-            return "run_id_mismatch"
-        }
-        if session.activeAgentSessionID != target.expectedActiveAgentSessionID {
-            return "agent_session_id_mismatch"
-        }
-        if session.activeRunAttemptID != target.expectedRunAttemptID {
-            return "run_attempt_id_mismatch"
-        }
-        if let expectedPendingUserInputReceipt = target.expectedPendingUserInputReceipt,
-           session.pendingUserInputRequest?.receipt != expectedPendingUserInputReceipt
-        {
-            return "pending_user_input_request_mismatch"
-        }
-        return nil
-    }
-
-    private func logRejectedCancelTarget(_ target: AgentRunCancelTarget, session: TabSession?, reason: String) {
+    private func logRejectedCancelTarget(
+        _ target: AgentRunCancelTarget,
+        snapshot: AgentSessionRuntimeHost.W25CancelTargetRejectionSnapshot
+    ) {
         Self.steeringDebugLog(
-            "[AgentCancelTarget] rejected reason=\(reason) targetTab=\(target.tabID) expectedRun=\(target.expectedRunID?.uuidString ?? "nil") liveRun=\(session?.runID?.uuidString ?? "nil")"
+            "[AgentCancelTarget] rejected reason=\(snapshot.reason) targetTab=\(target.tabID) expectedRun=\(target.expectedRunID?.uuidString ?? "nil") liveRun=\(snapshot.liveRunID?.uuidString ?? "nil")"
         )
         #if DEBUG
             perfRecorder.event(
                 "agent.cancelTarget.rejected",
                 tabID: target.tabID,
                 fields: [
-                    "reason": reason,
+                    "reason": snapshot.reason,
                     "expectedRunID": perfRecorder.shortID(target.expectedRunID),
-                    "liveRunID": perfRecorder.shortID(session?.runID),
+                    "liveRunID": perfRecorder.shortID(snapshot.liveRunID),
                     "expectedAgentSessionID": perfRecorder.shortID(target.expectedActiveAgentSessionID),
-                    "liveAgentSessionID": perfRecorder.shortID(session?.activeAgentSessionID),
+                    "liveAgentSessionID": perfRecorder.shortID(snapshot.liveAgentSessionID),
                     "expectedRunAttemptID": perfRecorder.shortID(target.expectedRunAttemptID),
-                    "liveRunAttemptID": perfRecorder.shortID(session?.activeRunAttemptID),
+                    "liveRunAttemptID": perfRecorder.shortID(snapshot.liveRunAttemptID),
                     "expectedPendingInputRequestID": target.expectedPendingUserInputReceipt?.requestID.displayValue ?? "nil",
-                    "livePendingInputRequestID": session?.pendingUserInputRequest?.receipt.requestID.displayValue ?? "nil",
-                    "liveRunState": session?.runState.rawValue ?? "missing"
+                    "livePendingInputRequestID": snapshot.livePendingInputRequestID ?? "nil",
+                    "liveRunState": snapshot.liveRunStateRaw
                 ]
             )
         #endif
@@ -362,27 +394,21 @@ extension AgentModeViewModel {
             return .rejected(rejection)
         }
         let source = sessions[target.tabID]
-        let foregroundDraftCarrier: ComposeTabState? = if source?.isUnsentForegroundComposer == true,
-                                                          target.route == .createAgentSessionFromSourceTab,
-                                                          let workspaceID = runtimeHost.workspaceActivation?.key.owner.workspaceID,
-                                                          workspaceManager?.activeWorkspaceID == workspaceID
-        {
-            workspaceManager?.composeTab(with: target.tabID)
-        } else {
-            nil
-        }
-        let result = composerSubmitRuntime.claim(
+        let (result, acceptedLog) = runtimeHost.w25_claimComposerSubmitAttempt(
             attempt,
             presentationRejection: submitTargetRejectionReason(target, session: source),
-            foregroundDraftCarrier: foregroundDraftCarrier,
-            publishesPresentation: false,
+            foregroundDraftCarrierProvider: { [weak self] workspaceID, tabID in
+                guard let self, workspaceManager?.activeWorkspaceID == workspaceID else { return nil }
+                return workspaceManager?.composeTab(with: tabID)
+            },
             awaitsExecutor: awaitsExecutor,
             allowsPendingStartWithdrawal: allowsPendingStartWithdrawal
         )
         switch result {
-        case let .claimed(claim):
-            runtimeSessionStore.presentation.composerClaimChanged(claim.sourceSession)
-            logComposerSubmitClaimAccepted(claim)
+        case .claimed:
+            if let acceptedLog {
+                logComposerSubmitClaimAccepted(acceptedLog)
+            }
         case let .rejected(rejection):
             logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: rejection.diagnosticReason, attempt: attempt)
             resyncAfterRejectedSubmitTarget(target)
@@ -392,13 +418,13 @@ extension AgentModeViewModel {
 
     @discardableResult
     func releaseComposerSubmitClaim(_ claim: AgentComposerSubmitClaim) -> Bool {
-        let released = claim.scope.submissions.release(claim)
-        logComposerSubmitClaimRelease(claim, accepted: released)
+        let (released, releaseLog) = runtimeHost.w25_releaseComposerSubmitClaim(claim)
+        logComposerSubmitClaimRelease(releaseLog, accepted: released)
         return released
     }
 
     func clearComposerDraftIfUnchanged(for claim: AgentComposerSubmitClaim) {
-        claim.scope.submissions.clearSubmittedDraft(claim)
+        runtimeHost.w25_clearComposerDraftIfUnchanged(for: claim)
     }
 
     func submitTargetRejectionReason(
@@ -409,20 +435,21 @@ extension AgentModeViewModel {
         if hasDetachedClosingPresentation { return "presentation_closed" }
         let liveHasLinkedSession = hasLinkedAgentSession(for: target.tabID)
         let liveSourceAgentSessionID = composerSourceAgentSessionID(tabID: target.tabID, session: session)
-        let liveRunState = session?.runState ?? .idle
-        let liveRunID = session?.runID
-        let liveRunAttemptID = session?.activeRunAttemptID
+        let snapshot = runtimeHost.w25_submitTargetSessionSnapshot(for: session)
+        let liveRunState = snapshot?.runState ?? .idle
+        let liveRunID = snapshot?.runID
+        let liveRunAttemptID = snapshot?.activeRunAttemptID
         let liveInitialStartLocation = initialStartLocationProps(tabID: target.tabID)?.selection
 
-        if let session,
-           ObjectIdentifier(session) != target.expectedSourceTabSessionIdentity
+        if let snapshot,
+           snapshot.sessionObjectID != target.expectedSourceTabSessionIdentity
         {
             return "source_session_identity_mismatch"
         }
-        if session?.restorationAdmissionFailureMessage != nil {
+        if snapshot?.restorationAdmissionFailureMessage != nil {
             return "restoration_unavailable"
         }
-        if validateSubmissionToken, session?.composerSubmissionToken != target.expectedSubmissionToken {
+        if validateSubmissionToken, snapshot?.composerSubmissionToken != target.expectedSubmissionToken {
             return "submission_token_mismatch"
         }
         if workspaceSwitchInFlight, (target.expectedInitialStartLocation ?? .local) == .local {
@@ -477,10 +504,11 @@ extension AgentModeViewModel {
         activeAttempt: AgentComposerSubmitAttempt? = nil
     ) {
         let liveSourceAgentSessionID = composerSourceAgentSessionID(tabID: target.tabID, session: session)
-        let reportedAttempt = attempt ?? session?.activeComposerSubmitAttempt
-        let reportedActiveAttempt = activeAttempt ?? session?.activeComposerSubmitAttempt
+        let snapshot = runtimeHost.w25_submitTargetSessionSnapshot(for: session)
+        let reportedAttemptID = attempt?.id ?? snapshot?.activeComposerSubmitAttemptID
+        let reportedActiveAttemptID = activeAttempt?.id ?? snapshot?.activeComposerSubmitAttemptID
         Self.steeringDebugLog(
-            "[AgentSubmitTarget] rejected reason=\(reason) attempt=\(reportedAttempt?.id.uuidString ?? "nil") activeClaim=\(reportedActiveAttempt?.id.uuidString ?? "nil") route=\(target.route.rawValue) targetTab=\(target.tabID) expectedRun=\(target.expectedRunID?.uuidString ?? "nil") liveRun=\(session?.runID?.uuidString ?? "nil")"
+            "[AgentSubmitTarget] rejected reason=\(reason) attempt=\(reportedAttemptID?.uuidString ?? "nil") activeClaim=\(reportedActiveAttemptID?.uuidString ?? "nil") route=\(target.route.rawValue) targetTab=\(target.tabID) expectedRun=\(target.expectedRunID?.uuidString ?? "nil") liveRun=\(snapshot?.runID?.uuidString ?? "nil")"
         )
         #if DEBUG
             perfRecorder.event(
@@ -488,73 +516,76 @@ extension AgentModeViewModel {
                 tabID: target.tabID,
                 fields: [
                     "reason": reason,
-                    "attemptID": perfRecorder.shortID(reportedAttempt?.id),
-                    "activeClaimID": perfRecorder.shortID(reportedActiveAttempt?.id),
+                    "attemptID": perfRecorder.shortID(reportedAttemptID),
+                    "activeClaimID": perfRecorder.shortID(reportedActiveAttemptID),
                     "route": target.route.rawValue,
                     "targetTabID": perfRecorder.shortID(target.tabID),
                     "currentTabID": perfRecorder.shortID(currentTabID),
                     "expectedSourceTabSessionIdentity": String(describing: target.expectedSourceTabSessionIdentity),
-                    "liveSourceTabSessionIdentity": session.map { String(describing: ObjectIdentifier($0)) } ?? "nil",
+                    "liveSourceTabSessionIdentity": snapshot.map { String(describing: $0.sessionObjectID) } ?? "nil",
                     "expectedSourceAgentSessionID": perfRecorder.shortID(target.expectedSourceAgentSessionID),
                     "liveSourceAgentSessionID": perfRecorder.shortID(liveSourceAgentSessionID),
                     "expectedPersistentBindingSessionID": perfRecorder.shortID(target.expectedPersistentBindingIdentity?.sessionID),
-                    "livePersistentBindingSessionID": perfRecorder.shortID(session?.persistentSessionBindingIdentity?.sessionID),
+                    "livePersistentBindingSessionID": perfRecorder.shortID(snapshot?.persistentBindingSessionID),
                     "expectedPersistentBindingGeneration": perfRecorder.shortID(target.expectedPersistentBindingIdentity?.generation),
-                    "livePersistentBindingGeneration": perfRecorder.shortID(session?.persistentSessionBindingIdentity?.generation),
+                    "livePersistentBindingGeneration": perfRecorder.shortID(snapshot?.persistentBindingGeneration),
                     "expectedBindingTransitionGeneration": String(target.expectedBindingTransitionGeneration),
-                    "liveBindingTransitionGeneration": session.map { String($0.bindingTransitionGeneration) } ?? "nil",
-                    "liveBindingTransitionInProgress": String(session?.bindingTransitionInProgress ?? false),
+                    "liveBindingTransitionGeneration": snapshot.map { String($0.bindingTransitionGeneration) } ?? "nil",
+                    "liveBindingTransitionInProgress": String(snapshot?.bindingTransitionInProgress ?? false),
                     "expectedRunState": target.expectedRunState.rawValue,
-                    "liveRunState": session?.runState.rawValue ?? "idle",
+                    "liveRunState": snapshot?.runState.rawValue ?? "idle",
                     "expectedRunID": perfRecorder.shortID(target.expectedRunID),
-                    "liveRunID": perfRecorder.shortID(session?.runID),
+                    "liveRunID": perfRecorder.shortID(snapshot?.runID),
                     "expectedRunAttemptID": perfRecorder.shortID(target.expectedRunAttemptID),
-                    "liveRunAttemptID": perfRecorder.shortID(session?.activeRunAttemptID),
+                    "liveRunAttemptID": perfRecorder.shortID(snapshot?.activeRunAttemptID),
                     "expectedSubmissionToken": perfRecorder.shortID(target.expectedSubmissionToken),
-                    "liveSubmissionToken": perfRecorder.shortID(session?.composerSubmissionToken)
+                    "liveSubmissionToken": perfRecorder.shortID(snapshot?.composerSubmissionToken)
                 ]
             )
         #endif
     }
 
-    private func logComposerSubmitClaimAccepted(_ claim: AgentComposerSubmitClaim) {
-        let attempt = claim.attempt
+    private func logComposerSubmitClaimAccepted(
+        _ log: AgentSessionRuntimeHost.W25SubmitClaimAcceptedSnapshot
+    ) {
         Self.steeringDebugLog(
-            "[AgentSubmitClaim] accepted attempt=\(attempt.id) targetTab=\(attempt.sourceTabID) token=\(attempt.capturedSubmissionToken)"
+            "[AgentSubmitClaim] accepted attempt=\(log.attemptID) targetTab=\(log.sourceTabID) token=\(log.capturedSubmissionToken)"
         )
         #if DEBUG
             perfRecorder.event(
                 "agent.submitClaim.accepted",
-                tabID: attempt.sourceTabID,
+                tabID: log.sourceTabID,
                 fields: [
-                    "attemptID": perfRecorder.shortID(attempt.id),
-                    "sourceTabSessionIdentity": String(describing: attempt.sourceTabSessionIdentity),
-                    "capturedSubmissionToken": perfRecorder.shortID(attempt.capturedSubmissionToken),
-                    "liveSubmissionToken": perfRecorder.shortID(claim.sourceSession.composerSubmissionToken),
-                    "inputRevision": String(attempt.inputRevision),
-                    "persistentBindingSessionID": perfRecorder.shortID(claim.sourceSession.persistentSessionBindingIdentity?.sessionID),
-                    "persistentBindingGeneration": perfRecorder.shortID(claim.sourceSession.persistentSessionBindingIdentity?.generation),
-                    "bindingTransitionGeneration": String(claim.sourceSession.bindingTransitionGeneration),
-                    "composerTargetPublishedNil": String(currentTabID != attempt.sourceTabID || ui.composer.props.submitTarget == nil)
+                    "attemptID": perfRecorder.shortID(log.attemptID),
+                    "sourceTabSessionIdentity": log.sourceTabSessionIdentityDescription,
+                    "capturedSubmissionToken": perfRecorder.shortID(log.capturedSubmissionToken),
+                    "liveSubmissionToken": perfRecorder.shortID(log.liveSubmissionToken),
+                    "inputRevision": String(log.inputRevision),
+                    "persistentBindingSessionID": perfRecorder.shortID(log.persistentBindingSessionID),
+                    "persistentBindingGeneration": perfRecorder.shortID(log.persistentBindingGeneration),
+                    "bindingTransitionGeneration": String(log.bindingTransitionGeneration),
+                    "composerTargetPublishedNil": String(currentTabID != log.sourceTabID || ui.composer.props.submitTarget == nil)
                 ]
             )
         #endif
     }
 
-    private func logComposerSubmitClaimRelease(_ claim: AgentComposerSubmitClaim, accepted: Bool) {
-        let attempt = claim.attempt
+    private func logComposerSubmitClaimRelease(
+        _ log: AgentSessionRuntimeHost.W25SubmitClaimReleaseSnapshot,
+        accepted: Bool
+    ) {
         Self.steeringDebugLog(
-            "[AgentSubmitClaim] release accepted=\(accepted) attempt=\(attempt.id) targetTab=\(attempt.sourceTabID) activeClaim=\(claim.sourceSession.activeComposerSubmitAttempt?.id.uuidString ?? "nil")"
+            "[AgentSubmitClaim] release accepted=\(accepted) attempt=\(log.attemptID) targetTab=\(log.sourceTabID) activeClaim=\(log.activeClaimID?.uuidString ?? "nil")"
         )
         #if DEBUG
             perfRecorder.event(
                 accepted ? "agent.submitClaim.released" : "agent.submitClaim.releaseSkipped",
-                tabID: attempt.sourceTabID,
+                tabID: log.sourceTabID,
                 fields: [
-                    "attemptID": perfRecorder.shortID(attempt.id),
-                    "activeClaimID": perfRecorder.shortID(claim.sourceSession.activeComposerSubmitAttempt?.id),
-                    "sourceTabSessionIdentity": String(describing: attempt.sourceTabSessionIdentity),
-                    "liveSourceTabSessionIdentity": String(describing: ObjectIdentifier(claim.sourceSession)),
+                    "attemptID": perfRecorder.shortID(log.attemptID),
+                    "activeClaimID": perfRecorder.shortID(log.activeClaimID),
+                    "sourceTabSessionIdentity": log.sourceTabSessionIdentityDescription,
+                    "liveSourceTabSessionIdentity": log.liveSourceTabSessionIdentityDescription,
                     "currentTabID": perfRecorder.shortID(currentTabID)
                 ]
             )
@@ -571,18 +602,20 @@ extension AgentModeViewModel {
     }
 
     func oracleToolSettlementCallbacks(tabID: UUID, sessionID: UUID?, runID: UUID?, invocationID: UUID, toolName: String) -> OracleToolSettlementCallbacks? {
-        guard let session = sessions[tabID], let sessionID, let runID,
-              session.activeAgentSessionID == sessionID, session.runID == runID else { return nil }
-        return runService.oracleToolSettlementCallbacks(session: session, invocationID: invocationID, toolName: toolName, isOwnerCurrent: { [weak self, weak session] in
-            guard let self, let session else { return false }
-            return sessions[tabID] === session
-        })
+        _ = runService
+        return runtimeHost.w25_oracleToolSettlementCallbacks(
+            tabID: tabID,
+            sessionID: sessionID,
+            runID: runID,
+            invocationID: invocationID,
+            toolName: toolName
+        )
     }
 
     /// Cancel all active MCP tool executions for a given runID.
     @discardableResult
     func cancelActiveToolsForRun(runID: UUID, reason: String? = nil) -> Int {
-        mcpRunToolCanceller(runID, reason)
+        runtimeHost.w25_cancelActiveToolsForRun(runID: runID, reason: reason)
     }
 
     // MARK: - Share Thoughts (MCP Tool Support)
@@ -593,9 +626,9 @@ extension AgentModeViewModel {
     func shareThoughts(_ thoughts: String, title: String? = nil, tabID: UUID? = nil) {
         guard let resolvedTabID = tabID ?? currentTabID else { return }
         let session = session(for: resolvedTabID)
-        guard AgentSessionRunStartRuntime.appendSharedThoughts(thoughts, title: title, to: session) else { return }
+        _ = persistenceRuntime
+        guard runtimeHost.w25_shareThoughts(thoughts, title: title, tabID: resolvedTabID) else { return }
         updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: resolvedTabID)
     }
 
     func shareThoughts(
@@ -604,7 +637,7 @@ extension AgentModeViewModel {
         target: AgentSessionLifecycleAuthority.MutationTarget
     ) throws {
         _ = try requireCurrentAgentSessionLifecycleTarget(target, intent: .shareThoughts)
-        if let session = sessions[target.tabID], let message = session.operationAdmissionFailureMessage {
+        if let message = runtimeHost.w25_operationAdmissionFailureMessage(tabID: target.tabID) {
             throw MCPError.invalidParams(message)
         }
         shareThoughts(thoughts, title: title, tabID: target.tabID)
@@ -624,98 +657,50 @@ extension AgentModeViewModel {
         lifecycleTarget: AgentSessionLifecycleAuthority.MutationTarget? = nil
     ) async throws -> UserInstructionResponse {
         let original = session(for: tabID)
-        guard let sessionID = original.activeAgentSessionID,
-              let writer = try? runtimeWriter(sessionID: sessionID),
-              writer.scope === runtimeSessionStore, writer.session === original
-        else {
-            throw MCPError.invalidParams("The Agent session is unavailable for its instruction wait.")
-        }
-        let bindingToken = original.currentRestorationBindingToken
-        let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-        guard sessions[tabID] === original, session === original,
-              session.currentRestorationBindingToken == bindingToken
-        else {
-            throw MCPError.invalidParams("The Agent session changed while preparing to wait.")
-        }
-        if let message = session.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        if let lifecycleTarget {
-            _ = try requireCurrentAgentSessionLifecycleTarget(
-                lifecycleTarget,
-                intent: .waitForInstruction
-            )
-        }
-
-        guard case let .success(command) = writer.admitCommand() else {
-            throw MCPError.invalidParams("The Agent session changed while preparing to wait.")
-        }
-        try linkExecutionRuntime.replacePriorInstructionWait(command: command)
-        guard command.isCurrent else { throw MCPError.invalidParams("The Agent session changed while replacing its wait.") }
-        let waitID = UUID()
-
-        // Check for queued instructions first
-        if let queuedText = AgentSessionRunStartRuntime.dequeueWaitingInstruction(for: session) {
-            let inputFence = AgentRunStartStopFence(session: session)
-            var returnedInstruction = false
-            defer {
-                // Dequeue owns this original input until physical return, including both
-                // augmentation and optional Read proof. Never restore into a rebound payload.
-                if !returnedInstruction, sessions[session.tabID] === session,
-                   inputFence.binding == session.persistentSessionBindingIdentity
-                {
-                    if inputFence.permitsStart(of: session) {
-                        AgentSessionRunStartRuntime.requeueWaitingInstruction(queuedText, for: session)
-                    } else if let draft = draftRuntime.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
-                        restoreComposerDraft(
-                            tabID: session.tabID, text: draft,
-                            message: "Restored local queued instruction after refused preparation",
-                            strategy: .prependAlways
-                        )
-                    }
-                }
-            }
-            let text = await augmentUserMessageForProviderSend(
-                queuedText.providerText,
-                agent: session.selectedAgent,
-                session: session,
-                skipsSlashExpansion: queuedText.skipsSlashExpansion
-            )
-            guard command.isCurrent, sessions[tabID] === session, session.currentRestorationBindingToken == bindingToken,
-                  session.operationAdmissionFailureMessage == nil
-            else {
-                throw MCPError.invalidParams("The Agent session changed while preparing its queued instruction.")
-            }
-            // The queue stored undecorated text; this is the immediate-continuation variant of the
-            // waiting-instruction dispatch, so it renders the membership revision that is current
-            // now. Returning the response *is* the acceptance boundary here: the provider consumes it
-            // as this wait's result with no further failure point.
-            let dispatchID = AgentSessionLinkPromptDispatchID.waitingContinuation(waitID: waitID)
-            let monitoring = linkExecutionRuntime.agentSessionLinkDecoratedProviderText(text, session: session, dispatchID: dispatchID)
-            let proof = await linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: monitoring.claim)
-            guard command.isCurrent else { throw CancellationError() }
-            if monitoring.claim?.localInput != nil {
-                guard !Task.isCancelled, sessions[session.tabID] === session, inputFence.permitsStart(of: session) else { throw CancellationError() }
-                if let lifecycleTarget {
-                    _ = try requireCurrentAgentSessionLifecycleTarget(lifecycleTarget, intent: .waitForInstruction)
-                }
-            }
-            // This immediate return genuinely bypasses the installed continuation's handoff.
-            let released = linkExecutionRuntime.agentSessionLinkHandoffProviderInput(
-                for: session, dispatchID: dispatchID, claim: monitoring.claim, proof: proof, isInstructionResult: true
-            )
-            guard !released.mustAbortDispatch else { throw CancellationError() }
-            let response = UserInstructionResponse(text: released.text(text), timedOut: false, elapsedSeconds: 0)
-            linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(released.claim)
-            returnedInstruction = true
-            return response
-        }
-
+        _ = linkExecutionRuntime
         // Compose the existing cancellation owner now; a timeout must not need a live VM to
         // lazily create execution services, including for an otherwise unowned instruction wait.
         if timeoutSeconds != nil { _ = runService }
-        return try await linkExecutionRuntime.waitForInstruction(
-            command: command, waitID: waitID, prompt: prompt, timeoutSeconds: timeoutSeconds
+        let host = runtimeHost
+        let originalObjectID = ObjectIdentifier(original)
+        return try await host.w25_waitForNextUserInstruction(
+            tabID: tabID,
+            expectedSessionObjectID: originalObjectID,
+            prompt: prompt,
+            timeoutSeconds: timeoutSeconds,
+            ensureSessionReady: { [weak self] in
+                guard let self else { return originalObjectID }
+                let ready = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+                return ObjectIdentifier(ready)
+            },
+            requireLifecycleTarget: lifecycleTarget.map { target in
+                { [weak self] in
+                    guard let self else {
+                        throw MCPError.invalidParams("The Agent session changed while preparing to wait.")
+                    }
+                    _ = try requireCurrentAgentSessionLifecycleTarget(
+                        target,
+                        intent: .waitForInstruction
+                    )
+                }
+            },
+            augmentProviderText: { [weak self] providerText, agent, skipsSlashExpansion in
+                guard let self, let liveSession = sessions[tabID] else { return providerText }
+                return await augmentUserMessageForProviderSend(
+                    providerText,
+                    agent: agent,
+                    session: liveSession,
+                    skipsSlashExpansion: skipsSlashExpansion
+                )
+            },
+            restoreComposerDraft: { [weak self] draft in
+                self?.restoreComposerDraft(
+                    tabID: tabID,
+                    text: draft,
+                    message: "Restored local queued instruction after refused preparation",
+                    strategy: .prependAlways
+                )
+            }
         )
     }
 
@@ -773,10 +758,7 @@ extension AgentModeViewModel {
     }
 
     func canPresentAskUserInteraction(tabID: UUID) -> Bool {
-        guard let session = sessions[tabID], let sessionID = session.activeAgentSessionID,
-              let writer = try? runtimeWriter(sessionID: sessionID) else { return false }
-        // Loading may still be needed; availability requires a stable owner, not completed hydration.
-        return writer.scope === runtimeSessionStore && writer.session === session && !runtimeSessionStore.isRetiring
+        runtimeHost.w25_canPresentAskUserInteraction(tabID: tabID)
     }
 
     func askUserInteraction(
@@ -807,45 +789,41 @@ extension AgentModeViewModel {
     ) async throws -> AgentAskUserResponse {
         try Task.checkCancellation()
         let original = session(for: tabID)
-        guard let sessionID = original.activeAgentSessionID,
-              let writer = try? runtimeWriter(sessionID: sessionID),
-              writer.scope === runtimeSessionStore, writer.session === original
-        else {
-            throw MCPError.invalidParams("The Agent session is unavailable for its question.")
-        }
-        let bindingToken = original.currentRestorationBindingToken
-        let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-        try Task.checkCancellation()
-        guard sessions[tabID] === original, session === original,
-              session.currentRestorationBindingToken == bindingToken
-        else {
-            throw MCPError.invalidParams("The Agent session changed while preparing its question.")
-        }
-        if let message = session.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        if let lifecycleTarget {
-            _ = try requireCurrentAgentSessionLifecycleTarget(lifecycleTarget, intent: .askUser)
-        }
-        guard case let .success(command) = writer.admitCommand() else {
-            throw MCPError.invalidParams("The Agent session changed while preparing its question.")
-        }
-        if let preparePresentation {
-            // Sample management after hydration. The reveal can suspend while switching tabs.
-            try await preparePresentation(command)
-            try Task.checkCancellation()
-            if let lifecycleTarget {
-                _ = try requireCurrentAgentSessionLifecycleTarget(lifecycleTarget, intent: .askUser)
-            }
-        }
-        return try await interactionRuntime.askUser(command: command, interaction: interaction)
+        _ = persistenceRuntime
+        let host = runtimeHost
+        let originalObjectID = ObjectIdentifier(original)
+        return try await host.w25_askUser(
+            tabID: tabID,
+            expectedSessionObjectID: originalObjectID,
+            interaction: interaction,
+            approvalStore: applyEditsApprovalStore,
+            ensureSessionReady: { [weak self] in
+                guard let self else { return originalObjectID }
+                let ready = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+                return ObjectIdentifier(ready)
+            },
+            requireLifecycleTarget: lifecycleTarget.map { target in
+                { [weak self] in
+                    guard let self else {
+                        throw MCPError.invalidParams("The Agent session changed while preparing its question.")
+                    }
+                    _ = try requireCurrentAgentSessionLifecycleTarget(target, intent: .askUser)
+                }
+            },
+            preparePresentation: preparePresentation
+        )
     }
 
     #if DEBUG
         func test_settleRejectedACPSteeringSubmission(
             id: UUID, session: TabSession, stopFence: AgentRunStartStopFence
         ) {
-            runService.settleRejectedACPSteeringSubmission(id: id, session: session, stopFence: stopFence)
+            _ = runService
+            runtimeHost.w25_test_settleRejectedACPSteeringSubmission(
+                id: id,
+                session: session,
+                stopFence: stopFence
+            )
         }
 
         func test_submitWaitingClaudeAttachment(
@@ -853,8 +831,10 @@ extension AgentModeViewModel {
             text: String,
             attachment: AgentFileAttachment
         ) -> UserTurnSubmissionResult {
-            submitPreparedUserTurn(
-                tabID: session.tabID, session: session, trimmedText: text,
+            let tabID = sessions.first(where: { $0.value === session })?.key
+                ?? runtimeHost.w25_sessionTabID(for: session)
+            return submitPreparedUserTurn(
+                tabID: tabID, session: session, trimmedText: text,
                 attachmentsToSend: [attachment], taggedFilesToSend: [], activeWorkflow: nil
             )
         }
@@ -862,8 +842,12 @@ extension AgentModeViewModel {
         func test_resumeStaleACPFlush(
             session: TabSession, runID: UUID, runAttemptID: UUID, stopFence: AgentRunStartStopFence
         ) {
-            runService.test_resumeStaleACPFlush(
-                session: session, runID: runID, runAttemptID: runAttemptID, stopFence: stopFence
+            _ = runService
+            runtimeHost.w25_test_resumeStaleACPFlush(
+                session: session,
+                runID: runID,
+                runAttemptID: runAttemptID,
+                stopFence: stopFence
             )
         }
 
@@ -871,8 +855,11 @@ extension AgentModeViewModel {
             _ instructions: [TabSession.ACPSteeringInstruction],
             session: TabSession, stopFence: AgentRunStartStopFence
         ) {
-            runService.test_requeueDequeuedACPSteeringAfterStop(
-                instructions, session: session, stopFence: stopFence
+            _ = runService
+            runtimeHost.w25_test_requeueDequeuedACPSteeringAfterStop(
+                instructions,
+                session: session,
+                stopFence: stopFence
             )
         }
     #endif
@@ -883,7 +870,14 @@ extension AgentModeViewModel {
         intent: DomainAgentRunCancellationIntent,
         origin: AgentModeRunService.CancellationOrigin
     ) -> (@MainActor () async -> Void)? {
-        interactionRuntime.prepareRunCancellation(session: session, intent: intent, origin: origin, links: linkExecutionRuntime)
+        _ = persistenceRuntime
+        _ = linkExecutionRuntime
+        return runtimeHost.w25_prepareAgentRunCancellation(
+            session: session,
+            intent: intent,
+            origin: origin,
+            approvalStore: applyEditsApprovalStore
+        )
     }
 
     // MARK: - Helpers
@@ -894,10 +888,19 @@ extension AgentModeViewModel {
         initialMessage: String,
         assumeFreshProvider: Bool = false
     ) async -> String {
-        await providerInputRuntime.buildInitialThreadMessageIfNeeded(
-            session: session, initialMessage: initialMessage, assumeFreshProvider: assumeFreshProvider,
-            input: { self.captureInitialThreadInput(tabID: tabID, workspace: self.providerWorkspaceSource(tabID: tabID, session: session)) },
-            isCurrent: { true }
+        await runtimeHost.w25_buildInitialThreadMessageIfNeeded(
+            tabID: tabID,
+            expectedSessionObjectID: ObjectIdentifier(session),
+            initialMessage: initialMessage,
+            assumeFreshProvider: assumeFreshProvider,
+            providerInput: providerInputRuntime,
+            captureInput: { [weak self] in
+                guard let self, let live = sessions[tabID] else { return nil }
+                return captureInitialThreadInput(
+                    tabID: tabID,
+                    workspace: providerWorkspaceSource(tabID: tabID, session: live)
+                )
+            }
         )
     }
 
@@ -984,7 +987,7 @@ extension AgentModeViewModel {
     }
 
     private func latestAssistantPreviewText(in session: TabSession) -> String? {
-        AgentTranscriptIO.latestAssistantPreviewText(from: session.transcript)
+        runtimeHost.w25_latestAssistantPreviewText(for: session)
     }
 
     /// Check if a tab has an active agent run
@@ -993,57 +996,57 @@ extension AgentModeViewModel {
     }
 
     func runState(for tabID: UUID) -> AgentSessionRunState {
-        sessions[tabID]?.runState ?? .idle
+        runtimeHost.w25_runState(forTabID: tabID)
     }
 
     func isTabWaiting(_ tabID: UUID) -> Bool {
-        guard let session = sessions[tabID] else { return false }
-        return session.runState == .waitingForUser || session.runState == .waitingForQuestion || session.runState == .waitingForApproval
+        let state = runState(for: tabID)
+        return state == .waitingForUser || state == .waitingForQuestion || state == .waitingForApproval
     }
 
     /// Get pending structured ask_user interaction for a tab (for UI)
     func pendingAskUser(for tabID: UUID?) -> AgentAskUserPendingState? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingAskUser
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingAskUser(forTabID: tabID)
     }
 
     func pendingUserInputRequest(for tabID: UUID?) -> AgentRequestUserInputRequest? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingUserInputRequest
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingUserInputRequest(forTabID: tabID)
     }
 
     func pendingApproval(for tabID: UUID?) -> AgentApprovalRequest? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingApproval
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingApproval(forTabID: tabID)
     }
 
     func pendingCodexHookReview(for tabID: UUID?) -> AgentCodexHookReviewRequest? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingCodexHookReview
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingCodexHookReview(forTabID: tabID)
     }
 
     func pendingPermissionsRequest(for tabID: UUID?) -> AgentPermissionsRequest? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingPermissionsRequest
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingPermissionsRequest(forTabID: tabID)
     }
 
     func pendingMCPElicitationRequest(for tabID: UUID?) -> AgentMCPElicitationRequest? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingMCPElicitationRequest
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingMCPElicitationRequest(forTabID: tabID)
     }
 
     func pendingApplyEditsReview(for tabID: UUID?) -> PendingApplyEditsReview? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingApplyEditsReview
+        guard let tabID else { return nil }
+        return runtimeHost.w25_pendingApplyEditsReview(forTabID: tabID)
     }
 }
 
 extension AgentModeViewModel {
     func closeOracleBackgroundWindowAdmission() {
-        runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).closeOracleBackgroundAdmission()
+        runtimeHost.w25_closeOracleBackgroundWindowAdmission(approvalStore: applyEditsApprovalStore)
     }
 
     func joinOracleBackgroundWindowDrain() async {
-        await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).joinOracleBackgroundDrain()
+        await runtimeHost.w25_joinOracleBackgroundWindowDrain(approvalStore: applyEditsApprovalStore)
     }
 }
