@@ -183,12 +183,15 @@ extension CodexAgentModeCoordinator {
         }
         if let fallbackSignature,
            let key = Self.bashExecutionKey(invocationID: nil, fallbackSignature: fallbackSignature),
-           let state = session.bashLiveExecutionByKey[key]
+           let state = session.bashLiveExecutionByKey[key],
+           invocationID == nil || (state.invocationID == nil && state.command != nil && processID == nil)
         {
             return (key, state)
         }
         if let processID,
-           let match = session.bashLiveExecutionByKey.first(where: { Self.processIDsMatch($0.value.processID, processID) })
+           let match = session.bashLiveExecutionByKey.first(where: {
+               (invocationID == nil || $0.value.invocationID == nil) && Self.processIDsMatch($0.value.processID, processID)
+           })
         {
             return (match.key, match.value)
         }
@@ -240,16 +243,21 @@ extension CodexAgentModeCoordinator {
         {
             return index
         }
+        // After retention drops a command, its late output must not match a different
+        // invocation through a reused process ID or two empty argument lists.
         let normalizedProcessID = processID?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let normalizedProcessID, !normalizedProcessID.isEmpty {
             return session.items.lastIndex(where: {
-                Self.processIDsMatch(Self.commandProcessID(of: $0, in: session), normalizedProcessID)
+                (invocationID == nil || $0.toolInvocationID == nil)
+                    && Self.processIDsMatch(Self.commandProcessID(of: $0, in: session), normalizedProcessID)
             })
         }
+        guard invocationID == nil || argsJSON?.isEmpty == false else { return nil }
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         let signatureHash = fallbackSignature.hashValue
         return session.items.lastIndex(where: {
-            Self.commandSignatureHash(of: $0, in: session) == signatureHash
+            (invocationID == nil || $0.toolInvocationID == nil)
+                && Self.commandSignatureHash(of: $0, in: session) == signatureHash
                 && Self.canonicalNativeToolFallbackSignature(toolName: "bash", argsJSON: $0.toolArgsJSON) == fallbackSignature
         })
     }
@@ -589,7 +597,8 @@ extension CodexAgentModeCoordinator {
            let processID = runningUpdate.processID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !processID.isEmpty,
            let transcriptItem = session.items.last(where: {
-               Self.processIDsMatch(Self.commandProcessID(of: $0, in: session), processID)
+               (runningUpdate.invocationID == nil || $0.toolInvocationID == nil)
+                   && Self.processIDsMatch(Self.commandProcessID(of: $0, in: session), processID)
            })
         {
             let parsed = BashToolResultParser.parseMetadata(raw: transcriptItem.toolResultJSON)
@@ -1049,6 +1058,10 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession
     ) {
         let key = commandRunningUpdateKey(runningUpdate)
+        if let previous = session.pendingCommandRunningByKey[key]?.invocationID,
+           let incoming = runningUpdate.invocationID, previous != incoming {
+            flushCommandExecutionRunningUpdates(session: session)
+        }
         let didMerge = session.pendingCommandRunningByKey[key] != nil
         if let existing = session.pendingCommandRunningByKey[key] {
             session.pendingCommandRunningByKey[key] = mergeCommandRunningUpdates(existing, with: runningUpdate)

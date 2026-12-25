@@ -2728,6 +2728,39 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
 @MainActor
 final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
     #if DEBUG
+        func testLateCommandOutputCannotChangeAnotherInvocationAfterTrimming() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            for processID in [nil, "reused"] as [String?] {
+                let session = AgentTabSession(tabID: UUID())
+                session.selectedAgent = .codexExec
+                let old = UUID(), current = UUID()
+                let rows = [old, current].enumerated().map { index, id in
+                    AgentChatItem.toolResult(name: "bash", invocationID: id, resultJSON: BashToolResultParser.resultJSON(
+                        statusWord: "failed", command: "run", processID: processID, output: "failed", exitCode: 1
+                    ), isError: true, sequenceIndex: index)
+                }
+                session.setItemsSilently(rows, reason: .testOverride)
+                let late = CodexNativeSessionController.CommandExecutionRunningUpdate(
+                    invocationID: old, processID: processID, appendedOutput: " old"
+                )
+                XCTAssertTrue(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(late, session: session))
+                session.setItemsSilentlyForRetentionCompaction([rows[1]])
+                XCTAssertFalse(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(late, session: session))
+
+                // During a run the two updates can enter the same batch before either is applied.
+                session.runState = .running
+                coordinator.enqueueCommandExecutionRunningUpdate(late, session: session)
+                coordinator.enqueueCommandExecutionRunningUpdate(
+                    .init(invocationID: current, processID: processID, appendedOutput: " current"), session: session
+                )
+                coordinator.flushCommandExecutionRunningUpdates(session: session)
+                let kept = try XCTUnwrap(session.items.first { $0.id == rows[1].id })
+                XCTAssertEqual(BashToolResultParser.parse(raw: kept.toolResultJSON, argsJSON: nil).output, "failed current")
+                XCTAssertEqual(session.bashLiveExecutionByKey.values.first { $0.invocationID == old }?.output, " old")
+            }
+        }
+
         func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
