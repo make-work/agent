@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -184,11 +185,62 @@ final class AgentSessionWorktreeRuntime {
         let retireProvider: @MainActor (AgentTabSession) async -> Void
     }
 
+    struct WorktreeBindingsChange: Equatable, Sendable {
+        let tabID: UUID
+        let sessionID: UUID?
+        let bindingSummaries: [AgentSessionWorktreeBindingSummary]
+    }
+
+    struct OversightLocationSnapshot: Equatable, Sendable {
+        let windowID: Int
+        let workspaceID: UUID
+        let tabID: UUID
+        let sessionID: UUID
+        let persistentBindingGeneration: UUID?
+        let bindingTransitionGeneration: UInt64
+        let label: String
+
+        init(_ projection: AgentSessionLinkLocationProjection) {
+            windowID = projection.endpoint.windowID
+            workspaceID = projection.endpoint.workspaceID
+            tabID = projection.endpoint.tabID
+            sessionID = projection.endpoint.sessionID
+            persistentBindingGeneration = projection.endpoint.persistentBindingGeneration
+            bindingTransitionGeneration = projection.endpoint.bindingTransitionGeneration
+            label = projection.label
+        }
+
+        var projection: AgentSessionLinkLocationProjection {
+            AgentSessionLinkLocationProjection(
+                endpoint: DomainAgentSessionLinkEndpointIdentity(
+                    windowID: windowID,
+                    workspaceID: workspaceID,
+                    tabID: tabID,
+                    sessionID: sessionID,
+                    persistentBindingGeneration: persistentBindingGeneration,
+                    bindingTransitionGeneration: bindingTransitionGeneration
+                ),
+                label: label
+            )
+        }
+    }
+
+    struct CommitBindingsResult: Equatable, Sendable {
+        let previousBindings: [AgentSessionWorktreeBinding]
+        let change: WorktreeBindingsChange
+    }
+
+    struct InAppGitBranchSwitchOutcome: Equatable, Sendable {
+        let didUpdateBinding: Bool
+        let didAppendNote: Bool
+        let change: WorktreeBindingsChange
+    }
+
     struct Presentation {
-        let gateChanged: @MainActor (AgentTabSession) -> Void
-        let location: @MainActor (AgentTabSession) -> AgentSessionLinkLocationProjection?
-        let bindingsChanged: @MainActor (AgentTabSession, AgentSessionLinkLocationProjection?) -> Void
-        let recoveryChanged: @MainActor (AgentTabSession) -> Void
+        let gateChanged: @Sendable (UUID) async -> Void
+        let location: @Sendable (UUID) async -> OversightLocationSnapshot?
+        let bindingsChanged: @Sendable (WorktreeBindingsChange, OversightLocationSnapshot?) async -> Void
+        let recoveryChanged: @Sendable () async -> Void
     }
 
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
@@ -299,7 +351,10 @@ final class AgentSessionWorktreeRuntime {
         func ownsOrigin() -> Bool {
             command.writer.ownsPersistentClaim && session.currentRestorationBindingToken == command.identity.restoration
         }
-        defer {
+        var gateReleased = false
+        func releaseGateSynchronously() -> Bool {
+            guard !gateReleased else { return false }
+            gateReleased = true
             endPendingOperation()
             // Release only this operation's resource leases, including after claim loss. A direct
             // successor setter clears the token, so old cleanup cannot release a successor gate.
@@ -309,7 +364,18 @@ final class AgentSessionWorktreeRuntime {
             if session.executionLocationChangeOwner == gateOwner {
                 session.isChangingExecutionLocation = false
             }
-            if ownsOrigin() { presentation?.gateChanged(session) }
+            return ownsOrigin()
+        }
+        func releaseGateAndNotify() async {
+            if releaseGateSynchronously() {
+                await presentation?.gateChanged(session.tabID)
+            }
+        }
+        defer {
+            if releaseGateSynchronously(), let gateChanged = presentation?.gateChanged {
+                let tabID = session.tabID
+                Task { await gateChanged(tabID) }
+            }
         }
         func requireCurrent() throws {
             guard command.isCurrent, resources.isCurrent(), session.worktreeBindings == previousBindings,
@@ -346,7 +412,7 @@ final class AgentSessionWorktreeRuntime {
             session.isChangingExecutionLocation = true
             session.executionLocationChangeOwner = gateOwner
             ownsExecutionLocationGate = true
-            presentation?.gateChanged(session)
+            await presentation?.gateChanged(session.tabID)
             try await Self.requireIdleProvider(session)
             try requireCurrent()
             try Self.requireIdle(session, ownsExecutionLocationGate: true)
@@ -386,7 +452,7 @@ final class AgentSessionWorktreeRuntime {
             guard command.writer.isCurrent, resources.isCurrent() else {
                 return .failure(.init(operation: .save, tabID: session.tabID, message: "The originating writer or workspace changed before persistence."))
             }
-            return await Task<Result<Void, AgentSessionPersistenceFailure>, Never> { @MainActor in
+            return await Task<Result<Void, AgentSessionPersistenceFailure>, Never> {
                 guard command.writer.isCurrent, resources.isCurrent() else {
                     return .failure(.init(operation: .save, tabID: session.tabID, message: "The originating writer changed before persistence."))
                 }
@@ -475,12 +541,16 @@ final class AgentSessionWorktreeRuntime {
                 _ = try await materializer.commit(preparation)
                 ownershipCommitted = true
             }
+            let links = scope.linkExecution
+            let previousCanonicalLocation = links?.canonicalOversightLocationProjection(forTabID: session.tabID)
+            let previousLocation: OversightLocationSnapshot? = if previousCanonicalLocation == nil, let location = presentation?.location {
+                await location(session.tabID)
+            } else {
+                nil
+            }
             try await revalidate()
             try Task.checkCancellation()
             guard !executionRootsChanged || !session.runState.isActive else { throw TransitionError.stale }
-            let links = scope.linkExecution
-            let previousCanonicalLocation = links?.canonicalOversightLocationProjection(forTabID: session.tabID)
-            let previousLocation = previousCanonicalLocation == nil ? presentation?.location(session) : nil
             let publish: @MainActor () throws -> Void = {
                 try requireCurrent()
                 try Task.checkCancellation()
@@ -491,7 +561,6 @@ final class AgentSessionWorktreeRuntime {
             bindingsPublished = true
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
-            presentation?.bindingsChanged(session, previousLocation)
             if let before = previousCanonicalLocation,
                let after = links?.canonicalOversightLocationProjection(forTabID: session.tabID),
                before.endpoint == after.endpoint, before.label != after.label
@@ -499,6 +568,12 @@ final class AgentSessionWorktreeRuntime {
                 AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
             }
             afterCommit?()
+            let change = WorktreeBindingsChange(
+                tabID: session.tabID,
+                sessionID: session.activeAgentSessionID,
+                bindingSummaries: desiredBindings.worktreeBindingSummaries
+            )
+            await presentation?.bindingsChanged(change, previousLocation)
             if requiresAcknowledgedSave {
                 switch await saveOrigin() {
                 case .success:
@@ -509,6 +584,7 @@ final class AgentSessionWorktreeRuntime {
                     throw PartialTransition(writer: command.identity, bindingsPublished: true, providerRetired: providerContextInvalidated, recoverySaved: false, detail: failure.message)
                 }
             }
+            await releaseGateAndNotify()
             // Return the committed value, never fields from a tab's later occupant.
             return desiredBindings
         } catch {
@@ -542,17 +618,168 @@ final class AgentSessionWorktreeRuntime {
                     detail = "The worktree switch did not apply. The previous execution binding is unchanged, but its provider runtime was retired. The next user message will restart at the previous location using the retained handoff; no turn was replayed. Cause: \(detail)"
                     session.appendItem(.system(detail, sequenceIndex: session.nextSequenceIndex))
                     session.isDirty = true
-                    presentation?.recoveryChanged(session)
+                    await presentation?.recoveryChanged()
                     if case .success = await saveOrigin() { saved = true }
                     if !saved, command.writer.isCurrent { scope.persistence.scheduleSave(for: session) }
                 }
+                await releaseGateAndNotify()
                 throw PartialTransition(writer: command.identity, bindingsPublished: bindingsPublished, providerRetired: providerContextInvalidated, recoverySaved: saved, detail: detail, cause: error)
             }
+            await releaseGateAndNotify()
             if MCPDomainMutationCommitContext.controller != nil, error is MCPError {
                 throw DomainMutationRefusedBeforeEffects(error)
             }
             throw error
         }
+    }
+
+    @discardableResult
+    func commitBindings(
+        _ bindings: [AgentSessionWorktreeBinding],
+        to session: AgentTabSession
+    ) -> CommitBindingsResult? {
+        let previous = session.worktreeBindings
+        guard previous != bindings else { return nil }
+        session.worktreeBindings = bindings
+        session.isDirty = true
+        scope?.persistence.scheduleSave(for: session)
+        return CommitBindingsResult(
+            previousBindings: previous,
+            change: WorktreeBindingsChange(
+                tabID: session.tabID,
+                sessionID: session.activeAgentSessionID,
+                bindingSummaries: bindings.worktreeBindingSummaries
+            )
+        )
+    }
+
+    func recordInAppGitBranchSwitch(
+        tabID: UUID,
+        isPrimaryRoot: Bool,
+        candidatePaths: [String],
+        branch: String,
+        head: String?,
+        noteText: String,
+        activeRunAtSwitchStart: Bool
+    ) -> InAppGitBranchSwitchOutcome? {
+        guard let session = scope?.sessions[tabID] else { return nil }
+        let update = Self.updatedWorktreeBindingsAfterBranchSwitch(
+            session.worktreeBindings,
+            switchedCheckoutCandidatePaths: candidatePaths,
+            branch: branch,
+            head: head
+        )
+        if update.didUpdate {
+            session.worktreeBindings = update.bindings
+            session.isDirty = true
+        }
+        let switchedCheckoutIsRelevant = Self.branchSwitchIsProviderContextRelevant(
+            worktreeBindings: session.worktreeBindings,
+            switchedCheckoutCandidatePaths: candidatePaths,
+            isPrimaryRoot: isPrimaryRoot,
+            didUpdateMatchingWorktreeBinding: update.didUpdate
+        )
+        let shouldAppendNote = switchedCheckoutIsRelevant && (session.deservesProviderVisibleBranchSwitchNote || activeRunAtSwitchStart)
+        if shouldAppendNote {
+            session.appendItem(.system(noteText))
+        } else if update.didUpdate {
+            session.isDirty = true
+        }
+        if shouldAppendNote || update.didUpdate {
+            scope?.persistence.scheduleSave(for: session)
+        }
+        return InAppGitBranchSwitchOutcome(
+            didUpdateBinding: update.didUpdate,
+            didAppendNote: shouldAppendNote,
+            change: WorktreeBindingsChange(
+                tabID: session.tabID,
+                sessionID: session.activeAgentSessionID,
+                bindingSummaries: session.worktreeBindings.worktreeBindingSummaries
+            )
+        )
+    }
+
+    func primaryExecutionWorktreeIndicator(
+        forTabID tabID: UUID,
+        fallbackWorkspacePath: String?,
+        fallbackSummaries: [AgentSessionWorktreeBindingSummary]
+    ) -> AgentWorktreeIndicator? {
+        if let session = scope?.sessions[tabID],
+           let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
+               in: session.worktreeBindings,
+               fallbackWorkspacePath: fallbackWorkspacePath
+           )
+        {
+            return AgentWorktreeIndicatorResolver.indicator(for: binding.summary)
+        }
+        let indicators = AgentWorktreeIndicatorResolver.indicators(for: fallbackSummaries)
+        let primaryWorkspacePath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(fallbackWorkspacePath)
+        return primaryWorkspacePath.flatMap { primaryPath in
+            indicators.first { AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.logicalRootPath) == primaryPath }
+        } ?? (primaryWorkspacePath == nil && indicators.count == 1 ? indicators[0] : nil)
+    }
+
+    struct ExecutionDestinationIdentity: Equatable, Sendable {
+        let repositoryID: String?
+        let worktreeID: String?
+        let path: String?
+    }
+
+    nonisolated static func executionRootMappings(
+        _ bindings: [AgentSessionWorktreeBinding]
+    ) -> [String: ExecutionDestinationIdentity] {
+        bindings.reduce(into: [:]) { mappings, binding in
+            let logical = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.logicalRootPath) ?? binding.logicalRootPath
+            mappings[logical] = ExecutionDestinationIdentity(
+                repositoryID: binding.repositoryID,
+                worktreeID: binding.worktreeID,
+                path: AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.worktreeRootPath) ?? binding.worktreeRootPath
+            )
+        }
+    }
+
+    nonisolated static func branchSwitchIsProviderContextRelevant(
+        worktreeBindings: [AgentSessionWorktreeBinding],
+        switchedCheckoutCandidatePaths: [String],
+        isPrimaryRoot: Bool,
+        didUpdateMatchingWorktreeBinding: Bool
+    ) -> Bool {
+        if didUpdateMatchingWorktreeBinding { return true }
+        let candidateIdentities = Set(switchedCheckoutCandidatePaths.compactMap(CheckoutPathIdentity.init))
+        guard !candidateIdentities.isEmpty else { return false }
+        guard !worktreeBindings.isEmpty else { return isPrimaryRoot }
+
+        let boundWorktreeIdentities = Set(worktreeBindings.compactMap { CheckoutPathIdentity($0.worktreeRootPath) })
+        if !candidateIdentities.isDisjoint(with: boundWorktreeIdentities) { return true }
+
+        let boundLogicalIdentities = Set(worktreeBindings.compactMap { CheckoutPathIdentity($0.logicalRootPath) })
+        if !candidateIdentities.isDisjoint(with: boundLogicalIdentities) { return false }
+
+        return isPrimaryRoot
+    }
+
+    nonisolated static func updatedWorktreeBindingsAfterBranchSwitch(
+        _ bindings: [AgentSessionWorktreeBinding],
+        switchedCheckoutCandidatePaths: [String],
+        branch: String?,
+        head: String?
+    ) -> (bindings: [AgentSessionWorktreeBinding], didUpdate: Bool) {
+        guard !bindings.isEmpty else { return (bindings, false) }
+        let candidateIdentities = Set(switchedCheckoutCandidatePaths.compactMap(CheckoutPathIdentity.init))
+        guard !candidateIdentities.isEmpty else { return (bindings, false) }
+
+        var didUpdate = false
+        let updatedBindings = bindings.map { binding in
+            guard let bindingIdentity = CheckoutPathIdentity(binding.worktreeRootPath),
+                  candidateIdentities.contains(bindingIdentity)
+            else { return binding }
+            let updated = binding.updatingCheckout(branch: branch, head: head)
+            if updated != binding {
+                didUpdate = true
+            }
+            return updated
+        }
+        return (updatedBindings, didUpdate)
     }
 
     static func changesExecutionRoots(

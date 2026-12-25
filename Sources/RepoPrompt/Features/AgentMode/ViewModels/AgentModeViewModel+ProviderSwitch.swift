@@ -70,15 +70,11 @@ extension AgentModeViewModel {
     }
 
     private func providerSwitchSourceRunIsLive(_ session: TabSession) -> Bool {
-        session.runState.isActive || session.agentTask != nil || session.runState.isTerminalForCommit
+        handoffRuntime.providerSwitchSourceRunIsLive(session)
     }
 
-    /// Whether the source transcript is safe to project: no live run, no agent task, and no
-    /// terminal commit still publishing. `isTerminalForCommit` alone is not unsettled — a fully
-    /// committed .cancelled run must not count as live forever.
     private func providerSwitchSourceIsSettled(_ session: TabSession) -> Bool {
-        !session.runState.isActive && session.agentTask == nil && !session.terminalCommitInProgress && session.activeRunOwnership == nil
-            && session.composerState.dispatchingFiles.isEmpty && !runtimeSessionStore.attachments.hasUnsettledFiles(for: session)
+        handoffRuntime.providerSwitchSourceIsSettled(session)
     }
 
     enum ProviderSwitchDeadline: Hashable {
@@ -106,22 +102,16 @@ extension AgentModeViewModel {
     }
 
     private func providerSwitchRequireIdle(_ session: TabSession) async -> String? {
-        let result: String?? = await providerSwitchAwaitDeadline(.idleProbe) {
-            do {
-                #if DEBUG
-                    if let hook = self.test_providerSwitchIdleProbe {
-                        try await hook(session)
-                        return nil as String?
-                    }
-                #endif
-                try await AgentSessionWorktreeRuntime.requireIdleProvider(session)
-                return nil as String?
-            } catch { return error.localizedDescription }
-        }
-        switch result {
-        case let .some(reason): return reason
-        case .none: return AgentSessionLinkSendFailure.targetNotIdle.message
-        }
+        #if DEBUG
+            return await handoffRuntime.providerSwitchRequireIdle(
+                for: session,
+                deadlineSeconds: AgentRunStopState.managedStopDeadlineSeconds,
+                expiry: test_providerSwitchDeadlineGates[.idleProbe],
+                testIdleProbe: test_providerSwitchIdleProbe
+            )
+        #else
+            return await handoffRuntime.providerSwitchRequireIdle(for: session)
+        #endif
     }
 }
 
@@ -196,16 +186,23 @@ extension AgentModeViewModel {
         }
     }
 
-    private func providerSwitchComposition(_ session: TabSession, destination: AgentProviderKind) -> ProviderSwitchComposition {
+    private func providerSwitchComposition(
+        _ snapshot: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot,
+        destination: AgentProviderKind
+    ) -> ProviderSwitchComposition {
         .init(
-            draft: session.draftText.trimmingCharacters(in: .whitespacesAndNewlines),
-            workflow: session.selectedWorkflow, workflowRevision: session.userWorkflowSelectionMutationGeneration,
-            computerUseArmed: destination == .codexExec && session.isCodexComputerUseArmed,
-            includesInterview: interviewFirst && (session.items.isEmpty || !session.items.contains(where: { $0.kind == .assistant })),
+            draft: snapshot.draftText.trimmingCharacters(in: .whitespacesAndNewlines),
+            workflow: snapshot.selectedWorkflow, workflowRevision: snapshot.userWorkflowSelectionMutationGeneration,
+            computerUseArmed: destination == .codexExec && snapshot.isCodexComputerUseArmed,
+            includesInterview: interviewFirst && !snapshot.hasAssistantItem,
             interviewPreference: interviewFirst,
             includeCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance(),
-            images: session.pendingFileAttachments, taggedFiles: session.pendingTaggedFileAttachments
+            images: snapshot.pendingFileAttachments, taggedFiles: snapshot.pendingTaggedFileAttachments
         )
+    }
+
+    private func providerSwitchComposition(_ session: TabSession, destination: AgentProviderKind) -> ProviderSwitchComposition {
+        providerSwitchComposition(handoffRuntime.captureProviderSwitchSessionSnapshot(for: session), destination: destination)
     }
 
     struct ProviderSwitchGeneratedSummary {
@@ -280,11 +277,43 @@ extension AgentModeViewModel {
         }
     }
 
+    func providerSwitchBannerProjection(forTabID tabID: UUID?) -> AgentSessionHandoffRuntime.ProviderSwitchBannerProjection? {
+        guard let tabID else { return nil }
+        let presentedPreview = providerSwitchPreview.map {
+            AgentSessionHandoffRuntime.SessionIdentitySnapshot(
+                tabID: $0.tabID, sessionObjectID: $0.sessionObjectID, binding: $0.binding
+            )
+        }
+        let backgroundOutcome = providerSwitchBackgroundOutcome.map {
+            AgentSessionHandoffRuntime.SessionIdentitySnapshot(
+                tabID: $0.tabID, sessionObjectID: $0.sessionObjectID, binding: $0.binding
+            )
+        }
+        return handoffRuntime.providerSwitchBannerProjection(
+            forTabID: tabID,
+            presentedPreviewID: providerSwitchPreview?.id,
+            presentedPreview: presentedPreview,
+            backgroundOutcome: backgroundOutcome,
+            canDiscard: { [weak self] session in
+                self?.providerSwitchDiscardBlocker(session) == nil
+            }
+        )
+    }
+
+    func isProviderSwitchPreviewPresented(forTabID tabID: UUID?) -> Bool {
+        guard let tabID, let preview = providerSwitchPreview, preview.tabID == tabID else { return false }
+        return handoffRuntime.matchesSessionIdentity(
+            tabID: tabID,
+            sessionObjectID: preview.sessionObjectID,
+            binding: preview.binding
+        )
+    }
+
     func providerSwitchIsCompletingInBackground(_ session: TabSession) -> Bool {
-        guard let mutation = providerSwitchMutation, mutation.tabID == session.tabID,
-              mutation.phase != .preparing,
-              session.currentRestorationBindingToken == mutation.writer.restoration else { return false }
-        return providerSwitchPreview?.id != mutation.previewID
+        handoffRuntime.isProviderSwitchCompletingInBackground(
+            for: session,
+            presentedPreviewID: providerSwitchPreview?.id
+        )
     }
 
     /// UI-only interception. The shared picker/MCP selection predicate deliberately stays locked.
@@ -308,21 +337,35 @@ extension AgentModeViewModel {
 
     /// Capture banner intent before its task hop; a later binding or slot is not the clicked chat.
     @discardableResult
+    func requestProviderSwitchBannerAction(forTabID tabID: UUID, discard: Bool) -> Task<Bool, Never>? {
+        requestProviderSwitchBannerAction(
+            target: handoffRuntime.captureProviderSwitchBannerActionTarget(forTabID: tabID),
+            discard: discard
+        )
+    }
+
+    /// Capture banner intent before its task hop; a later binding or slot is not the clicked chat.
+    @discardableResult
     func requestProviderSwitchBannerAction(for session: TabSession, discard: Bool) -> Task<Bool, Never>? {
-        guard sessions[session.tabID] === session, providerSwitchMutation == nil,
-              session.pendingHandoff.providerSwitchDelivery != nil else { return nil }
-        let binding = session.currentRestorationBindingToken
+        requestProviderSwitchBannerAction(
+            target: handoffRuntime.captureProviderSwitchBannerActionTarget(forTabID: session.tabID, expectedSession: session),
+            discard: discard
+        )
+    }
+
+    private func requestProviderSwitchBannerAction(
+        target: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget?,
+        discard: Bool
+    ) -> Task<Bool, Never>? {
+        guard let target else { return nil }
         let workspaceID = workspaceManager?.activeWorkspaceID
-        let handoff = session.pendingHandoff
-        let agent = session.selectedAgent
-        let model = session.selectedModelRaw
         return Task { @MainActor [weak self] in
-            guard let self, sessions[session.tabID] === session,
-                  session.currentRestorationBindingToken == binding,
+            guard let self,
                   workspaceManager?.activeWorkspaceID == workspaceID,
-                  session.pendingHandoff == handoff else { return false }
-            if discard { return await discardProviderSwitchHandover(tabID: session.tabID) }
-            return await openProviderSwitchPreview(agent: agent, model: model, tabID: session.tabID) != nil
+                  handoffRuntime.matchesProviderSwitchBannerActionTarget(target)
+            else { return false }
+            if discard { return await discardProviderSwitchHandover(tabID: target.tabID) }
+            return await openProviderSwitchPreview(agent: target.agent, model: target.model, tabID: target.tabID) != nil
         }
     }
 
@@ -347,17 +390,18 @@ extension AgentModeViewModel {
     }
 
     private func captureProviderSwitchPreview(_ session: TabSession, agent: AgentProviderKind, model: String, source: AgentProviderHandover.Source?, descriptor: ProviderSwitchCarrierDescriptor?, updated: Bool = false, cursorParameterIntent: ProviderSwitchCursorParameterIntent? = nil, retainingSummary: ProviderSwitchGeneratedSummary? = nil) -> ProviderSwitchPreview {
+        let snapshot = handoffRuntime.captureProviderSwitchSessionSnapshot(for: session)
         let destinationModel = model.isEmpty ? defaultModelRaw(for: agent) : model
         return ProviderSwitchPreview(
-            id: UUID(), tabID: session.tabID, sessionObjectID: ObjectIdentifier(session), binding: session.currentRestorationBindingToken,
+            id: UUID(), tabID: snapshot.tabID, sessionObjectID: snapshot.sessionObjectID, binding: snapshot.binding,
             workspaceID: workspaceManager?.activeWorkspaceID,
-            stopFence: AgentRunStartStopFence(session: session), sourceAgent: session.selectedAgent,
-            sourceModel: session.selectedModelRaw, sourceReasoningEffort: session.selectedReasoningEffortRaw,
-            sourceClaudeEffort: session.selectedClaudeEffortRaw, source: source, originalHandoff: session.pendingHandoff, originalDescriptor: descriptor,
+            stopFence: snapshot.stopFence, sourceAgent: snapshot.sourceAgent,
+            sourceModel: snapshot.sourceModel, sourceReasoningEffort: snapshot.sourceReasoningEffort,
+            sourceClaudeEffort: snapshot.sourceClaudeEffort, source: source, originalHandoff: snapshot.originalHandoff, originalDescriptor: descriptor,
             destination: agent, model: destinationModel, cursorParameterIntent: cursorParameterIntent,
-            sourceParameters: session.acpModelParameterSelections,
-            composition: providerSwitchComposition(session, destination: agent), sourceRevision: session.sourceItemsRevision,
-            draftRevision: session.draftMutationGeneration,
+            sourceParameters: snapshot.sourceParameters,
+            composition: providerSwitchComposition(snapshot, destination: agent), sourceRevision: snapshot.sourceItemsRevision,
+            draftRevision: snapshot.draftMutationGeneration,
             instructions: linkExecutionRuntime.providerSwitchInstructionStrings(session, destination: agent),
             instructionProvenance: providerSwitchInstructionProvenance(session, destination: agent),
             generatedSummary: retainingSummary, updated: updated
@@ -682,29 +726,15 @@ extension AgentModeViewModel {
         _ preview: ProviderSwitchPreview, session: TabSession
     ) async -> (payload: String, cutoff: UUID?, revision: Int)? {
         guard let source = preview.source, let budget = preview.budget else { return nil }
-        let revision = session.sourceItemsRevision
-        do {
-            let result = try await AgentSessionHandoffRuntime.providerSwitchProjectedCarriers(
-                transcript: session.transcript, items: session.items,
-                nextSequence: session.nextSequenceIndex, state: session.runState,
-                originalSlot: preview.originalHandoff,
-                stale: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session), source: source,
-                reference: preview.historyReference, budget: budget
-            )
-            let carrier: AgentProviderHandover.Carrier? = switch preview.selected ?? .history {
-            case .history: result.full
-            case .newestTurns: result.recent
-            case .summary:
-                try preview.generatedSummary.map {
-                    try AgentProviderHandover.summary($0.text, of: result.projection, source: source, historyReference: preview.historyReference)
-                }
-            }
-            guard let carrier, budget.fits(carrier) else { return nil }
-            let rendered = await Task.detached(priority: .userInitiated) { AgentProviderHandover.render(carrier) }.value
-            return (rendered, result.cutoff, revision)
-        } catch {
-            return nil
-        }
+        return await handoffRuntime.providerSwitchForcedHandoverPayload(
+            for: session,
+            source: source,
+            budget: budget,
+            originalHandoff: preview.originalHandoff,
+            historyReference: preview.historyReference,
+            selectedMode: preview.selected ?? .history,
+            generatedSummaryText: preview.generatedSummary?.text
+        )
     }
 
     private func providerSwitchHasExactOwner(_ session: TabSession) -> Bool {

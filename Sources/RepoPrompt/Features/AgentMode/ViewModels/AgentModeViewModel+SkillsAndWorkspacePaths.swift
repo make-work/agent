@@ -24,17 +24,17 @@ import SwiftUI
 extension AgentModeViewModel {
     func slashSkillSuggestions(for query: String, tabID explicitTabID: UUID? = nil) async -> [MentionSuggestion] {
         let sourceTabID = explicitTabID ?? currentTabID
-        let sourceSession = explicitTabID.flatMap { sessions[$0] } ?? (explicitTabID == nil ? activeSession : nil)
+        let sourceSnapshot = sourceTabID.flatMap {
+            runtimeSessionStore.administration.captureSlashSkillSessionSnapshot(forTabID: $0)
+        }
         // Workspace search/catalog resources cannot serve a stashed project's tab. Never
         // borrow the foreground project's skills, or materialize a missing session to suggest.
         if explicitTabID != nil {
-            guard let sourceSession else { return [] }
-            if let bound = sourceSession.persistentSessionBindingIdentity,
+            guard let sourceSnapshot else { return [] }
+            if let bound = sourceSnapshot.persistentBinding,
                workspaceManager?.activeWorkspaceID != bound.workspaceID { return [] }
         }
-        let sourceBinding = sourceSession?.persistentSessionBindingIdentity
-        let sourceGeneration = sourceSession?.bindingTransitionGeneration
-        let sourceControllerID = sourceSession?.claudeController.map(ObjectIdentifier.init)
+        let sourceSession = sourceTabID.flatMap { sessions[$0] }
         let slashSession: TabSession? = {
             if let sourceSession {
                 return sourceSession
@@ -54,17 +54,19 @@ extension AgentModeViewModel {
         let skillQuery = isExplicitSkillNamespaceQuery
             ? String(query.dropFirst("skill:".count))
             : query
-        let agentKind = slashSession?.selectedAgent ?? selectedAgent
+        let agentKind = sourceSnapshot?.selectedAgent ?? slashSession?.selectedAgent ?? selectedAgent
         func requestIsCurrent() -> Bool {
-            let ownsPresentation = explicitTabID == nil
-                ? currentTabID == sourceTabID && activeSession === sourceSession
-                : sourceTabID.flatMap { sessions[$0] } === sourceSession
-                && sourceSession?.persistentSessionBindingIdentity == sourceBinding
-                && sourceSession?.bindingTransitionGeneration == sourceGeneration
-                && (sourceBinding == nil || workspaceManager?.activeWorkspaceID == sourceBinding?.workspaceID)
-            return ownsPresentation
-                && (sourceSession?.selectedAgent ?? selectedAgent) == agentKind
-                && sourceSession?.claudeController.map(ObjectIdentifier.init) == sourceControllerID
+            if let sourceSnapshot, let sourceTabID {
+                let ownsPresentation = explicitTabID == nil
+                    ? currentTabID == sourceTabID
+                    : (sourceSnapshot.persistentBinding == nil || workspaceManager?.activeWorkspaceID == sourceSnapshot.persistentBinding?.workspaceID)
+                return ownsPresentation
+                    && runtimeSessionStore.administration.matchesSlashSkillSessionSnapshot(sourceSnapshot, tabID: sourceTabID)
+            }
+            return explicitTabID == nil
+                && currentTabID == sourceTabID
+                && sourceTabID.flatMap { runtimeSessionStore.administration.captureSlashSkillSessionSnapshot(forTabID: $0) } == nil
+                && selectedAgent == agentKind
         }
         var nativeSuggestions = isExplicitSkillNamespaceQuery ? [] : (slashSession.map {
             codexCoordinator.nativeSlashCommandSuggestions(
@@ -74,14 +76,22 @@ extension AgentModeViewModel {
             )
         } ?? [])
         if agentKind == .claudeCode, !isExplicitSkillNamespaceQuery {
-            let commands = await slashSession?.claudeController?.availableSlashCommands() ?? []
-            guard requestIsCurrent() else { return [] }
-            let canCompact: Bool = if let slashSession {
-                await linkExecutionRuntime.agentSessionLinkCompactSupport(for: slashSession) == .claudeCode
+            let runtimeInfo: (commands: [NativeAgentRuntimeSlashCommand], canCompact: Bool)
+            if let sourceTabID, sourceSnapshot != nil {
+                guard let info = await runtimeSessionStore.administration.claudeSlashRuntimeInfo(
+                    forTabID: sourceTabID,
+                    isCurrent: requestIsCurrent
+                ) else { return [] }
+                runtimeInfo = info
             } else {
-                false
+                guard requestIsCurrent() else { return [] }
+                runtimeInfo = ([], false)
             }
-            nativeSuggestions = Self.claudeSlashCommandSuggestions(for: query, runtimeCommands: commands, canCompact: canCompact)
+            nativeSuggestions = Self.claudeSlashCommandSuggestions(
+                for: query,
+                runtimeCommands: runtimeInfo.commands,
+                canCompact: runtimeInfo.canCompact
+            )
         }
         let nativeNames: Set<String> = switch agentKind {
         case .codexExec where slashSession != nil:
@@ -221,14 +231,11 @@ extension AgentModeViewModel {
     }
 
     func primaryExecutionWorktreeIndicator(forTabID tabID: UUID) -> AgentWorktreeIndicator? {
-        if let session = sessions[tabID], let binding = primaryExecutionBinding(for: session) {
-            return AgentWorktreeIndicatorResolver.indicator(for: binding.summary)
-        }
-        let indicators = AgentWorktreeIndicatorResolver.indicators(for: worktreeBindingSummaries(forTabID: tabID))
-        let primaryWorkspacePath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(workspacePathProvider())
-        return primaryWorkspacePath.flatMap { primaryPath in
-            indicators.first { AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.logicalRootPath) == primaryPath }
-        } ?? (primaryWorkspacePath == nil && indicators.count == 1 ? indicators[0] : nil)
+        runtimeSessionStore.worktrees.primaryExecutionWorktreeIndicator(
+            forTabID: tabID,
+            fallbackWorkspacePath: workspacePathProvider(),
+            fallbackSummaries: worktreeBindingSummaries(forTabID: tabID)
+        )
     }
 
     static func primaryExecutionBinding(

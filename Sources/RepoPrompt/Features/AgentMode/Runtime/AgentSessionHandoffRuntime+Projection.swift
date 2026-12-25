@@ -1,8 +1,228 @@
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 
 extension AgentSessionHandoffRuntime {
+    struct ClaudeOverflowBannerProjection: Equatable, Sendable {
+        enum State: Equatable, Sendable {
+            case none
+            case prepared
+            case recovering(holdID: UUID)
+            case offerContinueFresh(holdID: UUID, isBusy: Bool)
+        }
+
+        let state: State
+
+        static let none = Self(state: .none)
+    }
+
+    struct ProviderSwitchBannerProjection: Equatable {
+        let tabID: UUID
+        let binding: AgentSessionRestorationBindingToken?
+        let isCompletingInBackground: Bool
+        let showBackgroundFailureOutcome: Bool
+        let hasPendingDelivery: Bool
+        let isUnconfirmed: Bool
+        let selectedAgentDisplayName: String
+        let canDiscard: Bool
+        let hasMutationInFlight: Bool
+        let isPreviewPresented: Bool
+        let claudeOverflow: ClaudeOverflowBannerProjection
+    }
+
+    struct ProviderSwitchBannerActionTarget {
+        let tabID: UUID
+        let sessionObjectID: ObjectIdentifier
+        let binding: AgentSessionRestorationBindingToken?
+        let handoff: AgentPendingHandoffState
+        let agent: AgentProviderKind
+        let model: String
+    }
+
+    struct ProviderSwitchSessionSnapshot {
+        let tabID: UUID
+        let sessionObjectID: ObjectIdentifier
+        let binding: AgentSessionRestorationBindingToken?
+        let stopFence: AgentRunStartStopFence
+        let sourceAgent: AgentProviderKind
+        let sourceModel: String
+        let sourceReasoningEffort: String?
+        let sourceClaudeEffort: String?
+        let sourceParameters: [ACPModelParameterSelection]
+        let originalHandoff: AgentPendingHandoffState
+        let draftText: String
+        let selectedWorkflow: AgentWorkflowDefinition?
+        let userWorkflowSelectionMutationGeneration: UInt64
+        let isCodexComputerUseArmed: Bool
+        let hasAssistantItem: Bool
+        let pendingFileAttachments: [AgentFileAttachment]
+        let pendingTaggedFileAttachments: [AgentTaggedFileAttachment]
+        let sourceItemsRevision: Int
+        let draftMutationGeneration: UInt64
+    }
+
+    func claudeOverflowBannerProjection(for session: AgentTabSession) -> ClaudeOverflowBannerProjection {
+        if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
+            return .init(state: .prepared)
+        }
+        guard let hold = session.activeClaudeContextAutoWakeHold,
+              session.providerSessionID != nil
+        else { return .none }
+        if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
+            return .init(state: .recovering(holdID: hold.id))
+        }
+        return .init(state: .offerContinueFresh(
+            holdID: hold.id,
+            isBusy: session.runState.isActive || session.selfCompactState.active != nil
+        ))
+    }
+
+    func isProviderSwitchCompletingInBackground(
+        for session: AgentTabSession,
+        presentedPreviewID: UUID?
+    ) -> Bool {
+        guard let mutation = providerSwitchMutation,
+              mutation.tabID == session.tabID,
+              mutation.phase != .preparing,
+              session.currentRestorationBindingToken == mutation.writer.restoration
+        else { return false }
+        return presentedPreviewID != mutation.previewID
+    }
+
+    func matchesSessionIdentity(
+        tabID: UUID,
+        sessionObjectID: ObjectIdentifier,
+        binding: AgentSessionRestorationBindingToken?
+    ) -> Bool {
+        guard let session = scope?.sessions[tabID] else { return false }
+        return ObjectIdentifier(session) == sessionObjectID
+            && session.currentRestorationBindingToken == binding
+    }
+
+    struct SessionIdentitySnapshot: Equatable {
+        let tabID: UUID
+        let sessionObjectID: ObjectIdentifier
+        let binding: AgentSessionRestorationBindingToken?
+
+        @MainActor
+        func matches(_ session: AgentTabSession) -> Bool {
+            session.tabID == tabID
+                && ObjectIdentifier(session) == sessionObjectID
+                && session.currentRestorationBindingToken == binding
+        }
+    }
+
+    func providerSwitchBannerProjection(
+        forTabID tabID: UUID,
+        presentedPreviewID: UUID?,
+        presentedPreview: SessionIdentitySnapshot?,
+        backgroundOutcome: SessionIdentitySnapshot?,
+        canDiscard: @MainActor (AgentTabSession) -> Bool
+    ) -> ProviderSwitchBannerProjection? {
+        guard let session = scope?.sessions[tabID] else { return nil }
+        let hasPendingDelivery = session.pendingHandoff.providerSwitchDelivery != nil
+        return ProviderSwitchBannerProjection(
+            tabID: tabID,
+            binding: session.currentRestorationBindingToken,
+            isCompletingInBackground: isProviderSwitchCompletingInBackground(
+                for: session, presentedPreviewID: presentedPreviewID
+            ),
+            showBackgroundFailureOutcome: backgroundOutcome?.matches(session) == true,
+            hasPendingDelivery: hasPendingDelivery,
+            isUnconfirmed: hasPendingDelivery && AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session),
+            selectedAgentDisplayName: session.selectedAgent.displayName,
+            canDiscard: hasPendingDelivery ? canDiscard(session) : false,
+            hasMutationInFlight: providerSwitchMutation != nil,
+            isPreviewPresented: presentedPreview?.matches(session) == true,
+            claudeOverflow: claudeOverflowBannerProjection(for: session)
+        )
+    }
+
+    func captureProviderSwitchBannerActionTarget(
+        forTabID tabID: UUID,
+        expectedSession: AgentTabSession? = nil
+    ) -> ProviderSwitchBannerActionTarget? {
+        guard providerSwitchMutation == nil,
+              let session = scope?.sessions[tabID],
+              expectedSession == nil || expectedSession === session,
+              session.pendingHandoff.providerSwitchDelivery != nil
+        else { return nil }
+        return ProviderSwitchBannerActionTarget(
+            tabID: tabID,
+            sessionObjectID: ObjectIdentifier(session),
+            binding: session.currentRestorationBindingToken,
+            handoff: session.pendingHandoff,
+            agent: session.selectedAgent,
+            model: session.selectedModelRaw
+        )
+    }
+
+    func matchesProviderSwitchBannerActionTarget(_ target: ProviderSwitchBannerActionTarget) -> Bool {
+        guard let session = scope?.sessions[target.tabID] else { return false }
+        return ObjectIdentifier(session) == target.sessionObjectID
+            && session.currentRestorationBindingToken == target.binding
+            && session.pendingHandoff == target.handoff
+    }
+
+    func captureProviderSwitchSessionSnapshot(for session: AgentTabSession) -> ProviderSwitchSessionSnapshot {
+        ProviderSwitchSessionSnapshot(
+            tabID: session.tabID,
+            sessionObjectID: ObjectIdentifier(session),
+            binding: session.currentRestorationBindingToken,
+            stopFence: AgentRunStartStopFence(session: session),
+            sourceAgent: session.selectedAgent,
+            sourceModel: session.selectedModelRaw,
+            sourceReasoningEffort: session.selectedReasoningEffortRaw,
+            sourceClaudeEffort: session.selectedClaudeEffortRaw,
+            sourceParameters: session.acpModelParameterSelections,
+            originalHandoff: session.pendingHandoff,
+            draftText: session.draftText,
+            selectedWorkflow: session.selectedWorkflow,
+            userWorkflowSelectionMutationGeneration: session.userWorkflowSelectionMutationGeneration,
+            isCodexComputerUseArmed: session.isCodexComputerUseArmed,
+            hasAssistantItem: session.items.contains(where: { $0.kind == .assistant }),
+            pendingFileAttachments: session.pendingFileAttachments,
+            pendingTaggedFileAttachments: session.pendingTaggedFileAttachments,
+            sourceItemsRevision: session.sourceItemsRevision,
+            draftMutationGeneration: session.draftMutationGeneration
+        )
+    }
+
+    func providerSwitchForcedHandoverPayload(
+        for session: AgentTabSession,
+        source: AgentProviderHandover.Source,
+        budget: AgentProviderHandover.Budget,
+        originalHandoff: AgentPendingHandoffState,
+        historyReference: AgentProviderHandover.HistoryReference?,
+        selectedMode: AgentProviderHandover.Mode,
+        generatedSummaryText: String?
+    ) async -> (payload: String, cutoff: UUID?, revision: Int)? {
+        let revision = session.sourceItemsRevision
+        do {
+            let result = try await Self.providerSwitchProjectedCarriers(
+                transcript: session.transcript, items: session.items,
+                nextSequence: session.nextSequenceIndex, state: session.runState,
+                originalSlot: originalHandoff,
+                stale: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session),
+                source: source, reference: historyReference, budget: budget
+            )
+            let carrier: AgentProviderHandover.Carrier? = switch selectedMode {
+            case .history: result.full
+            case .newestTurns: result.recent
+            case .summary:
+                try generatedSummaryText.map {
+                    try AgentProviderHandover.summary($0, of: result.projection, source: source, historyReference: historyReference)
+                }
+            }
+            guard let carrier, budget.fits(carrier) else { return nil }
+            let rendered = await Task.detached(priority: .userInitiated) { AgentProviderHandover.render(carrier) }.value
+            return (rendered, result.cutoff, revision)
+        } catch {
+            return nil
+        }
+    }
+
     /// Returns the work's result, or nil when its bounded wait expires. The worker is not
     /// cancelled: captured-runtime cleanup can finish detached, while callers fence late writes.
     /// Only the cancellable stream read and deadline sleep belong to the racing task group.
@@ -12,7 +232,7 @@ extension AgentSessionHandoffRuntime {
         work: @escaping @MainActor () async -> Value
     ) async -> Value? {
         let (stream, continuation) = AsyncStream<Value>.makeStream()
-        Task { @MainActor in
+        Task {
             await continuation.yield(work())
             continuation.finish()
         }

@@ -46,45 +46,40 @@ extension AgentModeViewModel {
         currentTabID: UUID?,
         activeRunAtSwitchStart: Bool
     ) {
-        guard let currentTabID,
-              let session = sessions[currentTabID]
-        else { return }
+        guard let currentTabID else { return }
 
         // Captured before the metadata update: the new branch can become the effective location
         // label when the binding carries no visual label or worktree name.
         let previousLocation = agentSessionLinkLocationProjection(forTabID: currentTabID)
-        let didUpdateBinding = updateMatchingBranchSwitchBindingMetadata(
-            session: session,
+        let noteText = branchSwitchSystemNote(
             row: row,
-            result: result
+            result: result,
+            activeRunAtSwitchStart: activeRunAtSwitchStart
         )
-        let switchedCheckoutIsRelevant = Self.branchSwitchIsProviderContextRelevant(
-            worktreeBindings: session.worktreeBindings,
-            switchedCheckoutCandidatePaths: branchSwitchCandidatePaths(row: row, result: result),
+        guard let outcome = runtimeSessionStore.worktrees.recordInAppGitBranchSwitch(
+            tabID: currentTabID,
             isPrimaryRoot: row.isPrimary,
-            didUpdateMatchingWorktreeBinding: didUpdateBinding
-        )
-        let shouldAppendNote = switchedCheckoutIsRelevant && (session.deservesProviderVisibleBranchSwitchNote || activeRunAtSwitchStart)
-        if shouldAppendNote {
-            session.appendItem(.system(branchSwitchSystemNote(
-                row: row,
-                result: result,
-                activeRunAtSwitchStart: activeRunAtSwitchStart
-            )))
-            updateBindingsFromSession(session)
-        } else if didUpdateBinding {
-            session.isDirty = true
-        }
+            candidatePaths: branchSwitchCandidatePaths(row: row, result: result),
+            branch: result.newBranch,
+            head: result.newHead,
+            noteText: noteText,
+            activeRunAtSwitchStart: activeRunAtSwitchStart
+        ) else { return }
 
-        if shouldAppendNote || didUpdateBinding {
-            updateWorktreeBindingSummariesInIndex(for: session)
+        if outcome.didAppendNote, let session = sessions[currentTabID] {
+            updateBindingsFromSession(session)
+        }
+        if outcome.didAppendNote || outcome.didUpdateBinding {
+            updateWorktreeBindingSummariesInIndex(
+                sessionID: outcome.change.sessionID,
+                summaries: outcome.change.bindingSummaries
+            )
             syncSidebarUIState(refresh: true, reason: .metadataUpdated)
             ui.statusPills.update(makeStatusPillsSnapshot())
-            persistenceRuntime.scheduleSave(for: session.tabID)
-            requestUIRefresh(tabID: session.tabID, urgent: true)
+            requestUIRefresh(tabID: currentTabID, urgent: true)
         }
-        if didUpdateBinding {
-            notifyAgentSessionLinkLocationChange(forTabID: session.tabID, from: previousLocation)
+        if outcome.didUpdateBinding {
+            notifyAgentSessionLinkLocationChange(forTabID: currentTabID, from: previousLocation)
         }
     }
 
@@ -117,24 +112,18 @@ extension AgentModeViewModel {
         ].compactMap(\.self)
     }
 
-    static func branchSwitchIsProviderContextRelevant(
+    nonisolated static func branchSwitchIsProviderContextRelevant(
         worktreeBindings: [AgentSessionWorktreeBinding],
         switchedCheckoutCandidatePaths: [String],
         isPrimaryRoot: Bool,
         didUpdateMatchingWorktreeBinding: Bool
     ) -> Bool {
-        if didUpdateMatchingWorktreeBinding { return true }
-        let candidateIdentities = Set(switchedCheckoutCandidatePaths.compactMap(CheckoutPathIdentity.init))
-        guard !candidateIdentities.isEmpty else { return false }
-        guard !worktreeBindings.isEmpty else { return isPrimaryRoot }
-
-        let boundWorktreeIdentities = Set(worktreeBindings.compactMap { CheckoutPathIdentity($0.worktreeRootPath) })
-        if !candidateIdentities.isDisjoint(with: boundWorktreeIdentities) { return true }
-
-        let boundLogicalIdentities = Set(worktreeBindings.compactMap { CheckoutPathIdentity($0.logicalRootPath) })
-        if !candidateIdentities.isDisjoint(with: boundLogicalIdentities) { return false }
-
-        return isPrimaryRoot
+        AgentSessionWorktreeRuntime.branchSwitchIsProviderContextRelevant(
+            worktreeBindings: worktreeBindings,
+            switchedCheckoutCandidatePaths: switchedCheckoutCandidatePaths,
+            isPrimaryRoot: isPrimaryRoot,
+            didUpdateMatchingWorktreeBinding: didUpdateMatchingWorktreeBinding
+        )
     }
 
     private func branchSwitchSystemNote(
@@ -150,46 +139,18 @@ extension AgentModeViewModel {
         return text
     }
 
-    @discardableResult
-    private func updateMatchingBranchSwitchBindingMetadata(
-        session: TabSession,
-        row: AgentWorkspaceRootRow,
-        result: GitBranchSwitchResult
-    ) -> Bool {
-        let update = Self.updatedWorktreeBindingsAfterBranchSwitch(
-            session.worktreeBindings,
-            switchedCheckoutCandidatePaths: branchSwitchCandidatePaths(row: row, result: result),
-            branch: result.newBranch,
-            head: result.newHead
-        )
-        guard update.didUpdate else { return false }
-        session.worktreeBindings = update.bindings
-        session.isDirty = true
-        return true
-    }
-
-    static func updatedWorktreeBindingsAfterBranchSwitch(
+    nonisolated static func updatedWorktreeBindingsAfterBranchSwitch(
         _ bindings: [AgentSessionWorktreeBinding],
         switchedCheckoutCandidatePaths: [String],
         branch: String?,
         head: String?
     ) -> (bindings: [AgentSessionWorktreeBinding], didUpdate: Bool) {
-        guard !bindings.isEmpty else { return (bindings, false) }
-        let candidateIdentities = Set(switchedCheckoutCandidatePaths.compactMap(CheckoutPathIdentity.init))
-        guard !candidateIdentities.isEmpty else { return (bindings, false) }
-
-        var didUpdate = false
-        let updatedBindings = bindings.map { binding in
-            guard let bindingIdentity = CheckoutPathIdentity(binding.worktreeRootPath),
-                  candidateIdentities.contains(bindingIdentity)
-            else { return binding }
-            let updated = binding.updatingCheckout(branch: branch, head: head)
-            if updated != binding {
-                didUpdate = true
-            }
-            return updated
-        }
-        return (updatedBindings, didUpdate)
+        AgentSessionWorktreeRuntime.updatedWorktreeBindingsAfterBranchSwitch(
+            bindings,
+            switchedCheckoutCandidatePaths: switchedCheckoutCandidatePaths,
+            branch: branch,
+            head: head
+        )
     }
 
     static func executionWorktreeSelection(from worktree: GitWorktreeDescriptor) -> AgentExecutionWorktreeSelection {

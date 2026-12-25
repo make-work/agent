@@ -122,7 +122,7 @@ extension AgentSessionWorktreeRuntime {
         pending.phase = .applying
         session.pendingSelfWorktreeRelocation = pending
         beginPendingOperation()
-        Task { @MainActor [self, session] in
+        Task { [self, session] in
             defer {
                 endPendingOperation()
                 session.noteMonitorObservationInputsChanged()

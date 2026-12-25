@@ -396,13 +396,13 @@ extension AgentModeViewModel {
     }
 
     func pendingWorktreeMergeReview(for tabID: UUID?) -> PendingWorktreeMergeReview? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return session.uiPendingWorktreeMergeReview
+        guard let tabID else { return nil }
+        return runtimeSessionStore.worktrees.pendingWorktreeMergeReview(forTabID: tabID)
     }
 
     func activeWorktreeMergeConflictOperation(for tabID: UUID?) -> AgentSessionWorktreeMergeOperation? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        return AgentWorktreeMergeBlockerSelector.activeConflictOperation(in: session.worktreeMergeOperations)
+        guard let tabID else { return nil }
+        return runtimeSessionStore.worktrees.activeWorktreeMergeConflictOperation(forTabID: tabID)
     }
 
     func publishWorktreeMergeOperationsChange(in session: TabSession) {

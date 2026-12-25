@@ -3439,6 +3439,98 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         XCTAssertEqual(replacement.pendingHandoff.payload, "new")
         XCTAssertEqual(runtime.prependPendingHandoffIfNeeded("input", session: session), "input")
     }
+
+    func testMovedHandoffAdminAndWorktreeCommandsMutateSessionThroughRuntimes() async throws {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let workspaceID = UUID()
+        let session = AgentTabSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.replaceSessions([tabID: session])
+
+        // Administration queries & deletion unsent-input guard.
+        XCTAssertTrue(scope.administration.isSessionUntouchedForNewSessionSwallow(tabID: tabID, hasLinkedSession: true))
+        let itemID = UUID()
+        session.ephemeralToolResultPayloadByItemID[itemID] = "raw-tool-payload"
+        XCTAssertEqual(scope.administration.rawToolResultPayloadForRendering(tabID: tabID, itemID: itemID), "raw-tool-payload")
+
+        session.draftText = "unsent draft"
+        XCTAssertFalse(scope.administration.isSessionUntouchedForNewSessionSwallow(tabID: tabID, hasLinkedSession: true))
+        do {
+            _ = try await scope.administration.prepareSessionForDeletion(
+                tabID: tabID,
+                expectedSessionID: sessionID,
+                routeID: 81,
+                approvalStore: ApplyEditsApprovalStore()
+            )
+            XCTFail("Expected unsent_input refusal")
+        } catch let failure as AgentManageMCPToolService.CleanupAuthorityFailure {
+            XCTAssertEqual(failure.subreason, "unsent_input")
+        }
+
+        // Handoff destination configuration & durable execution gate.
+        let userItem = AgentChatItem.user("carry over", sequenceIndex: 0)
+        scope.handoff.configureHandoffDestinationSession(
+            session,
+            destinationAgent: .codexExec,
+            destinationModelRaw: "gpt-5.4",
+            destinationReasoningEffortRaw: "high",
+            sourceAgent: .claudeCode,
+            sourceModel: "claude-sonnet-4-5",
+            sourceParameters: [],
+            sourceAutoEditEnabled: true,
+            migratedItems: [userItem],
+            payload: "<forked_session>body</forked_session>",
+            upToItemID: userItem.id
+        )
+        XCTAssertEqual(session.selectedAgent, .codexExec)
+        XCTAssertEqual(session.selectedModelRaw, "gpt-5.4")
+        XCTAssertTrue(session.hasSentFirstMessage)
+        XCTAssertEqual(session.pendingHandoff.sourceItemID, userItem.id)
+        scope.handoff.stageHandoffDestinationDurableExecutionGate(on: session)
+        XCTAssertEqual(session.pendingHandoff.executionLocationFailure, AgentSession.incompleteHandoffExecutionLocationMessage)
+        scope.handoff.clearHandoffDestinationDurableExecutionGate(on: session)
+        XCTAssertNil(session.pendingHandoff.executionLocationFailure)
+        XCTAssertNotNil(scope.handoff.resolvedHandoffSourceTranscript(for: session, upToItemID: userItem.id))
+
+        // Worktree commit & in-app branch switch mutation through AgentSessionWorktreeRuntime.
+        let binding = AgentSessionWorktreeBinding(
+            id: "binding-1",
+            repositoryID: "repo-1",
+            repoKey: "repo",
+            logicalRootPath: "/tmp/logical-repo",
+            logicalRootName: "logical-repo",
+            worktreeID: "wt-1",
+            worktreeRootPath: "/tmp/wt-feature",
+            branch: "feature/old",
+            head: "1111111111111111111111111111111111111111",
+            source: "test"
+        )
+        let committed = try XCTUnwrap(scope.worktrees.commitBindings([binding], to: session))
+        XCTAssertTrue(committed.previousBindings.isEmpty)
+        XCTAssertEqual(committed.change.tabID, tabID)
+        XCTAssertEqual(committed.change.sessionID, sessionID)
+        XCTAssertEqual(session.worktreeBindings, [binding])
+        XCTAssertNil(scope.worktrees.commitBindings([binding], to: session))
+
+        let branchOutcome = try XCTUnwrap(scope.worktrees.recordInAppGitBranchSwitch(
+            tabID: tabID,
+            isPrimaryRoot: true,
+            candidatePaths: ["/tmp/wt-feature"],
+            branch: "feature/new",
+            head: "2222222222222222222222222222222222222222",
+            noteText: "Switched branch to feature/new",
+            activeRunAtSwitchStart: true
+        ))
+        XCTAssertTrue(branchOutcome.didUpdateBinding)
+        XCTAssertTrue(branchOutcome.didAppendNote)
+        XCTAssertEqual(session.worktreeBindings.first?.branch, "feature/new")
+        XCTAssertEqual(session.worktreeBindings.first?.head, "2222222222222222222222222222222222222222")
+        XCTAssertTrue(session.items.contains { $0.kind == .system && $0.text == "Switched branch to feature/new" })
+    }
 }
 
 @MainActor
@@ -3951,6 +4043,130 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
             snapshotSessionName: snapshotName,
             strictModeDefaultedClosed: strictModeDefaultedClosed,
             extractedTaggedPaths: taggedPaths
+        )
+    }
+}
+
+final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
+    private struct OffMainOutcome: Sendable {
+        let bannerHasDelivery: Bool
+        let bannerIsUnconfirmed: Bool
+        let destinationAgentRaw: String
+        let updatedBranch: String?
+        let appendedBranchNote: Bool
+        let rawToolPayload: String?
+        let untouchedBeforeMessage: Bool
+    }
+
+    /// Blocked-main readiness check for W3-C. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testHandoffWorktreeAndAdministrationCommandsCompleteWithMainThreadBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = try await Task.detached {
+            try await Self.runOffMainHandoffWorktreeAdminScenario()
+        }.value
+
+        XCTAssertTrue(outcome.bannerHasDelivery)
+        XCTAssertTrue(outcome.bannerIsUnconfirmed)
+        XCTAssertEqual(outcome.destinationAgentRaw, AgentProviderKind.codexExec.rawValue)
+        XCTAssertEqual(outcome.updatedBranch, "feature/off-main")
+        XCTAssertTrue(outcome.appendedBranchNote)
+        XCTAssertEqual(outcome.rawToolPayload, "off-main-tool-result")
+        XCTAssertTrue(outcome.untouchedBeforeMessage)
+    }
+
+    @MainActor
+    private static func runOffMainHandoffWorktreeAdminScenario() async throws -> OffMainOutcome {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let workspaceID = UUID()
+        let session = AgentTabSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.replaceSessions([tabID: session])
+
+        let untouchedBeforeMessage = scope.administration.isSessionUntouchedForNewSessionSwallow(
+            tabID: tabID,
+            hasLinkedSession: true
+        )
+        let toolItemID = UUID()
+        session.ephemeralToolResultPayloadByItemID[toolItemID] = "off-main-tool-result"
+        let rawToolPayload = scope.administration.rawToolResultPayloadForRendering(
+            tabID: tabID,
+            itemID: toolItemID
+        )
+
+        let userItem = AgentChatItem.user("handoff message", sequenceIndex: 0)
+        scope.handoff.configureHandoffDestinationSession(
+            session,
+            destinationAgent: .codexExec,
+            destinationModelRaw: "gpt-5.4",
+            destinationReasoningEffortRaw: nil,
+            sourceAgent: .claudeCode,
+            sourceModel: "claude-sonnet-4-5",
+            sourceParameters: [],
+            sourceAutoEditEnabled: false,
+            migratedItems: [userItem],
+            payload: "<forked_session>off-main</forked_session>",
+            upToItemID: userItem.id
+        )
+        session.pendingHandoff.providerSwitchDelivery = .sending
+        let banner = scope.handoff.providerSwitchBannerProjection(
+            forTabID: tabID,
+            presentedPreviewID: nil,
+            presentedPreview: nil,
+            backgroundOutcome: nil,
+            canDiscard: { _ in false }
+        )
+
+        let binding = AgentSessionWorktreeBinding(
+            id: "binding-off-main",
+            repositoryID: "repo-off-main",
+            repoKey: "repo",
+            logicalRootPath: "/tmp/logical-off-main",
+            logicalRootName: "logical-off-main",
+            worktreeID: "wt-off-main",
+            worktreeRootPath: "/tmp/wt-off-main",
+            branch: "feature/initial",
+            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source: "test"
+        )
+        _ = scope.worktrees.commitBindings([binding], to: session)
+        let branchOutcome = scope.worktrees.recordInAppGitBranchSwitch(
+            tabID: tabID,
+            isPrimaryRoot: true,
+            candidatePaths: ["/tmp/wt-off-main"],
+            branch: "feature/off-main",
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            noteText: "Off-main branch switch",
+            activeRunAtSwitchStart: true
+        )
+
+        return OffMainOutcome(
+            bannerHasDelivery: banner?.hasPendingDelivery == true,
+            bannerIsUnconfirmed: banner?.isUnconfirmed == true,
+            destinationAgentRaw: session.selectedAgent.rawValue,
+            updatedBranch: session.worktreeBindings.first?.branch,
+            appendedBranchNote: branchOutcome?.didAppendNote == true,
+            rawToolPayload: rawToolPayload,
+            untouchedBeforeMessage: untouchedBeforeMessage
         )
     }
 }

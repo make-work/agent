@@ -150,7 +150,7 @@ extension AgentSessionWorktreeRuntime {
     private func saveMerge(_ context: MergeCommand) async throws {
         guard context.canRecordOrigin else { throw TransitionError.stale }
         let command = context.admission.command
-        let result = await Task { @MainActor in
+        let result = await Task {
             guard context.canRecordOrigin else {
                 return Result<Void, AgentSessionPersistenceFailure>.failure(.init(
                     operation: .save, tabID: context.admission.session.tabID,
@@ -407,5 +407,14 @@ extension AgentSessionWorktreeRuntime {
         scope.presentation.worktreeOperationsChanged(admission.session)
         guard admission.command.writer.isCurrent, admission.resources.isCurrent() else { return }
         scope.presentation.makeRunHooks().requestUIRefresh(admission.session, true)
+    }
+
+    func pendingWorktreeMergeReview(forTabID tabID: UUID) -> PendingWorktreeMergeReview? {
+        scope?.sessions[tabID]?.uiPendingWorktreeMergeReview
+    }
+
+    func activeWorktreeMergeConflictOperation(forTabID tabID: UUID) -> AgentSessionWorktreeMergeOperation? {
+        guard let session = scope?.sessions[tabID] else { return nil }
+        return AgentWorktreeMergeBlockerSelector.activeConflictOperation(in: session.worktreeMergeOperations)
     }
 }
