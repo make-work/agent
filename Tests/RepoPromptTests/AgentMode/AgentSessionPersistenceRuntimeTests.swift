@@ -180,23 +180,33 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             let f = chat.f
             let tabID = f.session.tabID
             f.placement.workspace.composeTabs = [ComposeTabState(id: tabID, name: "First name")]
+            try f.placement.writeDocument()
             let read = TestReleaseFence(name: "older save checks its workspace before writing")
             defer { read.release() }
             var isPrepared = false
+            var hasHeldASave = false
             f.scope.persistence.composition?.canonicalDisplayName = { workspace, tabID in
                 isPrepared = true
                 return (workspace as? WorkspaceModel)?.composeTabs.first { $0.id == tabID }?.name
             }
             f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id, snapshot: { _ in
                 let snapshot = try? f.placement.snapshot()
-                if isPrepared { await read.enterAndWait() }
+                if isPrepared, !hasHeldASave {
+                    hasHeldASave = true
+                    await read.enterAndWait()
+                }
                 return snapshot
             })
 
             chat.append("Older output")
             await read.waitUntilEntered()
             chat.append("Newer output")
-            if renamesMeanwhile { f.placement.workspace.composeTabs[0].name = "Second name" }
+            if renamesMeanwhile {
+                f.placement.workspace.composeTabs[0].name = "Second name"
+                try f.placement.writeDocument()
+            }
+            // Only the older save is held, so without the queue this one would be written first.
+            _ = await f.scope.persistence.saveSession(for: tabID)
             read.release()
             try await f.settleSaves()
 
@@ -1342,6 +1352,15 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         var tabName = "Headless persistence"
         init(_ workspace: WorkspaceModel) {
             self.workspace = workspace
+        }
+
+        /// A chat is only saved into a registered project whose document is on disk.
+        func writeDocument() throws {
+            let document = try snapshot().document
+            try FileManager.default.createDirectory(
+                at: document.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try document.documentBytes.write(to: document.fileURL, options: .atomic)
         }
 
         func snapshot() throws -> DomainWorkspaceSnapshot {
