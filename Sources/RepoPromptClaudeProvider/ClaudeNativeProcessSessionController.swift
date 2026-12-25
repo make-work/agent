@@ -456,7 +456,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             model: model,
             effortLevel: resolvedEffortLevel(model: model, suppliedEffortLevel: effortLevel, fallbackEffortLevel: config.effortLevel)
         )
-        if hasActiveSession, isInitialized, !isShuttingDown,
+        // A compatible backend gets its key and address when its process starts, so before a new turn
+        // they are compared with the saved ones. A running turn finishes with what it has.
+        let comparesLaunchEnvironment = activeLaunchEnvironmentSignature?.backend != nil && !turnInFlight
+        if hasActiveSession, isInitialized, !isShuttingDown, !comparesLaunchEnvironment,
            requestedConfiguration == selection, let proof = appliedConfigurationProof,
            proof.lifetime == configurationLifetime,
            proof.intentGeneration == latestFlagSettingsIntentGeneration,

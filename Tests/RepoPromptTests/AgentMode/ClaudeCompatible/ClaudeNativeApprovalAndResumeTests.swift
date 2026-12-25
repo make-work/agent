@@ -400,12 +400,56 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         }
     }
 
-    private func applicationController() -> ClaudeNativeProcessSessionController {
+    /// A backend whose saved key can change while the process runs.
+    private actor ChangingKeyResolver: ClaudeCodeLaunchEnvironmentResolving {
+        private var key = "old-value"
+
+        func change() {
+            key = "new-value"
+        }
+
+        func resolve(variant _: ClaudeCodeRuntimeVariant, requestedModel: String?) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
+            ClaudeCompatiblePluginLaunchEnvironment(
+                effectiveModel: requestedModel, environmentOverrides: ["ANTHROPIC_AUTH_TOKEN": key], backendID: .kimi
+            )
+        }
+    }
+
+    func testChangedBackendKeyNeedsANewProcessBeforeTheNextTurn() async throws {
+        for turnIsRunning in [true, false] {
+            let resolver = ChangingKeyResolver()
+            let controller = applicationController(resolver: resolver)
+            await controller.test_installConfigurationTransport(initialized: true, write: { _ in })
+            let launched = try await resolver.resolve(variant: .standard, requestedModel: "A")
+            _ = await controller.test_liveFlagSettingsRequiresProcessRestart(
+                activeLaunchEnvironment: launched, nextLaunchEnvironment: launched
+            )
+            let first = try await controller.applyModelAndEffortWithProof(model: "A", effortLevel: nil)
+            guard case let .applied(proof) = first else { return XCTFail("The process has the saved key") }
+            if turnIsRunning { _ = try await controller.sendUserMessage("running", configuration: proof) }
+
+            await resolver.change()
+            do {
+                let next = try await controller.applyModelAndEffortWithProof(model: "A", effortLevel: nil)
+                XCTAssertTrue(turnIsRunning, "A new turn must not start with the old key")
+                XCTAssertEqual(next, first, "A running turn may finish with its key")
+            } catch let failure as NativeAgentRuntimeConfigurationFailure {
+                XCTAssertFalse(turnIsRunning)
+                guard case NativeAgentRuntimeControllerError.liveModelSwitchRequiresRestart = failure.underlyingError else {
+                    return XCTFail("Unexpected error: \(failure.underlyingError)")
+                }
+            }
+        }
+    }
+
+    private func applicationController(
+        resolver: any ClaudeCodeLaunchEnvironmentResolving = PassthroughResolver()
+    ) -> ClaudeNativeProcessSessionController {
         ClaudeNativeProcessSessionController(
             host: ClaudeNativeSessionAppHost(),
             runID: UUID(), tabID: UUID(), windowID: 1, workspacePath: nil,
             config: .discovery(commandName: "/usr/bin/false", runtimeVariant: .standard),
-            environmentResolver: PassthroughResolver()
+            environmentResolver: resolver
         )
     }
 

@@ -166,10 +166,40 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
         await managed.shutdown()
         await explicit.shutdown()
     }
+
+    func testProcessIsReusedOnlyWithTheKeyItWasStartedWith() async throws {
+        let workspace = try makeTestDirectory(name: "GrokBuildKeyTests")
+        let cases: [(launched: String?, stored: String?, reused: Bool)] = [
+            ("fixture-value", " fixture-value\n", true),
+            ("fixture-value", "changed-value", false),
+            ("fixture-value", nil, false),
+            (nil, "fixture-value", false),
+            (nil, " ", true)
+        ]
+        for (launched, stored, reused) in cases {
+            let controller = try ACPAgentSessionController(
+                provider: ReuseKeyFakeGrokProvider(launchKey: launched),
+                runRequest: ACPRunRequest(
+                    agentKind: .grokBuild,
+                    modelString: nil,
+                    workspacePath: workspace.path,
+                    resumeSessionID: nil,
+                    attachments: [],
+                    taskLabelKind: nil,
+                    autoApproveAllToolPermissions: false
+                )
+            )
+            let matches = await controller.startedWithGrokKey(stored)
+            XCTAssertEqual(matches, reused, "launched \(launched ?? "without a key"), stored \(stored ?? "none")")
+            await controller.shutdown()
+        }
+    }
 }
 
 /// Minimal Grok provider double for controller-lifecycle tests (no launch resolution).
 private struct ReuseKeyFakeGrokProvider: ACPAgentProvider {
+    var launchKey: String?
+
     var providerID: ACPProviderID {
         .grokBuild
     }
@@ -183,7 +213,7 @@ private struct ReuseKeyFakeGrokProvider: ACPAgentProvider {
             providerID: providerID,
             command: "/bin/echo",
             arguments: [],
-            environment: [:],
+            environment: launchKey.map { ["XAI_API_KEY": $0] } ?? [:],
             workingDirectory: request.workspacePath,
             additionalPathHints: [],
             enableDebugLogging: false
