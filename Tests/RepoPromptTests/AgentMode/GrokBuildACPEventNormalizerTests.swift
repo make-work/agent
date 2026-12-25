@@ -15,7 +15,7 @@ final class GrokBuildACPEventNormalizerTests: XCTestCase {
         let foreign = GrokBuildACPEventNormalizer.normalize(["sessionUpdate": "tool_call", "toolCallId": "two", "title": "alias (foreign)"], toolNames: names)
         guard case let .stream(trustedResult) = trusted.first,
               case let .stream(foreignResult) = foreign.first else { return XCTFail("Missing tool events") }
-        XCTAssertEqual(trustedResult.toolName, "mcp__RepoPromptCE__read_file")
+        XCTAssertEqual(trustedResult.toolName, "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file")
         XCTAssertNotEqual(foreignResult.toolName, trustedResult.toolName)
     }
 

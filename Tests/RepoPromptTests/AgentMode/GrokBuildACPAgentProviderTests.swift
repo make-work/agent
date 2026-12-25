@@ -164,7 +164,7 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
             }
             XCTAssertEqual(session.mcpServers.count, 1)
             let server = try XCTUnwrap(session.mcpServers.first)
-            XCTAssertEqual(server.name, "RepoPromptCEGrokRuntime")
+            XCTAssertEqual(server.name, RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)
             XCTAssertEqual(server.command, RepoPromptMCPServerConfiguration.repoPrompt.command)
             XCTAssertEqual(server.args, RepoPromptMCPServerConfiguration.repoPrompt.args)
             XCTAssertEqual(server.env, RepoPromptMCPServerConfiguration.repoPrompt.env)

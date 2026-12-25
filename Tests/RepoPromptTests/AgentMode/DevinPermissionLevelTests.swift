@@ -594,7 +594,7 @@ final class DevinPermissionLevelTests: XCTestCase {
                 elif method == "session/prompt":
                     prompt_id = request["id"]
                     tool = "manage_selection" if scenario == "manage_selection" else "git"
-                    server = "Other" if scenario == "foreign" else "RepoPromptCE"
+                    server = "Other" if scenario == "foreign" else "\#(MCPIntegrationHelper.repoPromptMCPServerName)"
                     update({"sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Calling " + tool,
                             "kind": "read", "rawInput": {"op": "diff", "artifacts": False},
                             "_meta": {"cognition.ai/toolName": "mcp__" + server + "__" + tool}})
@@ -615,7 +615,7 @@ final class DevinPermissionLevelTests: XCTestCase {
                     permission_tool = {"toolCallId": "tool-1"}
                     if scenario == "corroborated":
                         permission_tool.update({"title": "Calling git", "kind": "read",
-                                                "_meta": {"cognition.ai/toolName": "mcp__RepoPromptCE__git"}})
+                                                "_meta": {"cognition.ai/toolName": "mcp__\#(MCPIntegrationHelper.repoPromptMCPServerName)__git"}})
                     if scenario in ["contradicted", "input-update-contradicted"]:
                         permission_tool.update({"title": "Shell command", "kind": "execute"})
                     if scenario == "meta-contradicted":
@@ -691,9 +691,9 @@ final class DevinPermissionLevelTests: XCTestCase {
             elif method == "session/prompt":
                 prompt_id = request["id"]
                 send({"method": "session/update", "params": {"sessionId": "test-session", "update": {
-                    "sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Calling get_file_tree from RepoPromptCE",
+                    "sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Calling get_file_tree from \#(MCPIntegrationHelper.repoPromptMCPServerName)",
                     "kind": "read", "rawInput": {"type": "roots"},
-                    "_meta": {"cognition.ai/toolName": "mcp__RepoPromptCE__get_file_tree"}
+                    "_meta": {"cognition.ai/toolName": "mcp__\#(MCPIntegrationHelper.repoPromptMCPServerName)__get_file_tree"}
                 }}})
                 send({"id": "permission-1", "method": "session/request_permission", "params": {
                     "sessionId": "test-session", "toolCall": {"toolCallId": "tool-1"},

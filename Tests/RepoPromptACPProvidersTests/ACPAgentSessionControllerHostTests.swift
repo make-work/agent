@@ -8,6 +8,8 @@ import RepoPromptDomainRuntime
 import RepoPromptProcess
 import XCTest
 
+private let ownServer = RepoPromptMCPServerConfiguration.defaultServerName
+
 private func collectACPEvents(
     _ stream: AsyncStream<NormalizedAgentRuntimeEvent>,
     firstEvent: XCTestExpectation,
@@ -110,9 +112,9 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                     executablePath: "/dev/null", harnessPath: nil, installedRuntime: { nil },
                     prepareSessionHome: { URL(fileURLWithPath: "/dev/null") },
                     toolNames: ACPToolNameResolution(
-                        isRepoPromptServerIdentifier: { $0 == "RepoPromptCE" },
-                        canonicalRepoPromptToolName: { $0 == "mcp__RepoPromptCE__read_file" ? "read_file" : nil },
-                        isRepoPromptToolNameWithServerPrefix: { $0.hasPrefix("mcp__RepoPromptCE__") }
+                        isRepoPromptServerIdentifier: { $0 == ownServer },
+                        canonicalRepoPromptToolName: { $0 == "mcp__\(ownServer)__read_file" ? "read_file" : nil },
+                        isRepoPromptToolNameWithServerPrefix: { $0.hasPrefix("mcp__\(ownServer)__") }
                     )
                 )
             }
@@ -142,7 +144,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
 
         private var toolCall: [String: Any] {
-            ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_RepoPromptCE_read_file", "status": "in_progress"]
+            ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_\(ownServer)_read_file", "status": "in_progress"]
         }
 
         private func toolUpdate(_ status: String, id: String = "one") -> [String: Any] {
@@ -709,7 +711,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
 
         func testHeadlessAntigravityRejectsNativeCallsEvenWithoutApprovalOrVisibleResults() async throws {
-            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "run_command", "title": "read_file (RepoPromptCE)", "rawInput": "private-input"]
+            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "run_command", "title": "read_file (\(ownServer))", "rawInput": "private-input"]
             let answer = ["sessionUpdate": "agent_message_chunk", "content": "untrusted output"]
             for mcp in [true, false] {
                 for update in [
@@ -731,23 +733,23 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
 
         func testOnlyContextBuilderAcceptsQualifiedRepoPromptCallsAndTheirOwnUpdates() async throws {
-            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_RepoPromptCE_read_file", "title": "Run mcp_RepoPromptCE_read_file", "kind": "other"]
+            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_\(ownServer)_read_file", "title": "Run mcp_\(ownServer)_read_file", "kind": "other"]
             let done = ["sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "COMPLETED", "rawOutput": "result"]
             let answer = ["sessionUpdate": "agent_message_chunk", "content": "answer"]
             let allowed = try await replayAntigravity([call, done, answer], mcp: true)
             XCTAssertEqual(allowed.map(\.type), ["tool_call", "tool_result", "content"])
-            XCTAssertEqual(allowed.first?.toolName, "mcp__RepoPromptCE__read_file")
+            XCTAssertEqual(allowed.first?.toolName, "mcp__\(ownServer)__read_file")
             let chat = try await replayAntigravity([call, done, answer], mcp: false)
             XCTAssertEqual(chat.map(\.type), ["error"])
             let replayed = try await replayAntigravity([call, done, done, answer], mcp: true)
             XCTAssertEqual(replayed.map(\.type), ["tool_call", "tool_result", "error"])
-            for title in ["read_file (RepoPromptCEGrokRuntime)", "file_search (RepoPromptCE)", "mcp__RepoPromptCEGrokRuntime__read_file", "Run mcp_RepoPromptCEGrokRuntime_read_file"] {
+            for title in ["read_file (\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName))", "file_search (\(ownServer))", "mcp__\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__read_file", "Run mcp_\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)_read_file"] {
                 var mismatch = call
                 mismatch["title"] = title
                 let rejected = try await replayAntigravity([mismatch, answer], mcp: true)
                 XCTAssertEqual(rejected.map(\.type), ["error"], title)
             }
-            for name in ["mcp_RepoPromptCE_other_read_file", "mcp__RepoPromptCEGrokRuntime__read_file", "read_file", "mcp_RepoPromptCE_file_search", "run_command"] {
+            for name in ["mcp_\(ownServer)_other_read_file", "mcp__\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__read_file", "read_file", "mcp_\(ownServer)_file_search", "run_command"] {
                 var update = done
                 update["toolName"] = name
                 let rejected = try await replayAntigravity([call, update, answer], mcp: true)

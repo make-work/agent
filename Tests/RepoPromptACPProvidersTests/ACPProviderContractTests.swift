@@ -19,7 +19,7 @@ final class ACPProviderContractTests: XCTestCase {
             toolProfile: .agentMode, toolNames: names
         )
         guard case let .stream(trustedResult) = trusted.first else { return XCTFail("Missing trusted tool event") }
-        XCTAssertEqual(trustedResult.toolName, "mcp__RepoPromptCE__read_file")
+        XCTAssertEqual(trustedResult.toolName, "mcp__\(RepoPromptMCPServerConfiguration.defaultServerName)__read_file")
         XCTAssertTrue(foreign.isEmpty, "An unrecognized low-level tool payload is suppressed")
     }
 
@@ -29,7 +29,7 @@ final class ACPProviderContractTests: XCTestCase {
             canonicalRepoPromptToolName: { $0 == "alias" ? "read_file" : nil },
             isRepoPromptToolNameWithServerPrefix: { _ in false }
         )
-        XCTAssertEqual(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "alias (trusted)"], toolNames: names), "mcp__RepoPromptCE__read_file")
+        XCTAssertEqual(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "alias (trusted)"], toolNames: names), "mcp__\(RepoPromptMCPServerConfiguration.defaultServerName)__read_file")
         XCTAssertNil(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "alias (foreign)"], toolNames: names))
     }
 

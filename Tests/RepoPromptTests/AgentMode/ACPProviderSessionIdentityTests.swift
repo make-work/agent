@@ -108,8 +108,9 @@ final class ACPProviderSessionIdentityTests: XCTestCase {
     }
 
     func testAppAuthorityRejectsLookalikeServer() {
-        XCTAssertNil(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "read_file (NotRepoPromptCE)"]))
-        XCTAssertEqual(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "read_file (RepoPromptCE)"]), "mcp__RepoPromptCE__read_file")
+        let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+        XCTAssertNil(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "read_file (Not\(ownServer))"]))
+        XCTAssertEqual(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "read_file (\(ownServer))"]), "mcp__\(ownServer)__read_file")
     }
 
     func testDevinKnownUpdatesDuringRealNewBootstrapKeepForeignFence() async throws {

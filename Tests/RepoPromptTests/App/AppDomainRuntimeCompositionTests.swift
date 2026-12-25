@@ -3467,13 +3467,9 @@ final class DebugSessionStorageLocationsTests: XCTestCase {
         XCTAssertEqual(WindowSessionStore.sessionFileURL().deletingLastPathComponent(), locations.applicationSupportRoot)
         XCTAssertEqual(PresetFileStore.appSupportDirectoryName, locations.identity.applicationStateDirectoryName)
         XCTAssertEqual(GlobalSettingsFileStore.appSupportDirectoryName, locations.identity.applicationStateDirectoryName)
-        XCTAssertEqual(locations.identity.applicationSupportDirectoryName, "RepoPrompt CE")
-        if locations.identity.buildFlavor == .debug {
-            XCTAssertEqual(locations.applicationSupportRoot.lastPathComponent, "RepoPrompt CE Debug")
-            XCTAssertEqual(WorkspaceStoragePaths.userDataBackupDirectoryName, "RepoPrompt-Debug-Backup")
-        } else {
-            XCTAssertEqual(WorkspaceStoragePaths.userDataBackupDirectoryName, "RepoPrompt-Backup")
-        }
+        XCTAssertEqual(locations.identity, .current)
+        XCTAssertEqual(locations.applicationSupportRoot.lastPathComponent, locations.identity.applicationStateDirectoryName)
+        XCTAssertEqual(WorkspaceStoragePaths.userDataBackupDirectoryName, locations.identity.userDataBackupDirectoryName)
     }
 
     func testTwoFlavorsWithSameRepositoryWorkspaceAndTabCannotOverwriteSelections() async throws {

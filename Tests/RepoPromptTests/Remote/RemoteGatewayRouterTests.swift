@@ -7,6 +7,7 @@ import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptVCS
 import XCTest
 
@@ -1042,7 +1043,7 @@ final class RemoteIrohSecurityTests: XCTestCase {
             deviceID: "second", credential: "other", expiresAt: expiry, deviceName: "Work", irohPeerEndpointID: endpointID("c")
         )
         let manager = makeManager(clock: clock, storedState: .init(devices: [first, second]))
-        let consentKey = "RepoPrompt.remote.workspaceVoiceOpenAIDataSharing"
+        let consentKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.workspaceVoiceOpenAIDataSharing")
         try defaults.set(XCTUnwrap(manager.credentialFingerprint(deviceID: first.deviceID)), forKey: consentKey)
         let gateway = RemoteGatewayController(pairingManager: manager, defaults: defaults)
         XCTAssertTrue(gateway.allowsWorkspaceVoiceDataSharing(deviceID: first.deviceID))

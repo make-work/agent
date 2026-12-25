@@ -27,7 +27,8 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
             return !cleaned.changed
         }
         for legacy in ["/usr/local/bin/repoprompt_cli", "repoprompt_cli_debug", "/Users/me/RepoPrompt/old-repoprompt_cli"] {
-            XCTAssertFalse(remains(legacy), legacy)
+            // Only a product that once wrote these commands removes them.
+            XCTAssertEqual(remains(legacy), MCPFilesystemIdentity.current.legacyOpenCodeCommandNames.isEmpty, legacy)
         }
         for foreign in ["/Users/me/Tools/old-repoprompt_cli", "/Users/me/RepoPrompt/server", "/usr/local/bin/rpce-cli"] {
             XCTAssertTrue(remains(foreign), foreign)
@@ -958,7 +959,7 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
     prompt_id = None
 
     model = "ollama-cloud/kimi-k3"
-    mode = "repoprompt_headless"
+    mode = "\#(OpenCodeAgentConfig.managedHeadlessSessionModeID)"
     effort = "max"
 
     MODELS = [("ollama-cloud/kimi-k3", "Kimi K3"), ("anthropic/claude-sonnet", "Claude Sonnet")]
@@ -971,7 +972,7 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
     def options():
         return [
             selector("model", "Model", "model", model, MODELS),
-            selector("mode", "Mode", "mode", mode, [("build", "Build"), ("repoprompt_headless", "Headless")]),
+            selector("mode", "Mode", "mode", mode, [("build", "Build"), ("\#(OpenCodeAgentConfig.managedHeadlessSessionModeID)", "Headless")]),
             selector("effort", "Effort", "thought_level", effort, EFFORT_CHOICES),
         ]
 
@@ -1058,7 +1059,7 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
         elif method == "session/new":
             result = {"sessionId": "opencode-headless-pin", "configOptions": [
                 selector("model", "Model", "model", model, MODELS),
-                selector("mode", "Mode", "mode", mode, [("build", "Build"), ("repoprompt_headless", "Headless")]),
+                selector("mode", "Mode", "mode", mode, [("build", "Build"), ("\#(OpenCodeAgentConfig.managedHeadlessSessionModeID)", "Headless")]),
             ]}
         elif method == "session/set_config_option":
             config_id = params.get("configId")

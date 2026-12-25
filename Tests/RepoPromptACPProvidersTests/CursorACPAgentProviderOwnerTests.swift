@@ -176,7 +176,7 @@ final class CursorACPAgentProviderOwnerTests: XCTestCase {
             "sessionUpdate": "tool_call", "toolCallId": "call", "title": "alias (trusted)", "rawInput": ["path": "File.swift"]
         ], sessionID: "session")
         guard case let .stream(result) = events.first else { return XCTFail("Missing tool call") }
-        XCTAssertEqual(result.toolName, "mcp__RepoPromptCE__read_file")
+        XCTAssertEqual(result.toolName, "mcp__\(RepoPromptMCPServerConfiguration.defaultServerName)__read_file")
     }
 
     func testPlaceholderSuccessIsSuppressedButFailureRemainsDurable() throws {

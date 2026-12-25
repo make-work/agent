@@ -140,7 +140,11 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let root = try RepoRoot.url()
         let snapshotURL = root.appendingPathComponent("docs/spec/mcp-domain-canonical-tool-definitions.generated.json")
         let updateMarker = root.appendingPathComponent(".build/update-mcp-domain-schema-review-snapshot")
-        let generated = try MCPDomainCanonicalToolDefinitions.reviewSnapshotData()
+        // The review file names RepoPrompt CE's worktree folder, the only text that differs between products.
+        let ownFolder = MCPFilesystemIdentity.current.worktreeContainerDirectoryName
+        let reviewFolder = MCPFilesystemIdentity.repoPromptCE(.release).worktreeContainerDirectoryName
+        let definitions = try XCTUnwrap(String(data: MCPDomainCanonicalToolDefinitions.reviewSnapshotData(), encoding: .utf8))
+        let generated = Data(definitions.replacingOccurrences(of: ownFolder, with: reviewFolder).utf8)
         if FileManager.default.fileExists(atPath: updateMarker.path) {
             try generated.write(to: snapshotURL, options: .atomic)
             try FileManager.default.removeItem(at: updateMarker)

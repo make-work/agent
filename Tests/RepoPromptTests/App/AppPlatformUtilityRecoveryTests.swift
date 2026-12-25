@@ -13,7 +13,7 @@ final class AppDeepLinkOversightTests: XCTestCase {
     private let a = "80000000-0000-4000-8000-00000000000A"
     private let b = "80000000-0000-4000-8000-00000000000B"
 
-    func testAcceptsBothSchemesAndPreservesFirstSeenOrder() throws {
+    func testAcceptsEverySchemeAndPreservesFirstSeenOrder() throws {
         let link = "op=link:\(a):\(b)"
         let unlink = "op=unlink:\(b):\(a)"
         let observer = try XCTUnwrap(UUID(uuidString: a))
@@ -23,7 +23,9 @@ final class AppDeepLinkOversightTests: XCTestCase {
         XCTAssertEqual(try parse("?\(link)"), .route(.agentOversight([forward])))
         let batch = try parse("?\(unlink)&\(link)")
         XCTAssertEqual(batch, .route(.agentOversight([reverse, forward])))
-        XCTAssertEqual(try parse("?\(unlink)&\(link)&\(link.lowercased())", scheme: "repoprompt"), batch)
+        for scheme in AppDeepLinkURLScheme.supported {
+            XCTAssertEqual(try parse("?\(unlink)&\(link)&\(link.lowercased())", scheme: scheme), batch, scheme)
+        }
         XCTAssertNotEqual(try parse("?\(link)&\(unlink)"), batch)
     }
 
@@ -49,7 +51,7 @@ final class AppDeepLinkOversightTests: XCTestCase {
         XCTAssertEqual(try parse("?" + Array(repeating: link, count: 25).joined(separator: "&")), try parse("?\(link)"))
     }
 
-    private func parse(_ query: String, scheme: String = "repoprompt-ce") throws -> AppDeepLinkURLParseResult {
+    private func parse(_ query: String, scheme: String = AppDeepLinkURLScheme.canonical) throws -> AppDeepLinkURLParseResult {
         try AppDeepLinkRoute.parse(url: XCTUnwrap(URL(string: "\(scheme)://agent/oversight\(query)")))
     }
 }
@@ -340,7 +342,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let sessionID = try XCTUnwrap(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
         XCTAssertNil(AgentSessionDeepLink.canonicalSessionURL(workspaceID: nil, sessionID: sessionID))
         let url = try XCTUnwrap(AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: sessionID))
-        XCTAssertEqual(url.absoluteString, "repoprompt-ce://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)")
+        XCTAssertEqual(url.absoluteString, "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)")
         guard case let .route(.sessionLookup(route)) = AppDeepLinkRoute.parse(url: url) else {
             return XCTFail("Expected session lookup route")
         }
@@ -363,12 +365,14 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertEqual(AppDeepLinkRoute.parse(url: route.url), .route(.agentSession(route)))
 
         let sessionID = try XCTUnwrap(route.sessionID)
-        let legacyAgentRoute = try XCTUnwrap(URL(string: "repoprompt://agent/session?workspace_id=\(route.workspaceID.uuidString)&tab_id=\(route.tabID.uuidString)&session_id=\(sessionID.uuidString)&window_id=7"))
-        XCTAssertEqual(AppDeepLinkRoute.parse(url: legacyAgentRoute), .route(.agentSession(route)))
+        for scheme in AppDeepLinkURLScheme.supported {
+            let link = try XCTUnwrap(URL(string: "\(scheme)://agent/session?workspace_id=\(route.workspaceID.uuidString)&tab_id=\(route.tabID.uuidString)&session_id=\(sessionID.uuidString)&window_id=7"))
+            XCTAssertEqual(AppDeepLinkRoute.parse(url: link), .route(.agentSession(route)), scheme)
+        }
 
-        let missingWorkspace = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?tab_id=\(route.tabID.uuidString)"))
-        let malformedSession = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(route.workspaceID.uuidString)&tab_id=\(route.tabID.uuidString)&session_id=not-a-uuid"))
-        let unsupportedAgentPath = try XCTUnwrap(URL(string: "repoprompt-ce://agent/other?workspace_id=\(route.workspaceID.uuidString)&tab_id=\(route.tabID.uuidString)"))
+        let missingWorkspace = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?tab_id=\(route.tabID.uuidString)"))
+        let malformedSession = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(route.workspaceID.uuidString)&tab_id=\(route.tabID.uuidString)&session_id=not-a-uuid"))
+        let unsupportedAgentPath = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/other?workspace_id=\(route.workspaceID.uuidString)&tab_id=\(route.tabID.uuidString)"))
 
         XCTAssertEqual(AppDeepLinkRoute.parse(url: missingWorkspace), .invalidScopedRoute)
         XCTAssertEqual(AppDeepLinkRoute.parse(url: malformedSession), .invalidScopedRoute)
@@ -380,7 +384,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let workspace = UUID()
         let tab = UUID()
         let session = UUID()
-        let base = "repoprompt-ce://workspace/open?workspace_id=\(workspace)"
+        let base = "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(workspace)"
         let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         let router = AppDeepLinkRouter(windowStatesManager: manager)
         for (suffix, expectedTab, expectedSession) in [("", nil, nil), ("&tab_id=\(tab)", tab, nil), ("&tab_id=\(tab)&session_id=\(session)", tab, session)] {
@@ -397,7 +401,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         }
         XCTAssertTrue(manager.pendingURLs.isEmpty)
         let url = try XCTUnwrap(URL(string: base))
-        let other = try XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())"))
+        let other = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(UUID())"))
         let batch = [url, other]
         var trace = WorkspaceRevealTrace()
         XCTAssertNil(router.receiveOpenURLs(batch, trace: trace))
@@ -417,7 +421,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let interaction = UUID()
         let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         let router = AppDeepLinkRouter(windowStatesManager: manager)
-        for scheme in ["repoprompt-ce", "repoprompt"] {
+        for scheme in AppDeepLinkURLScheme.supported {
             for endpoint in ["workspace/open", "agent/session"] {
                 let base = "\(scheme)://\(endpoint)?workspace_id=\(workspace)&session_id=\(session)&window_id=23"
                 let url = try XCTUnwrap(URL(string: base + "&interaction_id=\(interaction)"))
@@ -438,8 +442,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(manager.pendingURLs.count, 4)
-        let missing = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace)"))
+        XCTAssertEqual(manager.pendingURLs.count, 2 * AppDeepLinkURLScheme.supported.count)
+        let missing = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(workspace)"))
         XCTAssertEqual(AppDeepLinkRoute.parse(url: missing), .invalidScopedRoute)
         var notification = AgentSessionDeepLinkRoute(workspaceID: workspace, tabID: UUID(), sessionID: session).notificationUserInfo
         notification.removeValue(forKey: AppDeepLinkRouteUserInfoKey.tabID)
@@ -490,23 +494,22 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
     }
 
     func testCanonicalAndLegacySchemesRouteOpeners() throws {
-        XCTAssertTrue(AppDeepLinkURLScheme.isSupported("repoprompt-ce"))
-        XCTAssertTrue(AppDeepLinkURLScheme.isSupported("REPOPROMPT-CE"))
-        XCTAssertTrue(AppDeepLinkURLScheme.isSupported("repoprompt"))
-        XCTAssertTrue(AppDeepLinkURLScheme.isSupported("REPOPROMPT"))
         XCTAssertFalse(AppDeepLinkURLScheme.isSupported("https"))
         XCTAssertFalse(AppDeepLinkURLScheme.isSupported(nil))
+        for scheme in AppDeepLinkURLScheme.supported {
+            XCTAssertTrue(AppDeepLinkURLScheme.isSupported(scheme))
+            XCTAssertTrue(AppDeepLinkURLScheme.isSupported(scheme.uppercased()))
+            for opener in [
+                "open//Users/example/Project?workspace=Review&files=Sources/App.swift,README.md&prompt=Review%20this&focus=true&ephemeral=true",
+                "open//Users/example/Project?persist=false",
+                "prompt?title=Review&content=Review%20the%20selection&focus=true"
+            ] {
+                let url = try XCTUnwrap(URL(string: "\(scheme)://\(opener)"))
+                XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .route(.legacyURL(url)), url.absoluteString)
+            }
+        }
 
-        let ceOpen = try XCTUnwrap(URL(string: "repoprompt-ce://open//Users/example/Project?workspace=Review&files=Sources/App.swift,README.md&prompt=Review%20this&focus=true&ephemeral=true"))
-        let legacyOpen = try XCTUnwrap(URL(string: "repoprompt://open//Users/example/Project?persist=false"))
-        let cePrompt = try XCTUnwrap(URL(string: "repoprompt-ce://prompt?title=Review&content=Review%20the%20selection&focus=true"))
-        let legacyPrompt = try XCTUnwrap(URL(string: "repoprompt://prompt?title=Review&content=Review%20the%20selection&focus=true"))
         let unsupportedScheme = try XCTUnwrap(URL(string: "https://open//Users/example/Project"))
-
-        XCTAssertEqual(AppDeepLinkRoute.parse(url: ceOpen), .route(.legacyURL(ceOpen)))
-        XCTAssertEqual(AppDeepLinkRoute.parse(url: legacyOpen), .route(.legacyURL(legacyOpen)))
-        XCTAssertEqual(AppDeepLinkRoute.parse(url: cePrompt), .route(.legacyURL(cePrompt)))
-        XCTAssertEqual(AppDeepLinkRoute.parse(url: legacyPrompt), .route(.legacyURL(legacyPrompt)))
         XCTAssertEqual(AppDeepLinkRoute.parse(url: unsupportedScheme), .unsupported)
     }
 

@@ -9,6 +9,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptTestSupport
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -1136,9 +1137,9 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             // A test process is isolated from the user's real overseer state, never the app's path.
             XCTAssertTrue(locations.legacyDirectory.lastPathComponent.hasPrefix("RepoPromptCE-XCTest-Overseer-"))
             XCTAssertTrue(locations.databaseURL.path.hasPrefix(FileManager.default.temporaryDirectory.path))
-            XCTAssertFalse(locations.databaseURL.path.contains("RepoPrompt CE Debug"))
+            XCTAssertFalse(locations.databaseURL.path.contains(MCPFilesystemIdentity.current.applicationStateDirectoryName))
         #else
-            XCTAssertEqual(locations.legacyDirectory.lastPathComponent, "RepoPrompt CE")
+            XCTAssertEqual(locations.legacyDirectory.lastPathComponent, MCPFilesystemIdentity.current.applicationStateDirectoryName)
         #endif
         let legacyGrant = try grantScope(DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in }), to: UUID())
         let original = try JSONEncoder().encode(DelegationScopeDocument(scopes: [legacyGrant.grant]))

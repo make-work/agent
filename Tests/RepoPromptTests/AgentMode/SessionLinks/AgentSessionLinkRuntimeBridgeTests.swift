@@ -1105,7 +1105,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     private func oversightURL(_ fixture: Fixture, action: String, append: String = "") throws -> URL {
-        try XCTUnwrap(URL(string: "repoprompt-ce://agent/oversight?op=\(action):\(fixture.observer.sessionID):\(fixture.target.sessionID)\(append)"))
+        try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=\(action):\(fixture.observer.sessionID):\(fixture.target.sessionID)\(append)"))
     }
 
     func testOversightDeepLinkRoutingDoesNotChangeAuthorityUntilConfirm() async throws {
@@ -11883,19 +11883,19 @@ extension AgentSessionLinkRuntimeBridgeTests {
         let a = UUID()
         let b = UUID()
         let invalidURLs = [
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&level=observe",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&permission=manage",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&reverse_level=observe",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b):observe",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b):messages",
-            "repoprompt-ce://agent/oversight?op=message:\(a):\(b)",
-            "repoprompt-ce://agent/oversight?op=observe:\(a):\(b)"
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)&level=observe",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)&permission=manage",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)&reverse_level=observe",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b):observe",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b):messages",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=message:\(a):\(b)",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=observe:\(a):\(b)"
         ]
         for raw in invalidURLs {
             let url = try XCTUnwrap(URL(string: raw), raw)
             XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .invalidOversightRoute, raw)
         }
-        let valid = try XCTUnwrap(URL(string: "repoprompt-ce://agent/oversight?op=link:\(a):\(b)"))
+        let valid = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)"))
         XCTAssertEqual(
             AppDeepLinkRoute.parse(url: valid),
             .route(.agentOversight([.init(action: .link, pair: .init(observer: a, target: b))]))

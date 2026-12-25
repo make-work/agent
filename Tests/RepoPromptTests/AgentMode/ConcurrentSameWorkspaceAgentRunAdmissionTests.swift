@@ -1164,7 +1164,7 @@ import XCTest
             XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, foreground.id)
             let registry = WindowStatesManager.shared
             let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: fixture.runtime.workspaceStore)
-            let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(fixture.workspaceID)&session_id=\(shared.session)&window_id=\(fixture.window.windowID)"))
+            let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(fixture.workspaceID)&session_id=\(shared.session)&window_id=\(fixture.window.windowID)"))
             await router.route(url: url)
             XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, shared.tab)
             XCTAssertNil(fixture.window.agentModeViewModel.sessions[shared.tab])
@@ -1705,7 +1705,7 @@ import XCTest
             report(switch95 <= 100, "chat switch within 100 ms, p95", "\(text(switch95)) ms, \(switchMS.count) switches")
             report(stalls == 0, "no stall of 50 ms or more", "\(Int(stalls)) stalls, longest \(text(longest)) ms")
             report(nil, "save time within 10% of baseline", "median \(text(percentile(saveMS, 0.5))) ms, p95 \(text(percentile(saveMS, 0.95))) ms, no baseline yet")
-            report(nil, "throughput within 10% of baseline", "\(text(turnsPerSecond)) chat turns a second, no baseline yet")
+            report(nil, "throughput within 10% of baseline", "\(text(turnsPerSecond)) chat turns a second with starts spread over 5 seconds, no baseline yet")
             report(nil, "total CPU 25% below build 71", "\(text(cpu)) ms a run, needs the installed app")
             report(nil, "memory growth under 200 MB from minute 30 to 90", "needs the installed app")
             report(nil, "memory under 4 GB after an hour", "\(Int(rounds[4]["footprint_mb"] ?? 0)) MB now, needs the installed app")
@@ -1753,6 +1753,7 @@ import XCTest
             let windows = try await openLoadWindows(fixture: fixture, git: git)
             setupLimit.cancel()
             print("MAIN_THREAD_READY pid=\(getpid())")
+            print("MAIN_THREAD_LOAD chat starts are spread over 5 seconds; do not compare with runs where all chats started together")
             return windows
         }
 
@@ -1793,16 +1794,20 @@ import XCTest
                 XCTAssertEqual(state.promptManager.activeComposeTabID, tabID)
                 let persistence = state.agentModeViewModel.persistenceRuntime
                 XCTAssertNotNil(persistence.composition?.canonicalStorage, "Saves must read the workspace as the app does")
-                // A save is timed from the end of the app's own delay until its file is written.
-                let delay = persistence.debounce
-                persistence.debounce = { [weak self] in
-                    try await delay()
-                    self?.loadTimings.saveStartedAt[tabID] = LoadTimings.now()
+                // A save is timed from its first admission check until its file is written. The app's own delay
+                // is no starting point, because a chat that never pauses saves without it. Later checks of the
+                // same save, and attempts during it, find it in flight.
+                let admission = persistence.composition?.saveAdmission
+                persistence.composition?.saveAdmission = { [weak self, weak persistence] session in
+                    if let id = session.activeAgentSessionID, persistence?.queue.inFlightSessionIDs.contains(id) == false {
+                        self?.loadTimings.saveStartedAt[id] = LoadTimings.now()
+                    }
+                    return admission?(session)
                 }
                 let save = persistence.saver
                 persistence.saver = { [weak self] session, workspace, itemCount in
                     let url = try await save(session, workspace, itemCount)
-                    if let start = self?.loadTimings.saveStartedAt.removeValue(forKey: tabID) {
+                    if let start = self?.loadTimings.saveStartedAt.removeValue(forKey: session.id) {
                         self?.loadTimings.saveMS.append(LoadTimings.milliseconds(since: start))
                     }
                     return url
@@ -1859,11 +1864,14 @@ import XCTest
         }
 
         /// The first `savingChats` chats each pause once, at staggered turns, for longer than the app's one-second save delay.
+        /// Every chat also saves after five seconds without a pause, and once more when it ends. The chats start one after
+        /// another over five seconds, as chats in use do, so that these saves do not all fall together.
         /// Change `savingChats` if saving takes a clearly different share of the main thread than in recordings of the app.
         private func replayLoad(_ windows: some Sequence<LoadWindow>, isWarmup: Bool, savingChats: Int = 19) async {
             await withTaskGroup(of: Void.self) { group in
                 for (index, load) in windows.enumerated() {
                     group.addTask { @MainActor in
+                        if !isWarmup { try? await Task.sleep(for: .milliseconds(index * 5000 / 38)) }
                         for turn in 0 ..< 10 {
                             await load.tools.appendNextBatch(on: load.tabID, isWarmup: isWarmup)
                             await load.answers.appendNextBatch(on: load.tabID, isWarmup: isWarmup)
@@ -1983,7 +1991,7 @@ import XCTest
             let sampler = Process()
             if let sampleReport {
                 sampler.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
-                sampler.arguments = [String(getpid()), "8", "10", "-file", sampleReport.path]
+                sampler.arguments = [String(getpid()), "13", "10", "-file", sampleReport.path]
                 try sampler.run()
             }
             loadTimings = LoadTimings()
@@ -1995,7 +2003,7 @@ import XCTest
             recorder.start()
             let user = usesFirstWindow ? Task { try await useFirstWindow(windows[0], window: shown[0].window) } : nil
             if mode == .withoutEvents {
-                try await Task.sleep(for: .seconds(10))
+                try await Task.sleep(for: .seconds(15)) // About as long as a replay.
             } else {
                 await replayLoad(streaming, isWarmup: false)
             }
@@ -3992,11 +4000,11 @@ import XCTest
 
         init(authorityRoot: URL, defaults: UserDefaults = .standard) {
             self.defaults = defaults
-            priorStoragePath = defaults.string(forKey: "GlobalCustomStorageURL")
+            priorStoragePath = defaults.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             cleanupRoot = authorityRoot.deletingLastPathComponent()
             defaults.set(
                 authorityRoot.appendingPathComponent("Workspaces", isDirectory: true).path,
-                forKey: "GlobalCustomStorageURL"
+                forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey
             )
         }
 
@@ -4004,9 +4012,9 @@ import XCTest
             guard !isRestored else { return }
             isRestored = true
             if let priorStoragePath {
-                defaults.set(priorStoragePath, forKey: "GlobalCustomStorageURL")
+                defaults.set(priorStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                defaults.removeObject(forKey: "GlobalCustomStorageURL")
+                defaults.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             try? FileManager.default.removeItem(at: cleanupRoot)
         }

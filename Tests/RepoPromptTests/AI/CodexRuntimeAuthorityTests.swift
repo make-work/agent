@@ -4,6 +4,7 @@ import RepoPromptCodexProvider
 import RepoPromptInstrumentation
 import RepoPromptProcess
 import RepoPromptSecureStorage
+import RepoPromptShared
 import XCTest
 
 final class CodexRuntimeAuthorityTests: XCTestCase {
@@ -164,7 +165,7 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         )
         XCTAssertTrue(
             FileManager.default.fileExists(
-                atPath: runtime.statePaths.codexHome.appendingPathComponent(".repoprompt-agents-projection.json").path
+                atPath: runtime.statePaths.codexHome.appendingPathComponent(MCPFilesystemIdentity.current.codexProjectionManifestFileName).path
             )
         )
     }

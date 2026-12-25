@@ -321,14 +321,15 @@ final class WorkspaceLibraryAndFolderTests: XCTestCase {
     }
 
     func testCanonicalClassificationAndMenuParityPreserveLegitimateUUIDNames() throws {
+        let container = MCPFilesystemIdentity.current.worktreeContainerDirectoryName
         var workspaces: [WorkspaceModel] = []
         for explicit in [nil, true, false] as [Bool?] {
             for ephemeral in [false, true] {
-                for root in ["/Users/example/project", "/tmp/scratch", "/Users/example/.repoprompt-worktrees/scratch"] {
+                for root in ["/Users/example/project", "/tmp/scratch", "/Users/example/\(container)/scratch"] {
                     var workspace = WorkspaceModel(name: UUID().uuidString, repoPaths: [root], isSavedWorkspace: explicit)
                     workspace.isEphemeral = ephemeral
                     workspaces.append(workspace)
-                    let expected = ephemeral || (explicit.map { !$0 } ?? (root.contains("/tmp/") || root.contains(".repoprompt-worktrees")))
+                    let expected = ephemeral || (explicit.map { !$0 } ?? (root.contains("/tmp/") || root.contains(container)))
                     XCTAssertEqual(workspace.isTemporaryWorkspace, expected)
                 }
             }
