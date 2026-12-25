@@ -1880,6 +1880,55 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    /// A paid steer waiting its turn behind another Codex message goes no further once its link is removed.
+    func testRemovingLinkWhileACodexSteerWaitsItsTurnSendsNothing() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(5, commit: false)
+        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+
+        for removesLink in [false, true] {
+            let observer = makeFixture(restored: true, [], windowID: 2)
+            let fixture = try makeSubmissionFixture()
+            let session = fixture.session
+            _ = try installRestoredBinding(fixture)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "start working", tabID: session.tabID), .submitted)
+            try await AsyncTestWait.waitUntil("initial turn reaches fake provider", timeout: 4) {
+                fixture.factory.controllers.first?.startedTurnCount == 1
+            }
+            let controller = try XCTUnwrap(fixture.factory.controllers.first)
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "running-turn"), session: session, sourceController: controller
+            )
+            let linked = try await LiveWindowEndpointHost.link(
+                observer: (observer.viewModel, observer.session.tabID),
+                target: (fixture.viewModel, session.tabID),
+                operation: .monitorSteer
+            )
+            let turn = session.codexDispatchSerialGate.issueTicket()
+            defer { session.codexDispatchSerialGate.finish(turn) }
+            let ownsTurn = await session.codexDispatchSerialGate.awaitTurn(turn)
+            XCTAssertTrue(ownsTurn)
+            let steer = Task { @MainActor in
+                await linked.bridge.steer(target: linked.target, message: "change course", idempotencyKey: "waiting")
+            }
+            try await AsyncTestWait.waitUntil("steer waits for its turn", timeout: 4) {
+                session.items.contains { $0.text == "change course" }
+            }
+
+            if removesLink { await linked.removeLink() }
+            session.codexDispatchSerialGate.finish(turn)
+            let outcome = await steer.value
+
+            if removesLink {
+                XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+                XCTAssertFalse(session.items.contains { $0.text == "change course" })
+            }
+            XCTAssertEqual(controller.steeredTexts.count, removesLink ? 0 : 1)
+            XCTAssertEqual(controller.startedTurnCount, 1, "The running turn is left alone")
+        }
+    }
+
     private func computerUseRemoteRequest(_ text: String) -> AgentSessionLinkSendRequest {
         .init(
             linkID: UUID(), linkGeneration: 1,

@@ -684,6 +684,52 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
 final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
     private var viewModelsByWindowID: [Int: AgentModeViewModel] = [:]
 
+    struct LinkedChats {
+        /// Retained because the bridge holds its host weakly.
+        let host: LiveWindowEndpointHost
+        let bridge: AgentSessionLinkRuntimeBridge
+        let target: AgentSessionLinkRuntimeBridge.AuthorizedTarget
+
+        @MainActor
+        func removeLink() async {
+            await bridge.revokeLink(linkID: target.lease.linkID, generation: target.lease.linkGeneration)
+        }
+    }
+
+    private struct NotLinked: Error {
+        let outcome: String
+    }
+
+    /// Links two live chats through a real bridge and authorizes one operation on the target.
+    static func link(
+        observer: (viewModel: AgentModeViewModel, tabID: UUID),
+        target: (viewModel: AgentModeViewModel, tabID: UUID),
+        operation: DomainAgentSessionTargetOperation
+    ) async throws -> LinkedChats {
+        let observerEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(observer.viewModel, tabID: observer.tabID)
+        let targetEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(target.viewModel, tabID: target.tabID)
+        XCTAssertNotEqual(observerEndpoint.windowID, targetEndpoint.windowID)
+        let host = LiveWindowEndpointHost()
+        host.register(observer.viewModel, windowID: observerEndpoint.windowID)
+        host.register(target.viewModel, windowID: targetEndpoint.windowID)
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+            )),
+            host: host,
+            toolAdvertisementInvalidator: { _ in }
+        )
+        bridge.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+        let added = await bridge.addMonitorLink(
+            observerSessionID: observerEndpoint.sessionID, rawTargetSessionID: targetEndpoint.sessionID.uuidString
+        )
+        guard case .added = added else { throw NotLinked(outcome: String(describing: added)) }
+        let authorized = try await bridge.authorizeTarget(
+            operation: operation, observerEndpoint: observerEndpoint, targetSessionID: targetEndpoint.sessionID
+        ).get()
+        return LinkedChats(host: host, bridge: bridge, target: authorized)
+    }
+
     func register(_ viewModel: AgentModeViewModel, windowID: Int) {
         viewModelsByWindowID[windowID] = viewModel
     }
