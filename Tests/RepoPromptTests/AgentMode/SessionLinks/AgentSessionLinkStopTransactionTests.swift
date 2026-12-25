@@ -320,7 +320,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         guard case let .claimed(claim) = vm.claimComposerSubmitForImmediatePresentation(attempt) else { return XCTFail("Expected presented steer") }
         let stopGeneration = fixture.session.stopState.cancellationGeneration
         vm.storeDraftText(for: fixture.tabID, "new typing")
-        await vm.cancelPresentedComposerSubmission(id: attempt.id)
+        vm.cancelPresentedComposerSubmission(id: attempt.id)
         XCTAssertTrue(claim.cancellation.isWithdrawn)
         XCTAssertEqual(fixture.session.stopState.cancellationGeneration, stopGeneration)
         XCTAssertEqual(fixture.session.activeRunOwnership, ownership)

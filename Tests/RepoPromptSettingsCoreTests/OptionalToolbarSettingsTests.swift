@@ -44,19 +44,19 @@ final class OptionalToolbarSettingsTests: XCTestCase {
                 try data.write(to: destination, options: .atomic)
             })
             var ui = GlobalScalarPreferences.UISettings()
-            ui.showRepromptButton = false
+            ui.showComputerUseButton = false
             try fileStore.save(GlobalSettingsDocument(scalarPreferences: .init(ui: ui)))
             let store = GlobalSettingsStore(fileStore: fileStore)
-            XCTAssertEqual(store.shownOptionalToolbarButtons, Set(OptionalToolbarButton.allCases).subtracting([.reprompt]))
+            XCTAssertEqual(store.shownOptionalToolbarButtons, Set(OptionalToolbarButton.allCases).subtracting([.computerUse]))
             let before = try Data(contentsOf: url)
             let writesBeforeNoOp = writeCount
             store.setOptionalToolbarButton(.interview, shown: true)
-            store.setOptionalToolbarButton(.reprompt, shown: false)
+            store.setOptionalToolbarButton(.computerUse, shown: false)
             XCTAssertEqual(writeCount, writesBeforeNoOp)
             XCTAssertEqual(try Data(contentsOf: url), before)
             XCTAssertNil(try fileStore.load().scalarPreferences?.ui?.showInterviewButton)
             store.setOptionalToolbarButton(.interview, shown: false)
-            store.setOptionalToolbarButton(.reprompt, shown: true)
+            store.setOptionalToolbarButton(.computerUse, shown: true)
             let reopened = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
             XCTAssertEqual(reopened.shownOptionalToolbarButtons, Set(OptionalToolbarButton.allCases).subtracting([.interview]))
         }
