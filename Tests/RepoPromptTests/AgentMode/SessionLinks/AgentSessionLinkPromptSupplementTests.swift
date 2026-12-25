@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -8,13 +9,13 @@ import RepoPromptShared
 import XCTest
 
 /// View-model seam: publication, claim, decoration, and pruning on a live `AgentModeViewModel`.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     private var retained: [AgentModeViewModel] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
         retained.removeAll()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private struct Fixture {
@@ -26,40 +27,66 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         let workspaceManager: WorkspaceManagerViewModel
     }
 
-    private func makeFixture(catalogReady: Bool = true) throws -> Fixture {
+    private func syncSnapshots(_ viewModel: AgentModeViewModel) async {
+        let snapshots = viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
+        await MainActor.run {
+            viewModel.w25_applyAllTabSessionSnapshots(snapshots)
+        }
+    }
+
+    private func publishProjection(
+        _ fixture: Fixture,
+        _ props: AgentMonitorPillProps,
+        to endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) async {
+        var stamped = props
+        stamped.endpoint = endpoint
+        _ = fixture.viewModel.test_runtimeHost.w25StoreMonitorProjectionSync(stamped, for: endpoint)
+        await MainActor.run {
+            fixture.viewModel.agentSessionLinkPublishProjection(props, to: endpoint)
+        }
+    }
+
+    private func makeFixture(catalogReady: Bool = true) async throws -> Fixture {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 1,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
+        let (viewModel, workspaceManager): (AgentModeViewModel, WorkspaceManagerViewModel) = await MainActor.run {
+            let viewModel = AgentModeViewModel(
+                testWindowID: 1,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            // The supplement is scoped to an exact incarnation, so the tab needs a real workspace binding.
+            let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+                on: viewModel,
+                tabID: tabID,
+                name: "Oversee prompt seam"
+            )
+            return (viewModel, workspaceManager)
+        }
         retained.append(viewModel)
-        // The supplement is scoped to an exact incarnation, so the tab needs a real workspace binding.
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel,
-            tabID: tabID,
-            name: "Oversee prompt seam"
-        )
-        let session = viewModel.session(for: tabID)
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
         session.installRunID(UUID())
         // Accepted wake attribution belongs to an existing restored conversation.
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
+        )
+        _ = try XCTUnwrap(installedBinding)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         XCTAssertTrue(session.permitsBoundOperationAndSave)
+        await syncSnapshots(viewModel)
         #if DEBUG
             let expectedCatalogConnectionID = UUID(
                 uuidString: "00000000-0000-0000-0000-00000000CA7A"
             )!
-            viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, requestedTabID in
+            viewModel.test_linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, requestedTabID in
                 guard let currentRunID = session.runID else { return false }
                 return requestedTabID == tabID
                     && token.observerEndpoint.tabID == tabID
@@ -86,12 +113,12 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         hasAgentSessionLink: Bool,
         connectionID: UUID = UUID(uuidString: "00000000-0000-0000-0000-00000000CA7A")!
     ) throws {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         let runID = try XCTUnwrap(fixture.session.runID)
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(
             AgentSessionLinkRunCatalogProjection(
                 runID: runID,
                 routeToken: AgentSessionLinkRunCatalogRouteToken(
@@ -115,9 +142,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         revision: UInt64,
         targetCount: Int
     ) throws {
-        try fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
+        try fixture.viewModel.test_linkExecution.agentSessionLinkPublishPromptInventory(
             inventory(sessionID: fixture.sessionID, revision: revision, targetCount: targetCount),
-            to: AgentSessionLinkEndpointTestSupport.endpoint(
+            to: AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
                 fixture.viewModel,
                 tabID: fixture.tabID
             )
@@ -163,11 +190,11 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         targetIndices: [Int] = [0],
         referenceGeneration: UInt64 = 1
     ) throws {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(
             AgentSessionLinkPassiveStatusNotices.Snapshot(
                 observerEndpoint: endpoint,
                 queueEpoch: UUID(uuidString: "0000000F-0000-0000-0000-0000000055AA")!,
@@ -209,8 +236,8 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// Deliberately asserted on the four mechanisms that *would* create work if this were wired
     /// wrongly: transcript rows, the base system prompt, `pendingInstructions`, and the run counters
     /// that a follow-up run or dispatch would move.
-    func testPassiveNoticesRideAnAlreadyStartedTurnAndCreateNoWork() throws {
-        let fixture = try makeFixture()
+    func testPassiveNoticesRideAnAlreadyStartedTurnAndCreateNoWork() async throws {
+        let fixture = try await makeFixture()
         try publish(fixture, revision: 1, targetCount: 1)
         fixture.session.appendItem(
             AgentChatItem.user("hello", sequenceIndex: fixture.session.nextSequenceIndex)
@@ -227,7 +254,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
 
         // A turn the user started carries it, once.
-        let decorated = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let decorated = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -235,7 +262,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertTrue(decorated.text.contains(AgentSessionLinkPrompts.statusChangeEnvelopeTag))
         XCTAssertTrue(decorated.text.hasPrefix("hello"), "user content still leads")
         XCTAssertNotNil(decorated.claim?.passive)
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(decorated.claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(decorated.claim)
 
         // Nothing the user or the run service owns moved.
         XCTAssertEqual(fixture.session.items.count, itemsBefore)
@@ -251,7 +278,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         // not a valid channel for status that changes between turns.
         try publishPassive(fixture, linkSetRevision: 1, queueRevision: 2, targetIndices: [0])
         let message = AgentMessage(systemPrompt: "BASE INSTRUCTIONS", userMessage: "next")
-        let claim = fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+        let claim = fixture.viewModel.test_linkExecution.agentSessionLinkPromptClaim(
             for: fixture.session,
             dispatchID: .headlessRun(runID: UUID())
         )
@@ -262,12 +289,12 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
 
     /// A batch reduced against a membership the effective inventory has already left waits for the
     /// bridge to republish rather than shipping against a list that moved.
-    func testAPassiveBatchFromASupersededMembershipIsNotDelivered() throws {
-        let fixture = try makeFixture()
+    func testAPassiveBatchFromASupersededMembershipIsNotDelivered() async throws {
+        let fixture = try await makeFixture()
         try publish(fixture, revision: 2, targetCount: 1)
         try publishPassive(fixture, linkSetRevision: 1)
 
-        let decorated = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let decorated = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -276,15 +303,16 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertNil(decorated.claim?.passive)
     }
 
-    func testAcceptedAutoWakeKeepsTheExactReferenceLocationCapturedAtClaimTime() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testAcceptedAutoWakeKeepsTheExactReferenceLocationCapturedAtClaimTime() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         try publish(fixture, revision: 1, targetCount: 1)
         try publishPassive(fixture, linkSetRevision: 1, referenceGeneration: 7)
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(
                 sessionID: fixture.sessionID,
                 targetSessionID: Self.viewModelTargetID(0),
@@ -296,7 +324,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
 
         let wakeID = UUID()
-        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+        let claim = try XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkPromptClaim(
             for: fixture.session,
             dispatchID: .autoWake(wakeID: wakeID)
         ))
@@ -310,7 +338,8 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
 
         // A presentation-only repaint after reservation cannot rewrite immutable claim provenance.
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(
                 sessionID: fixture.sessionID,
                 targetSessionID: Self.viewModelTargetID(0),
@@ -320,7 +349,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
             ),
             to: endpoint
         )
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(claim)
 
         let row = try XCTUnwrap(fixture.session.items.first { $0.id == wakeID })
         XCTAssertEqual(row.text, AgentLaneUpdateDisplayAttribution.canonicalSystemText)
@@ -333,9 +362,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         ))
     }
 
-    func testClaimNeverBorrowsALocationFromAnotherObserverEndpoint() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testClaimNeverBorrowsALocationFromAnotherObserverEndpoint() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -350,7 +379,8 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         let reference = Self.viewModelReference(0, generation: 7)
         try publish(fixture, revision: 1, targetCount: 1)
         try publishPassive(fixture, linkSetRevision: 1, referenceGeneration: 7)
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(
                 sessionID: fixture.sessionID,
                 targetSessionID: Self.viewModelTargetID(0),
@@ -361,7 +391,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
             to: decoyEndpoint
         )
 
-        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+        let claim = try XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkPromptClaim(
             for: fixture.session,
             dispatchID: .autoWake(wakeID: UUID())
         ))
@@ -370,9 +400,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertFalse(claim.fragment.contains("wrong-endpoint-location"))
     }
 
-    func testClaimRejectsProjectionWhoseStoredEndpointStampDoesNotMatchItsKey() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testClaimRejectsProjectionWhoseStoredEndpointStampDoesNotMatchItsKey() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -387,20 +417,25 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         let reference = Self.viewModelReference(0, generation: 7)
         try publish(fixture, revision: 1, targetCount: 1)
         try publishPassive(fixture, linkSetRevision: 1, referenceGeneration: 7)
-        fixture.viewModel.monitorPillPropsByEndpoint[endpoint] = monitorProps(
+        let corruptedProps = monitorProps(
             sessionID: fixture.sessionID,
             targetSessionID: Self.viewModelTargetID(0),
             endpoint: mismatchedEndpoint,
             locationLabel: "wrong-stamped-location",
             reference: reference
         )
+        let storedEndpoint = await MainActor.run {
+            fixture.viewModel.monitorPillPropsByEndpoint[endpoint] = corruptedProps
+            return fixture.viewModel.monitorPillPropsByEndpoint[endpoint]?.endpoint
+        }
+        fixture.viewModel.test_runtimeScope.presentation.monitorPropsByEndpoint[endpoint] = corruptedProps
         XCTAssertEqual(
-            fixture.viewModel.monitorPillPropsByEndpoint[endpoint]?.endpoint,
+            storedEndpoint,
             mismatchedEndpoint,
             "fixture must corrupt the value stamp while retaining the correct dictionary key"
         )
 
-        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+        let claim = try XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkPromptClaim(
             for: fixture.session,
             dispatchID: .autoWake(wakeID: UUID())
         ))
@@ -448,32 +483,35 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// The cache was keyed by session UUID and read without revalidating the endpoint, so an in-place
     /// rebind inherited the previous incarnation's outbound rows, inbound names, and notices until
     /// some later refresh happened to correct them.
-    func testRebindingInPlaceDoesNotInheritThePreviousIncarnationsMonitorRows() throws {
-        let fixture = try makeFixture()
-        let before = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testRebindingInPlaceDoesNotInheritThePreviousIncarnationsMonitorRows() async throws {
+        let fixture = try await makeFixture()
+        let before = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: before),
             to: before
         )
+        let isOverseerBefore = await MainActor.run { fixture.viewModel.currentMonitorPillProps().isOverseer }
         XCTAssertTrue(
-            fixture.viewModel.currentMonitorPillProps().isOverseer,
+            isOverseerBefore,
             "the granted incarnation renders its own rows"
         )
 
         // Same tab, same session UUID, new binding generation.
         let generation = fixture.session.beginPersistentBindingTransition()
-        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
         fixture.session.finishPersistentBindingTransition(generation: generation)
-        let after = try AgentSessionLinkEndpointTestSupport.endpoint(
+        await syncSnapshots(fixture.viewModel)
+        let after = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         XCTAssertNotEqual(before, after, "the rebind must produce a new incarnation")
 
-        let rendered = fixture.viewModel.currentMonitorPillProps()
+        let rendered = await MainActor.run { fixture.viewModel.currentMonitorPillProps() }
         XCTAssertTrue(
             rendered.outbound.isEmpty,
             "a rebound incarnation must not render rows it was never granted"
@@ -483,63 +521,79 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     }
 
     /// Publication addressed to a superseded incarnation must not surface on the live one.
-    func testProjectionPublishedToASupersededIncarnationIsNeverRendered() throws {
-        let fixture = try makeFixture()
-        let stale = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testProjectionPublishedToASupersededIncarnationIsNeverRendered() async throws {
+        let fixture = try await makeFixture()
+        let stale = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         fixture.session.beginPersistentBindingTransition()
+        await syncSnapshots(fixture.viewModel)
 
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: stale),
             to: stale
         )
 
+        let outboundIsEmpty = await MainActor.run { fixture.viewModel.currentMonitorPillProps().outbound.isEmpty }
         XCTAssertTrue(
-            fixture.viewModel.currentMonitorPillProps().outbound.isEmpty,
+            outboundIsEmpty,
             "a projection addressed to the previous incarnation is not this one's to render"
         )
     }
 
     /// Pruning is endpoint-scoped: a rebind drops the superseded incarnation's cached projection.
-    func testPruningDropsProjectionsForSupersededIncarnations() throws {
-        let fixture = try makeFixture()
-        let before = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testPruningDropsProjectionsForSupersededIncarnations() async throws {
+        let fixture = try await makeFixture()
+        let before = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: before),
             to: before
         )
-        XCTAssertEqual(fixture.viewModel.monitorPillPropsByEndpoint.count, 1)
+        let countBefore = await MainActor.run { fixture.viewModel.monitorPillPropsByEndpoint.count }
+        XCTAssertEqual(countBefore, 1)
 
         fixture.session.beginPersistentBindingTransition()
-        fixture.viewModel.agentSessionLinkPruneProjections()
+        await syncSnapshots(fixture.viewModel)
+        let isEmptyAfterPrune = await MainActor.run {
+            fixture.viewModel.agentSessionLinkPruneProjections()
+            return fixture.viewModel.monitorPillPropsByEndpoint.isEmpty
+        }
 
         XCTAssertTrue(
-            fixture.viewModel.monitorPillPropsByEndpoint.isEmpty,
+            isEmptyAfterPrune,
             "the superseded incarnation's projection is no longer live and must be dropped"
         )
     }
 
     /// The live incarnation's own projection survives a prune.
-    func testPruningKeepsTheLiveIncarnationsProjection() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testPruningKeepsTheLiveIncarnationsProjection() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: endpoint),
             to: endpoint
         )
 
-        fixture.viewModel.agentSessionLinkPruneProjections()
+        let (outboundCount, isOverseer) = await MainActor.run {
+            fixture.viewModel.agentSessionLinkPruneProjections()
+            return (
+                fixture.viewModel.monitorPillPropsByEndpoint[endpoint]?.outbound.count,
+                fixture.viewModel.currentMonitorPillProps().isOverseer
+            )
+        }
 
-        XCTAssertEqual(fixture.viewModel.monitorPillPropsByEndpoint[endpoint]?.outbound.count, 1)
-        XCTAssertTrue(fixture.viewModel.currentMonitorPillProps().isOverseer)
+        XCTAssertEqual(outboundCount, 1)
+        XCTAssertTrue(isOverseer)
     }
 
     /// Publishing to a new incarnation collects the one it superseded, so repeated in-place rebinds
@@ -547,63 +601,72 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     ///
     /// The close-time sweep is the only other collector and a rebind never closes the tab, so without
     /// this the previous incarnation's rows would sit in the cache for the whole life of the tab.
-    func testPublishingToANewIncarnationCollectsTheSupersededOne() throws {
-        let fixture = try makeFixture()
-        let before = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testPublishingToANewIncarnationCollectsTheSupersededOne() async throws {
+        let fixture = try await makeFixture()
+        let before = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: before),
             to: before
         )
 
         let generation = fixture.session.beginPersistentBindingTransition()
-        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
         fixture.session.finishPersistentBindingTransition(generation: generation)
-        let after = try AgentSessionLinkEndpointTestSupport.endpoint(
+        await syncSnapshots(fixture.viewModel)
+        let after = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         XCTAssertNotEqual(before, after, "the rebind must produce a new incarnation")
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: after),
             to: after
         )
 
+        let (keys, isOverseer) = await MainActor.run {
+            (
+                Array(fixture.viewModel.monitorPillPropsByEndpoint.keys),
+                fixture.viewModel.currentMonitorPillProps().isOverseer
+            )
+        }
         XCTAssertEqual(
-            Array(fixture.viewModel.monitorPillPropsByEndpoint.keys),
+            keys,
             [after],
             "the superseded incarnation's projection must not outlive the rebind"
         )
-        XCTAssertTrue(fixture.viewModel.currentMonitorPillProps().isOverseer)
+        XCTAssertTrue(isOverseer)
     }
 
     /// A rebind keeps the session UUID alive, so the UUID-keyed prune sweep can never drop the
     /// retired incarnation's passive queue. The publication that names the replacement is what
     /// collects it — without that, a queue reduced for an incarnation that no longer exists would sit
     /// in the cache for the whole life of the tab.
-    func testPublishingForANewIncarnationCollectsTheSupersededPassiveQueue() throws {
-        let fixture = try makeFixture()
-        let before = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testPublishingForANewIncarnationCollectsTheSupersededPassiveQueue() async throws {
+        let fixture = try await makeFixture()
+        let before = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         try publish(fixture, revision: 1, targetCount: 1)
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(
             passiveSnapshot(observerEndpoint: before, linkSetRevision: 1),
             to: before
         )
         XCTAssertEqual(
-            fixture.viewModel.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID]?
+            fixture.viewModel.test_linkExecution.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID]?
                 .observerEndpoint,
             before
         )
 
         let generation = fixture.session.beginPersistentBindingTransition()
-        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
         fixture.session.finishPersistentBindingTransition(generation: generation)
-        let after = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let after = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -611,14 +674,14 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
 
         // The replacement holds no queue of its own, so nothing overwrites the retired one.
         try publish(fixture, revision: 2, targetCount: 1)
-        XCTAssertNil(fixture.viewModel.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID])
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID])
 
         // A queue addressed to the retired incarnation cannot be filed again either.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(
             passiveSnapshot(observerEndpoint: before, linkSetRevision: 1),
             to: before
         )
-        XCTAssertNil(fixture.viewModel.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID])
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID])
     }
 
     private func passiveSnapshot(
@@ -642,9 +705,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     }
 
     /// A second tab's projection is not collateral damage of the first tab's rebind.
-    func testPublishingToOneTabNeverCollectsAnotherTabsProjection() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testPublishingToOneTabNeverCollectsAnotherTabsProjection() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -657,17 +720,20 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
             persistentBindingGeneration: UUID(),
             bindingTransitionGeneration: 0
         )
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: otherEndpoint.sessionID, endpoint: otherEndpoint),
             to: otherEndpoint
         )
-        fixture.viewModel.agentSessionLinkPublishProjection(
+        await publishProjection(
+            fixture,
             monitorProps(sessionID: fixture.sessionID, endpoint: endpoint),
             to: endpoint
         )
 
+        let keys = await MainActor.run { Set(fixture.viewModel.monitorPillPropsByEndpoint.keys) }
         XCTAssertEqual(
-            Set(fixture.viewModel.monitorPillPropsByEndpoint.keys),
+            keys,
             [endpoint, otherEndpoint],
             "supersession is tab-scoped, not window-wide"
         )
@@ -675,23 +741,24 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
 
     /// The stored value's `endpoint` is stamped from the key, so the dismiss action can never address
     /// a different incarnation than the rows it is shown beside.
-    func testPublishedProjectionCarriesTheEndpointItWasAddressedTo() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testPublishedProjectionCarriesTheEndpointItWasAddressedTo() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         // Deliberately mis-stamped by the caller: the key must win.
         var props = monitorProps(sessionID: fixture.sessionID, endpoint: endpoint)
         props.endpoint = nil
-        fixture.viewModel.agentSessionLinkPublishProjection(props, to: endpoint)
+        await publishProjection(fixture, props, to: endpoint)
 
-        XCTAssertEqual(fixture.viewModel.currentMonitorPillProps().endpoint, endpoint)
+        let currentEndpoint = await MainActor.run { fixture.viewModel.currentMonitorPillProps().endpoint }
+        XCTAssertEqual(currentEndpoint, endpoint)
     }
 
-    func testNoInventoryPublishedMeansNoSupplement() throws {
-        let fixture = try makeFixture()
-        let decorated = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+    func testNoInventoryPublishedMeansNoSupplement() async throws {
+        let fixture = try await makeFixture()
+        let decorated = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -700,19 +767,19 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertNil(decorated.claim)
     }
 
-    func testPublishedInventoryDecoratesOnceThenGoesQuiet() throws {
-        let fixture = try makeFixture()
+    func testPublishedInventoryDecoratesOnceThenGoesQuiet() async throws {
+        let fixture = try await makeFixture()
         try publish(fixture, revision: 1, targetCount: 1)
 
-        let first = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let first = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
         )
         XCTAssertTrue(first.text.contains("<\(AgentSessionLinkPrompts.envelopeTag) "))
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(first.claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(first.claim)
 
-        let second = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let second = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "next",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -737,37 +804,37 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// grant is already live and the tool already answers, so a dispatch composing there renders the
     /// terminal revocation notice: "no longer overseeing any session", "re-add it through the Oversee
     /// control". Both false, and a terminal notice cannot be unsaid.
-    func testAStaleProjectionPublicationCannotReopenAFencedEndpoint() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testAStaleProjectionPublicationCannotReopenAFencedEndpoint() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
 
         // An active inventory the observer accepted, so a later empty one reads as a closing notice.
         try publish(fixture, revision: 1, targetCount: 1)
-        let taught = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let taught = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
         )
         XCTAssertEqual(taught.claim?.kind, .inventory, "precondition: the observer was taught a list")
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(taught.claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(taught.claim)
 
         // The final link is revoked and the refresh publishes the empty inventory. A *second* refresh
         // then reads this same value and suspends on its authority hop still holding it.
         let captured = inventory(sessionID: fixture.sessionID, revision: 2, targetCount: 0)
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(captured, to: endpoint)
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPromptInventory(captured, to: endpoint)
 
         // The user re-adds oversight. The fence goes up immediately before the activation hop.
-        let hold = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let hold = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
 
         // The suspended refresh resumes and publishes what it captured, inside the fenced window.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(captured, to: endpoint)
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPromptInventory(captured, to: endpoint)
 
         // `activateLink` has committed: the grant is live and callable. A provider dispatch composes
         // its supplement here, before the activation continuation republishes.
-        let inWindow = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let inWindow = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "next",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -780,12 +847,12 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
 
         // The activation continuation releases the fence with the inventory the write itself observed.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             hold,
             for: endpoint,
             publishing: inventory(sessionID: fixture.sessionID, revision: 3, targetCount: 1)
         )
-        let afterRelease = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let afterRelease = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "after",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -806,9 +873,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// committed sibling carries was read inside the body that committed it, so the highest-revision
     /// comparison is what decides what lands. Both are checks, not assumptions about which
     /// continuation the MainActor resumes first.
-    func testASupersededActivationNeitherLowersTheFenceNorPublishesBackwards() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testASupersededActivationNeitherLowersTheFenceNorPublishesBackwards() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -816,51 +883,51 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         // that renders as a terminal notice if it reaches a claim while a grant is live.
         try publish(fixture, revision: 1, targetCount: 0)
 
-        let first = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
-        let second = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let first = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let second = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
 
         // The first add is rejected. It no longer owns the fence, so it may neither restore the empty
         // inventory nor lower the fence the second add is relying on.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             first,
             for: endpoint,
             publishing: nil
         )
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session),
+            fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session),
             "a superseded rejection must not restore an inventory another write is still fencing"
         )
 
         // The refresh that captured the same empty value before either fence went up is still refused.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPromptInventory(
             inventory(sessionID: fixture.sessionID, revision: 1, targetCount: 0),
             to: endpoint
         )
-        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session))
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session))
 
         // The second add commits at revision 2 and lowers the fence it owns.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             second,
             for: endpoint,
             publishing: inventory(sessionID: fixture.sessionID, revision: 2, targetCount: 1)
         )
         XCTAssertEqual(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session)?.items.count,
+            fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session)?.items.count,
             1
         )
 
         // Neither a superseded release nor a stale ordinary publication landing afterwards may move
         // the endpoint back to the membership it saw.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             first,
             for: endpoint,
             publishing: nil
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPromptInventory(
             inventory(sessionID: fixture.sessionID, revision: 1, targetCount: 0),
             to: endpoint
         )
-        let settled = fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session)
+        let settled = fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session)
         XCTAssertEqual(settled?.linkSetRevision, 2)
         XCTAssertEqual(settled?.items.count, 1, "the newest committed membership stands")
     }
@@ -883,9 +950,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// sheet's `isWorking` single-flight is per-view `@State`, so dismissing and reopening it
     /// mid-flight yields a fresh control. The mirrored release order is pinned separately below,
     /// because a different part of the hold carries it.
-    func testARejectedWriteCannotRestoreAnEmptyInventoryOverACommittedSibling() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testARejectedWriteCannotRestoreAnEmptyInventoryOverACommittedSibling() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -893,33 +960,33 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         // Earlier exposure the observer accepted, so a later empty inventory reads as a closing notice
         // rather than as nothing worth saying.
         try publish(fixture, revision: 1, targetCount: 1)
-        let taught = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let taught = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
         )
         XCTAssertEqual(taught.claim?.kind, .inventory, "precondition: the observer was taught a list")
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(taught.claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(taught.claim)
 
         // The last link is revoked: the published inventory is empty at revision 2, and that is the
         // value both of the overlapping writes below will have as their pre-fence baseline.
         try publish(fixture, revision: 2, targetCount: 0)
 
-        let committing = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
-        let rejecting = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let committing = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let rejecting = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
 
         // The authority commits the first write at revision 3 and then rejects the second. The
         // rejection's continuation resumes first, and it is the fence's newest participant.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             rejecting,
             for: endpoint,
             publishing: nil
         )
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session),
+            fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session),
             "a rejection may not restore the pre-fence inventory while a sibling is unsettled"
         )
-        let inWindow = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let inWindow = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "next",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -932,15 +999,15 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
 
         // The committing sibling settles last, so its own membership is what the fence publishes.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             committing,
             for: endpoint,
             publishing: inventory(sessionID: fixture.sessionID, revision: 3, targetCount: 1)
         )
-        let settled = fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session)
+        let settled = fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session)
         XCTAssertEqual(settled?.linkSetRevision, 3)
         XCTAssertEqual(settled?.items.count, 1, "the committed membership stands")
-        let afterRelease = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let afterRelease = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "after",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -962,39 +1029,39 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// A third add joins *after* that commit was recorded, which is reachable while the fence is still
     /// up and pins the other half of the same field — a joining writer inherits the record rather than
     /// resetting it.
-    func testACommittedSiblingSettlingFirstStillDecidesWhatTheFencePublishes() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testACommittedSiblingSettlingFirstStillDecidesWhatTheFencePublishes() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
 
         try publish(fixture, revision: 1, targetCount: 1)
-        let taught = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let taught = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
         )
         XCTAssertEqual(taught.claim?.kind, .inventory, "precondition: the observer was taught a list")
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(taught.claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(taught.claim)
         try publish(fixture, revision: 2, targetCount: 0)
 
-        let committing = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
-        let rejecting = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let committing = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let rejecting = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
 
         // The commit settles first. It may not publish yet — a sibling is still unsettled, and its
         // outcome is not yet known — so the endpoint stays withheld and the supplement stays owed.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             committing,
             for: endpoint,
             publishing: inventory(sessionID: fixture.sessionID, revision: 3, targetCount: 1)
         )
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session),
+            fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session),
             "the fence stays up until the last participant settles"
         )
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+            fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
                 "next",
                 session: fixture.session,
                 dispatchID: .claudeNativeSend(UUID())
@@ -1004,28 +1071,28 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
 
         // A third add joins while the fence is still up, after the commit was recorded. It inherits
         // that record: a writer arriving later cannot un-know a grant that already exists.
-        let joining = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let joining = fixture.viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
 
         // Both remaining participants settle without committing. Restoring their pre-fence baseline
         // would publish the empty revision 2 over a live grant; the recorded commit is what lands.
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             rejecting,
             for: endpoint,
             publishing: nil
         )
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session),
+            fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session),
             "the late joiner is a participant like any other"
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(
             joining,
             for: endpoint,
             publishing: nil
         )
-        let settled = fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session)
+        let settled = fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session)
         XCTAssertEqual(settled?.linkSetRevision, 3)
         XCTAssertEqual(settled?.items.count, 1, "the committed membership stands")
-        let afterRelease = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let afterRelease = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "after",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -1041,13 +1108,13 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
     }
 
-    func testActiveInventoryAndClaimIdentityAreIndependentOfCatalogFreshness() throws {
-        let fixture = try makeFixture(catalogReady: false)
+    func testActiveInventoryAndClaimIdentityAreIndependentOfCatalogFreshness() async throws {
+        let fixture = try await makeFixture(catalogReady: false)
         fixture.session.selectedAgent = .codexExec
         try publish(fixture, revision: 1, targetCount: 1)
 
         let ordinaryDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
-        let beforeReady = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let beforeReady = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: ordinaryDispatchID
@@ -1055,7 +1122,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertEqual(beforeReady.claim?.kind, .inventory)
         XCTAssertTrue(beforeReady.text.contains(AgentSessionLinkPrompts.envelopeTag))
         XCTAssertEqual(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(
+            fixture.viewModel.test_linkExecution.agentSessionLinkPromptClaimOutcome(
                 for: fixture.session,
                 dispatchID: .autoWake(wakeID: UUID())
             ),
@@ -1072,7 +1139,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
         try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true)
         XCTAssertEqual(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            fixture.viewModel.test_linkExecution.agentSessionLinkPromptClaim(
                 for: fixture.session,
                 dispatchID: ordinaryDispatchID
             ), beforeReady.claim,
@@ -1080,23 +1147,23 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
 
         try publishCatalogProjection(fixture, revision: 5, hasAgentSessionLink: true)
-        let ready = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let ready = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: ordinaryDispatchID
         )
         XCTAssertEqual(ready.claim, beforeReady.claim)
         XCTAssertTrue(ready.text.contains(AgentSessionLinkPrompts.envelopeTag))
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(ready.claim)
-        let afterAcceptance = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(ready.claim)
+        let afterAcceptance = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "next", session: fixture.session, dispatchID: .codexNativeSend(UUID())
         )
         XCTAssertNil(afterAcceptance.claim, "a tool refresh must not create duplicate delivery")
     }
 
-    func testLowerRevisionForANewCurrentRunReplacesHigherOldRunProjection() throws {
-        let fixture = try makeFixture(catalogReady: false)
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testLowerRevisionForANewCurrentRunReplacesHigherOldRunProjection() async throws {
+        let fixture = try await makeFixture(catalogReady: false)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -1108,7 +1175,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
             routingAuthorityGeneration: 1,
             connectionLifecycleGeneration: 1
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(
             AgentSessionLinkRunCatalogProjection(
                 runID: oldRunID,
                 routeToken: oldRoute,
@@ -1134,17 +1201,17 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
             hasAgentSessionLink: true,
             hasAnyActiveLink: true
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(newProjection, to: endpoint)
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(newProjection, to: endpoint)
 
         XCTAssertEqual(
-            fixture.viewModel.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+            fixture.viewModel.test_linkExecution.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
             newProjection
         )
     }
 
-    func testDelayedOldRunProjectionCannotOverwriteTheCurrentRun() throws {
-        let fixture = try makeFixture(catalogReady: false)
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testDelayedOldRunProjectionCannotOverwriteTheCurrentRun() async throws {
+        let fixture = try await makeFixture(catalogReady: false)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -1164,9 +1231,9 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
             hasAgentSessionLink: true,
             hasAnyActiveLink: true
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(current, to: endpoint)
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(current, to: endpoint)
 
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(
             AgentSessionLinkRunCatalogProjection(
                 runID: oldRunID,
                 routeToken: AgentSessionLinkRunCatalogRouteToken(
@@ -1184,17 +1251,17 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            fixture.viewModel.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+            fixture.viewModel.test_linkExecution.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
             current
         )
     }
 
-    func testCodexSessionsSeeTheQualifiedToolReference() throws {
-        let fixture = try makeFixture()
+    func testCodexSessionsSeeTheQualifiedToolReference() async throws {
+        let fixture = try await makeFixture()
         fixture.session.selectedAgent = .codexExec
         try publish(fixture, revision: 1, targetCount: 1)
 
-        let decorated = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let decorated = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .codexNativeSend(UUID())
@@ -1204,20 +1271,20 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         )
     }
 
-    func testSupplementNeverEntersUserAuthoredTranscriptState() throws {
-        let fixture = try makeFixture()
+    func testSupplementNeverEntersUserAuthoredTranscriptState() async throws {
+        let fixture = try await makeFixture()
         try publish(fixture, revision: 1, targetCount: 1)
         fixture.session.appendItem(
             AgentChatItem.user("hello", sequenceIndex: fixture.session.nextSequenceIndex)
         )
         fixture.session.pendingInstructions = ["queued instruction"]
 
-        let decorated = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let decorated = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
         )
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(decorated.claim)
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(decorated.claim)
 
         XCTAssertTrue(decorated.text.contains(AgentSessionLinkPrompts.envelopeTag))
         for item in fixture.session.items {
@@ -1232,30 +1299,30 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     /// advancing the binding generations. Without the endpoint stamp the new incarnation would be
     /// handed — and told about — targets it was never granted, in the window before the bridge
     /// republishes.
-    func testRebindingInPlaceRefusesThePreviousIncarnationsPublishedInventory() throws {
-        let fixture = try makeFixture()
+    func testRebindingInPlaceRefusesThePreviousIncarnationsPublishedInventory() async throws {
+        let fixture = try await makeFixture()
         try publish(fixture, revision: 1, targetCount: 1)
-        XCTAssertNotNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session))
+        XCTAssertNotNil(fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session))
 
         // An in-place rebind: same tab, same session UUID, new binding generation.
-        let before = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let before = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         let generation = fixture.session.beginPersistentBindingTransition()
-        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
         fixture.session.finishPersistentBindingTransition(generation: generation)
-        let after = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let after = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         XCTAssertNotEqual(before, after, "the rebind must produce a new incarnation")
 
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkEffectivePromptInventory(for: fixture.session),
+            fixture.viewModel.test_linkExecution.agentSessionLinkEffectivePromptInventory(for: fixture.session),
             "an inventory published to the previous incarnation must not be served to this one"
         )
-        let decorated = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let decorated = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -1264,39 +1331,39 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
         XCTAssertNil(decorated.claim)
     }
 
-    func testPruningUsesTheExactCurrentEndpointRatherThanSessionUUID() throws {
-        let fixture = try makeFixture()
+    func testPruningUsesTheExactCurrentEndpointRatherThanSessionUUID() async throws {
+        let fixture = try await makeFixture()
         try publish(fixture, revision: 1, targetCount: 1)
-        let accepted = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let accepted = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
         )
-        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(accepted.claim)
-        let retiredEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        fixture.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(accepted.claim)
+        let retiredEndpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
 
         let generation = fixture.session.beginPersistentBindingTransition()
-        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
         fixture.session.finishPersistentBindingTransition(generation: generation)
-        let currentEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let currentEndpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
         XCTAssertNotEqual(retiredEndpoint, currentEndpoint)
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPrunePromptState(liveSessionIDs: [fixture.sessionID])
+        fixture.viewModel.test_linkExecution.agentSessionLinkPrunePromptState(liveSessionIDs: [fixture.sessionID])
         XCTAssertNil(
-            fixture.viewModel.agentSessionLinkPromptInventoryBySessionID[fixture.sessionID],
+            fixture.viewModel.test_linkExecution.agentSessionLinkPromptInventoryBySessionID[fixture.sessionID],
             "the retired endpoint must be pruned even while its session UUID remains live"
         )
-        XCTAssertNil(fixture.viewModel.agentSessionLinkRunCatalogProjectionByEndpoint[retiredEndpoint])
+        XCTAssertNil(fixture.viewModel.test_linkExecution.agentSessionLinkRunCatalogProjectionByEndpoint[retiredEndpoint])
 
         // The replacement incarnation republishes and must be taught oversight again.
         try publishCatalogProjection(fixture, revision: 1, hasAgentSessionLink: true)
         try publish(fixture, revision: 1, targetCount: 1)
-        let reissued = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
+        let reissued = fixture.viewModel.test_linkExecution.agentSessionLinkDecoratedProviderText(
             "hello again",
             session: fixture.session,
             dispatchID: .claudeNativeSend(UUID())
@@ -1305,7 +1372,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentOrchestrationGuidanceTests: XCTestCase {
     func testInventoryTeachesManagedDirectionWithoutUpgradingRestrictedGrant() {
         let target = UUID()

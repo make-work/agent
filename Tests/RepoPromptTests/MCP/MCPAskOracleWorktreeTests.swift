@@ -2,6 +2,7 @@ import Darwin
 import Dispatch
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -336,10 +337,12 @@ import XCTest
             let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
             window.apiSettingsViewModel.openAIApiKey = "test-key"
             window.apiSettingsViewModel.isOpenAIKeyValid = true
-            session.installRunID(UUID())
-            _ = session.beginRunAttempt(source: "window-oracle-scope")
-            session.runState = .running
-            session.worktreeBindings = [bindingA]
+            await AgentSessionActor.run {
+                session.installRunID(UUID())
+                _ = session.beginRunAttempt(source: "window-oracle-scope")
+                session.runState = .running
+                session.worktreeBindings = [bindingA]
+            }
 
             let ownerB = UUID()
             let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
@@ -375,24 +378,32 @@ import XCTest
                 let store: WorkspaceFileContextStore
                 let provideVirtualContext: Bool
 
-                private func backgroundCaller(invocation: ToolInvocationContext) -> OracleBackgroundCaller? {
-                    guard invocation.connectionID == connectionID,
-                          let runID = session.runID,
-                          let binding = session.persistentSessionBindingIdentity
-                    else { return nil }
-                    let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspaceID, binding: binding)
-                    return OracleBackgroundCaller(
-                        session: session,
-                        owner: owner,
-                        runID: runID,
-                        bindingTransitionGeneration: session.bindingTransitionGeneration,
-                        stopFence: .init(session: session)
-                    ) {
-                        !window.isClosing && !WindowStatesManager.shared.isTerminating
-                            && !session.bindingTransitionInProgress && !session.worktreeBindingTransitionInProgress
-                            && !session.isChangingExecutionLocation
-                            && window.workspaceManager.activeWorkspaceID == owner.workspaceID
-                            && session.persistentSessionBindingIdentity == owner.binding
+                private func backgroundCaller(invocation: ToolInvocationContext) async -> OracleBackgroundCaller? {
+                    guard invocation.connectionID == connectionID else { return nil }
+                    let windowIsClosing = window.isClosing
+                    let appIsTerminating = WindowStatesManager.shared.isTerminating
+                    let activeWorkspaceID = window.workspaceManager.activeWorkspaceID
+                    let session = session
+                    let workspaceID = workspaceID
+                    return await AgentSessionActor.run {
+                        guard let runID = session.runID,
+                              let binding = session.persistentSessionBindingIdentity
+                        else { return nil }
+                        let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspaceID, binding: binding)
+                        return OracleBackgroundCaller(
+                            session: session,
+                            owner: owner,
+                            runID: runID,
+                            bindingTransitionGeneration: session.bindingTransitionGeneration,
+                            stopFence: .init(session: session)
+                        ) {
+                            !windowIsClosing && !appIsTerminating
+                                && !MCPRoutingInventory.shared.snapshot.isTerminating
+                                && !session.bindingTransitionInProgress && !session.worktreeBindingTransitionInProgress
+                                && !session.isChangingExecutionLocation
+                                && activeWorkspaceID == owner.workspaceID
+                                && session.persistentSessionBindingIdentity == owner.binding
+                        }
                     }
                 }
 
@@ -432,10 +443,11 @@ import XCTest
                 }
 
                 private func captureScopeCheck(lookup: WorkspaceLookupContext) async throws -> (@MainActor @Sendable () async -> Bool)? {
+                    let expectedBindings = await AgentSessionActor.run { session.worktreeBindings }
                     guard let proof = try await OracleBoundWorktreeScopeProof.capture(
                         lookup: lookup,
                         expectedSessionID: sessionID,
-                        expectedBindings: session.worktreeBindings,
+                        expectedBindings: expectedBindings,
                         store: store
                     ),
                         let projection = lookup.bindingProjection
@@ -446,12 +458,14 @@ import XCTest
                         guard let window, let store, let session, !window.isClosing,
                               window.workspaceManager.activeWorkspaceID == workspaceID
                         else { return false }
-                        guard AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(session.worktreeBindings) == expectedFingerprint else {
+                        let initialBindings = await AgentSessionActor.run { session.worktreeBindings }
+                        guard AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(initialBindings) == expectedFingerprint else {
                             return false
                         }
                         guard await Set(store.rootRefs(scope: .visibleWorkspace)) == expectedRoots else { return false }
                         guard await proof.isScopeCurrent(requireOpenWatcherIngress: false) else { return false }
-                        return AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(session.worktreeBindings) == expectedFingerprint
+                        let currentBindings = await AgentSessionActor.run { session.worktreeBindings }
+                        return AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(currentBindings) == expectedFingerprint
                             && proof.isGenerationCurrent
                     }
                 }
@@ -466,10 +480,13 @@ import XCTest
                         }
                     }
                     let tool = MCPAgentOracleTool<OracleBackgroundCaller>(
-                        capture: { request in
+                        capture: { _ in
+                            let (bindings, currentRunID) = await AgentSessionActor.run {
+                                (session.worktreeBindings, session.runID)
+                            }
                             let source = AgentWorkspaceLookupContextSource(
                                 activeAgentSessionID: sessionID,
-                                worktreeBindingState: .hydrated(session.worktreeBindings)
+                                worktreeBindingState: .hydrated(bindings)
                             )
                             let lookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(source: source, store: store)
                             let scopeCheck = try await captureScopeCheck(lookup: lookup)
@@ -484,13 +501,13 @@ import XCTest
                                 workspaceID: workspaceID,
                                 origin: .askOracle,
                                 agentModeSessionID: sessionID,
-                                agentModeRunID: session.runID,
+                                agentModeRunID: currentRunID,
                                 packaging: OracleSendPackagingContext(
                                     sourceTabID: session.tabID,
                                     sourceWorkspaceID: workspaceID,
                                     sourceSelectionRevision: window.workspaceManager.selectionRevisionForMCP(workspaceID: workspaceID, tabID: session.tabID),
                                     sourceAgentSessionID: sessionID,
-                                    sourceAgentRunID: session.runID,
+                                    sourceAgentRunID: currentRunID,
                                     promptText: "",
                                     selection: selection,
                                     lookupContext: lookup,
@@ -517,11 +534,11 @@ import XCTest
                             return try await execution.send(chatArgs, context: context)
                         },
                         unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
-                        backgroundCaller: { _, invocation, _ in backgroundCaller(invocation: invocation) },
-                        admitsStart: { $0.admitsStart() },
+                        backgroundCaller: { _, invocation, _ in await backgroundCaller(invocation: invocation) },
+                        admitsStart: { await $0.admitsStart() },
                         backgroundControl: { controlArgs, invocation, cancel in
                             try await backgroundControl.executeBackgroundOracleControl(
-                                args: controlArgs, caller: backgroundCaller(invocation: invocation), cancel: cancel
+                                args: controlArgs, caller: await backgroundCaller(invocation: invocation), cancel: cancel
                             )
                         },
                         startBackground: { chatArgs, tabContext, caller, invocationID, handoff in
@@ -532,7 +549,7 @@ import XCTest
                                 if let scopeCheck, await !scopeCheck() {
                                     throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
                                 }
-                                guard caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
+                                guard await caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
                             }
                             return try await backgroundControl.start(
                                 args: chatArgs, caller: caller, invocationID: invocationID, publicationHandoff: handoff,
@@ -554,7 +571,7 @@ import XCTest
 
                 func executeOracleChatLog(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
                     try await backgroundControl.executeBackgroundOracleControl(
-                        args: args, caller: backgroundCaller(invocation: invocationContext), cancel: false
+                        args: args, caller: await backgroundCaller(invocation: invocationContext), cancel: false
                     )
                 }
             }
@@ -626,7 +643,7 @@ import XCTest
                 try await AsyncTestWait.waitUntil("window own unbind dispatched", timeout: 10) {
                     dispatchCount == beforeCount + 1
                 }
-                session.worktreeBindings = []
+                await AgentSessionActor.run { session.worktreeBindings = [] }
                 latestStream?.yield(.init(text: "Unauthorized window answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
                 latestStream?.finish()
                 do {
@@ -635,7 +652,7 @@ import XCTest
                 } catch let failure as MCPFileToolAuthorityFailure {
                     XCTAssertEqual(failure, .worktreeScopeUnavailable)
                 }
-                session.worktreeBindings = [bindingA]
+                await AgentSessionActor.run { session.worktreeBindings = [bindingA] }
             }
 
             // 3. Retained background standalone on Window route fails closed when checkout dir is replaced at same path.
@@ -658,8 +675,11 @@ import XCTest
                 try await AsyncTestWait.waitUntil("window background dispatched", timeout: 10) {
                     dispatchCount == beforeCount + 1
                 }
-                let owner = try XCTUnwrap(session.oracleBackgroundOwner)
-                let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: owner).invocations.first?.reference)
+                let (owner, ref): (OracleBackgroundInvocationRegistry.Owner, OracleBackgroundInvocationRegistry.Reference) = try await AgentSessionActor.run {
+                    let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+                    let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: owner).invocations.first?.reference)
+                    return (owner, ref)
+                }
 
                 let backup = directory.appendingPathComponent("wtA-backup", isDirectory: true)
                 try FileManager.default.moveItem(at: wtA, to: backup)

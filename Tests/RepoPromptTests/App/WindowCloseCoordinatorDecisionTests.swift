@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
@@ -569,7 +570,8 @@ final class WindowStateAttachmentAdmissionTests: XCTestCase {
             let retainedOnDisk = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
             XCTAssertEqual(retainedOnDisk.windows, [savedRow], "\(testCase)")
 
-            owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            let oracleInvocations = await AgentSessionActor.run { OracleBackgroundInvocationRegistry() }
+            owner.signalTermination(oracleInvocations: oracleInvocations)
             for window in retainedWindows {
                 window.delegate = nil
             }
@@ -617,7 +619,8 @@ final class WindowStateAttachmentAdmissionTests: XCTestCase {
             windows: [NSWindow],
             extraStates: [WindowState] = []
         ) async {
-            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            let oracleInvocations = await AgentSessionActor.run { OracleBackgroundInvocationRegistry() }
+            manager.signalTermination(oracleInvocations: oracleInvocations)
             for window in windows {
                 window.delegate = nil
             }

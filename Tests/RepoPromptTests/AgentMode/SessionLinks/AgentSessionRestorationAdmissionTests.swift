@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -15,28 +16,60 @@ import XCTest
 /// creation, file writer, workspace persistence, reload and admission owners together.
 @MainActor
 final class AgentSessionRestorationAdmissionTests: XCTestCase {
+    private func syncSnapshots(for viewModel: AgentModeViewModel) async {
+        let snapshots = await AgentSessionActor.run {
+            viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
+        }
+        viewModel.w25_applyAllTabSessionSnapshots(snapshots)
+    }
+
+    @AgentSessionActor
+    private func flushSaveRequired(
+        on viewModel: AgentModeViewModel,
+        tabID: UUID,
+        workspaceID: UUID
+    ) async -> Result<Void, AgentSessionPersistenceFailure> {
+        await viewModel.test_persistence.flushSaveRequired(for: tabID, workspaceID: workspaceID)
+    }
+
+    @AgentSessionActor
+    private func flushSave(on viewModel: AgentModeViewModel, tabID: UUID) async {
+        await viewModel.test_persistence.flushSave(for: tabID)
+    }
+
     func testUntouchedForegroundSessionWritesEmptyPayloadAndReopensAuthoritatively() async throws {
         let fixture = try await makeFixture()
         let creationResult = await fixture.vm.createAndActivateSessionTab()
         let createdTabID = try XCTUnwrap(creationResult)
         let created = try XCTUnwrap(fixture.vm.sessions[createdTabID])
-        let sessionID = try XCTUnwrap(created.activeAgentSessionID)
+        let (sessionIDOpt, createdAuthoritative) = await AgentSessionActor.run {
+            (created.activeAgentSessionID, created.qualifiedRestorationReadiness.isAuthoritative)
+        }
+        let sessionID = try XCTUnwrap(sessionIDOpt)
         let payloadURL = sessionFile(root: fixture.root, sessionID: sessionID)
         let payload = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: payloadURL))
         XCTAssertEqual(payload.id, sessionID)
         XCTAssertEqual(payload.composeTabID, createdTabID)
         XCTAssertEqual(payload.workspaceID, fixture.workspaceID)
         XCTAssertTrue(payload.toLiveItems().isEmpty)
-        XCTAssertTrue(created.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertTrue(createdAuthoritative)
 
         let reopened = try await reopen(fixture)
         let restored = await reopened.vm.ensureSessionReady(tabID: createdTabID)
-        XCTAssertEqual(restored.activeAgentSessionID, sessionID)
-        XCTAssertTrue(restored.items.isEmpty)
-        guard case .authoritative(_, .persistedPayloadApplied) = restored.qualifiedRestorationReadiness else {
+        let (restoredSessionID, restoredEmpty, restoredReadiness, restoredFailure) = await AgentSessionActor.run {
+            (
+                restored.activeAgentSessionID,
+                restored.items.isEmpty,
+                restored.qualifiedRestorationReadiness,
+                restored.restorationAdmissionFailureMessage
+            )
+        }
+        XCTAssertEqual(restoredSessionID, sessionID)
+        XCTAssertTrue(restoredEmpty)
+        guard case .authoritative(_, .persistedPayloadApplied) = restoredReadiness else {
             return XCTFail("The new runtime must earn authority from the saved payload")
         }
-        XCTAssertNil(restored.restorationAdmissionFailureMessage)
+        XCTAssertNil(restoredFailure)
         let route = try await reopened.vm.activateRoutedAgentSession(
             tabID: createdTabID, sessionID: sessionID,
             workspace: XCTUnwrap(reopened.manager.activeWorkspace)
@@ -70,27 +103,33 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             try bytes.write(to: url)
             let fixture = try await makeFixture(root: root, workspace: workspace)
             fixture.vm.test_setSuppressesAgentSessionPersistence(false)
+            await fixture.vm.test_syncWorkspaceInputsToRuntime()
 
             let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
-            XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
-            XCTAssertEqual(restored.subscriptionAccountBinding, unsupportedEnvelope ? .unreadable : pinned)
-            XCTAssertEqual(restored.operationAdmissionFailureMessage, AgentSessionSubscriptionBinding.notRunnableMessage)
-            XCTAssertEqual(restored.selfCompactState, saved.selfCompactState)
-            XCTAssertNil(restored.lastUserMessageAt)
-            XCTAssertFalse(restored.hasReconciledPersistedCodexCommandStatus)
+            try await AgentSessionActor.run {
+                XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+                XCTAssertEqual(restored.subscriptionAccountBinding, unsupportedEnvelope ? .unreadable : pinned)
+                XCTAssertEqual(restored.operationAdmissionFailureMessage, AgentSessionSubscriptionBinding.notRunnableMessage)
+                XCTAssertEqual(restored.selfCompactState, saved.selfCompactState)
+                XCTAssertNil(restored.lastUserMessageAt)
+                XCTAssertFalse(restored.hasReconciledPersistedCodexCommandStatus)
 
-            let permissions = fixture.vm.interactionRuntime
-            XCTAssertNil(permissions.setAutoEditEnabled(true, for: restored))
-            permissions.applyApprovalSnapshot(
-                .init(scope: permissions.approvalScope(for: restored), autoEditEnabled: true, pendingReview: nil),
-                to: restored
-            )
-            XCTAssertFalse(restored.autoEditEnabled)
+                let permissions = try XCTUnwrap(fixture.vm.test_interactions)
+                XCTAssertNil(permissions.setAutoEditEnabled(true, for: restored))
+                permissions.applyApprovalSnapshot(
+                    .init(scope: permissions.approvalScope(for: restored), autoEditEnabled: true, pendingReview: nil),
+                    to: restored
+                )
+                XCTAssertFalse(restored.autoEditEnabled)
+            }
             let originalTitle = fixture.manager.composeTab(with: tabID)?.name
             fixture.vm.renameSession(tabID: tabID, to: "Unwritable title")
             XCTAssertEqual(fixture.manager.composeTab(with: tabID)?.name, originalTitle)
-            XCTAssertFalse(restored.isDirty)
-            XCTAssertNil(restored.saveDebounceTask)
+            let (isDirty, hasDebounceTask) = await AgentSessionActor.run {
+                (restored.isDirty, restored.saveDebounceTask != nil)
+            }
+            XCTAssertFalse(isDirty)
+            XCTAssertFalse(hasDebounceTask)
 
             let removal = await fixture.vm.preflightComposeTabsRemoval([tabID], reason: .close, workspaceID: workspace.id)
             XCTAssertEqual(removal, .proceed)
@@ -141,13 +180,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
             let fixture = try await makeFixture(root: root, workspace: workspace)
             let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
-            XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+            let (isAuthoritative, restoredSelfCompact) = await AgentSessionActor.run {
+                (restored.qualifiedRestorationReadiness.isAuthoritative, restored.selfCompactState)
+            }
+            XCTAssertTrue(isAuthoritative)
             XCTAssertEqual(
                 fixture.vm.providerSwitchTransitionAdmission(restored),
                 history.answeredSince ? .clear : .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue),
                 history.name
             )
-            XCTAssertEqual(restored.selfCompactState, saved.selfCompactState, "Reopening must keep the recovery record")
+            XCTAssertEqual(restoredSelfCompact, saved.selfCompactState, "Reopening must keep the recovery record")
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, "Unblocking must not need a new turn")
         }
     }
@@ -158,68 +200,91 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let originalTabID = try XCTUnwrap(fixture.manager.activeWorkspace?.activeComposeTabID)
             let sourceTab = await fixture.vm.createAndActivateSessionTab()
             let source = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(sourceTab)])
-            let sourceID = try XCTUnwrap(source.activeAgentSessionID)
-            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                workspaceID: fixture.workspaceID, sessionID: sourceID
-            ) else { return XCTFail("Fixture must have an exclusive source writer") }
+            let sourceIDOpt = await AgentSessionActor.run { source.activeAgentSessionID }
+            let sourceID = try XCTUnwrap(sourceIDOpt)
+            let writerOpt = await AgentSessionActor.run { () -> AgentSessionRuntimeStore.Writer? in
+                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    workspaceID: fixture.workspaceID, sessionID: sourceID
+                ) else { return nil }
+                return writer
+            }
+            guard let writer = writerOpt else { return XCTFail("Fixture must have an exclusive source writer") }
             let target: AgentTabSession
             if loss == "boundTarget" || loss == "boundSuccess" {
                 let targetTab = await fixture.vm.createAndActivateSessionTab()
                 target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTab)])
             } else {
-                target = fixture.vm.session(for: originalTabID)
-                XCTAssertNil(target.activeAgentSessionID)
+                target = await fixture.vm.session(for: originalTabID)
+                let targetActiveID = await AgentSessionActor.run { target.activeAgentSessionID }
+                XCTAssertNil(targetActiveID)
             }
-            let targetBinding = target.persistentSessionBindingIdentity
-            let sourceBinding = source.persistentSessionBindingIdentity
+            let (targetBinding, sourceBinding) = await AgentSessionActor.run {
+                (target.persistentSessionBindingIdentity, source.persistentSessionBindingIdentity)
+            }
             let bytes = try Data(contentsOf: sessionFile(root: fixture.root, sessionID: sourceID))
             let gate = TestReleaseFence(name: "binding ownership checks \(loss)")
             fixture.vm.test_afterRebindOwnershipChecks = { await gate.enterAndWait() }
             let rebind = Task { @MainActor in
                 try await fixture.vm.test_rebindPersistentSession(sourceID, to: target)
             }
-            defer { gate.release()
+            defer {
+                gate.release()
                 fixture.vm.test_afterRebindOwnershipChecks = nil
             }
             guard await gate.waitUntilEntered() else { return XCTFail("Rebind never reached the ownership barrier: \(loss)") }
-            XCTAssertTrue(source.bindingTransitionInProgress)
-            XCTAssertTrue(target.bindingTransitionInProgress)
-            let oldTarget = try XCTUnwrap(writer.scope.membership(of: target))
-            let oldSource = try XCTUnwrap(writer.scope.membership(of: source))
             let succeeds = loss == "none" || loss == "boundSuccess"
-            if !succeeds {
-                let victim = loss == "source" ? source : target
-                let members = writer.scope.sessions
-                writer.scope.replaceSessions(members.filter { $0.key != victim.tabID })
-                writer.scope.replaceSessions(members)
-                XCTAssertEqual(victim.persistentSessionBindingIdentity, loss == "source" ? sourceBinding : targetBinding)
-                XCTAssertFalse((loss == "source" ? oldSource : oldTarget).isCurrent)
+            try await AgentSessionActor.run {
+                XCTAssertTrue(source.bindingTransitionInProgress)
+                XCTAssertTrue(target.bindingTransitionInProgress)
+                let oldTarget = try XCTUnwrap(writer.scope.membership(of: target))
+                let oldSource = try XCTUnwrap(writer.scope.membership(of: source))
+                if !succeeds {
+                    let victim = loss == "source" ? source : target
+                    let members = writer.scope.sessions
+                    writer.scope.replaceSessions(members.filter { $0.key != victim.tabID })
+                    writer.scope.replaceSessions(members)
+                    XCTAssertEqual(victim.persistentSessionBindingIdentity, loss == "source" ? sourceBinding : targetBinding)
+                    XCTAssertFalse((loss == "source" ? oldSource : oldTarget).isCurrent)
+                }
             }
             gate.release()
             do {
                 let binding = try await rebind.value
                 XCTAssertTrue(succeeds, "A stale preparer cannot install a binding")
                 XCTAssertEqual(binding.sessionID, sourceID)
-                XCTAssertEqual(target.activeAgentSessionID, sourceID)
-                XCTAssertNil(source.activeAgentSessionID)
+                let (targetActiveID, sourceActiveID) = await AgentSessionActor.run {
+                    (target.activeAgentSessionID, source.activeAgentSessionID)
+                }
+                XCTAssertEqual(targetActiveID, sourceID)
+                XCTAssertNil(sourceActiveID)
                 XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: target.tabID), sourceID)
                 XCTAssertNil(fixture.manager.activeAgentSessionID(forTabID: source.tabID))
             } catch {
                 XCTAssertFalse(succeeds)
                 XCTAssertEqual(error as? AgentModeViewModel.PersistentBindingMutationError, .staleTransition)
-                XCTAssertEqual(source.persistentSessionBindingIdentity, sourceBinding)
-                XCTAssertEqual(target.persistentSessionBindingIdentity, targetBinding)
+                let (sourceCurrentBinding, targetCurrentBinding, sourceAuthoritative) = await AgentSessionActor.run {
+                    (
+                        source.persistentSessionBindingIdentity,
+                        target.persistentSessionBindingIdentity,
+                        source.qualifiedRestorationReadiness.isAuthoritative
+                    )
+                }
+                XCTAssertEqual(sourceCurrentBinding, sourceBinding)
+                XCTAssertEqual(targetCurrentBinding, targetBinding)
                 XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: source.tabID), sourceID)
                 XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: target.tabID), targetBinding?.sessionID)
                 XCTAssertEqual(
-                    source.qualifiedRestorationReadiness.isAuthoritative,
+                    sourceAuthoritative,
                     loss != "source",
                     "Only the unchanged source may regain its pre-transition proof"
                 )
             }
             fixture.vm.test_afterRebindOwnershipChecks = nil
-            XCTAssertFalse(source.bindingTransitionInProgress, "The original preparation must release its generation latch")
-            XCTAssertFalse(target.bindingTransitionInProgress)
+            let (sourceInProgress, targetInProgress) = await AgentSessionActor.run {
+                (source.bindingTransitionInProgress, target.bindingTransitionInProgress)
+            }
+            XCTAssertFalse(sourceInProgress, "The original preparation must release its generation latch")
+            XCTAssertFalse(targetInProgress)
             XCTAssertEqual(try Data(contentsOf: sessionFile(root: fixture.root, sessionID: sourceID)), bytes)
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
         }
@@ -231,10 +296,13 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let targetTab = await fixture.vm.createAndActivateSessionTab()
         let source = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(sourceTab)])
         let target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTab)])
-        let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
-        let targetBinding = try XCTUnwrap(target.persistentSessionBindingIdentity)
+        let (sourceBindingOpt, targetBindingOpt) = await AgentSessionActor.run {
+            (source.persistentSessionBindingIdentity, target.persistentSessionBindingIdentity)
+        }
+        let sourceBinding = try XCTUnwrap(sourceBindingOpt)
+        let targetBinding = try XCTUnwrap(targetBindingOpt)
         let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
-        fixture.vm.preparedSessionRuntimes = registry
+        fixture.vm.preparedSessionRuntimes = registry.preparedSessionRuntimes
         let intent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
         let gate = TestReleaseFence(name: "rebind worktree release")
         fixture.vm.test_afterRebindWorktreeRelease = { await gate.enterAndWait() }
@@ -246,8 +314,11 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             fixture.vm.test_afterRebindWorktreeRelease = nil
         }
         guard await gate.waitUntilEntered() else { return XCTFail("Rebind never reached the worktree release barrier") }
-        XCTAssertEqual(source.persistentSessionBindingIdentity, sourceBinding)
-        XCTAssertEqual(target.persistentSessionBindingIdentity, targetBinding)
+        let (midSourceBinding, midTargetBinding) = await AgentSessionActor.run {
+            (source.persistentSessionBindingIdentity, target.persistentSessionBindingIdentity)
+        }
+        XCTAssertEqual(midSourceBinding, sourceBinding)
+        XCTAssertEqual(midTargetBinding, targetBinding)
 
         let newerIntent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
         XCTAssertNotEqual(newerIntent, intent)
@@ -258,13 +329,22 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? AgentModeViewModel.PersistentBindingMutationError, .staleTransition)
         }
-        XCTAssertEqual(source.persistentSessionBindingIdentity, sourceBinding)
-        XCTAssertEqual(target.persistentSessionBindingIdentity, targetBinding)
+        let finalState = await AgentSessionActor.run {
+            (
+                sourceBinding: source.persistentSessionBindingIdentity,
+                targetBinding: target.persistentSessionBindingIdentity,
+                sourceAuthoritative: source.qualifiedRestorationReadiness.isAuthoritative,
+                sourceInProgress: source.bindingTransitionInProgress,
+                targetInProgress: target.bindingTransitionInProgress
+            )
+        }
+        XCTAssertEqual(finalState.sourceBinding, sourceBinding)
+        XCTAssertEqual(finalState.targetBinding, targetBinding)
         XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: source.tabID), sourceBinding.sessionID)
         XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: target.tabID), targetBinding.sessionID)
-        XCTAssertTrue(source.qualifiedRestorationReadiness.isAuthoritative)
-        XCTAssertFalse(source.bindingTransitionInProgress)
-        XCTAssertFalse(target.bindingTransitionInProgress)
+        XCTAssertTrue(finalState.sourceAuthoritative)
+        XCTAssertFalse(finalState.sourceInProgress)
+        XCTAssertFalse(finalState.targetInProgress)
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
@@ -274,16 +354,23 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let created = await fixture.vm.createAndActivateSessionTab()
             let tabID = try XCTUnwrap(created)
             let session = try XCTUnwrap(fixture.vm.sessions[tabID])
-            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                workspaceID: fixture.workspaceID, sessionID: sessionID
-            ) else { return XCTFail("Fixture must own its canonical writer") }
-            let scope = writer.scope
+            let sessionIDOpt = await AgentSessionActor.run { session.activeAgentSessionID }
+            let sessionID = try XCTUnwrap(sessionIDOpt)
+            let scopeOpt = await AgentSessionActor.run { () -> AgentSessionRuntimeStore.Scope? in
+                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    workspaceID: fixture.workspaceID, sessionID: sessionID
+                ) else { return nil }
+                return writer.scope
+            }
+            guard let scope = scopeOpt else { return XCTFail("Fixture must own its canonical writer") }
             let bytes = try Data(contentsOf: sessionFile(root: fixture.root, sessionID: sessionID))
             if outcome == "missing" { try FileManager.default.removeItem(at: sessionFile(root: fixture.root, sessionID: sessionID)) }
-            let generation = session.beginPersistentBindingTransition()
-            session.finishPersistentBindingTransition(generation: generation)
-            session.hasLoadedPersistedState = false
+            await AgentSessionActor.run {
+                let generation = session.beginPersistentBindingTransition()
+                session.finishPersistentBindingTransition(generation: generation)
+                session.hasLoadedPersistedState = false
+            }
+            await syncSnapshots(for: fixture.vm)
             let gate = TestReleaseFence(name: "hydration before reacquisition \(outcome)")
             await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                 guard id == sessionID else { return }
@@ -294,32 +381,38 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let loading = Task { @MainActor in await fixture.vm.ensureSessionReady(tabID: tabID) }
             defer { gate.release() }
             guard await gate.waitUntilEntered() else { return }
-            let transition = session.persistentBindingTransitionToken()
-            scope.replaceSessions([:])
-            scope.replaceSessions([tabID: session])
-            XCTAssertTrue(transition.matches(session))
-            if outcome == "revision" {
-                session.setItemsSilently([.init(kind: .user, text: "Successor local input", sequenceIndex: 0)], reason: .persistedSessionHydration)
+            let items = await AgentSessionActor.run { () -> [AgentChatItem] in
+                let transition = session.persistentBindingTransitionToken()
+                scope.replaceSessions([:])
+                scope.replaceSessions([tabID: session])
+                XCTAssertTrue(transition.matches(session))
+                if outcome == "revision" {
+                    session.setItemsSilently([.init(kind: .user, text: "Successor local input", sequenceIndex: 0)], reason: .persistedSessionHydration)
+                }
+                return session.items
             }
-            let items = session.items
             gate.release()
             _ = await loading.value
             await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
-            XCTAssertEqual(session.items, items, outcome)
-            XCTAssertFalse(session.hasLoadedPersistedState, outcome)
-            guard case .pending = session.qualifiedRestorationReadiness else { return XCTFail("Old \(outcome) read must not publish a proof") }
+            let (afterItems, hasLoaded, readiness) = await AgentSessionActor.run {
+                (session.items, session.hasLoadedPersistedState, session.qualifiedRestorationReadiness)
+            }
+            XCTAssertEqual(afterItems, items, outcome)
+            XCTAssertFalse(hasLoaded, outcome)
+            guard case .pending = readiness else { return XCTFail("Old \(outcome) read must not publish a proof") }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
             // Local input is retained without authorizing a new read over it. Deciding whether
             // a later new load may replace that projection is a separate admission policy.
             if outcome == "revision" {
-                XCTAssertEqual(session.items.map(\.text), ["Successor local input"])
+                XCTAssertEqual(afterItems.map(\.text), ["Successor local input"])
                 continue
             }
             // An ordinary successor load can still earn its own proof; stale-drop is not a
             // cancelled saved outcome that permanently disables automatic hydration.
             if outcome == "missing" { try bytes.write(to: sessionFile(root: fixture.root, sessionID: sessionID)) }
             _ = await fixture.vm.ensureSessionReady(tabID: tabID)
-            XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative, outcome)
+            let isAuthoritativeAfter = await AgentSessionActor.run { session.qualifiedRestorationReadiness.isAuthoritative }
+            XCTAssertTrue(isAuthoritativeAfter, outcome)
         }
     }
 
@@ -329,13 +422,21 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let created = await fixture.vm.createAndActivateSessionTab()
             let tabID = try XCTUnwrap(created)
             let session = try XCTUnwrap(fixture.vm.sessions[tabID])
-            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                workspaceID: fixture.workspaceID, sessionID: sessionID
-            ) else { return XCTFail("Fixture must own its canonical writer") }
-            let generation = session.beginPersistentBindingTransition()
-            session.finishPersistentBindingTransition(generation: generation)
-            session.hasLoadedPersistedState = false
+            let sessionIDOpt = await AgentSessionActor.run { session.activeAgentSessionID }
+            let sessionID = try XCTUnwrap(sessionIDOpt)
+            let writerOpt = await AgentSessionActor.run { () -> AgentSessionRuntimeStore.Writer? in
+                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    workspaceID: fixture.workspaceID, sessionID: sessionID
+                ) else { return nil }
+                return writer
+            }
+            guard let writer = writerOpt else { return XCTFail("Fixture must own its canonical writer") }
+            await AgentSessionActor.run {
+                let generation = session.beginPersistentBindingTransition()
+                session.finishPersistentBindingTransition(generation: generation)
+                session.hasLoadedPersistedState = false
+            }
+            await syncSnapshots(for: fixture.vm)
             let gate = TestReleaseFence(name: "askUser readiness \(change)")
             await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                 if id == sessionID { await gate.enterAndWait() }
@@ -357,27 +458,33 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
             }
             guard await gate.waitUntilEntered() else { return XCTFail("The real question wrapper must reach hydration: \(change)") }
-            let members = writer.scope.sessions
-            switch change {
-            case "reacquire":
-                writer.scope.replaceSessions(members.filter { $0.key != tabID })
-                writer.scope.replaceSessions(members)
-            case "replacement":
-                let successor = AgentTabSession(tabID: tabID)
-                successor.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: fixture.workspaceID))
-                writer.scope.replaceSessions(members.merging([tabID: successor]) { _, new in new })
-            case "binding":
-                session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: fixture.workspaceID))
-            default: break
+            await AgentSessionActor.run {
+                let members = writer.scope.sessions
+                switch change {
+                case "reacquire":
+                    writer.scope.replaceSessions(members.filter { $0.key != tabID })
+                    writer.scope.replaceSessions(members)
+                case "replacement":
+                    let successor = AgentTabSession(tabID: tabID)
+                    successor.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: fixture.workspaceID))
+                    writer.scope.replaceSessions(members.merging([tabID: successor]) { _, new in new })
+                case "binding":
+                    session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: fixture.workspaceID))
+                default: break
+                }
             }
             gate.release()
             if change == "none" {
                 try await AsyncTestWait.waitUntil("question installed after real hydration") {
-                    await MainActor.run { session.pendingAskUser?.interaction.id == interaction.id }
+                    await AgentSessionActor.run { session.pendingAskUser?.interaction.id == interaction.id }
                 }
-                XCTAssertTrue(session.hasLoadedPersistedState)
-                XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertTrue(fixture.vm.notificationSkipAskUser(tabID: tabID, interactionID: interaction.id))
+                let (hasLoaded, isAuthoritative) = await AgentSessionActor.run {
+                    (session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative)
+                }
+                XCTAssertTrue(hasLoaded)
+                XCTAssertTrue(isAuthoritative)
+                let skipped = await fixture.vm.notificationSkipAskUser(tabID: tabID, interactionID: interaction.id)
+                XCTAssertTrue(skipped)
             }
             await fulfillment(of: [completed], timeout: 5)
             switch try XCTUnwrap(result) {
@@ -398,10 +505,12 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                         : "The Agent session changed while preparing its question."
                 )
             }
-            XCTAssertNil(session.pendingAskUser)
-            XCTAssertNil(session.askUserContinuation)
-            XCTAssertNil(fixture.vm.sessions[tabID]?.pendingAskUser)
-            XCTAssertNil(fixture.vm.sessions[tabID]?.askUserContinuation)
+            await AgentSessionActor.run {
+                XCTAssertNil(session.pendingAskUser)
+                XCTAssertNil(session.askUserContinuation)
+                XCTAssertNil(fixture.vm.test_session(for: tabID)?.pendingAskUser)
+                XCTAssertNil(fixture.vm.test_session(for: tabID)?.askUserContinuation)
+            }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
             await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
         }
@@ -412,15 +521,22 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let fixture = try await makeFixture()
             let created = await fixture.vm.createAndActivateSessionTab()
             let session = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(created)])
-            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                workspaceID: fixture.workspaceID, sessionID: sessionID
-            ) else { return XCTFail("Fixture must own its canonical writer") }
+            let (sessionIDOpt, perfSnapshot) = await AgentSessionActor.run {
+                (session.activeAgentSessionID, session.transcriptPerformanceSnapshot)
+            }
+            let sessionID = try XCTUnwrap(sessionIDOpt)
+            let writerOpt = await AgentSessionActor.run { () -> AgentSessionRuntimeStore.Writer? in
+                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    workspaceID: fixture.workspaceID, sessionID: sessionID
+                ) else { return nil }
+                return writer
+            }
+            guard let writer = writerOpt else { return XCTFail("Fixture must own its canonical writer") }
             let request = try AgentSessionHydrationRequest(
                 workspace: XCTUnwrap(fixture.manager.activeWorkspace), tabID: session.tabID,
                 sessionID: sessionID, resolvedDisplayName: "Commit hydration",
                 hasPendingQuestionUI: false,
-                isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
+                isCompressedHistoryRevealed: false, initialPerformanceSnapshot: perfSnapshot
             )
             let prepared = try await fixture.writer.preparePersistedHydration(request)
             let source = try XCTUnwrap(prepared)
@@ -434,60 +550,65 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 lastUserMessageAt: source.lastUserMessageAt, restoredIndexEntry: source.restoredIndexEntry,
                 needsReloadMigrationSave: true
             )
-            let generation = session.beginPersistentBindingTransition()
-            session.finishPersistentBindingTransition(generation: generation)
-            session.hasLoadedPersistedState = false
-            session.hasReconciledPersistedCodexCommandStatus = false
-            let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
-                session, in: writer.scope, transition: session.persistentBindingTransitionToken()
-            ))
-            _ = fixture.vm.attachmentRuntime
             fixture.vm.test_setSuppressesAgentSessionPersistence(false)
-            let saves = session.saveRequestGeneration
-            var events: [String] = []
-            let attachment = writer.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in },
-                hydration: { observed, event in
-                    XCTAssertTrue(observed === session)
-                    XCTAssertFalse(session.hasLoadedPersistedState)
-                    XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
-                    switch event {
-                    case .sortDate:
-                        events.append("sort")
-                        XCTAssertFalse(session.hasReconciledPersistedCodexCommandStatus)
-                    case let .restored(entry):
-                        events.append("restored")
-                        XCTAssertEqual(entry.id, sessionID)
-                        XCTAssertTrue(session.hasReconciledPersistedCodexCommandStatus)
+            await fixture.vm.test_syncWorkspaceInputsToRuntime()
+            try await AgentSessionActor.run {
+                let generation = session.beginPersistentBindingTransition()
+                session.finishPersistentBindingTransition(generation: generation)
+                session.hasLoadedPersistedState = false
+                session.hasReconciledPersistedCodexCommandStatus = false
+                let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                    session, in: writer.scope, transition: session.persistentBindingTransitionToken()
+                ))
+                _ = fixture.vm.test_attachments
+                let saves = session.saveRequestGeneration
+                var events: [String] = []
+                let attachment = writer.scope.presentation.attach(session, sink: .init(
+                    activityChanged: { _, _ in }, refresh: { _, _, _ in },
+                    turnComplete: { _ in }, turnFailed: { _, _ in },
+                    hydration: { observed, event in
+                        XCTAssertTrue(observed === session)
+                        XCTAssertFalse(session.hasLoadedPersistedState)
+                        XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
+                        switch event {
+                        case .sortDate:
+                            events.append("sort")
+                            XCTAssertFalse(session.hasReconciledPersistedCodexCommandStatus)
+                        case let .restored(entry):
+                            events.append("restored")
+                            XCTAssertEqual(entry.id, sessionID)
+                            XCTAssertTrue(session.hasReconciledPersistedCodexCommandStatus)
+                        }
+                        if change == "sortReacquire" || (change == "restoredReacquire" && events.last == "restored") {
+                            writer.scope.replaceSessions([:])
+                            writer.scope.replaceSessions([session.tabID: session])
+                        }
                     }
-                    if change == "sortReacquire" || (change == "restoredReacquire" && events.last == "restored") {
-                        writer.scope.replaceSessions([:])
-                        writer.scope.replaceSessions([session.tabID: session])
-                    }
-                }
-            ))
-            if change == "detached" { writer.scope.presentation.detach(attachment) }
-            let committed = AgentSessionHydrationRuntime.commit(
-                payload, attempt: attempt,
-                selection: .init(agent: .codexExec, modelRaw: session.selectedModelRaw, explicitReasoningEffortRaw: nil),
-                codexPolicy: fixture.vm.codexCoordinator.selectionPolicy(forModelRaw: session.selectedModelRaw, includeGlobalFallback: true),
-                indexedPlacement: nil, codex: fixture.vm.codexCoordinator, claude: fixture.vm.claudeCoordinator
-            )
-            let expectedCommit = change == "none" || change == "detached"
-            XCTAssertEqual(committed, expectedCommit, change)
-            XCTAssertEqual(session.hasLoadedPersistedState, expectedCommit, change)
-            XCTAssertEqual(session.qualifiedRestorationReadiness.isAuthoritative, expectedCommit, change)
-            XCTAssertEqual(session.saveRequestGeneration, saves + (expectedCommit ? 1 : 0), change)
-            XCTAssertEqual(session.hasReconciledPersistedCodexCommandStatus, change != "sortReacquire", change)
-            XCTAssertEqual(events, change == "detached" ? [] : change == "sortReacquire" ? ["sort"] : ["sort", "restored"], change)
-            // Even an empty payload advances the source revision. The removed AutoEdit task's
-            // pre-apply transition could never pass its first guard after this application.
-            XCTAssertGreaterThan(session.sourceItemsRevision, attempt.transition.sourceItemsRevision)
-            XCTAssertFalse(attempt.transition.matches(session))
+                ))
+                if change == "detached" { writer.scope.presentation.detach(attachment) }
+                let codex = fixture.vm.test_runtimeHost.codexCoordinator
+                let claude = fixture.vm.test_runtimeHost.claudeCoordinator
+                let committed = AgentSessionHydrationRuntime.commit(
+                    payload, attempt: attempt,
+                    selection: .init(agent: .codexExec, modelRaw: session.selectedModelRaw, explicitReasoningEffortRaw: nil),
+                    codexPolicy: codex.selectionPolicy(forModelRaw: session.selectedModelRaw, includeGlobalFallback: true),
+                    indexedPlacement: nil, codex: codex, claude: claude
+                )
+                let expectedCommit = change == "none" || change == "detached"
+                XCTAssertEqual(committed, expectedCommit, change)
+                XCTAssertEqual(session.hasLoadedPersistedState, expectedCommit, change)
+                XCTAssertEqual(session.qualifiedRestorationReadiness.isAuthoritative, expectedCommit, change)
+                XCTAssertEqual(session.saveRequestGeneration, saves + (expectedCommit ? 1 : 0), change)
+                XCTAssertEqual(session.hasReconciledPersistedCodexCommandStatus, change != "sortReacquire", change)
+                XCTAssertEqual(events, change == "detached" ? [] : change == "sortReacquire" ? ["sort"] : ["sort", "restored"], change)
+                // Even an empty payload advances the source revision. The removed AutoEdit task's
+                // pre-apply transition could never pass its first guard after this application.
+                XCTAssertGreaterThan(session.sourceItemsRevision, attempt.transition.sourceItemsRevision)
+                XCTAssertFalse(attempt.transition.matches(session))
+                session.saveDebounceTask?.cancel()
+                writer.scope.presentation.detach(attachment)
+            }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
-            session.saveDebounceTask?.cancel()
-            writer.scope.presentation.detach(attachment)
         }
     }
 
@@ -495,13 +616,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeFixture()
         let created = await fixture.vm.createAndActivateSessionTab()
         let session = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(created)])
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let (sessionIDOpt, perfSnapshot) = await AgentSessionActor.run {
+            (session.activeAgentSessionID, session.transcriptPerformanceSnapshot)
+        }
+        let sessionID = try XCTUnwrap(sessionIDOpt)
         let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
         let request = AgentSessionHydrationRequest(
             workspace: workspace, tabID: session.tabID, sessionID: sessionID,
             resolvedDisplayName: fixture.vm.resolvedSessionDisplayName(for: session.tabID),
             hasPendingQuestionUI: false,
-            isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
+            isCompressedHistoryRevealed: false, initialPerformanceSnapshot: perfSnapshot
         )
         let prepared = try await fixture.writer.preparePersistedHydration(request)
         let payload = try XCTUnwrap(prepared)
@@ -513,19 +637,30 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         fixture.vm.test_setCurrentTabIDOverride(session.tabID)
         fixture.vm.applyCodexSelectionToBindings(modelRaw: "stale-display-only", reasoningEffortRaw: nil)
         fixture.vm.test_setSuppressesAgentSessionPersistence(false)
+        await fixture.vm.test_syncWorkspaceInputsToRuntime()
         XCTAssertEqual(fixture.vm.test_ownerValidatedSessionIndex[sessionID], stale)
         XCTAssertEqual(fixture.vm.sessionListSortDates[session.tabID], stale.lastUserMessageAt)
-        let generation = session.beginPersistentBindingTransition()
-        session.finishPersistentBindingTransition(generation: generation)
-        session.hasLoadedPersistedState = false
+        await AgentSessionActor.run {
+            let generation = session.beginPersistentBindingTransition()
+            session.finishPersistentBindingTransition(generation: generation)
+            session.hasLoadedPersistedState = false
+        }
+        await syncSnapshots(for: fixture.vm)
         // Keep the real VM sink installed. A replaced or absent hydration handler would leave
         // the stale index/date in place even though the runtime payload earns readiness.
         _ = await fixture.vm.ensureSessionReady(tabID: session.tabID)
-        XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
+        let (isAuthoritative, selectedModel, selectedEffort) = await AgentSessionActor.run {
+            (
+                session.qualifiedRestorationReadiness.isAuthoritative,
+                session.selectedModelRaw,
+                session.selectedReasoningEffortRaw
+            )
+        }
+        XCTAssertTrue(isAuthoritative)
         XCTAssertEqual(fixture.vm.test_ownerValidatedSessionIndex[sessionID], payload.restoredIndexEntry)
         XCTAssertEqual(fixture.vm.sessionListSortDates[session.tabID], payload.restoredIndexEntry.lastUserMessageAt)
-        XCTAssertEqual(fixture.vm.selectedModelRaw, session.selectedModelRaw)
-        XCTAssertEqual(fixture.vm.selectedReasoningEffortRaw, session.selectedReasoningEffortRaw)
+        XCTAssertEqual(fixture.vm.selectedModelRaw, selectedModel)
+        XCTAssertEqual(fixture.vm.selectedReasoningEffortRaw, selectedEffort)
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
@@ -535,21 +670,28 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 let fixture = try await makeFixture()
                 let created = await fixture.vm.createAndActivateSessionTab()
                 let session = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(created)])
-                let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                    workspaceID: fixture.workspaceID, sessionID: sessionID
-                ) else { return XCTFail("Fixture must own its writer") }
-                let generation = session.beginPersistentBindingTransition()
-                session.finishPersistentBindingTransition(generation: generation)
-                session.hasLoadedPersistedState = false
-                let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
-                    session, in: writer.scope, transition: session.persistentBindingTransitionToken()
-                ))
+                let (sessionIDOpt, perfSnapshot) = await AgentSessionActor.run {
+                    (session.activeAgentSessionID, session.transcriptPerformanceSnapshot)
+                }
+                let sessionID = try XCTUnwrap(sessionIDOpt)
+                let setupOpt = try await AgentSessionActor.run { () throws -> (AgentSessionRuntimeStore.Writer, AgentSessionHydrationRuntime.Attempt)? in
+                    guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                        workspaceID: fixture.workspaceID, sessionID: sessionID
+                    ) else { return nil }
+                    let generation = session.beginPersistentBindingTransition()
+                    session.finishPersistentBindingTransition(generation: generation)
+                    session.hasLoadedPersistedState = false
+                    let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                        session, in: writer.scope, transition: session.persistentBindingTransitionToken()
+                    ))
+                    return (writer, attempt)
+                }
+                guard let (writer, attempt) = setupOpt else { return XCTFail("Fixture must own its writer") }
                 let request = try AgentSessionHydrationRequest(
                     workspace: XCTUnwrap(fixture.manager.activeWorkspace), tabID: session.tabID,
                     sessionID: sessionID, resolvedDisplayName: "Runtime hydration",
                     hasPendingQuestionUI: false,
-                    isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
+                    isCompressedHistoryRevealed: false, initialPerformanceSnapshot: perfSnapshot
                 )
                 if disk == "missing" { try FileManager.default.removeItem(at: sessionFile(root: fixture.root, sessionID: sessionID)) }
                 let gate = TestReleaseFence(name: "runtime read \(disk) \(change)")
@@ -559,19 +701,21 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                     if disk == "error" { throw CocoaError(.fileReadCorruptFile) }
                 }
                 addTeardownBlock { await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil) }
-                let loading = Task { @MainActor in
+                let loading = Task { @AgentSessionActor in
                     await AgentSessionHydrationRuntime.read(request, attempt: attempt, dataService: .shared)
                 }
                 defer { gate.release() }
                 guard await gate.waitUntilEntered() else { return }
                 let drift = change == "revision" || change == "revisionCancel" || change == "reacquireRevision"
                 let reacquired = change == "reacquire" || change == "reacquireRevision"
-                if drift {
-                    session.setItemsSilently([.init(kind: .user, text: "Local", sequenceIndex: 0)], reason: .persistedSessionHydration)
-                }
-                if reacquired {
-                    writer.scope.replaceSessions([:])
-                    writer.scope.replaceSessions([session.tabID: session])
+                await AgentSessionActor.run {
+                    if drift {
+                        session.setItemsSilently([.init(kind: .user, text: "Local", sequenceIndex: 0)], reason: .persistedSessionHydration)
+                    }
+                    if reacquired {
+                        writer.scope.replaceSessions([:])
+                        writer.scope.replaceSessions([session.tabID: session])
+                    }
                 }
                 if change == "cancel" || change == "revisionCancel" { loading.cancel() }
                 gate.release()
@@ -591,32 +735,34 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                     : drift ? (disk == "error" || change == "revisionCancel" ? "local" : "superseded")
                     : change == "cancel" ? "cancel" : disk
                 XCTAssertEqual(actual, expected, context)
-                XCTAssertFalse(session.hasLoadedPersistedState, "Reading alone grants no readiness: \(context)")
-                guard case .pending = session.qualifiedRestorationReadiness else { return XCTFail(context) }
-                if drift || reacquired {
-                    XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .missingPayload), context)
-                    XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .loadFailed), context)
+                await AgentSessionActor.run {
+                    XCTAssertFalse(session.hasLoadedPersistedState, "Reading alone grants no readiness: \(context)")
+                    guard case .pending = session.qualifiedRestorationReadiness else { return XCTFail(context) }
+                    if drift || reacquired {
+                        XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .missingPayload), context)
+                        XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .loadFailed), context)
+                    }
+                    if reacquired || !drift {
+                        XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .sourceRevisionSuperseded), context)
+                    }
+                    if actual == "superseded" {
+                        XCTAssertTrue(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .sourceRevisionSuperseded), context)
+                        XCTAssertEqual(session.items.map(\.text), ["Local"])
+                        XCTAssertTrue(session.hasLoadedPersistedState)
+                        guard case .terminal(_, .sourceRevisionSuperseded) = session.qualifiedRestorationReadiness else { return XCTFail(context) }
+                    } else if change == "none", disk != "payload" {
+                        XCTAssertTrue(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: disk == "missing" ? .missingPayload : .loadFailed), context)
+                        XCTAssertTrue(session.hasLoadedPersistedState)
+                    }
+                    let readiness = session.qualifiedRestorationReadiness
+                    let loaded = session.hasLoadedPersistedState
+                    writer.scope.beginRetirement()
+                    for reason in [AgentSessionRestorationReadiness.Failure.missingPayload, .loadFailed, .sourceRevisionSuperseded] {
+                        XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: reason), context)
+                    }
+                    XCTAssertEqual(session.qualifiedRestorationReadiness, readiness)
+                    XCTAssertEqual(session.hasLoadedPersistedState, loaded)
                 }
-                if reacquired || !drift {
-                    XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .sourceRevisionSuperseded), context)
-                }
-                if actual == "superseded" {
-                    XCTAssertTrue(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: .sourceRevisionSuperseded), context)
-                    XCTAssertEqual(session.items.map(\.text), ["Local"])
-                    XCTAssertTrue(session.hasLoadedPersistedState)
-                    guard case .terminal(_, .sourceRevisionSuperseded) = session.qualifiedRestorationReadiness else { return XCTFail(context) }
-                } else if change == "none", disk != "payload" {
-                    XCTAssertTrue(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: disk == "missing" ? .missingPayload : .loadFailed), context)
-                    XCTAssertTrue(session.hasLoadedPersistedState)
-                }
-                let readiness = session.qualifiedRestorationReadiness
-                let loaded = session.hasLoadedPersistedState
-                writer.scope.beginRetirement()
-                for reason in [AgentSessionRestorationReadiness.Failure.missingPayload, .loadFailed, .sourceRevisionSuperseded] {
-                    XCTAssertFalse(AgentSessionHydrationRuntime.settleTerminal(attempt, reason: reason), context)
-                }
-                XCTAssertEqual(session.qualifiedRestorationReadiness, readiness)
-                XCTAssertEqual(session.hasLoadedPersistedState, loaded)
             }
         }
     }
@@ -625,13 +771,17 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeFixture()
         let created = await fixture.vm.createAndActivateSessionTab()
         let session = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(created)])
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-            workspaceID: fixture.workspaceID, sessionID: sessionID
-        ) else { return XCTFail("Fixture must own its writer") }
-        let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
-            session, in: writer.scope, transition: session.persistentBindingTransitionToken()
-        ))
+        let setupOpt = try await AgentSessionActor.run { () throws -> (UUID, AgentTranscriptPerformanceSnapshot, AgentSessionHydrationRuntime.Attempt)? in
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                workspaceID: fixture.workspaceID, sessionID: sessionID
+            ) else { return nil }
+            let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                session, in: writer.scope, transition: session.persistentBindingTransitionToken()
+            ))
+            return (sessionID, session.transcriptPerformanceSnapshot, attempt)
+        }
+        guard let (sessionID, perfSnapshot, attempt) = setupOpt else { return XCTFail("Fixture must own its writer") }
         await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { _ in
             XCTFail("Mismatched identity must never reach storage preparation")
         }
@@ -643,9 +793,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 sessionID: mismatch == "session" ? UUID() : sessionID,
                 resolvedDisplayName: "Refused read", hasPendingQuestionUI: false,
                 isCompressedHistoryRevealed: false,
-                initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
+                initialPerformanceSnapshot: perfSnapshot
             )
-            guard case .obsolete = await AgentSessionHydrationRuntime.read(request, attempt: attempt, dataService: .shared) else {
+            let outcome = await AgentSessionHydrationRuntime.read(request, attempt: attempt, dataService: .shared)
+            guard case .obsolete = outcome else {
                 return XCTFail("Mismatched \(mismatch) was admitted")
             }
         }
@@ -659,37 +810,48 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let targetTabID = await fixture.vm.createAndActivateSessionTab()
             let source = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(sourceTabID)])
             let target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTabID)])
-            XCTAssertTrue(source.permitsBoundOperationAndSave)
-            XCTAssertTrue(target.permitsBoundOperationAndSave)
-            let sourceID = try XCTUnwrap(source.activeAgentSessionID)
-            let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
-            let oldToken = try XCTUnwrap(source.currentRestorationBindingToken)
-            let targetBinding = target.persistentSessionBindingIdentity
-            if priorState == "pending" {
-                let generation = source.beginPersistentBindingTransition()
-                source.finishPersistentBindingTransition(generation: generation)
+            let initial = try await AgentSessionActor.run { () throws -> (
+                sourceID: UUID,
+                sourceBinding: AgentPersistentSessionBindingIdentity,
+                oldToken: AgentSessionRestorationBindingToken,
+                targetBinding: AgentPersistentSessionBindingIdentity?
+            ) in
+                XCTAssertTrue(source.permitsBoundOperationAndSave)
+                XCTAssertTrue(target.permitsBoundOperationAndSave)
+                let sourceID = try XCTUnwrap(source.activeAgentSessionID)
+                let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
+                let oldToken = try XCTUnwrap(source.currentRestorationBindingToken)
+                let targetBinding = target.persistentSessionBindingIdentity
+                if priorState == "pending" {
+                    let generation = source.beginPersistentBindingTransition()
+                    source.finishPersistentBindingTransition(generation: generation)
+                }
+                if priorState == "terminal" { source.recordRestorationTerminal(.loadFailed) }
+                return (sourceID, sourceBinding, oldToken, targetBinding)
             }
-            if priorState == "terminal" { source.recordRestorationTerminal(.loadFailed) }
             let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
             // Legacy payloads without a saved tab reach the real move-owner check. The source's
             // live carrier remains authoritative and its active run must refuse that move.
-            var payload = try readPayload(fixture, sessionID: sourceID)
+            var payload = try readPayload(fixture, sessionID: initial.sourceID)
             payload.composeTabID = nil
             _ = try await fixture.writer.saveAgentSession(payload, for: workspace)
-            source.runState = .running
+            await AgentSessionActor.run { source.runState = .running }
+            await syncSnapshots(for: fixture.vm)
             let result = await fixture.vm.activateRoutedAgentSession(
-                tabID: target.tabID, sessionID: sourceID, workspace: workspace
+                tabID: target.tabID, sessionID: initial.sourceID, workspace: workspace
             )
             XCTAssertEqual(result, .blockedByActiveDifferentSession, priorState)
-            XCTAssertEqual(source.persistentSessionBindingIdentity, sourceBinding, priorState)
-            XCTAssertEqual(target.persistentSessionBindingIdentity, targetBinding, priorState)
-            XCTAssertNotEqual(source.currentRestorationBindingToken, oldToken, "The refused move still retires its old incarnation.")
-            XCTAssertEqual(source.permitsBoundOperationAndSave, priorState == "authoritative", priorState)
-            XCTAssertTrue(target.permitsBoundOperationAndSave, priorState)
-            XCTAssertNil(source.oversight.overseerActivation, priorState)
-            source.runState = .idle
+            await AgentSessionActor.run {
+                XCTAssertEqual(source.persistentSessionBindingIdentity, initial.sourceBinding, priorState)
+                XCTAssertEqual(target.persistentSessionBindingIdentity, initial.targetBinding, priorState)
+                XCTAssertNotEqual(source.currentRestorationBindingToken, initial.oldToken, "The refused move still retires its old incarnation.")
+                XCTAssertEqual(source.permitsBoundOperationAndSave, priorState == "authoritative", priorState)
+                XCTAssertTrue(target.permitsBoundOperationAndSave, priorState)
+                XCTAssertNil(source.oversight.overseerActivation, priorState)
+                source.runState = .idle
+            }
             if priorState == "authoritative" {
-                let save = await fixture.vm.persistenceRuntime.flushSaveRequired(for: source.tabID, workspaceID: workspace.id)
+                let save = await flushSaveRequired(on: fixture.vm, tabID: source.tabID, workspaceID: workspace.id)
                 guard case .success = save else { return XCTFail("The unchanged source must remain saveable: \(save)") }
             }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, priorState)
@@ -704,11 +866,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
         let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
         fixture.vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
-        session.oversight.snoozeClock = clock.clock
-        let original = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
-        XCTAssertTrue(fixture.vm.agentSessionLinkSetPeriodicIdleWake(.intervalSeconds(600), for: original))
-        XCTAssertTrue(fixture.vm.agentSessionLinkSetPeriodicIdleWake(.enabled(true), for: original))
-        let oldDeadline = try XCTUnwrap(session.oversight.periodicDeadlineToken)
+        await fixture.vm.runtimeHost.w25_setLinkPeriodicObserverIsLive { _ in true }
+        let snoozeClock = clock.clock
+        await AgentSessionActor.run { session.oversight.snoozeClock = snoozeClock }
+        let original = try await AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
+        let intervalSet = await fixture.vm.agentSessionLinkSetPeriodicIdleWake(.intervalSeconds(600), for: original)
+        XCTAssertTrue(intervalSet)
+        let enabledSet = await fixture.vm.agentSessionLinkSetPeriodicIdleWake(.enabled(true), for: original)
+        XCTAssertTrue(enabledSet)
+        let oldDeadlineOpt = await AgentSessionActor.run { session.oversight.periodicDeadlineToken }
+        let oldDeadline = try XCTUnwrap(oldDeadlineOpt)
         let missing = UUID()
         let gate = TestReleaseFence(name: "Keep-alive failed route")
         await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
@@ -727,13 +894,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         gate.release()
         let result = await route.value
         XCTAssertEqual(result, .sessionNotFound)
-        let restored = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
+        let restored = try await AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
         XCTAssertEqual(restored.sessionID, original.sessionID)
         XCTAssertNotEqual(restored, original)
-        XCTAssertNotEqual(session.oversight.periodicDeadlineToken, oldDeadline)
-        XCTAssertEqual(session.oversight.periodicDeadline, clock.instant.advanced(by: .seconds(600)))
+        let expectedDeadline = clock.instant.advanced(by: .seconds(600))
+        await AgentSessionActor.run {
+            XCTAssertNotEqual(session.oversight.periodicDeadlineToken, oldDeadline)
+            XCTAssertEqual(session.oversight.periodicDeadline, expectedDeadline)
+            session.oversight.retirePeriodicScheduling()
+        }
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
-        session.oversight.retirePeriodicScheduling()
     }
 
     func testFailedRouteCannotRestoreReadinessToUnreadyOrSupersededBinding() async throws {
@@ -742,13 +912,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let createdTabID = await fixture.vm.createAndActivateSessionTab()
             let tabID = try XCTUnwrap(createdTabID)
             let original = try XCTUnwrap(fixture.vm.sessions[tabID])
-            let sessionID = try XCTUnwrap(original.activeAgentSessionID)
-            XCTAssertTrue(original.permitsBoundOperationAndSave, "The fixture must start from a durably created session.")
-            if change == "pending" {
-                let generation = original.beginPersistentBindingTransition()
-                original.finishPersistentBindingTransition(generation: generation)
+            let sessionID = try await AgentSessionActor.run { () throws -> UUID in
+                let sessionID = try XCTUnwrap(original.activeAgentSessionID)
+                XCTAssertTrue(original.permitsBoundOperationAndSave, "The fixture must start from a durably created session.")
+                if change == "pending" {
+                    let generation = original.beginPersistentBindingTransition()
+                    original.finishPersistentBindingTransition(generation: generation)
+                }
+                if change == "terminal" { original.recordRestorationTerminal(.loadFailed) }
+                return sessionID
             }
-            if change == "terminal" { original.recordRestorationTerminal(.loadFailed) }
             let missingSessionID = UUID()
             let gate = TestReleaseFence(name: "failed route before \(change)")
             await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
@@ -768,19 +941,26 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             guard await gate.waitUntilEntered() else { return }
             switch change {
             case "replaced":
-                let replacement = AgentModeViewModel.TabSession(tabID: tabID)
-                replacement.testInstallPersistentSessionBinding(sessionID: sessionID)
-                fixture.vm.test_replaceSessionForDeferredHydration(tabID: tabID, with: replacement)
+                let replacement = await AgentSessionActor.run {
+                    let replacement = AgentModeViewModel.TabSession(tabID: tabID)
+                    replacement.testInstallPersistentSessionBinding(sessionID: sessionID)
+                    return replacement
+                }
+                await fixture.vm.test_replaceSessionForDeferredHydration(tabID: tabID, with: replacement)
             case "rebound":
-                original.testInstallPersistentSessionBinding(sessionID: sessionID)
+                await AgentSessionActor.run {
+                    original.testInstallPersistentSessionBinding(sessionID: sessionID)
+                }
             case "carrier":
                 XCTAssertTrue(fixture.manager.compareAndSetActiveAgentSessionID(
                     expected: sessionID, replacement: UUID(), forTabID: tabID, inWorkspaceID: workspace.id
                 ))
             case "revision":
-                let previousRevision = original.sourceItemsRevision
-                original.appendItem(AgentChatItem.user("A newer local transcript", sequenceIndex: 0))
-                XCTAssertGreaterThan(original.sourceItemsRevision, previousRevision, "The fixture must supersede the admitted payload revision.")
+                await AgentSessionActor.run {
+                    let previousRevision = original.sourceItemsRevision
+                    original.appendItem(AgentChatItem.user("A newer local transcript", sequenceIndex: 0))
+                    XCTAssertGreaterThan(original.sourceItemsRevision, previousRevision, "The fixture must supersede the admitted payload revision.")
+                }
             default:
                 break
             }
@@ -789,9 +969,11 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
             XCTAssertEqual(result, .sessionNotFound, change)
             let current = try XCTUnwrap(fixture.vm.sessions[tabID])
-            XCTAssertFalse(current.permitsBoundOperationAndSave, change)
-            XCTAssertFalse(original.permitsBoundOperationAndSave, "The outgoing object cannot regain proof after \(change).")
-            XCTAssertNil(current.oversight.overseerActivation, change)
+            await AgentSessionActor.run {
+                XCTAssertFalse(current.permitsBoundOperationAndSave, change)
+                XCTAssertFalse(original.permitsBoundOperationAndSave, "The outgoing object cannot regain proof after \(change).")
+                XCTAssertNil(current.oversight.overseerActivation, change)
+            }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, change)
         }
     }
@@ -823,10 +1005,13 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         try FileManager.default.removeItem(at: payloadURL)
         let reopened = try await makeFixture(root: fixture.root, workspace: savedWorkspace)
         let restored = await reopened.vm.ensureSessionReady(tabID: createdTab.id)
-        guard case .terminal(_, .missingPayload) = restored.qualifiedRestorationReadiness else {
+        let (readiness, activeID) = await AgentSessionActor.run {
+            (restored.qualifiedRestorationReadiness, restored.activeAgentSessionID)
+        }
+        guard case .terminal(_, .missingPayload) = readiness else {
             return XCTFail("The durable carrier must be reported as unavailable after its initial payload write failed")
         }
-        XCTAssertEqual(restored.activeAgentSessionID, sessionID)
+        XCTAssertEqual(activeID, sessionID)
         try await assertUnavailableAdmissionPreservesPayload(reopened, session: restored, expectedBytes: nil)
         XCTAssertEqual(reopened.manager.composeTab(with: createdTab.id)?.activeAgentSessionID, sessionID)
     }
@@ -844,7 +1029,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
         let reopened = try await reopen(fixture)
         let restored = await reopened.vm.ensureSessionReady(tabID: tabID)
-        guard case .terminal(_, .loadFailed) = restored.qualifiedRestorationReadiness else {
+        let readinessBefore = await AgentSessionActor.run { restored.qualifiedRestorationReadiness }
+        guard case .terminal(_, .loadFailed) = readinessBefore else {
             return XCTFail("Malformed bytes must produce an explicit restoration failure")
         }
         XCTAssertNil(reopened.vm.captureUnavailableTabRemoval(for: restored))
@@ -870,9 +1056,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         try JSONEncoder().encode(repaired).write(to: payloadURL, options: .atomic)
         let retry = await reopened.vm.retrySessionRestoration(tabID: tabID)
         XCTAssertTrue(retry)
-        XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
-        XCTAssertNil(restored.restorationAdmissionFailureMessage)
-        XCTAssertTrue(restored.items.contains { $0.id == recoveredRow.id && $0.text == recoveredRow.text })
+        let (isAuthoritative, failureMessage, hasRecoveredRow) = await AgentSessionActor.run {
+            (
+                restored.qualifiedRestorationReadiness.isAuthoritative,
+                restored.restorationAdmissionFailureMessage,
+                restored.items.contains { $0.id == recoveredRow.id && $0.text == recoveredRow.text }
+            )
+        }
+        XCTAssertTrue(isAuthoritative)
+        XCTAssertNil(failureMessage)
+        XCTAssertTrue(hasRecoveredRow)
         XCTAssertTrue(reopened.providerRequests.events.isEmpty)
     }
 
@@ -882,12 +1075,14 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeFixture(root: root, workspace: makeWorkspace(root: root, tabID: tabID, sessionID: sessionID))
         let reopened = try await reopen(fixture)
         let unavailable = await reopened.vm.ensureSessionReady(tabID: tabID)
-        XCTAssertNotNil(unavailable.restorationAdmissionFailureMessage)
+        let failureMsg = await AgentSessionActor.run { unavailable.restorationAdmissionFailureMessage }
+        XCTAssertNotNil(failureMsg)
         XCTAssertFalse(reopened.vm.shouldSwallowNewSessionClick(for: tabID))
 
         let creationResult = await reopened.vm.createAndActivateSessionTab()
         let newTabID = try XCTUnwrap(creationResult)
-        let newSessionID = try XCTUnwrap(reopened.vm.sessions[newTabID]?.activeAgentSessionID)
+        let newSessionIDOpt = await AgentSessionActor.run { reopened.vm.test_session(for: newTabID)?.activeAgentSessionID }
+        let newSessionID = try XCTUnwrap(newSessionIDOpt)
         XCTAssertNotEqual(newTabID, tabID)
         XCTAssertNotEqual(newSessionID, sessionID)
         XCTAssertEqual(reopened.manager.composeTab(with: tabID)?.activeAgentSessionID, sessionID)
@@ -928,26 +1123,30 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(refused.rejections.first?.reason, .requiredSessionPreflight)
         XCTAssertFalse(refused.didMutateProjection)
 
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        let scopes = bridge.delegationScopes
         let observerID = UUID()
-        let request = try scopes.requestScope(
-            requesterSessionID: observerID, requesterTabID: nil,
-            kind: .session(targetSessionID: sessionID), capabilities: [.observe],
-            guardrails: .init(), reason: nil, idempotencyKey: nil
-        ).get()
-        let grant = try scopes.approve(requestID: request.id).get()
         let intentStore = AgentSessionOversightIntentStore(
             fileURL: root.appendingPathComponent(AgentSessionOversightIntentStore.filename),
             backupsDirectoryURL: root.appendingPathComponent("Backups"), mode: .enabled
         )
-        bridge.installIntentStore(intentStore)
-        defer {
+        let grantID = try await AgentSessionActor.run { () throws -> UUID in
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            let scopes = bridge.delegationScopes
+            let request = try scopes.requestScope(
+                requesterSessionID: observerID, requesterTabID: nil,
+                kind: .session(targetSessionID: sessionID), capabilities: [.observe],
+                guardrails: .init(), reason: nil, idempotencyKey: nil
+            ).get()
+            let grant = try scopes.approve(requestID: request.id).get()
+            bridge.installIntentStore(intentStore)
+            return grant.id
+        }
+        addTeardownBlock { @AgentSessionActor in
+            let bridge = AgentSessionLinkRuntimeBridge.shared
             bridge.installIntentStore(nil)
-            scopes.revoke(scopeID: grant.id)
+            bridge.delegationScopes.revoke(scopeID: grantID)
         }
         _ = await intentStore.loadForLaunch()
-        let pair = AgentSessionOversightIntent(observerSessionID: observerID, targetSessionID: sessionID, sourceScopeID: grant.id)
+        let pair = AgentSessionOversightIntent(observerSessionID: observerID, targetSessionID: sessionID, sourceScopeID: grantID)
         _ = await intentStore.insert(pair)
         let intentBefore = await intentStore.token(for: pair)
         let token = try XCTUnwrap(intentBefore)
@@ -958,12 +1157,24 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(fixture.prompt.activeComposeTabID, next.id)
         XCTAssertEqual(try Data(contentsOf: siblingFile), siblingBytes)
         XCTAssertEqual(try Data(contentsOf: historyFile), historyBytes)
-        XCTAssertFalse(AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID))
-        XCTAssertFalse(AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: historyID))
-
-        XCTAssertTrue(scopes.record(id: grant.id)?.isActive == true)
+        let (blocksSession, blocksHistory, grantActive) = await AgentSessionActor.run {
+            (
+                AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
+                AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: historyID),
+                AgentSessionLinkRuntimeBridge.shared.delegationScopes.record(id: grantID)?.isActive == true
+            )
+        }
+        XCTAssertFalse(blocksSession)
+        XCTAssertFalse(blocksHistory)
+        XCTAssertTrue(grantActive)
         let intentStillCurrent = await intentStore.isCurrent(token)
         XCTAssertTrue(intentStillCurrent)
+
+        await AgentSessionActor.run {
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            bridge.installIntentStore(nil)
+            bridge.delegationScopes.revoke(scopeID: grantID)
+        }
 
         await fixture.manager.awaitOwnSavesForWindowClose()
         let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
@@ -1183,7 +1394,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: computedRoot.path).isEmpty)
         XCTAssertNil(fixture.manager.qualifiedUnavailableTabDocument(for: workspace))
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
-        XCTAssertEqual(missing.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+        let terminalFailure = await AgentSessionActor.run { missing.qualifiedRestorationReadiness.terminalFailure }
+        XCTAssertEqual(terminalFailure, .missingPayload)
         XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
         XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
         XCTAssertEqual(try Data(contentsOf: file), bytes)
@@ -1441,15 +1653,12 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
     }
 
     func testSidebarBulkDeleteForegroundGhostSkipsSelectedHealthySuccessor() async throws {
+        @AgentSessionActor
         final class PreparedOwner: PreparedAgentSessionRuntimeRegistry {
             let sessionID: UUID
             var visits = 0
             init(sessionID: UUID) {
                 self.sessionID = sessionID
-            }
-
-            func addingPreparedRuntimeCarriers(to snapshot: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>) -> AgentSessionCarrierResolver.Snapshot {
-                snapshot
             }
 
             func hasPreparedRuntime(_ sessionID: UUID) -> Bool {
@@ -1466,10 +1675,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 false
             }
 
-            func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @MainActor () async -> Void) {}
+            func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @AgentSessionActor () async -> Void) {}
             func beginPreparedOversightPreparation(_ id: UUID) {}
             func endPreparedOversightPreparation(_ id: UUID) {}
-            func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool {
+            func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @AgentSessionActor () -> Bool) async -> Bool {
                 false
             }
         }
@@ -1483,7 +1692,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         var saved = try AgentSession(id: XCTUnwrap(healthy.activeAgentSessionID), workspaceID: workspace.id, name: healthy.name, items: [], autoEditEnabled: false)
         saved.composeTabID = healthy.id
         _ = try await fixture.writer.saveAgentSession(saved, for: workspace)
-        let prepared = PreparedOwner(sessionID: saved.id)
+        let savedID = saved.id
+        let prepared = await AgentSessionActor.run { PreparedOwner(sessionID: savedID) }
         fixture.vm.preparedSessionRuntimes = prepared
         let preflight = fixture.prompt.setComposeTabsRemovalPreflight { [weak vm = fixture.vm] ids, reason, workspaceID in
             await vm?.preflightComposeTabsRemoval(ids, reason: reason, workspaceID: workspaceID) ?? .proceed
@@ -1510,7 +1720,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(fixture.prompt.currentComposeTabs.map(\.id), [survivor.id])
         XCTAssertEqual(fixture.prompt.activeComposeTabID, survivor.id)
         XCTAssertFalse(activated.contains(healthy.id))
-        XCTAssertEqual(prepared.visits, 0)
+        let visits = await AgentSessionActor.run { prepared.visits }
+        XCTAssertEqual(visits, 0)
         XCTAssertNil(fixture.vm.sessions[healthy.id])
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
@@ -1561,16 +1772,19 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let tabID = UUID(), sessionID = UUID()
         let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
         let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
-        let pending = fixture.vm.session(for: tabID)
+        let pending = await fixture.vm.session(for: tabID)
         XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: pending))
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
 
-        missing.draftText = " "
+        await AgentSessionActor.run { missing.draftText = " " }
+        await syncSnapshots(for: fixture.vm)
         let refused = await fixture.vm.removeUnavailableTab(target)
         XCTAssertEqual(refused, .refused)
-        XCTAssertEqual(missing.draftText, " ")
-        missing.draftText = ""
+        let draftAfterRefusal = await AgentSessionActor.run { missing.draftText }
+        XCTAssertEqual(draftAfterRefusal, " ")
+        await AgentSessionActor.run { missing.draftText = "" }
+        await syncSnapshots(for: fixture.vm)
         let result = await fixture.vm.removeUnavailableTab(target)
         XCTAssertEqual(result, .removed)
         let replacement = try XCTUnwrap(fixture.prompt.currentComposeTabs.first)
@@ -1609,14 +1823,12 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
 
         let observer = fixture.manager.$workspaces.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
-            MainActor.assumeIsolated {
-                guard let manager, manager.activeWorkspaceID == workspaceID,
-                      let original = proposed.first(where: { $0.id == workspaceID }),
-                      !original.composeTabs.contains(where: { $0.id == tabID })
-                else { return }
-                manager.activeWorkspace = replacement
-                prompt?.loadComposeTabsFromWorkspace(replacement, syncPromptText: true)
-            }
+            guard let manager, manager.activeWorkspaceID == workspaceID,
+                  let original = proposed.first(where: { $0.id == workspaceID }),
+                  !original.composeTabs.contains(where: { $0.id == tabID })
+            else { return }
+            manager.activeWorkspace = replacement
+            prompt?.loadComposeTabsFromWorkspace(replacement, syncPromptText: true)
         }
         defer { observer.cancel() }
 
@@ -1652,18 +1864,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
         let edit = "Late publication edit"
-        let observer = fixture.manager.$workspaces.sink { [weak prompt = fixture.prompt] proposed in
-            MainActor.assumeIsolated {
-                guard let original = proposed.first(where: { $0.id == workspaceID }),
-                      original.composeTabs.map(\.id) == [neighbor.id],
-                      original.activeComposeTabID == (duringSelection ? neighbor.id : tabID),
-                      prompt?.activeComposeTabID == tabID
-                else { return }
-                if editsPrompt {
-                    prompt?.promptText = edit
-                } else {
-                    missing.draftText = edit
-                }
+        let observer = fixture.manager.$workspaces.sink { [weak prompt = fixture.prompt, weak vm = fixture.vm] proposed in
+            guard let original = proposed.first(where: { $0.id == workspaceID }),
+                  original.composeTabs.map(\.id) == [neighbor.id],
+                  original.activeComposeTabID == (duringSelection ? neighbor.id : tabID),
+                  prompt?.activeComposeTabID == tabID
+            else { return }
+            if editsPrompt {
+                prompt?.promptText = edit
+            } else {
+                vm?.storeDraftText(for: tabID, edit)
             }
         }
         defer { observer.cancel() }
@@ -1690,21 +1900,32 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        let replacementSnapshot = await AgentSessionActor.run {
+            let preview = AgentTabSession(tabID: tabID)
+            preview.installPersistentSessionBinding(.init(tabID: tabID, sessionID: replacementSessionID, workspaceID: workspaceID))
+            return fixture.vm.test_runtimeHost.w25_makeTabSessionSnapshot(preview)
+        }
+        var rebindTask: Task<Void, Never>?
+        var didRebind = false
         let observer = fixture.manager.$workspaces.sink { [weak vm = fixture.vm] proposed in
-            MainActor.assumeIsolated {
-                guard let original = proposed.first(where: { $0.id == workspaceID }),
-                      !original.composeTabs.contains(where: { $0.id == tabID }),
-                      missing.activeAgentSessionID == originalSessionID
-                else { return }
-                _ = vm?.test_installPersistentSessionBinding(sessionID: replacementSessionID, on: missing)
+            guard !didRebind, let vm,
+                  let original = proposed.first(where: { $0.id == workspaceID }),
+                  !original.composeTabs.contains(where: { $0.id == tabID })
+            else { return }
+            didRebind = true
+            vm.w25_applyTabSessionSnapshot(replacementSnapshot)
+            rebindTask = Task { @MainActor in
+                _ = await vm.test_installPersistentSessionBinding(sessionID: replacementSessionID, on: missing)
             }
         }
         defer { observer.cancel() }
 
         let outcome = await fixture.vm.removeUnavailableTab(target)
+        await rebindTask?.value
         XCTAssertEqual(outcome, .workspaceSaveUnconfirmed)
         XCTAssertTrue(fixture.vm.sessions[tabID] === missing)
-        XCTAssertEqual(missing.activeAgentSessionID, replacementSessionID)
+        let activeSessionID = await AgentSessionActor.run { missing.activeAgentSessionID }
+        XCTAssertEqual(activeSessionID, replacementSessionID)
     }
 
     func testRemoveUnavailableLastTabDoesNotSaveLatePromptAfterBlankChanges() async throws {
@@ -1720,18 +1941,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         defer { fixture.manager.removeBeforeSaveListener(saveListener) }
         let edit = "Late edit while selecting the new blank tab"
         let observer = fixture.manager.$workspaces.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
-            MainActor.assumeIsolated {
-                guard let manager, let selected = proposed.first(where: { $0.id == workspaceID }),
-                      let blank = selected.composeTabs.first, blank.id != tabID,
-                      selected.activeComposeTabID == blank.id, prompt?.promptText != edit
-                else { return }
-                prompt?.promptText = edit
-                var renamed = blank
-                renamed.name = "Renamed blank"
-                manager.replaceComposeTabCarriers(
-                    workspaceID: workspaceID, composeTabs: [renamed], stashedTabs: selected.stashedTabs
-                )
-            }
+            guard let manager, let selected = proposed.first(where: { $0.id == workspaceID }),
+                  let blank = selected.composeTabs.first, blank.id != tabID,
+                  selected.activeComposeTabID == blank.id, prompt?.promptText != edit
+            else { return }
+            prompt?.promptText = edit
+            var renamed = blank
+            renamed.name = "Renamed blank"
+            manager.replaceComposeTabCarriers(
+                workspaceID: workspaceID, composeTabs: [renamed], stashedTabs: selected.stashedTabs
+            )
         }
         defer { observer.cancel() }
 
@@ -1743,34 +1962,56 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
     }
 
     func testRemoveUnavailableTabDoesNotCancelLoadOfObjectReacquiredDuringDetachment() async throws {
+        @AgentSessionActor
+        final class ReacquireFlag {
+            var reacquired = false
+        }
         let root = try makeRoot()
         let tabID = UUID()
         let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
         let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
-        let presentation = fixture.vm.runtimeSessionStore.presentation
-        let previousSink = presentation.detachedSink
         let load = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
-        var reacquired = false
-        presentation.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: { [weak vm = fixture.vm] in
-            guard let vm, vm.sessions[tabID] == nil, !reacquired else { return }
-            reacquired = true
-            vm.test_replaceSessionForDeferredHydration(tabID: tabID, with: missing)
-            missing.persistedLoadTask = load
-        })
-        defer {
+        let (presentation, previousSink, flag) = await AgentSessionActor.run { () -> (
+            AgentSessionPresentationRuntime,
+            AgentSessionPresentationRuntime.DetachedSink?,
+            ReacquireFlag
+        ) in
+            let presentation = fixture.vm.test_runtimeScope.presentation
+            let previousSink = presentation.detachedSink
+            let flag = ReacquireFlag()
+            presentation.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: { [weak vm = fixture.vm] in
+                guard let vm, vm.test_sessions[tabID] == nil, !flag.reacquired else { return }
+                flag.reacquired = true
+                vm.test_runtimeScope.installSession(missing)
+                missing.persistedLoadTask = load
+            })
+            return (presentation, previousSink, flag)
+        }
+        addTeardownBlock { @AgentSessionActor in
             presentation.detachedSink = previousSink
             load.cancel()
             missing.persistedLoadTask = nil
         }
 
         let outcome = await fixture.vm.removeUnavailableTab(target)
+        try await AsyncTestWait.waitUntil("detached sink reacquired") {
+            await AgentSessionActor.run { flag.reacquired }
+        }
         XCTAssertEqual(outcome, .workspaceSaveUnconfirmed)
-        XCTAssertTrue(reacquired)
-        XCTAssertTrue(fixture.vm.sessions[tabID] === missing)
-        XCTAssertEqual(missing.persistedLoadTask, load)
+        let (wasReacquired, liveMatches, persistedLoad) = await AgentSessionActor.run {
+            (flag.reacquired, fixture.vm.test_sessions[tabID] === missing, missing.persistedLoadTask)
+        }
+        XCTAssertTrue(wasReacquired)
+        XCTAssertTrue(liveMatches)
+        XCTAssertEqual(persistedLoad, load)
         XCTAssertFalse(load.isCancelled)
+        await AgentSessionActor.run {
+            presentation.detachedSink = previousSink
+            load.cancel()
+            missing.persistedLoadTask = nil
+        }
     }
 
     func testRemoveUnavailableTabRefusesWhenBoundPayloadReappearsDuringConfirmation() async throws {
@@ -1804,7 +2045,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(fixture.manager.composeTab(with: tabID), target.carrier)
         XCTAssertEqual(fixture.prompt.activeComposeTabID, tabID)
         XCTAssertTrue(fixture.vm.sessions[tabID] === missing)
-        XCTAssertEqual(missing.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+        let terminalFailure = await AgentSessionActor.run { missing.qualifiedRestorationReadiness.terminalFailure }
+        XCTAssertEqual(terminalFailure, .missingPayload)
         XCTAssertEqual(try Data(contentsOf: file), bytes)
     }
 
@@ -1823,7 +2065,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let result = await fixture.vm.removeUnavailableTab(target)
         XCTAssertEqual(result, .refused)
         XCTAssertEqual(fixture.prompt.activeComposeTabID, tabID)
-        XCTAssertTrue(missing.qualifiedRestorationReadiness.isAuthoritative)
+        let isAuthoritative = await AgentSessionActor.run { missing.qualifiedRestorationReadiness.isAuthoritative }
+        XCTAssertTrue(isAuthoritative)
     }
 
     private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel, withOracle: Bool = true, windowID: Int = 1, authority: DomainWorkspaceAuthorityClient? = nil) async throws -> Fixture {
@@ -1847,24 +2090,28 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         registerGatedCreationCleanup(fixture, gate: gate, creation: creation)
         guard await gate.waitUntilEntered() else { return }
         let original = try XCTUnwrap(created)
-        let sessionID = try XCTUnwrap(original.activeAgentSessionID)
-        let replacement = AgentModeViewModel.TabSession(tabID: original.tabID)
-        fixture.vm.test_replaceSessionForDeferredHydration(tabID: original.tabID, with: replacement)
-        _ = fixture.vm.test_installPersistentSessionBinding(sessionID: sessionID, on: replacement, updateWorkspaceMetadata: false)
-        replacement.setItemsSilently([.user("Successor history must survive", sequenceIndex: 0)], reason: .testOverride)
-        replacement.parentSessionID = UUID()
-        let parentID = replacement.parentSessionID
-        let revision = replacement.sourceItemsRevision
+        let sessionIDOpt = await AgentSessionActor.run { original.activeAgentSessionID }
+        let sessionID = try XCTUnwrap(sessionIDOpt)
+        let replacement = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: original.tabID) }
+        await fixture.vm.test_replaceSessionForDeferredHydration(tabID: original.tabID, with: replacement)
+        _ = await fixture.vm.test_installPersistentSessionBinding(sessionID: sessionID, on: replacement, updateWorkspaceMetadata: false)
+        let (parentID, revision) = await AgentSessionActor.run {
+            replacement.setItemsSilently([.user("Successor history must survive", sequenceIndex: 0)], reason: .testOverride)
+            replacement.parentSessionID = UUID()
+            return (replacement.parentSessionID, replacement.sourceItemsRevision)
+        }
         gate.release()
 
         let result = await creation.value
         XCTAssertNil(result)
         XCTAssertTrue(fixture.vm.sessions[original.tabID] === replacement)
-        XCTAssertEqual(replacement.items.map(\.text), ["Successor history must survive"])
-        XCTAssertEqual(replacement.sourceItemsRevision, revision)
-        XCTAssertEqual(replacement.parentSessionID, parentID)
-        XCTAssertFalse(replacement.qualifiedRestorationReadiness.isAuthoritative)
-        XCTAssertNotNil(replacement.restorationAdmissionFailureMessage)
+        await AgentSessionActor.run {
+            XCTAssertEqual(replacement.items.map(\.text), ["Successor history must survive"])
+            XCTAssertEqual(replacement.sourceItemsRevision, revision)
+            XCTAssertEqual(replacement.parentSessionID, parentID)
+            XCTAssertFalse(replacement.qualifiedRestorationReadiness.isAuthoritative)
+            XCTAssertNotNil(replacement.restorationAdmissionFailureMessage)
+        }
         XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: sessionID).path))
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
@@ -1876,9 +2123,15 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         fixture.vm.test_afterFreshForegroundSessionCreation = { handle in
             let session = handle.session
             savedTabID = session.tabID
-            savedSessionID = session.activeAgentSessionID
-            let token = session.currentRestorationBindingToken
-            guard session.qualifiedRestorationReadiness.isCreating else {
+            let (activeID, token, isCreating) = await AgentSessionActor.run {
+                (
+                    session.activeAgentSessionID,
+                    session.currentRestorationBindingToken,
+                    session.qualifiedRestorationReadiness.isCreating
+                )
+            }
+            savedSessionID = activeID
+            guard isCreating else {
                 return XCTFail("The actual foreground owner must retain its creation claim until configured persistence")
             }
             do {
@@ -1888,8 +2141,11 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             }
             let saved = await fixture.vm.commitConfiguredSessionCreation(handle: handle)
             XCTAssertTrue(saved, "The exact configured owner must save before resuming creation")
-            XCTAssertEqual(session.currentRestorationBindingToken, token)
-            guard case let .authoritative(savedToken, .freshBindingDurablyCreated) = session.qualifiedRestorationReadiness else {
+            let (afterToken, afterReadiness) = await AgentSessionActor.run {
+                (session.currentRestorationBindingToken, session.qualifiedRestorationReadiness)
+            }
+            XCTAssertEqual(afterToken, token)
+            guard case let .authoritative(savedToken, .freshBindingDurablyCreated) = afterReadiness else {
                 return XCTFail("The real save must acknowledge this exact fresh binding")
             }
             XCTAssertEqual(savedToken, token)
@@ -1930,13 +2186,15 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         )
         let handle = try XCTUnwrap(target.creationHandle)
         XCTAssertTrue(handle.session === captured)
-        XCTAssertTrue(handle.session.qualifiedRestorationReadiness.isCreating)
+        let isCreating = await AgentSessionActor.run { handle.session.qualifiedRestorationReadiness.isCreating }
+        XCTAssertTrue(isCreating)
         let model = "claude-sonnet-4-5"
         try await fixture.vm.mcpConfigureSession(
             tabID: target.tabID, agentRaw: AgentProviderKind.claudeCode.rawValue, modelRaw: model,
             reasoningEffortRaw: "high", creationHandle: handle
         )
-        XCTAssertNil(fixture.vm.captureSessionCreationRetry(for: handle.session))
+        let retryBefore = await fixture.vm.captureSessionCreationRetry(for: handle.session)
+        XCTAssertNil(retryBefore)
         let committed = await fixture.vm.commitConfiguredSessionCreation(target: target)
         XCTAssertTrue(committed)
         let sessionID = try XCTUnwrap(target.sessionID)
@@ -1946,31 +2204,40 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(payload.agentReasoningEffort, "high")
         XCTAssertEqual(payload.composeTabID, target.tabID)
         XCTAssertTrue(payload.toLiveItems().isEmpty)
-        XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+        let readiness = await AgentSessionActor.run { handle.session.qualifiedRestorationReadiness }
+        XCTAssertEqual(readiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
     func testConfiguredFirstSaveCanRetryAfterCreationReturnsWithoutChangingOwner() async throws {
         let fixture = try await makeFixture()
         let failed = try await failConfiguredCreation(fixture)
-        let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: failed.session))
+        let retryOpt = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+        let retry = try XCTUnwrap(retryOpt)
         XCTAssertNotNil(retry.expectedConfigurationStamp)
         XCTAssertTrue(retry.session === failed.session)
-        XCTAssertEqual(retry.bindingToken, failed.session.currentRestorationBindingToken)
-        let model = failed.session.selectedModelRaw
-        let autoEdit = failed.session.autoEditEnabled
+        let (bindingToken, model, autoEdit) = await AgentSessionActor.run {
+            (
+                failed.session.currentRestorationBindingToken,
+                failed.session.selectedModelRaw,
+                failed.session.autoEditEnabled
+            )
+        }
+        XCTAssertEqual(retry.bindingToken, bindingToken)
         try await removeWriteObstruction(fixture, sessionID: failed.sessionID)
 
-        let genericSave = await fixture.vm.persistenceRuntime.flushSaveRequired(for: failed.session.tabID, workspaceID: fixture.workspaceID)
+        let genericSave = await flushSaveRequired(on: fixture.vm, tabID: failed.session.tabID, workspaceID: fixture.workspaceID)
         guard case .failure = genericSave else {
             return XCTFail("A ready configured creation still requires its exact owner to save")
         }
-        await fixture.vm.persistenceRuntime.flushSave(for: failed.session.tabID)
-        guard case .blocked = fixture.vm.submitUserTurn(text: "Do not dispatch before retry", tabID: failed.session.tabID) else {
+        await flushSave(on: fixture.vm, tabID: failed.session.tabID)
+        let submission = await fixture.vm.submitUserTurn(text: "Do not dispatch before retry", tabID: failed.session.tabID)
+        guard case .blocked = submission else {
             return XCTFail("A failed configured first save must keep submission blocked")
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: failed.sessionID).path))
-        XCTAssertTrue(failed.session.items.isEmpty)
+        let itemsEmpty = await AgentSessionActor.run { failed.session.items.isEmpty }
+        XCTAssertTrue(itemsEmpty)
 
         let committed = await fixture.vm.retrySessionInitialSave(retry)
         XCTAssertTrue(committed)
@@ -1978,106 +2245,147 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(payload.agentModel, model)
         XCTAssertEqual(payload.autoEditEnabled, autoEdit)
         XCTAssertTrue(payload.toLiveItems().isEmpty)
-        XCTAssertEqual(failed.session.qualifiedRestorationReadiness, .authoritative(retry.bindingToken, .freshBindingDurablyCreated))
-        XCTAssertNil(fixture.vm.captureSessionCreationRetry(for: failed.session))
+        let readiness = await AgentSessionActor.run { failed.session.qualifiedRestorationReadiness }
+        XCTAssertEqual(readiness, .authoritative(retry.bindingToken, .freshBindingDurablyCreated))
+        let retryAfter = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+        XCTAssertNil(retryAfter)
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
     func testConfiguredCreationKeepsItsWriterAcrossTheSaveQueue() async throws {
+        @AgentSessionActor
+        final class QueueEntryFlag {
+            var entered = false
+        }
         for cancelWhileQueued in [false, true] {
             let fixture = try await makeFixture()
             let failed = try await failConfiguredCreation(fixture)
-            let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: failed.session))
+            let retryOpt = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+            let retry = try XCTUnwrap(retryOpt)
             try await removeWriteObstruction(fixture, sessionID: failed.sessionID)
-            let command = try XCTUnwrap(fixture.vm.runtimeCommand(sessionID: failed.sessionID, requirement: .creation(retry)))
-            let writer = command.writer
-            let scope = writer.scope
-            let runtime = scope.persistence
-            XCTAssertEqual(writer.restoration, retry.bindingToken)
-            XCTAssertTrue(runtime.queue.begin(sessionID: failed.sessionID))
-            let composition = try XCTUnwrap(runtime.composition)
-            var entered = false
-            runtime.composition = .init(
-                workspace: composition.workspace, workspaceWithID: composition.workspaceWithID,
-                displayName: composition.displayName, isSuppressed: composition.isSuppressed,
-                bypassesSuppression: composition.bypassesSuppression,
-                isPreparedSavedHost: composition.isPreparedSavedHost, saveAdmission: composition.saveAdmission,
-                creationIsCurrent: { handle in
-                    entered = true
-                    return composition.creationIsCurrent(handle)
-                },
-                admitBinding: composition.admitBinding, isRestoringConfiguration: composition.isRestoringConfiguration
-            )
-            let beforeDirty = failed.session.isDirty
+            let commandOpt = try await fixture.vm.runtimeCommand(sessionID: failed.sessionID, requirement: .creation(retry))
+            let command = try XCTUnwrap(commandOpt)
+            let (writer, scope, runtime, flag, beforeDirty) = try await AgentSessionActor.run { () throws -> (
+                AgentSessionRuntimeStore.Writer,
+                AgentSessionRuntimeStore.Scope,
+                AgentSessionPersistenceRuntime,
+                QueueEntryFlag,
+                Bool
+            ) in
+                let writer = command.writer
+                let scope = writer.scope
+                let runtime = scope.persistence
+                XCTAssertEqual(writer.restoration, retry.bindingToken)
+                XCTAssertTrue(runtime.queue.begin(sessionID: failed.sessionID))
+                let composition = try XCTUnwrap(runtime.composition)
+                let flag = QueueEntryFlag()
+                runtime.composition = .init(
+                    workspace: composition.workspace, workspaceWithID: composition.workspaceWithID,
+                    displayName: composition.displayName, isSuppressed: composition.isSuppressed,
+                    bypassesSuppression: composition.bypassesSuppression,
+                    isPreparedSavedHost: composition.isPreparedSavedHost, saveAdmission: composition.saveAdmission,
+                    creationIsCurrent: { handle in
+                        flag.entered = true
+                        return composition.creationIsCurrent(handle)
+                    },
+                    admitBinding: composition.admitBinding, isRestoringConfiguration: composition.isRestoringConfiguration
+                )
+                return (writer, scope, runtime, flag, failed.session.isDirty)
+            }
             let task = Task { @MainActor in await fixture.vm.retrySessionInitialSave(retry) }
             addTeardownBlock { @MainActor in
-                if runtime.queue.inFlightSessionIDs.contains(failed.sessionID) {
-                    _ = runtime.queue.finish(sessionID: failed.sessionID)
+                await AgentSessionActor.run {
+                    if runtime.queue.inFlightSessionIDs.contains(failed.sessionID) {
+                        _ = runtime.queue.finish(sessionID: failed.sessionID)
+                    }
                 }
                 task.cancel()
                 _ = await task.value
             }
-            try await AsyncTestWait.waitUntil("configured creation reached its existing save queue") { entered }
+            try await AsyncTestWait.waitUntil("configured creation reached its existing save queue") {
+                await AgentSessionActor.run { flag.entered }
+            }
             if cancelWhileQueued {
                 task.cancel()
             } else {
-                let sessions = scope.sessions
-                var removed = sessions
-                removed.removeValue(forKey: failed.session.tabID)
-                scope.replaceSessions(removed)
-                scope.replaceSessions(sessions)
-                XCTAssertFalse(writer.isCurrent)
-                XCTAssertEqual(failed.session.currentRestorationBindingToken, retry.bindingToken)
+                await AgentSessionActor.run {
+                    let sessions = scope.sessions
+                    var removed = sessions
+                    removed.removeValue(forKey: failed.session.tabID)
+                    scope.replaceSessions(removed)
+                    scope.replaceSessions(sessions)
+                    XCTAssertFalse(writer.isCurrent)
+                    XCTAssertEqual(failed.session.currentRestorationBindingToken, retry.bindingToken)
+                }
             }
-            XCTAssertFalse(runtime.queue.finish(sessionID: failed.sessionID), "A queued creator cannot invent a follow-up save")
+            let finishedFollowUp = await AgentSessionActor.run { runtime.queue.finish(sessionID: failed.sessionID) }
+            XCTAssertFalse(finishedFollowUp, "A queued creator cannot invent a follow-up save")
             let committed = await task.value
             XCTAssertFalse(committed)
-            XCTAssertEqual(failed.session.isDirty, beforeDirty)
-            XCTAssertNil(failed.session.saveDebounceRequestID)
-            XCTAssertNotNil(fixture.vm.captureSessionCreationRetry(for: failed.session))
+            await AgentSessionActor.run {
+                XCTAssertEqual(failed.session.isDirty, beforeDirty)
+                XCTAssertNil(failed.session.saveDebounceRequestID)
+            }
+            let retryAfter = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+            XCTAssertNotNil(retryAfter)
             XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: failed.sessionID).path))
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
         }
     }
 
     func testConfiguredCreationDoesNotCreditAReacquiredWriterAfterAcknowledgement() async throws {
+        @AgentSessionActor
+        final class WriteCounter {
+            var writes = 0
+        }
         let fixture = try await makeFixture()
         let failed = try await failConfiguredCreation(fixture)
-        let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: failed.session))
+        let retryOpt = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+        let retry = try XCTUnwrap(retryOpt)
         try await removeWriteObstruction(fixture, sessionID: failed.sessionID)
-        let command = try XCTUnwrap(fixture.vm.runtimeCommand(sessionID: failed.sessionID, requirement: .creation(retry)))
-        let runtime = command.writer.scope.persistence
-        let saver = runtime.saver
-        var writes = 0
-        var acknowledgements = 0
-        runtime.saver = { payload, workspace, count in
-            writes += 1
-            return try await saver(payload, workspace, count)
+        let commandOpt = try await fixture.vm.runtimeCommand(sessionID: failed.sessionID, requirement: .creation(retry))
+        let command = try XCTUnwrap(commandOpt)
+        let (runtime, counter) = await AgentSessionActor.run { () -> (AgentSessionPersistenceRuntime, WriteCounter) in
+            let runtime = command.writer.scope.persistence
+            let saver = runtime.saver
+            let counter = WriteCounter()
+            runtime.saver = { payload, workspace, count in
+                counter.writes += 1
+                return try await saver(payload, workspace, count)
+            }
+            return (runtime, counter)
         }
+        var acknowledgements = 0
         fixture.vm.test_afterConfiguredCreationAcknowledgement = { handle in
             acknowledgements += 1
-            XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
-            let scope = command.writer.scope
-            let sessions = scope.sessions
-            var removed = sessions
-            removed.removeValue(forKey: handle.session.tabID)
-            scope.replaceSessions(removed)
-            scope.replaceSessions(sessions)
-            XCTAssertFalse(command.writer.isCurrent)
+            await AgentSessionActor.run {
+                XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+                let scope = command.writer.scope
+                let sessions = scope.sessions
+                var removed = sessions
+                removed.removeValue(forKey: handle.session.tabID)
+                scope.replaceSessions(removed)
+                scope.replaceSessions(sessions)
+                XCTAssertFalse(command.writer.isCurrent)
+            }
         }
         let committed = await fixture.vm.retrySessionInitialSave(retry)
         XCTAssertFalse(committed, "A durable record does not credit an operation whose writer was replaced")
-        XCTAssertEqual(writes, 1)
+        let writesAfterRetry = await AgentSessionActor.run { counter.writes }
+        XCTAssertEqual(writesAfterRetry, 1)
         XCTAssertEqual(acknowledgements, 1)
         XCTAssertEqual(try readPayload(fixture, sessionID: failed.sessionID).id, failed.sessionID)
-        XCTAssertEqual(failed.session.qualifiedRestorationReadiness, .authoritative(retry.bindingToken, .freshBindingDurablyCreated))
-        XCTAssertFalse(failed.session.isDirty)
-        XCTAssertNil(failed.session.saveDebounceRequestID)
+        await AgentSessionActor.run {
+            XCTAssertEqual(failed.session.qualifiedRestorationReadiness, .authoritative(retry.bindingToken, .freshBindingDurablyCreated))
+            XCTAssertFalse(failed.session.isDirty)
+            XCTAssertNil(failed.session.saveDebounceRequestID)
+        }
         let staleRetry = await runtime.commitConfiguredCreation(retry, writer: command.writer)
         guard case .deferred = staleRetry else { return XCTFail("The old writer cannot use the durable fast path") }
         let acknowledged = await fixture.vm.commitConfiguredSessionCreation(handle: retry)
         XCTAssertTrue(acknowledged, "Fresh ingress may observe the same durable record without another write")
-        XCTAssertEqual(writes, 1)
+        let writesFinal = await AgentSessionActor.run { counter.writes }
+        XCTAssertEqual(writesFinal, 1)
         XCTAssertEqual(acknowledgements, 1)
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
@@ -2094,102 +2402,131 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 expectedWorkspaceID: fixture.workspaceID
             )
             let bootstrapHandle = try XCTUnwrap(bootstrap.creationHandle)
-            let command = try XCTUnwrap(fixture.vm.runtimeCommand(
-                sessionID: XCTUnwrap(bootstrap.sessionID), requirement: .creation(bootstrapHandle)
-            ))
-            let scope = command.writer.scope
-            let runtime = fixture.vm.persistenceRuntime
-            let bind = try XCTUnwrap(runtime.composition?.admitBinding)
-            let session = try XCTUnwrap(fixture.vm.session(for: tabID, createIfNeeded: true))
-            XCTAssertNil(session.activeAgentSessionID)
-            session.selectedAgent = .openCode
-            var acknowledgements = 0
-            var dispatches = 0
-            var created: AgentSessionCreationHandle?
-            var preparations = 0
-            let originalMembership = try XCTUnwrap(scope.membership(of: session))
-            let originalSaveRequestGeneration = session.saveRequestGeneration
-            runtime.test_afterConfiguredCreationAcknowledgement = { handle in
-                acknowledgements += 1
-                XCTAssertTrue(handle.session === session)
-                XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
-                XCTAssertEqual(dispatches, 0)
-                if reacquireAfterAcknowledgement {
+            let bootstrapSessionID = try XCTUnwrap(bootstrap.sessionID)
+            let commandOpt = try await fixture.vm.runtimeCommand(
+                sessionID: bootstrapSessionID, requirement: .creation(bootstrapHandle)
+            )
+            let command = try XCTUnwrap(commandOpt)
+            let sessionOpt = await fixture.vm.session(for: tabID, createIfNeeded: true)
+            let session = try XCTUnwrap(sessionOpt)
+            let providerInput = await fixture.vm.providerInputRuntimeAsync()
+            let createdHandleOpt = try await runStartOriginCheck(
+                drift: drift,
+                reacquireAfterAcknowledgement: reacquireAfterAcknowledgement,
+                fixture: fixture,
+                tabID: tabID,
+                command: command,
+                session: session,
+                providerInput: providerInput
+            )
+            if drift == "preparationReacquired" {
+                XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+                continue
+            }
+            let handle = try XCTUnwrap(createdHandleOpt)
+            XCTAssertEqual(try readPayload(fixture, sessionID: handle.bindingToken.bindingIdentity.sessionID).composeTabID, tabID)
+            XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+        }
+    }
+
+    @AgentSessionActor
+    private func runStartOriginCheck(
+        drift: String,
+        reacquireAfterAcknowledgement: Bool,
+        fixture: Fixture,
+        tabID: UUID,
+        command: AgentSessionRuntimeStore.Command,
+        session: AgentTabSession,
+        providerInput: AgentSessionProviderInputRuntime
+    ) async throws -> AgentSessionCreationHandle? {
+        let scope = command.writer.scope
+        let runtime = fixture.vm.test_persistence
+        let bind = try XCTUnwrap(runtime.composition?.admitBinding)
+        XCTAssertNil(session.activeAgentSessionID)
+        session.selectedAgent = .openCode
+        var acknowledgements = 0
+        var dispatches = 0
+        var created: AgentSessionCreationHandle?
+        var preparations = 0
+        let originalMembership = try XCTUnwrap(scope.membership(of: session))
+        let originalSaveRequestGeneration = session.saveRequestGeneration
+        runtime.test_afterConfiguredCreationAcknowledgement = { handle in
+            acknowledgements += 1
+            XCTAssertTrue(handle.session === session)
+            XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+            XCTAssertEqual(dispatches, 0)
+            if reacquireAfterAcknowledgement {
+                let sessions = scope.sessions
+                var removed = sessions
+                removed.removeValue(forKey: tabID)
+                scope.replaceSessions(removed)
+                scope.replaceSessions(sessions)
+            }
+        }
+        var environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { fixture.workspaceID }, prepareSession: { exact in
+                preparations += 1
+                guard preparations == 1 else { return }
+                XCTAssertTrue(exact === session)
+                let originalBinding = session.currentRestorationBindingToken
+                await Task.yield()
+                if drift == "preparationReacquired" {
                     let sessions = scope.sessions
                     var removed = sessions
                     removed.removeValue(forKey: tabID)
                     scope.replaceSessions(removed)
                     scope.replaceSessions(sessions)
+                    XCTAssertFalse(originalMembership.isCurrent)
+                } else if drift == "republished" {
+                    let sessions = scope.sessions
+                    let sibling = scope.makeSession(tabID: UUID())
+                    var republished = sessions
+                    republished[sibling.tabID] = sibling
+                    scope.replaceSessions(republished)
+                    XCTAssertTrue(originalMembership.isCurrent)
+                    scope.replaceSessions(sessions)
+                    XCTAssertTrue(originalMembership.isCurrent)
                 }
-            }
-            var environment = AgentSessionRunStartRuntime.Environment(
-                currentWorkspaceID: { fixture.workspaceID }, prepareSession: { exact in
-                    preparations += 1
-                    guard preparations == 1 else { return }
-                    XCTAssertTrue(exact === session)
-                    let originalBinding = session.currentRestorationBindingToken
-                    await Task.yield()
-                    if drift == "preparationReacquired" {
-                        let sessions = scope.sessions
-                        var removed = sessions
-                        removed.removeValue(forKey: tabID)
-                        scope.replaceSessions(removed)
-                        scope.replaceSessions(sessions)
-                        XCTAssertFalse(originalMembership.isCurrent)
-                    } else if drift == "republished" {
-                        let sessions = scope.sessions
-                        let sibling = scope.makeSession(tabID: UUID())
-                        var republished = sessions
-                        republished[sibling.tabID] = sibling
-                        scope.replaceSessions(republished)
-                        XCTAssertTrue(originalMembership.isCurrent)
-                        scope.replaceSessions(sessions)
-                        XCTAssertTrue(originalMembership.isCurrent)
-                    }
-                    XCTAssertEqual(session.currentRestorationBindingToken, originalBinding)
-                },
-                availabilityFailure: { _ in nil },
-                bindSession: { exact in
-                    let admission = bind(exact)
-                    created = admission?.creation
-                    return admission
-                },
-                providerSwitchRefusal: { _ in "Unexpected provider switch" },
-                input: fixture.vm.providerInputRuntime,
-                workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
-                composition: { preconditionFailure("The fixture intercepts physical provider dispatch") }
-            )
-            environment.test_startOverride = { exact, _, _ in
-                XCTAssertTrue(exact === session)
-                XCTAssertEqual(acknowledgements, 1)
-                dispatches += 1
-                return true
-            }
-            let outcome = AgentRunStartOutcomeRecorder()
-            _ = await scope.startup.start(
-                session: session, initialMessage: "Start only after configured persistence", startOutcome: outcome,
-                claudeCoordinator: .init(windowID: -1, workspacePathProvider: { _ in nil }),
-                links: fixture.vm.linkExecutionRuntime, environment: environment
-            )
-            if drift == "preparationReacquired" {
-                XCTAssertNil(created, "Old preparation must not bind the reacquired blank draft")
-                XCTAssertNil(session.activeAgentSessionID)
-                XCTAssertEqual(preparations, 1)
-                XCTAssertEqual(acknowledgements, 0)
-                XCTAssertEqual(session.saveRequestGeneration, originalSaveRequestGeneration)
-                XCTAssertNil(session.saveDebounceRequestID)
-                XCTAssertEqual(dispatches, 0)
-                XCTAssertFalse(outcome.outcome.didStart)
-                XCTAssertTrue(fixture.providerRequests.events.isEmpty)
-                continue
-            }
-            let handle = try XCTUnwrap(created)
+                XCTAssertEqual(session.currentRestorationBindingToken, originalBinding)
+            },
+            availabilityFailure: { _ in nil },
+            bindSession: { exact in
+                let admission = bind(exact)
+                created = admission?.creation
+                return admission
+            },
+            providerSwitchRefusal: { _ in "Unexpected provider switch" },
+            input: providerInput,
+            workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+            composition: { preconditionFailure("The fixture intercepts physical provider dispatch") }
+        )
+        environment.test_startOverride = { exact, _, _ in
+            XCTAssertTrue(exact === session)
             XCTAssertEqual(acknowledgements, 1)
-            XCTAssertEqual(dispatches, reacquireAfterAcknowledgement ? 0 : 1)
-            XCTAssertEqual(outcome.outcome.didStart, !reacquireAfterAcknowledgement)
-            XCTAssertEqual(try readPayload(fixture, sessionID: handle.bindingToken.bindingIdentity.sessionID).composeTabID, tabID)
-            XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+            dispatches += 1
+            return true
         }
+        let outcome = AgentRunStartOutcomeRecorder()
+        _ = await scope.startup.start(
+            session: session, initialMessage: "Start only after configured persistence", startOutcome: outcome,
+            claudeCoordinator: .init(windowID: -1, workspacePathProvider: { _ in nil }),
+            links: fixture.vm.test_linkExecution, environment: environment
+        )
+        if drift == "preparationReacquired" {
+            XCTAssertNil(created, "Old preparation must not bind the reacquired blank draft")
+            XCTAssertNil(session.activeAgentSessionID)
+            XCTAssertEqual(preparations, 1)
+            XCTAssertEqual(acknowledgements, 0)
+            XCTAssertEqual(session.saveRequestGeneration, originalSaveRequestGeneration)
+            XCTAssertNil(session.saveDebounceRequestID)
+            XCTAssertEqual(dispatches, 0)
+            XCTAssertFalse(outcome.outcome.didStart)
+            return nil
+        }
+        XCTAssertEqual(acknowledgements, 1)
+        XCTAssertEqual(dispatches, reacquireAfterAcknowledgement ? 0 : 1)
+        XCTAssertEqual(outcome.outcome.didStart, !reacquireAfterAcknowledgement)
+        return created
     }
 
     func testExternalMCPStartHonorsPendingStopAfterConfiguredSaveBeforeDispatch() async throws {
@@ -2241,33 +2578,35 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertEqual(acknowledgements, 1)
             XCTAssertEqual(dispatches, 0)
             XCTAssertTrue(fixture.vm.sessions[target.tabID] === handle.session)
-            XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
-            XCTAssertNotNil(handle.session.mcpControlContext)
-            XCTAssertTrue(handle.session.mcpFollowUpRunPending)
-            XCTAssertNil(handle.session.activeRunOwnership)
             let beforeStop = try readPayload(fixture, sessionID: sessionID)
             XCTAssertEqual(beforeStop.id, sessionID)
             XCTAssertEqual(beforeStop.agentModel, "claude-sonnet-4-5")
             XCTAssertTrue(beforeStop.toLiveItems().isEmpty)
-            let pendingFence = AgentRunStartStopFence(session: handle.session)
-            if stopPendingStart {
-                let binding = try XCTUnwrap(handle.session.persistentSessionBindingIdentity)
-                let admission = AgentRunCancellationAdmission(
-                    scope: .pendingStart, session: handle.session, binding: binding,
-                    expectedOwnership: handle.session.activeRunOwnership, expectedRunID: handle.session.runID,
-                    cancellationGeneration: handle.session.stopState.cancellationGeneration,
-                    pendingStartFence: pendingFence,
-                    validateAndClaim: {
-                        fixture.vm.sessions[target.tabID] === handle.session
-                            && handle.session.currentRestorationBindingToken == handle.bindingToken
-                    }
-                )
-                XCTAssertTrue(fixture.vm.linkExecutionRuntime.withdrawPendingStartForSessionLink(session: handle.session, admission: admission))
-                XCTAssertFalse(handle.session.mcpFollowUpRunPending)
-                XCTAssertFalse(pendingFence.permitsStart(of: handle.session))
-            } else {
-                handle.session.mcpFollowUpRunPending = false
-                XCTAssertTrue(pendingFence.permitsStart(of: handle.session), "Clearing presentation state does not withdraw the producer")
+            try await AgentSessionActor.run {
+                XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+                XCTAssertNotNil(handle.session.mcpControlContext)
+                XCTAssertTrue(handle.session.mcpFollowUpRunPending)
+                XCTAssertNil(handle.session.activeRunOwnership)
+                let pendingFence = AgentRunStartStopFence(session: handle.session)
+                if stopPendingStart {
+                    let binding = try XCTUnwrap(handle.session.persistentSessionBindingIdentity)
+                    let admission = AgentRunCancellationAdmission(
+                        scope: .pendingStart, session: handle.session, binding: binding,
+                        expectedOwnership: handle.session.activeRunOwnership, expectedRunID: handle.session.runID,
+                        cancellationGeneration: handle.session.stopState.cancellationGeneration,
+                        pendingStartFence: pendingFence,
+                        validateAndClaim: {
+                            fixture.vm.test_session(for: target.tabID) === handle.session
+                                && handle.session.currentRestorationBindingToken == handle.bindingToken
+                        }
+                    )
+                    XCTAssertTrue(fixture.vm.test_linkExecution.withdrawPendingStartForSessionLink(session: handle.session, admission: admission))
+                    XCTAssertFalse(handle.session.mcpFollowUpRunPending)
+                    XCTAssertFalse(pendingFence.permitsStart(of: handle.session))
+                } else {
+                    handle.session.mcpFollowUpRunPending = false
+                    XCTAssertTrue(pendingFence.permitsStart(of: handle.session), "Clearing presentation state does not withdraw the producer")
+                }
             }
             fixture.vm.test_afterConfiguredCreationAcknowledgement = nil
             gate.release()
@@ -2286,8 +2625,11 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 XCTAssertEqual(outcome.delivery, .startedRun)
                 XCTAssertEqual(dispatches, 1)
             }
-            XCTAssertEqual(target.recoveryClaim?.state, .accepted)
-            XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+            let (recoveryClaimState, readiness) = await AgentSessionActor.run {
+                (target.recoveryClaim?.state, handle.session.qualifiedRestorationReadiness)
+            }
+            XCTAssertEqual(recoveryClaimState, .accepted)
+            XCTAssertEqual(readiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
             let retained = try readPayload(fixture, sessionID: sessionID)
             XCTAssertEqual(retained.id, sessionID)
             XCTAssertEqual(retained.composeTabID, target.tabID)
@@ -2312,31 +2654,40 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         registerGatedCreationCleanup(fixture, gate: gate, creation: creation)
         guard await gate.waitUntilEntered() else { return }
         let handle = try XCTUnwrap(captured)
-        let sessionID = try XCTUnwrap(handle.session.activeAgentSessionID)
-        let generation = handle.session.saveRequestGeneration
-        XCTAssertNotNil(fixture.vm.captureSessionCreationRetry(for: handle.session))
+        let (sessionIDOpt, generation) = await AgentSessionActor.run {
+            (handle.session.activeAgentSessionID, handle.session.saveRequestGeneration)
+        }
+        let sessionID = try XCTUnwrap(sessionIDOpt)
+        let retryBefore = await fixture.vm.captureSessionCreationRetry(for: handle.session)
+        XCTAssertNotNil(retryBefore)
         XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: sessionID).path))
 
-        fixture.vm.persistenceRuntime.scheduleSave(for: handle.session.tabID)
-        XCTAssertEqual(handle.session.saveRequestGeneration, generation, "A generic scheduling request must not invalidate the owned write")
-        XCTAssertNil(handle.session.saveDebounceTask)
+        await AgentSessionActor.run {
+            fixture.vm.test_persistence.scheduleSave(for: handle.session.tabID)
+            XCTAssertEqual(handle.session.saveRequestGeneration, generation, "A generic scheduling request must not invalidate the owned write")
+            XCTAssertNil(handle.session.saveDebounceTask)
+        }
         fixture.vm.test_afterFreshForegroundSessionCreation = nil
         await fixture.writer.test_setBeforeSessionWriteHook(nil)
         gate.release()
         let result = await creation.value
 
         XCTAssertEqual(result, handle.session.tabID)
-        XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+        let readiness = await AgentSessionActor.run { handle.session.qualifiedRestorationReadiness }
+        XCTAssertEqual(readiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
         let payload = try readPayload(fixture, sessionID: sessionID)
         XCTAssertEqual(payload.composeTabID, handle.session.tabID)
         XCTAssertTrue(payload.toLiveItems().isEmpty)
         let reopened = try await reopen(fixture)
         let restored = await reopened.vm.ensureSessionReady(tabID: handle.session.tabID)
-        XCTAssertEqual(restored.activeAgentSessionID, sessionID)
-        guard case .authoritative(_, .persistedPayloadApplied) = restored.qualifiedRestorationReadiness else {
+        let (restoredSessionID, restoredReadiness, restoredEmpty) = await AgentSessionActor.run {
+            (restored.activeAgentSessionID, restored.qualifiedRestorationReadiness, restored.items.isEmpty)
+        }
+        XCTAssertEqual(restoredSessionID, sessionID)
+        guard case .authoritative(_, .persistedPayloadApplied) = restoredReadiness else {
             return XCTFail("The acknowledged file must supply authority to a fresh runtime")
         }
-        XCTAssertTrue(restored.items.isEmpty)
+        XCTAssertTrue(restoredEmpty)
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
         XCTAssertTrue(reopened.providerRequests.events.isEmpty)
     }
@@ -2356,19 +2707,23 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             registerGatedCreationCleanup(fixture, gate: gate, creation: creation)
             guard await gate.waitUntilEntered() else { return }
             let handle = try XCTUnwrap(captured)
-            let sessionID = try XCTUnwrap(handle.session.activeAgentSessionID)
-            let sourceRevision = handle.session.sourceItemsRevision
-            let saveGeneration = handle.session.saveRequestGeneration
+            let (sessionIDOpt, sourceRevision, saveGeneration) = await AgentSessionActor.run {
+                (handle.session.activeAgentSessionID, handle.session.sourceItemsRevision, handle.session.saveRequestGeneration)
+            }
+            let sessionID = try XCTUnwrap(sessionIDOpt)
             let workspaceIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
             let destinationRoot = changesPlacement
                 ? fixture.root.appendingPathComponent("relocated", isDirectory: true)
                 : fixture.root.appendingPathComponent(".", isDirectory: true)
             fixture.manager.workspaces[workspaceIndex].name = "Renamed while saving"
             fixture.manager.workspaces[workspaceIndex].customStoragePath = destinationRoot
+            await fixture.vm.test_syncWorkspaceInputsToRuntime()
             XCTAssertTrue(fixture.vm.sessions[handle.session.tabID] === handle.session)
-            XCTAssertEqual(handle.session.currentRestorationBindingToken, handle.bindingToken)
-            XCTAssertEqual(handle.session.sourceItemsRevision, sourceRevision)
-            XCTAssertEqual(handle.session.saveRequestGeneration, saveGeneration)
+            await AgentSessionActor.run {
+                XCTAssertEqual(handle.session.currentRestorationBindingToken, handle.bindingToken)
+                XCTAssertEqual(handle.session.sourceItemsRevision, sourceRevision)
+                XCTAssertEqual(handle.session.saveRequestGeneration, saveGeneration)
+            }
             fixture.vm.test_afterFreshForegroundSessionCreation = nil
             await fixture.writer.test_setBeforeSessionWriteHook(nil)
             gate.release()
@@ -2381,13 +2736,16 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertEqual(payload.composeTabID, handle.session.tabID)
             if changesPlacement {
                 XCTAssertNil(result, "An old-root write cannot acknowledge the current storage placement")
-                XCTAssertTrue(handle.session.isDirty)
-                XCTAssertTrue(handle.session.qualifiedRestorationReadiness.isCreating)
-                XCTAssertFalse(handle.session.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertNotNil(handle.session.operationAdmissionFailureMessage)
+                await AgentSessionActor.run {
+                    XCTAssertTrue(handle.session.isDirty)
+                    XCTAssertTrue(handle.session.qualifiedRestorationReadiness.isCreating)
+                    XCTAssertFalse(handle.session.qualifiedRestorationReadiness.isAuthoritative)
+                    XCTAssertNotNil(handle.session.operationAdmissionFailureMessage)
+                }
                 let destinationURL = sessionFile(root: destinationRoot, sessionID: sessionID)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: destinationURL.path))
-                let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: handle.session))
+                let retryOpt = await fixture.vm.captureSessionCreationRetry(for: handle.session)
+                let retry = try XCTUnwrap(retryOpt)
                 let retried = await fixture.vm.retrySessionInitialSave(retry)
                 XCTAssertTrue(retried, "The same prepared configuration can be saved at its current placement")
                 XCTAssertEqual(try Data(contentsOf: originalURL), originalBytes, "Do not delete or rewrite the already committed old-root file")
@@ -2397,8 +2755,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             } else {
                 XCTAssertEqual(result, handle.session.tabID, "A rename and normalized path with the same placement must still acknowledge")
             }
-            XCTAssertFalse(handle.session.isDirty)
-            XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+            await AgentSessionActor.run {
+                XCTAssertFalse(handle.session.isDirty)
+                XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+            }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
         }
     }
@@ -2408,12 +2768,15 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let created = await fixture.vm.createAndActivateSessionTab()
         let tabID = try XCTUnwrap(created)
         let session = try XCTUnwrap(fixture.vm.sessions[tabID])
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-        let binding = try XCTUnwrap(session.currentRestorationBindingToken)
         let localItem = AgentChatItem.user("Keep this local message at the current placement", sequenceIndex: 0)
-        session.appendItem(localItem)
-        session.saveDebounceTask?.cancel()
-        session.saveDebounceTask = nil
+        let (sessionID, binding) = try await AgentSessionActor.run { () throws -> (UUID, AgentSessionRestorationBindingToken) in
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let binding = try XCTUnwrap(session.currentRestorationBindingToken)
+            session.appendItem(localItem)
+            session.saveDebounceTask?.cancel()
+            session.saveDebounceTask = nil
+            return (sessionID, binding)
+        }
         let originalURL = sessionFile(root: fixture.root, sessionID: sessionID)
         let destinationRoot = fixture.root.appendingPathComponent("relocated", isDirectory: true)
         let destinationURL = sessionFile(root: destinationRoot, sessionID: sessionID)
@@ -2427,41 +2790,53 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 await retryWrite.enterAndWait()
             }
         }
-        let saving = Task { @MainActor in
-            await fixture.vm.persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
+        let saving = Task { @AgentSessionActor in
+            await fixture.vm.test_persistence.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
         }
         addTeardownBlock { @MainActor in
             await fixture.writer.test_setBeforeSessionWriteHook(nil)
             firstWrite.release()
             retryWrite.release()
             _ = await saving.value
-            let scheduled = session.saveDebounceTask
-            scheduled?.cancel()
-            session.saveDebounceTask = nil
+            let scheduled = await AgentSessionActor.run { () -> Task<Void, Never>? in
+                let scheduled = session.saveDebounceTask
+                scheduled?.cancel()
+                session.saveDebounceTask = nil
+                return scheduled
+            }
             await scheduled?.value
         }
         guard await firstWrite.waitUntilEntered() else { return }
         let workspaceIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
         fixture.manager.workspaces[workspaceIndex].customStoragePath = destinationRoot
-        XCTAssertEqual(session.currentRestorationBindingToken, binding)
+        await fixture.vm.test_syncWorkspaceInputsToRuntime()
+        let currentBinding = await AgentSessionActor.run { session.currentRestorationBindingToken }
+        XCTAssertEqual(currentBinding, binding)
         firstWrite.release()
         let result = await saving.value
         guard case .failure = result else { return XCTFail("The completed old-root write must defer current-placement success") }
-        XCTAssertTrue(session.isDirty)
-        XCTAssertEqual(session.items.map(\.id), [localItem.id])
+        await AgentSessionActor.run {
+            XCTAssertTrue(session.isDirty)
+            XCTAssertEqual(session.items.map(\.id), [localItem.id])
+        }
         XCTAssertEqual(try readPayload(fixture, sessionID: sessionID).toLiveItems().map(\.id), [localItem.id])
         XCTAssertFalse(FileManager.default.fileExists(atPath: destinationURL.path))
 
         await fixture.writer.test_setBeforeSessionWriteHook(nil)
-        let scheduled = session.saveDebounceTask
-        scheduled?.cancel()
-        session.saveDebounceTask = nil
+        let scheduled = await AgentSessionActor.run { () -> Task<Void, Never>? in
+            let scheduled = session.saveDebounceTask
+            scheduled?.cancel()
+            session.saveDebounceTask = nil
+            return scheduled
+        }
         retryWrite.release()
         await scheduled?.value
-        let retried = await fixture.vm.persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
+        let retried = await flushSaveRequired(on: fixture.vm, tabID: tabID, workspaceID: fixture.workspaceID)
         guard case .success = retried else { return XCTFail("The current placement must remain saveable: \(retried)") }
-        XCTAssertFalse(session.isDirty)
-        XCTAssertEqual(session.currentRestorationBindingToken, binding)
+        await AgentSessionActor.run {
+            XCTAssertFalse(session.isDirty)
+            XCTAssertEqual(session.currentRestorationBindingToken, binding)
+        }
         let currentPayload = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: destinationURL))
         XCTAssertEqual(currentPayload.toLiveItems().map(\.id), [localItem.id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: originalURL.path))
@@ -2486,32 +2861,41 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             registerGatedCreationCleanup(fixture, gate: gate, creation: creation)
             guard await gate.waitUntilEntered() else { return }
             let handle = try XCTUnwrap(captured)
-            let sessionID = try XCTUnwrap(handle.session.activeAgentSessionID)
-            let originalModel = handle.session.selectedModelRaw
-            let originalParameters = handle.session.acpModelParameterSelections
-            let originalAutoEdit = handle.session.autoEditEnabled
-            let generation = handle.session.saveRequestGeneration
-            mutateConfiguration(mutation, on: handle.session)
-            XCTAssertEqual(handle.session.saveRequestGeneration, generation, "This must exercise the configuration fence, independently of scheduling")
+            let (sessionID, originalModel, originalParameters, originalAutoEdit) = try await AgentSessionActor.run { () throws -> (
+                UUID, String, [ACPModelParameterSelection], Bool
+            ) in
+                let sessionID = try XCTUnwrap(handle.session.activeAgentSessionID)
+                let originalModel = handle.session.selectedModelRaw
+                let originalParameters = handle.session.acpModelParameterSelections
+                let originalAutoEdit = handle.session.autoEditEnabled
+                let generation = handle.session.saveRequestGeneration
+                self.mutateConfiguration(mutation, on: handle.session)
+                XCTAssertEqual(handle.session.saveRequestGeneration, generation, "This must exercise the configuration fence, independently of scheduling")
+                return (sessionID, originalModel, originalParameters, originalAutoEdit)
+            }
             fixture.vm.test_afterFreshForegroundSessionCreation = nil
             await fixture.writer.test_setBeforeSessionWriteHook(nil)
             gate.release()
 
             let result = await creation.value
             XCTAssertNil(result, "\(mutation)")
-            XCTAssertTrue(handle.session.qualifiedRestorationReadiness.isCreating, "\(mutation)")
-            XCTAssertFalse(handle.session.qualifiedRestorationReadiness.isAuthoritative, "\(mutation)")
+            await AgentSessionActor.run {
+                XCTAssertTrue(handle.session.qualifiedRestorationReadiness.isCreating, "\(mutation)")
+                XCTAssertFalse(handle.session.qualifiedRestorationReadiness.isAuthoritative, "\(mutation)")
+            }
             let payloadURL = sessionFile(root: fixture.root, sessionID: sessionID)
             let originalBytes = try Data(contentsOf: payloadURL)
             let payload = try JSONDecoder().decode(AgentSession.self, from: originalBytes)
             XCTAssertEqual(payload.agentModel, originalModel, "\(mutation)")
             XCTAssertEqual(payload.acpModelParameterSelections, originalParameters, "\(mutation)")
             XCTAssertEqual(payload.autoEditEnabled, originalAutoEdit, "\(mutation)")
-            let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: handle.session))
+            let retryOpt = await fixture.vm.captureSessionCreationRetry(for: handle.session)
+            let retry = try XCTUnwrap(retryOpt)
             let retried = await fixture.vm.retrySessionInitialSave(retry)
             XCTAssertFalse(retried, "\(mutation)")
             XCTAssertEqual(try Data(contentsOf: payloadURL), originalBytes, "Retry must preserve the originally prepared bytes: \(mutation)")
-            XCTAssertTrue(handle.session.items.isEmpty, "\(mutation)")
+            let itemsEmpty = await AgentSessionActor.run { handle.session.items.isEmpty }
+            XCTAssertTrue(itemsEmpty, "\(mutation)")
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, "\(mutation)")
         }
     }
@@ -2520,19 +2904,23 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         for mutation in ConfigurationMutation.allCases {
             let fixture = try await makeFixture()
             let failed = try await failConfiguredCreation(fixture)
-            let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: failed.session))
+            let retryOpt = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+            let retry = try XCTUnwrap(retryOpt)
             try await removeWriteObstruction(fixture, sessionID: failed.sessionID)
-            mutateConfiguration(mutation, on: failed.session)
+            await AgentSessionActor.run { self.mutateConfiguration(mutation, on: failed.session) }
 
             let committed = await fixture.vm.retrySessionInitialSave(retry)
             XCTAssertFalse(committed, "Retry must preserve the failed configured payload: \(mutation)")
-            let recaptured = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: failed.session))
+            let recapturedOpt = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+            let recaptured = try XCTUnwrap(recapturedOpt)
             XCTAssertEqual(recaptured.expectedConfigurationStamp, retry.expectedConfigurationStamp)
             let recapturedResult = await fixture.vm.retrySessionInitialSave(recaptured)
             XCTAssertFalse(recapturedResult, "A rerendered Retry control must not capture a new payload: \(mutation)")
-            XCTAssertFalse(failed.session.qualifiedRestorationReadiness.isAuthoritative, "\(mutation)")
+            await AgentSessionActor.run {
+                XCTAssertFalse(failed.session.qualifiedRestorationReadiness.isAuthoritative, "\(mutation)")
+                XCTAssertTrue(failed.session.items.isEmpty, "\(mutation)")
+            }
             XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: failed.sessionID).path), "\(mutation)")
-            XCTAssertTrue(failed.session.items.isEmpty, "\(mutation)")
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, "\(mutation)")
         }
     }
@@ -2541,30 +2929,35 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         for replaceRuntime in [true, false] {
             let fixture = try await makeFixture()
             let failed = try await failConfiguredCreation(fixture)
-            let retry = try XCTUnwrap(fixture.vm.captureSessionCreationRetry(for: failed.session))
+            let retryOpt = await fixture.vm.captureSessionCreationRetry(for: failed.session)
+            let retry = try XCTUnwrap(retryOpt)
             try await removeWriteObstruction(fixture, sessionID: failed.sessionID)
             let successor: AgentModeViewModel.TabSession
             if replaceRuntime {
-                successor = AgentModeViewModel.TabSession(tabID: failed.session.tabID)
-                fixture.vm.test_replaceSessionForDeferredHydration(tabID: successor.tabID, with: successor)
+                successor = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: failed.session.tabID) }
+                await fixture.vm.test_replaceSessionForDeferredHydration(tabID: successor.tabID, with: successor)
             } else {
                 successor = failed.session
-                _ = fixture.vm.test_installPersistentSessionBinding(sessionID: nil, on: successor, updateWorkspaceMetadata: false)
+                _ = await fixture.vm.test_installPersistentSessionBinding(sessionID: nil, on: successor, updateWorkspaceMetadata: false)
             }
-            _ = fixture.vm.test_installPersistentSessionBinding(sessionID: failed.sessionID, on: successor, updateWorkspaceMetadata: false)
-            XCTAssertEqual(successor.activeAgentSessionID, failed.sessionID)
-            if !replaceRuntime {
-                XCTAssertNotEqual(successor.currentRestorationBindingToken, retry.bindingToken)
+            _ = await fixture.vm.test_installPersistentSessionBinding(sessionID: failed.sessionID, on: successor, updateWorkspaceMetadata: false)
+            let revision = await AgentSessionActor.run { () -> Int in
+                XCTAssertEqual(successor.activeAgentSessionID, failed.sessionID)
+                if !replaceRuntime {
+                    XCTAssertNotEqual(successor.currentRestorationBindingToken, retry.bindingToken)
+                }
+                successor.setItemsSilently([.user("Retain successor history", sequenceIndex: 0)], reason: .testOverride)
+                return successor.sourceItemsRevision
             }
-            successor.setItemsSilently([.user("Retain successor history", sequenceIndex: 0)], reason: .testOverride)
-            let revision = successor.sourceItemsRevision
 
             let committed = await fixture.vm.retrySessionInitialSave(retry)
             XCTAssertFalse(committed)
             XCTAssertTrue(fixture.vm.sessions[successor.tabID] === successor)
-            XCTAssertEqual(successor.items.map(\.text), ["Retain successor history"])
-            XCTAssertEqual(successor.sourceItemsRevision, revision)
-            XCTAssertFalse(successor.qualifiedRestorationReadiness.isAuthoritative)
+            await AgentSessionActor.run {
+                XCTAssertEqual(successor.items.map(\.text), ["Retain successor history"])
+                XCTAssertEqual(successor.sourceItemsRevision, revision)
+                XCTAssertFalse(successor.qualifiedRestorationReadiness.isAuthoritative)
+            }
             XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: failed.sessionID).path))
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
         }
@@ -2581,7 +2974,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 }
             }
             fixture.vm.test_afterConfiguredCreationAcknowledgement = { handle in
-                XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+                let readiness = await AgentSessionActor.run { handle.session.qualifiedRestorationReadiness }
+                XCTAssertEqual(readiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
                 if cancelAfterAcknowledgement {
                     withUnsafeCurrentTask { $0?.cancel() }
                 }
@@ -2590,22 +2984,27 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let result = await creation.value
             XCTAssertTrue(creation.isCancelled, "The owner must cross the tested boundary with cancellation set")
             let handle = try XCTUnwrap(captured)
-            let sessionID = try XCTUnwrap(handle.session.activeAgentSessionID)
+            let sessionIDOpt = await AgentSessionActor.run { handle.session.activeAgentSessionID }
+            let sessionID = try XCTUnwrap(sessionIDOpt)
             if cancelAfterAcknowledgement {
                 let payload = try readPayload(fixture, sessionID: sessionID)
                 XCTAssertEqual(payload.composeTabID, handle.session.tabID)
                 XCTAssertTrue(payload.toLiveItems().isEmpty)
-                XCTAssertEqual(handle.session.qualifiedRestorationReadiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
+                let readiness = await AgentSessionActor.run { handle.session.qualifiedRestorationReadiness }
+                XCTAssertEqual(readiness, .authoritative(handle.bindingToken, .freshBindingDurablyCreated))
             } else {
                 XCTAssertNil(result)
-                guard let state = handle.session.creationState,
-                      case .failedBeforeConfiguration = state.phase
-                else {
-                    return XCTFail("A cancelled creator must retain failed preparation, not wait forever")
+                await AgentSessionActor.run {
+                    guard let state = handle.session.creationState,
+                          case .failedBeforeConfiguration = state.phase
+                    else {
+                        return XCTFail("A cancelled creator must retain failed preparation, not wait forever")
+                    }
+                    XCTAssertFalse(handle.session.qualifiedRestorationReadiness.isAuthoritative)
+                    XCTAssertNotNil(handle.session.operationAdmissionFailureMessage)
                 }
-                XCTAssertFalse(handle.session.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertNotNil(handle.session.operationAdmissionFailureMessage)
-                XCTAssertNil(fixture.vm.captureSessionCreationRetry(for: handle.session))
+                let retry = await fixture.vm.captureSessionCreationRetry(for: handle.session)
+                XCTAssertNil(retry)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: sessionID).path))
             }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
@@ -2614,6 +3013,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
     private enum ConfigurationMutation: CaseIterable { case model, parameters, autoEdit }
 
+    @AgentSessionActor
     private func mutateConfiguration(_ mutation: ConfigurationMutation, on session: AgentModeViewModel.TabSession) {
         switch mutation {
         case .model:
@@ -2641,17 +3041,21 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
     }
 
     private func assertPreparingAdmission(_ fixture: Fixture, session: AgentModeViewModel.TabSession) async throws {
-        XCTAssertTrue(session.qualifiedRestorationReadiness.isCreating)
-        XCTAssertNil(fixture.vm.captureSessionCreationRetry(for: session))
-        let blocker = try XCTUnwrap(session.operationAdmissionFailureMessage)
-        let requiredSave = await fixture.vm.persistenceRuntime.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspaceID)
+        let (isCreatingBefore, blockerOpt) = await AgentSessionActor.run {
+            (session.qualifiedRestorationReadiness.isCreating, session.operationAdmissionFailureMessage)
+        }
+        XCTAssertTrue(isCreatingBefore)
+        let retryBefore = await fixture.vm.captureSessionCreationRetry(for: session)
+        XCTAssertNil(retryBefore)
+        let blocker = try XCTUnwrap(blockerOpt)
+        let requiredSave = await flushSaveRequired(on: fixture.vm, tabID: session.tabID, workspaceID: fixture.workspaceID)
         guard case let .failure(error) = requiredSave else {
             return XCTFail("Generic required save must reject a preparing creation")
         }
         XCTAssertEqual(error.message, blocker)
-        session.isDirty = true
-        await fixture.vm.persistenceRuntime.flushSave(for: session.tabID)
-        let submission = fixture.vm.submitUserTurn(text: "Do not dispatch while preparing", tabID: session.tabID)
+        await AgentSessionActor.run { session.isDirty = true }
+        await flushSave(on: fixture.vm, tabID: session.tabID)
+        let submission = await fixture.vm.submitUserTurn(text: "Do not dispatch while preparing", tabID: session.tabID)
         guard case let .blocked(message) = submission else {
             return XCTFail("A preparing creation must reject submission before admitting a user row")
         }
@@ -2661,14 +3065,18 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             return XCTFail("A preparing creation must reject direct provider admission")
         }
         XCTAssertEqual(message, blocker)
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let sessionIDOpt = await AgentSessionActor.run { session.activeAgentSessionID }
+        let sessionID = try XCTUnwrap(sessionIDOpt)
         XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: sessionID).path))
-        XCTAssertTrue(session.items.isEmpty)
-        XCTAssertNil(session.runID)
-        XCTAssertFalse(session.runState.isActive)
+        await AgentSessionActor.run {
+            XCTAssertTrue(session.items.isEmpty)
+            XCTAssertNil(session.runID)
+            XCTAssertFalse(session.runState.isActive)
+            XCTAssertTrue(session.qualifiedRestorationReadiness.isCreating)
+        }
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
-        XCTAssertTrue(session.qualifiedRestorationReadiness.isCreating)
-        XCTAssertNil(fixture.vm.captureSessionCreationRetry(for: session))
+        let retryAfter = await fixture.vm.captureSessionCreationRetry(for: session)
+        XCTAssertNil(retryAfter)
     }
 
     private func failConfiguredCreation(_ fixture: Fixture) async throws -> (session: AgentModeViewModel.TabSession, sessionID: UUID) {
@@ -2683,10 +3091,17 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertNil(result)
         let tab = try XCTUnwrap(fixture.prompt.currentComposeTabs.first { !initialTabIDs.contains($0.id) })
         let session = try XCTUnwrap(fixture.vm.sessions[tab.id])
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let (sessionIDOpt, isCreating, isAuthoritative) = await AgentSessionActor.run {
+            (
+                session.activeAgentSessionID,
+                session.qualifiedRestorationReadiness.isCreating,
+                session.qualifiedRestorationReadiness.isAuthoritative
+            )
+        }
+        let sessionID = try XCTUnwrap(sessionIDOpt)
         XCTAssertTrue(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: sessionID).appendingPathComponent("keep").path))
-        XCTAssertTrue(session.qualifiedRestorationReadiness.isCreating)
-        XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertTrue(isCreating)
+        XCTAssertFalse(isAuthoritative)
         return (session, sessionID)
     }
 
@@ -2703,12 +3118,18 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         _ fixture: Fixture, session: AgentModeViewModel.TabSession, expectedBytes: Data?,
         file: StaticString = #filePath, line: UInt = #line
     ) async throws {
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID, file: file, line: line)
-        let failure = try XCTUnwrap(session.restorationAdmissionFailureMessage, file: file, line: line)
+        let (sessionIDOpt, failureOpt, originalItems) = await AgentSessionActor.run { () -> (UUID?, String?, [UUID]) in
+            let id = session.activeAgentSessionID
+            let failure = session.restorationAdmissionFailureMessage
+            let original = session.items.map(\.id)
+            session.draftText = "Keep this unsent local draft"
+            return (id, failure, original)
+        }
+        let sessionID = try XCTUnwrap(sessionIDOpt, file: file, line: line)
+        let failure = try XCTUnwrap(failureOpt, file: file, line: line)
         let workspace = try XCTUnwrap(fixture.manager.activeWorkspace, file: file, line: line)
-        let originalItems = session.items.map(\.id)
-        session.draftText = "Keep this unsent local draft"
-        guard case let .blocked(message) = fixture.vm.submitUserTurn(text: session.draftText, tabID: session.tabID) else {
+        let submission = await fixture.vm.submitUserTurn(text: "Keep this unsent local draft", tabID: session.tabID)
+        guard case let .blocked(message) = submission else {
             return XCTFail("Unavailable restored session must reject local submission", file: file, line: line)
         }
         XCTAssertEqual(message, failure, file: file, line: line)
@@ -2722,17 +3143,48 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let candidate = try XCTUnwrap(fixture.vm.agentSessionLinkCandidate(
             tabID: session.tabID, sessionID: sessionID, tabName: "Unavailable", isWindowClosing: false
         ), file: file, line: line)
-        XCTAssertTrue(fixture.vm.linkExecutionRuntime.agentSessionLinkLiveSession(matching: candidate) === session, file: file, line: line)
+        await assertUnavailableOversightAndPersistence(
+            fixture,
+            session: session,
+            candidate: candidate,
+            workspaceID: workspace.id,
+            failure: failure,
+            originalItems: originalItems,
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(fixture.providerRequests.events.isEmpty, file: file, line: line)
+        let payloadURL = sessionFile(root: fixture.root, sessionID: sessionID)
+        if let expectedBytes {
+            XCTAssertEqual(try Data(contentsOf: payloadURL), expectedBytes, file: file, line: line)
+        } else {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: payloadURL.path), file: file, line: line)
+        }
+    }
+
+    @AgentSessionActor
+    private func assertUnavailableOversightAndPersistence(
+        _ fixture: Fixture,
+        session: AgentModeViewModel.TabSession,
+        candidate: AgentSessionLinkEndpointCandidate,
+        workspaceID: UUID,
+        failure: String,
+        originalItems: [UUID],
+        file: StaticString,
+        line: UInt
+    ) async {
+        XCTAssertTrue(fixture.vm.test_linkExecution.agentSessionLinkLiveSession(matching: candidate) === session, file: file, line: line)
         let request = AgentSessionLinkSendRequest(
             linkID: UUID(), linkGeneration: 1,
             observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID(), windowID: 2),
             observerDisplayName: "Observer", message: "Do not append attributed history", workflow: nil
         )
         var authorizationCommits = 0
-        let delivery = await fixture.vm.linkExecutionRuntime.agentSessionLinkPerformSend(
+        let delivery = await fixture.vm.test_linkExecution.agentSessionLinkPerformSend(
             to: candidate, request: request,
             liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
-            commitAuthorization: { authorizationCommits += 1
+            commitAuthorization: {
+                authorizationCommits += 1
                 return .committed
             }
         )
@@ -2744,7 +3196,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         // a later setting/draft mutation must not make the same unavailable session overwriteable.
         for dirty in [false, true] {
             session.isDirty = dirty
-            let flush = await fixture.vm.persistenceRuntime.flushSaveRequired(for: session.tabID, workspaceID: workspace.id)
+            let flush = await fixture.vm.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: workspaceID)
             guard case let .failure(error) = flush else {
                 return XCTFail("Unavailable restoration must reject required save even when clean", file: file, line: line)
             }
@@ -2753,13 +3205,6 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(session.items.map(\.id), originalItems, file: file, line: line)
         XCTAssertEqual(session.draftText, "Keep this unsent local draft", file: file, line: line)
         XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative, file: file, line: line)
-        XCTAssertTrue(fixture.providerRequests.events.isEmpty, file: file, line: line)
-        let payloadURL = sessionFile(root: fixture.root, sessionID: sessionID)
-        if let expectedBytes {
-            XCTAssertEqual(try Data(contentsOf: payloadURL), expectedBytes, file: file, line: line)
-        } else {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: payloadURL.path), file: file, line: line)
-        }
     }
 
     private struct Fixture {
@@ -2829,11 +3274,25 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         vm.workspaceManager = manager
         vm.promptManager = prompt
         let writer = AgentSessionDataService()
-        vm.test_setAgentSessionSaver { session, owningWorkspace, count in
+        let saver: AgentModeViewModel.AgentSessionSaver = { session, owningWorkspace, count in
             try await writer.saveAgentSession(
-                session, for: owningWorkspace, preparation: .alreadyCanonicalTranscript,
+                session,
+                for: AgentSessionWorkspaceDescriptor(
+                    id: owningWorkspace.id,
+                    name: owningWorkspace.name,
+                    isEphemeral: owningWorkspace.isEphemeral,
+                    customStoragePath: owningWorkspace.customStoragePath,
+                    registeredDocumentURL: owningWorkspace.registeredDocumentURL,
+                    registeredStorageRoot: owningWorkspace.registeredStorageRoot
+                ),
+                preparation: .alreadyCanonicalTranscript,
                 trustedCanonicalItemCount: count
             )
+        }
+        vm.test_setAgentSessionSaver(saver)
+        await vm.test_ensureRuntimeBootstrapped()
+        await vm.runtimeHost.w25_setPersistenceSaver { session, owningWorkspace, count in
+            try await saver(session, owningWorkspace, count)
         }
         vm.completeAgentSessionLinkDiscoveryEpoch(vm.beginAgentSessionLinkDiscoveryEpoch(workspaceID: workspace.id))
         let fixture = Fixture(root: root, workspaceID: workspace.id, writer: writer, vm: vm, manager: manager, prompt: prompt, providerRequests: requests, oracle: oracle)
@@ -2842,8 +3301,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             vm.test_afterConfiguredCreationAcknowledgement = nil
             vm.test_setAfterDurableChildTabCreation(nil)
             await writer.test_setBeforeSessionWriteHook(nil)
-            for session in vm.sessions.values {
-                session.saveDebounceTask?.cancel()
+            await AgentSessionActor.run {
+                for session in vm.test_sessions.values {
+                    session.saveDebounceTask?.cancel()
+                }
             }
             await vm.test_retireAndCancelFixture()
             manager.prepareForWindowClose()
@@ -2876,24 +3337,34 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         fixture.vm.test_afterConfiguredCreationAcknowledgement = nil
         fixture.vm.test_setAfterDurableChildTabCreation(nil)
         await fixture.writer.test_setBeforeSessionWriteHook(nil)
-        for session in fixture.vm.sessions.values {
-            session.saveDebounceTask?.cancel()
+        await AgentSessionActor.run {
+            for session in fixture.vm.test_sessions.values {
+                session.saveDebounceTask?.cancel()
+            }
         }
         await fixture.vm.test_retireAndCancelFixture()
         fixture.manager.prepareForWindowClose()
         // These cases model a fresh runtime reading only durable state, not a second live host.
         // The fixture and its XCTest teardown retain the old VM past close, so explicitly discard
         // its drained objects as process disposal would. Do not save or grant restoration proof here.
-        let retiredSessionIDs = fixture.vm.sessions.values.compactMap(\.activeAgentSessionID)
-        for tabID in Array(fixture.vm.sessions.keys) {
-            fixture.vm.test_removeSession(tabID: tabID)
+        let (retiredSessionIDs, runtimeTabIDs) = await AgentSessionActor.run {
+            (
+                fixture.vm.test_sessions.values.compactMap(\.activeAgentSessionID),
+                Array(fixture.vm.test_sessions.keys)
+            )
         }
-        for sessionID in retiredSessionIDs {
-            guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(
-                workspaceID: fixture.workspaceID, sessionID: sessionID
-            ) else {
-                XCTFail("A fresh-runtime reopen must not inherit a retained in-memory writer")
-                continue
+        for tabID in Set(Array(fixture.vm.sessions.keys) + runtimeTabIDs) {
+            fixture.vm.test_removeSession(tabID: tabID)
+            await fixture.vm.runtimeHost.w25_removeSession(tabID: tabID)
+        }
+        await AgentSessionActor.run {
+            for sessionID in retiredSessionIDs {
+                guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    workspaceID: fixture.workspaceID, sessionID: sessionID
+                ) else {
+                    XCTFail("A fresh-runtime reopen must not inherit a retained in-memory writer")
+                    continue
+                }
             }
         }
     }
@@ -2904,7 +3375,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 }
 
 final class LegacyWorkspaceSessionMigrationTests: XCTestCase {
-    @MainActor
+    @AgentSessionActor
     func testMissingConversationRejectsWriterInAnotherScope() {
         let store = AgentSessionRuntimeStore()
         let local = store.makeScope()
