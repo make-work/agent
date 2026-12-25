@@ -17,9 +17,9 @@ permissions:
 
 env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-  SIGNED_RUN: '51674745960'
+  SIGNED_RUN: '51712124926'
   SIGNED_ATTEMPT: '1'
-  APP_COMMIT: 5dd87d7c2de415c7dd9c74699a8ad3e5856fc868
+  APP_COMMIT: b5ed239ecf3b55ded7910ceacdf5549d7955ace1
 
 jobs:
   launch:
