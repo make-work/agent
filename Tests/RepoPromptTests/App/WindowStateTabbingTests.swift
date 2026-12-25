@@ -847,6 +847,30 @@ final class WindowOperatorPresenceTests: XCTestCase {
         shared.presence.clear()
     }
 
+    func testAReplacedWriterLeavesWindowListsBeforePresenceIsTold() throws {
+        let store = AgentSessionRuntimeStore()
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            agentRuntimeStore: store
+        )
+        let session = UUID()
+        let index = try makeIndex(sharing: session, in: owner)
+        defer { index.stop() }
+        let presence = WindowOperatorPresence(index: index)
+        presence.install(windowID: 1, pane: pane(session))
+        presence.setHere(true)
+        XCTAssertEqual(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "here")
+
+        let replacement = pane(session), scope = store.makeScope()
+        let writer = scope.makeSession(tabID: tabID)
+        writer.installPersistentSessionBinding(.init(tabID: tabID, sessionID: session, workspaceID: workspaceID))
+        scope.replaceSessions([tabID: writer])
+        XCTAssertNil(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID))
+        presence.install(windowID: 1, pane: replacement)
+        XCTAssertEqual(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "away", "A replacement starts Away")
+        presence.clear()
+    }
+
     func testActivityKeepsOneSleeperAndDisablingCancelsIt() async throws {
         let start = ContinuousClock.now
         var now = start

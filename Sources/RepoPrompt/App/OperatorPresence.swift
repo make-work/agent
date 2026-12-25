@@ -206,6 +206,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.preferencesChanged() } }
             .store(in: &observations)
+        manager.agentRuntimeStore.writerInvalidations.sink { [weak self] id in
+            MainActor.assumeIsolated { self?.writerInvalidated(id) }
+        }.store(in: &observations)
         manager.agentRuntimeStore.writerRunStateChanges.sink { [weak self] ids in
             MainActor.assumeIsolated { ids.forEach { self?.refresh($0) } }
         }.store(in: &observations)
@@ -293,6 +296,13 @@ final class OperatorPresenceCoordinator: ObservableObject {
     fileprivate func unlist(_ sessionID: UUID) {
         listed.withLock { $0[sessionID] = nil }
         Task { list(sessionID) }
+    }
+
+    /// `refresh` lists the chat again once the change has settled.
+    private func writerInvalidated(_ sessionID: UUID) {
+        let current = manager?.agentRuntimeStore.resolveWriter(sessionID: sessionID)
+        if case let .unique(writer)? = current, writer.identity == records[sessionID]?.carrier.writer { return }
+        listed.withLock { $0[sessionID] = nil }
     }
 
     func uniqueWindow(for sessionID: UUID) -> Int? {

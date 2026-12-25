@@ -19,6 +19,7 @@ package extension AgentSessionRuntimeStore {
     /// Store-wide invalidation for readers that have no presentation attachment to the writer.
     internal struct WriterChanges {
         fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
+        fileprivate let immediate = PassthroughSubject<UUID, Never>()
         fileprivate var pending: Set<UUID> = []
     }
 
@@ -26,9 +27,15 @@ package extension AgentSessionRuntimeStore {
         writerChanges.subject.eraseToAnyPublisher()
     }
 
+    /// Sent during the change itself, so a reader may only withdraw what it cached about the writer.
+    var writerInvalidations: AnyPublisher<UUID, Never> {
+        writerChanges.immediate.eraseToAnyPublisher()
+    }
+
     /// Deliver after synchronous replacement/rebinding has finished, including both sides of a conflict.
     func invalidateWriterRunState(sessionID: UUID) {
         withdrawStartupCatalog(sessionID: sessionID)
+        writerChanges.immediate.send(sessionID)
         let schedule = writerChanges.pending.isEmpty
         writerChanges.pending.insert(sessionID)
         guard schedule else { return }
