@@ -181,13 +181,20 @@ final class MarkdownCompiledAttributionCache {
         var accessSequence: UInt64
     }
 
-    private let maxEntries = 128
+    /// Holds the rows of several chats; one chat can show 120. The total length below bounds the memory.
+    private let maxEntries = 1024
+    private let evictionBatchSize = 256
     private let maxTotalUTF16Units = 2_000_000
     private let maxSingleEntryUTF8Bytes = 256_000
 
     private var entries: [MarkdownRenderSignature: Entry] = [:]
     private var totalUTF16Units = 0
     private var accessCounter: UInt64 = 0
+    private(set) var evictionCount = 0
+
+    var count: Int {
+        entries.count
+    }
 
     func lookup(_ signature: MarkdownRenderSignature) -> NSAttributedString? {
         guard var entry = entries[signature] else { return nil }
@@ -217,16 +224,25 @@ final class MarkdownCompiledAttributionCache {
     func removeAll() {
         entries.removeAll()
         totalUTF16Units = 0
+        evictionCount = 0
     }
 
     private func evictIfNeeded() {
-        while entries.count > maxEntries || totalUTF16Units > maxTotalUTF16Units {
-            guard let lruKey = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key,
-                  let removed = entries.removeValue(forKey: lruKey)
-            else {
-                break
+        guard entries.count > maxEntries || totalUTF16Units > maxTotalUTF16Units else { return }
+        evictionCount += 1
+        let targetCount = entries.count > maxEntries
+            ? max(0, maxEntries - evictionBatchSize)
+            : entries.count
+        let targetUTF16Units = totalUTF16Units > maxTotalUTF16Units
+            ? max(0, maxTotalUTF16Units - maxTotalUTF16Units / 4)
+            : maxTotalUTF16Units
+        let ordered = entries.map { ($0.key, $0.value.accessSequence) }
+            .sorted { $0.1 < $1.1 }
+        for (key, _) in ordered {
+            guard entries.count > targetCount || totalUTF16Units > targetUTF16Units else { break }
+            if let removed = entries.removeValue(forKey: key) {
+                totalUTF16Units -= removed.utf16Cost
             }
-            totalUTF16Units -= removed.utf16Cost
         }
     }
 }
@@ -638,6 +654,12 @@ package struct MarkdownTextView: View, Equatable {
     @State private var lastPublishedSignature: MarkdownRenderSignature?
     @State private var lastPublishedAt: Date?
     @State private var latestRequestID: Int = 0
+    /// Each version of a streaming text is shown once, so it stays out of the cache for finished texts.
+    @State private var streamed = StreamedText()
+
+    private final class StreamedText {
+        var latest: (signature: MarkdownRenderSignature, text: NSAttributedString)?
+    }
 
     package init(
         text: String,
@@ -763,12 +785,20 @@ package struct MarkdownTextView: View, Equatable {
         if lastPublishedSignature == signature, let compiled = attributedText {
             return compiled
         }
+        if let latest = streamed.latest, latest.signature == signature {
+            return latest.text
+        }
         if let cached = MarkdownCompiledAttributionCache.shared.lookup(signature) {
             return cached
         }
         if windowIsPresentationVisible, signature.text.utf8.count <= Self.inlineCompileMaxUTF8Bytes {
             let compiled = Self.compileAttributedStringOffMainActor(for: signature).value
-            MarkdownCompiledAttributionCache.shared.store(compiled, for: signature)
+            if renderCadence == .streamingCoalesced {
+                streamed.latest = (signature, compiled)
+            } else {
+                streamed.latest = nil
+                MarkdownCompiledAttributionCache.shared.store(compiled, for: signature)
+            }
             return compiled
         }
         if let compiled = attributedText, let lastPublishedSignature,
@@ -804,15 +834,18 @@ package struct MarkdownTextView: View, Equatable {
             return
         }
 
+        // `displayAttributedString` already compiled a small text. Changing `@State` here would
+        // cause a second layout pass.
+        guard context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes else {
+            if compileTask != nil { cancelPendingCompile() }
+            return
+        }
+
         if let cached = MarkdownCompiledAttributionCache.shared.lookup(context.signature) {
             if compileTask != nil {
                 cancelPendingCompile()
             }
-            // Small/cached chunks were already delivered synchronously by `displayAttributedString`;
-            // avoid mutating `@State` here so SwiftUI does not schedule a redundant second layout pass.
-            if context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes,
-               lastPublishedSignature != context.signature
-            {
+            if lastPublishedSignature != context.signature {
                 latestRequestedSignature = context.signature
                 attributedText = cached
                 lastPublishedSignature = context.signature

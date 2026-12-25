@@ -809,9 +809,10 @@ extension AgentModeViewModel {
 
     private func scheduleUIRefreshFlushIfNeeded() {
         guard uiRefreshTask == nil else { return }
+        let interval = ui.screenUpdates.streamingInterval
         uiRefreshTask = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: Self.uiRefreshCoalesceDelayNanos)
+                try await Task.sleep(for: interval)
             } catch {
                 return
             }
@@ -843,7 +844,7 @@ extension AgentModeViewModel {
     }
 
     /// Links, the window title and presence read which chat this is, so a change of chat can't wait.
-    private func activeTranscriptIdentifies(_ session: TabSession) -> Bool {
+    func activeTranscriptIdentifies(_ session: TabSession) -> Bool {
         activeTranscriptPresentation.tabID == session.tabID
             && activeTranscriptPresentation.hydratedPersistentBinding == session.authoritativeHydratedBinding
             && activeTranscriptPresentation.hydratedBindingTransitionGeneration

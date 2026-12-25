@@ -22,7 +22,7 @@ private extension View {
     }
 }
 
-extension AgentModeChatDetailView {
+extension AgentTranscriptPaneView {
     var topSentinel: some View {
         Color.clear
             .frame(height: 1)

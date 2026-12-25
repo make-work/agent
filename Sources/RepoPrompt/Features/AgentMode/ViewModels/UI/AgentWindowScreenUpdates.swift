@@ -13,7 +13,7 @@ final class AgentWindowScreenUpdates: NSObject {
         case chat, sidebarRows
     }
 
-    /// Sent when the window is shown, before it redraws, so work skipped while it was hidden can catch up.
+    /// Sent when the window is shown or comes to the front, before it redraws, so work that waited can catch up.
     let shown = PassthroughSubject<Void, Never>()
     private var waitingSignals: [ObjectIdentifier: ObservableObjectPublisher] = [:]
     private var waitingRefreshes: [Refresh: () -> Void] = [:]
@@ -27,6 +27,12 @@ final class AgentWindowScreenUpdates: NSObject {
 
     var isWindowHidden: Bool {
         hasWindow && !isVisible
+    }
+
+    /// How long streamed text is collected before it is drawn. Everything that can't wait, such as
+    /// approvals and the end of a turn, asks for an urgent refresh instead.
+    var streamingInterval: Duration {
+        window?.isMainWindow == false ? .seconds(1) : .milliseconds(125)
     }
 
     /// The display link keeps this object alive until the window is detached.
@@ -52,6 +58,12 @@ final class AgentWindowScreenUpdates: NSObject {
             displayLink?.isPaused = true
             return
         }
+        showLatest()
+    }
+
+    /// Draws everything that waits, for a window that is shown or comes to the front.
+    func showLatest() {
+        guard isVisible else { return }
         shown.send()
         run()
     }

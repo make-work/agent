@@ -436,7 +436,15 @@ extension AgentModeViewModel {
                 },
                 derivedTranscript: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }
-                    publishDerivedTranscriptState(for: session)
+                    // While text streams, rebuilt rows wait like the text itself. A refresh in
+                    // progress reads the result right away.
+                    if session.runState == .running, ui.screenUpdates.hasWindow, !isActiveUISyncSuppressed,
+                       activeTranscriptIdentifies(session)
+                    {
+                        requestUIRefresh(tabID: session.tabID)
+                    } else {
+                        publishDerivedTranscriptState(for: session)
+                    }
                 },
                 prepareTerminal: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }

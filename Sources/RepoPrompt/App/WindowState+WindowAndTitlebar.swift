@@ -187,6 +187,7 @@ extension WindowState {
             if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSApplication.didBecomeActiveNotification,
                NSApplication.shared.isActive, window.isKeyWindow
             {
+                agentModeViewModel.ui.screenUpdates.showLatest()
                 workspaceManager.refreshWorkspaceOpeningAvailability()
             }
         }
