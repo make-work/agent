@@ -212,7 +212,6 @@ class WindowStatesManager: ObservableObject {
                     .sink { [weak self] _ in self?.scheduleMCPApprovalHostUpdate() }
                     .store(in: &focusCancellables)
             }
-            operatorPresenceIndex.start(in: self)
             updateKeyboardShortcutsState()
         }
     }

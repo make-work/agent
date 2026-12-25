@@ -239,6 +239,29 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 }
             }
         }
+
+        func testCallQueuedBeforeTheSwitchIsRefusedWhenItsTurnComes() async throws {
+            let settings = GlobalSettingsStore.shared
+            settings.setFeatures([.history: true])
+            defer { settings.setFeatures([.history: false]) }
+            try await withPhysicalAndIndependentClients { physical, _ in
+                let manager = ServerNetworkManager.shared
+                // The call has passed the arrival check and is about to wait for its turn.
+                await manager.debugSetAfterConnectionCallLimiterResolutionForTesting { _ in
+                    await MainActor.run { GlobalSettingsStore.shared.setFeatures([.history: false]) }
+                }
+                let response: Result<String, Error>
+                do {
+                    response = try await .success(physical.client.request(
+                        method: "tools/call", params: ["name": "history", "arguments": ["op": "list_sessions"]]
+                    ).rawJSON)
+                } catch {
+                    response = .failure(error)
+                }
+                await manager.debugSetAfterConnectionCallLimiterResolutionForTesting(nil)
+                XCTAssertTrue(try response.get().contains("Session history is turned off."), "\(response)")
+            }
+        }
     #endif
 
     @MainActor

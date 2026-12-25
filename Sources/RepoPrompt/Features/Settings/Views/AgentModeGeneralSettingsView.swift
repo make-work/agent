@@ -2,6 +2,7 @@ import Combine
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
 import RepoPromptShared
@@ -78,7 +79,6 @@ struct AgentModeGeneralSettingsView: View {
     @State private var subagentPolicyRevision = 0
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
-    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private var operatorPresenceEnabled = false
     @AppStorage(OperatorPresencePreferences.inactivityKey) private var operatorPresenceMinutes = OperatorPresencePreferences.defaultInactivityMinutes
 
     @State private var handoffInstructionsDraft = ""
@@ -245,7 +245,7 @@ struct AgentModeGeneralSettingsView: View {
             linkRow(
                 icon: SettingsTab.operatorPresence.iconName,
                 title: SettingsTab.operatorPresence.title,
-                detail: "Tell participating agents whether you are Here or Away. Currently: \(OperatorPresenceSettingsView.summary(enabled: operatorPresenceEnabled, storedMinutes: operatorPresenceMinutes)).",
+                detail: "Tell participating agents whether you are Here or Away. Currently: \(OperatorPresenceSettingsView.summary(enabled: globalSettings.optionalFeatures().isOn(.operatorPresence), storedMinutes: operatorPresenceMinutes)).",
                 tab: .operatorPresence
             )
 
