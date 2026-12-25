@@ -588,7 +588,7 @@ extension AgentSessionRuntimeHost {
             let token = session.persistentBindingTransitionToken()
             return W25OwnedSubagentDeletionBinding(
                 tabID: session.tabID, sessionID: id,
-                bindingGeneration: persistent.generation, bindingTransitionGeneration: token.bindingTransitionGeneration
+                bindingGeneration: persistent.generation, bindingTransitionGeneration: token.transitionGeneration
             )
         }
     }

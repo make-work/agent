@@ -62,7 +62,7 @@ enum AgentSessionCarrierPublication {
     private static func saveWorkspace(
         manager: WorkspaceManagerViewModel,
         workspaceID: UUID,
-        persist: @escaping MCPServerEnabler
+        persist: @escaping AgentRunExecutionContracts.MCPServerEnabler
     ) async -> Bool {
         guard let workspace = manager.activeWorkspace, workspace.id == workspaceID else { return false }
         if workspace.isEphemeral {

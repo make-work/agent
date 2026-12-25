@@ -1470,9 +1470,7 @@ extension AgentModeViewModel {
         }
         var sessionNamesBySessionID: [UUID: String] = [:]
         for (sessionID, entry) in ownerValidatedSessionIndex {
-            if let name = entry.name {
-                sessionNamesBySessionID[sessionID] = name
-            }
+            sessionNamesBySessionID[sessionID] = entry.name
         }
         let storageDir: URL? = activeWorkspace?.customStoragePath
         var displayNames: [String: String] = [:]
@@ -1545,7 +1543,7 @@ extension AgentModeViewModel {
     private func w25_handlePrepareForkDestination(
         workspaceID: UUID,
         sourceTabID: UUID,
-        cutoff: UUID?,
+        cutoff: UUID,
         destinationAgent: AgentProviderKind,
         destinationModelRaw: String,
         destinationReasoningEffortRaw: String?
@@ -1677,6 +1675,7 @@ extension AgentModeViewModel {
     // MARK: - Main-Actor Listener & Restoration Presentation Stores
 
     /// Main-actor listener-token registry owned by `AgentModeViewModel`.
+    @MainActor
     final class MainActorListenerRegistry {
         private var removals: [W25MainAction] = []
 
@@ -1690,78 +1689,6 @@ extension AgentModeViewModel {
                 removal()
             }
             removals.removeAll()
-        }
-    }
-
-    /// Main-actor transcript restoration presentation tracker matching `AgentTranscriptRestorationStore`.
-    final class MainActorTranscriptRestorationStore {
-        struct Producer {
-            let attempt: AgentPersistedLoadAttempt
-            let task: Task<Void, Never>
-        }
-
-        private(set) var records: [UUID: AgentSessionPresentationRecord] = [:]
-        private var producers: [UUID: Producer] = [:]
-
-        func record(for tabID: UUID) -> AgentSessionPresentationRecord? {
-            records[tabID]
-        }
-
-        func producer(for tabID: UUID) -> Producer? {
-            producers[tabID]
-        }
-
-        func expectSavedBinding(in scope: AgentSessionPresentationScope) {
-            records[scope.tabID] = .init(scope: scope, phase: .notStarted)
-        }
-
-        func admit(
-            in scope: AgentSessionPresentationScope,
-            commitToken: AgentPersistedHydrationCommitToken,
-            sourceItemsRevision: Int,
-            retriedAttemptID: UUID?
-        ) -> AgentPersistedLoadAttempt {
-            let attempt = AgentPersistedLoadAttempt(
-                scope: scope, attemptID: UUID(), sourceItemsRevision: sourceItemsRevision,
-                commitToken: commitToken, retriedAttemptID: retriedAttemptID
-            )
-            records[scope.tabID] = .init(scope: scope, phase: .loading(attempt))
-            return attempt
-        }
-
-        func trackProducer(_ task: Task<Void, Never>, attempt: AgentPersistedLoadAttempt) {
-            guard records[attempt.scope.tabID]?.phase == .loading(attempt) else { return }
-            producers[attempt.scope.tabID] = .init(attempt: attempt, task: task)
-        }
-
-        func finishProducer(_ task: Task<Void, Never>, tabID: UUID) {
-            if producers[tabID]?.task == task { producers[tabID] = nil }
-        }
-
-        @discardableResult
-        func settle(
-            _ attempt: AgentPersistedLoadAttempt,
-            exit: AgentPersistedLoadExit,
-            missingOrigin: AgentMissingPayloadOrigin? = nil
-        ) -> Bool {
-            let scope = attempt.scope
-            guard records[scope.tabID]?.phase == .loading(attempt) else { return false }
-            records[scope.tabID] = .init(scope: scope, phase: .settled(attempt, exit), missingOrigin: missingOrigin)
-            return true
-        }
-
-        func invalidateBinding(for tabID: UUID) {
-            records[tabID] = nil
-        }
-
-        func removeTab(_ tabID: UUID) {
-            records[tabID] = nil
-            producers[tabID] = nil
-        }
-
-        func removeAll() {
-            records.removeAll()
-            producers.removeAll()
         }
     }
 }

@@ -31,7 +31,8 @@ final class WorkspaceActivityCoordinator {
     private nonisolated let deletionLeaseMirror = OSAllocatedUnfairLock(initialState: [UUID: UUID]())
     private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:] {
         didSet {
-            deletionLeaseMirror.withLock { $0 = deletionLeaseIDByWorkspaceID }
+            let snapshot = deletionLeaseIDByWorkspaceID
+            deletionLeaseMirror.withLock { $0 = snapshot }
         }
     }
     private struct LaneRetirementClaim {

@@ -893,13 +893,14 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
 
     func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState] {
         let ids = Set(sessionIDs)
-        let windowStates: [[UUID: AgentModeViewModel.AuthoritativeLiveSessionState]] = if Thread.isMainThread {
+        let windowStates: [[UUID: AgentModeViewModel.AuthoritativeLiveSessionState]]
+        if Thread.isMainThread {
             let windows = liveWindows()
-            MainActor.assumeIsolated {
+            windowStates = MainActor.assumeIsolated {
                 windows.map { $0.agentModeViewModel.authoritativeLiveSessionStates(for: ids) }
             }
         } else {
-            []
+            windowStates = []
         }
         return Dictionary(uniqueKeysWithValues: ids.map { id in
             let storeState = Self.runtimeStoreRunState(for: id, in: runtimeStore)

@@ -130,7 +130,8 @@ struct AgentRunHostAdmission {
         _ sessionID: UUID, allowsParent: @MainActor (UUID?) -> Bool = { _ in true }
     ) async throws -> AgentSessionRuntimeStore.Writer {
         let environment = try await providerEnvironment()
-        let prepared = await WindowStatesManager.shared.prepareSavedOversightTarget(
+        let linksHost = await WindowStatesManager.shared.agentSessionLinksHost
+        let prepared = await linksHost.prepareSavedOversightTarget(
             sessionID, providerEnvironment: environment, workspaceID: workspaceID,
             allowsParent: allowsParent, isStillAuthorized: { sourceIsCurrent }
         )

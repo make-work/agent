@@ -925,7 +925,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         sessionID: UUID?,
         workspace: WorkspaceModel,
-        expectedActivation: SessionIndexOwner,
+        expectedActivation: SessionIndexOwner?,
         expectedVisibleID: UUID?,
         intent: UUID?,
         resumePreparedVisit: PreparedVisitResume?

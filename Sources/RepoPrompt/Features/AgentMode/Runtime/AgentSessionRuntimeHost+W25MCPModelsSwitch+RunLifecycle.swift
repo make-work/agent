@@ -112,7 +112,7 @@ extension AgentSessionRuntimeHost {
     }
 
     struct W25VisualWorkspaceSnapshot {
-        let fallbackWorkspacePath: String
+        let fallbackWorkspacePath: String?
         let isCurrent: @MainActor () -> Bool
     }
 
@@ -420,7 +420,7 @@ extension AgentSessionRuntimeHost {
         foregroundDraftCarrierProvider: (UUID, UUID) -> ComposeTabState?,
         awaitsExecutor: Bool,
         allowsPendingStartWithdrawal: Bool
-    ) -> (result: AgentComposerSubmitClaimResult, acceptedLog: W25SubmitClaimAcceptedSnapshot?) {
+    ) -> (result: AgentSessionComposerSubmitClaimResult, acceptedLog: W25SubmitClaimAcceptedSnapshot?) {
         let target = attempt.target
         let source = scope.sessions[target.tabID]
         let foregroundDraftCarrier: ComposeTabState? = if source?.isUnsentForegroundComposer == true,
@@ -462,7 +462,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_releaseComposerSubmitClaim(
-        _ claim: AgentComposerSubmitClaim
+        _ claim: AgentSessionComposerSubmitClaim
     ) -> (released: Bool, releaseLog: W25SubmitClaimReleaseSnapshot) {
         let released = claim.scope.submissions.release(claim)
         let attempt = claim.attempt
@@ -477,7 +477,7 @@ extension AgentSessionRuntimeHost {
         return (released, log)
     }
 
-    func w25_clearComposerDraftIfUnchanged(for claim: AgentComposerSubmitClaim) {
+    func w25_clearComposerDraftIfUnchanged(for claim: AgentSessionComposerSubmitClaim) {
         claim.scope.submissions.clearSubmittedDraft(claim)
     }
 

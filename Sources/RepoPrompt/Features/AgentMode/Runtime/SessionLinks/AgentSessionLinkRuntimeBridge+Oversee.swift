@@ -281,7 +281,7 @@ extension AgentSessionLinkRuntimeBridge {
             let owners = WindowStatesManager.shared
             owners.beginPreparedOversightPreparation(targetSessionID)
             defer { owners.endPreparedOversightPreparation(targetSessionID) }
-            let prepared = await owners.prepareSavedOversightTarget(targetSessionID, isStillAuthorized: {
+            let prepared = await owners.agentSessionLinksHost.prepareSavedOversightTarget(targetSessionID, isStillAuthorized: {
                 !Task.isCancelled && scopes.isScopeActiveSnapshot(scopeID)
             })
             guard consentIsCurrent(), await revalidateObserver(endpoint: observer), consentIsCurrent() else {

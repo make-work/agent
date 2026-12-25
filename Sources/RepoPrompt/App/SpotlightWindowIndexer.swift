@@ -1460,7 +1460,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             let stream = await store.w25ObserveWriterRunStateChanges()
             for await changedSessionIDs in stream {
                 guard let self, !isFrozen else { break }
-                handleWriterRunStateChanges(changedSessionIDs)
+                await handleWriterRunStateChanges(changedSessionIDs, store: store)
             }
         }
         AnyCancellable { runStateTask.cancel() }.store(in: &globalCancellables)
@@ -1581,13 +1581,19 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         }
     }
 
-    private func handleWriterRunStateChanges(_ changedSessionIDs: Set<UUID>) {
+    private func handleWriterRunStateChanges(
+        _ changedSessionIDs: Set<UUID>,
+        store: AgentSessionRuntimeStore
+    ) async {
         guard !isFrozen, hasSettledLaunchRestore else { return }
         let tracked = pendingQueue.readMirror { mirror in
             changedSessionIDs.filter { mirror.windowIDsBySessionID[$0]?.isEmpty == false }
         }
+        guard !tracked.isEmpty else { return }
+        let states = await store.w25SpotlightWriterStates(for: tracked)
+        guard !isFrozen, hasSettledLaunchRestore else { return }
         var dirty: Set<UUID> = []
-        for sessionID in tracked where pendingQueue.noteObservedWriter(observeWriterState(for: sessionID), for: sessionID) {
+        for sessionID in tracked where pendingQueue.noteObservedWriter(states[sessionID] ?? .absent, for: sessionID) {
             dirty.insert(sessionID)
         }
         pendingQueue.markSessionsDirty(dirty)

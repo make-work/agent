@@ -512,7 +512,7 @@ extension AgentSessionRuntimeHost {
         workspaceActivation != nil
     }
 
-    func w25_persistentBindingTransitionIsCurrent(_ token: PersistentBindingTransitionToken) async -> Bool {
+    func w25_persistentBindingTransitionIsCurrent(_ token: AgentPersistentBindingTransitionToken) async -> Bool {
         guard let session = scope.sessions[token.tabID] else { return false }
         return token.matches(session)
     }

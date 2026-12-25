@@ -843,7 +843,7 @@ extension AgentSessionRuntimeHost {
         tabID: UUID, expectedGeneration: Int, currentPresentation: AgentTranscriptPresentationSnapshot,
         owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner?, activeSessionIDForTab: UUID?,
         isCurrentTab: Bool, allowHeadlessFallback: Bool, restorationStore: AgentTranscriptRestorationStore?
-    ) async -> (visible: AgentVisibleTabPresentationSnapshot, bindings: AgentW25SessionBindingsSnapshot)? {
+    ) async -> (visible: AgentModeViewModel.AgentVisibleTabPresentationSnapshot, bindings: AgentW25SessionBindingsSnapshot)? {
         guard let session = scope.sessions[tabID],
               scope.observation.canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: true)
         else { return nil }
@@ -879,7 +879,7 @@ extension AgentSessionRuntimeHost {
                 binding: session.persistentSessionBindingIdentity, bindingTransitionGeneration: session.bindingTransitionGeneration
             )
         }
-        let visible = AgentVisibleTabPresentationSnapshot(
+        let visible = AgentModeViewModel.AgentVisibleTabPresentationSnapshot(
             tabID: session.tabID, sessionActivationGeneration: expectedGeneration,
             presentationScope: presentationScope, presentation: presentation,
             followBindingState: .init(tabID: session.tabID, armingState: session.transcriptAutoFollowArmingState),
@@ -1049,7 +1049,7 @@ extension AgentSessionRuntimeHost {
     }
 
     #if DEBUG
-        func w25ApplyQuietW0ScalePresentation(_ presentation: BuiltTranscriptPresentation, to session: AgentTabSession) async {
+        func w25ApplyQuietW0ScalePresentation(_ presentation: AgentBuiltTranscriptPresentation, to session: AgentTabSession) async {
             AgentSessionTranscriptRefreshRuntime.applyBuiltTranscriptPresentation(presentation, sourceItems: session.items, isLiveRefresh: true, to: session)
         }
 

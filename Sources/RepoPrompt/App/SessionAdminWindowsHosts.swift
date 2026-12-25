@@ -125,7 +125,8 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
 
     /// Production preparation: the targeted-oversight path (point read, no tab focus, no provider run).
     static let savedTargetPreparation: Preparation = { target, isStillAuthorized in
-        switch await WindowStatesManager.shared.prepareSavedOversightTarget(target, isStillAuthorized: isStillAuthorized) {
+        let linksHost = await WindowStatesManager.shared.agentSessionLinksHost
+        return switch await linksHost.prepareSavedOversightTarget(target, isStillAuthorized: isStillAuthorized) {
         case let .success(writer): .loaded(writer)
         case .failure(.missing): .missing
         case .failure(.ambiguous): .ambiguous

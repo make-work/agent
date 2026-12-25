@@ -1119,7 +1119,15 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 guard await proveOpenTab(record), record.generation == generation, shares(record) else { continue }
                 set(state, record)
                 // A chat that was busy at the click stays skipped.
-                outcome.wakes[record.sessionID] = announces ? await (initialRefusal ?? enqueue(state, isGlobal: exact == nil, record)) : "none"
+                if announces {
+                    if let initialRefusal {
+                        outcome.wakes[record.sessionID] = initialRefusal
+                    } else {
+                        outcome.wakes[record.sessionID] = await enqueue(state, isGlobal: exact == nil, record)
+                    }
+                } else {
+                    outcome.wakes[record.sessionID] = "none"
+                }
                 shown.append((record, hereCheck(record)))
             }
             if let order { outcome.fronted = present(shown, order: order) }
@@ -1480,7 +1488,9 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
             clear()
             presentationGeneration &+= 1
             self.pane = pane
-            index.sessionIDBySessionIdentity[scope.sessionIdentity] = binding.sessionID
+            if let sessionIdentity = scope.sessionIdentity {
+                index.sessionIDBySessionIdentity[sessionIdentity] = binding.sessionID
+            }
             target = Target(
                 windowID: windowID,
                 workspaceID: workspaceID,

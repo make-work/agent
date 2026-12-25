@@ -543,7 +543,10 @@ extension AgentRunMCPToolService {
             localScope: agentModeVM.runtimeSessionStore
         )
         if let registration = check.registration {
-            if check.hasLiveSnapshot || await AgentRunSessionStore.snapshot(for: registration) != nil {
+            if check.hasLiveSnapshot {
+                return
+            }
+            if await AgentRunSessionStore.snapshot(for: registration) != nil {
                 return
             }
         }

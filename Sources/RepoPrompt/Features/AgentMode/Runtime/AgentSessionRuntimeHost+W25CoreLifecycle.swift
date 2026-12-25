@@ -255,7 +255,7 @@ struct W25HostPresentationCallbacks {
     let onPrepareForkDestination: (@Sendable (
         _ workspaceID: UUID,
         _ sourceTabID: UUID,
-        _ cutoff: UUID?,
+        _ cutoff: UUID,
         _ destinationAgent: AgentProviderKind,
         _ destinationModelRaw: String,
         _ destinationReasoningEffortRaw: String?,
@@ -318,6 +318,7 @@ extension AgentSessionRuntimeHost {
 
     /// Per-host auxiliary state owned exclusively on the runtime actor (avoids adding stored
     /// properties to `AgentSessionRuntimeHost.swift`).
+    @MainActor
     final class W25RuntimeHostAuxState {
         var workspaceInputs = W25HostWorkspaceInputs()
         var skillCatalog: AgentSkillCatalog?
@@ -331,6 +332,7 @@ extension AgentSessionRuntimeHost {
         var testBeforeACPToolIdleWait: (@Sendable () async throws -> Void)?
     }
 
+    @MainActor
     private enum W25RuntimeHostAuxRegistry {
         private final class WeakBox {
             weak var host: AgentSessionRuntimeHost?
@@ -497,13 +499,13 @@ extension AgentSessionRuntimeHost {
         targetTabID: UUID,
         requestedSessionID: UUID,
         sourceTabID: UUID?,
-        expectedTransition: PersistentBindingTransitionToken?,
+        expectedTransition: AgentPersistentBindingTransitionToken?,
         approvalStore: ApplyEditsApprovalStore
     ) async throws -> (
         alreadyBound: AgentPersistentSessionBindingIdentity?,
         targetCurrentSessionID: UUID?,
-        targetToken: PersistentBindingTransitionToken,
-        sourceToken: PersistentBindingTransitionToken?,
+        targetToken: AgentPersistentBindingTransitionToken,
+        sourceToken: AgentPersistentBindingTransitionToken?,
         sourceReadiness: AgentSessionRestorationReadiness?
     ) {
         guard let targetSession = scope.sessions[targetTabID],
@@ -546,7 +548,7 @@ extension AgentSessionRuntimeHost {
             }
         }
         let targetCurrentSessionID = targetSession.activeAgentSessionID
-        let targetToken: PersistentBindingTransitionToken
+        let targetToken: AgentPersistentBindingTransitionToken
         if let expectedTransition {
             guard targetSession.bindingTransitionInProgress, expectedTransition.matches(targetSession) else {
                 throw AgentModeViewModel.PersistentBindingMutationError.staleTransition
@@ -559,7 +561,7 @@ extension AgentSessionRuntimeHost {
             _ = targetSession.beginPersistentBindingTransition()
             targetToken = targetSession.persistentBindingTransitionToken()
         }
-        var sourceToken: PersistentBindingTransitionToken?
+        var sourceToken: AgentPersistentBindingTransitionToken?
         var sourceReadiness: AgentSessionRestorationReadiness?
         if let sourceSession, sourceSession !== targetSession {
             guard !sourceSession.bindingTransitionInProgress else {
@@ -587,7 +589,7 @@ extension AgentSessionRuntimeHost {
         targetTabID: UUID,
         targetTransitionGeneration: UInt64,
         sourceTabID: UUID?,
-        sourceToken: PersistentBindingTransitionToken?,
+        sourceToken: AgentPersistentBindingTransitionToken?,
         sourceReadiness: AgentSessionRestorationReadiness?,
         sourceWorkspaceBindingMatches: Bool
     ) async {
@@ -688,7 +690,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_captureHydrationAttempt(
         tabID: UUID,
-        transition: PersistentBindingTransitionToken
+        transition: AgentPersistentBindingTransitionToken
     ) async -> AgentSessionHydrationRuntime.Attempt? {
         guard let session = scope.sessions[tabID] else { return nil }
         return AgentSessionHydrationRuntime.Attempt.capture(session, in: scope, transition: transition)

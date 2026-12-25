@@ -255,7 +255,7 @@ extension AgentSessionRuntimeHost {
             let capturedAgent = session.selectedAgent
             let capturedModel = session.selectedModelRaw
             let capturedStop = stopFence ?? AgentSessionComposerSubmitRuntime.captureStartFence(for: session, cancellation: claim.cancellation)
-            let task = Task<W25TurnSubmissionResult, Never> { [self] in
+            let task = Task<W25TurnSubmissionResult, Never> { @MainActor [self] in
                 defer { if ownsClaim { _ = claim.scope.submissions.release(claim) } }
                 #if DEBUG
                     await bridge.beforeAdmission?(session)
@@ -263,6 +263,7 @@ extension AgentSessionRuntimeHost {
                 guard session.isCodexComputerUseArmed == computerUseArmedAtComposition else {
                     return .blocked(message: bridge.staleMessage)
                 }
+                @MainActor
                 func inputIsCurrent() -> Bool {
                     let workspaceIsCurrent = if let canonicalHost {
                         canonicalCommand?.isCurrent == true && canonicalHost.workspaceActivation?.isCurrent == true
@@ -742,12 +743,13 @@ extension AgentSessionRuntimeHost {
 
         if route == .restartClaudeForImages {
             let producerStopFence = stopFence ?? AgentSessionComposerSubmitRuntime.captureStartFence(for: session, cancellation: session.composerStartCancellation)
-            Task { [weak self, weak session] in
+            Task { @MainActor [weak self, weak session] in
                 guard let self, let session else { return }
                 defer { AgentSessionComposerSubmitRuntime.retainLocalComposerOrigin(localComposerCandidate, for: session) }
                 #if DEBUG
                     defer { if let finished = bridge.attachmentRestartFinished { Task { await finished() } } }
                 #endif
+                @MainActor
                 func restoreIfStopped() {
                     recoverRejectedPreparedTurn(
                         draftText: restorationDraftText,

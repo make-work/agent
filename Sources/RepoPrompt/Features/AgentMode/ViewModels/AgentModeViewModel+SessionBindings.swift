@@ -91,7 +91,7 @@ extension AgentModeViewModel {
         pendingTabIDForLoad = nil
 
         let hasUnshownDraft = w25_tabSessionSnapshotsByTabID[tabID]?.hasUnshownDraftText == true
-            || AgentUnsentTextStore.shared.text(for: tabID, in: workspaceManager?.activeWorkspaceID) != nil
+            || (workspaceManager?.activeWorkspaceID.map { AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: $0) } ?? false)
         guard let session = session(for: tabID, createIfNeeded: hasUnshownDraft) else {
             if workspaceSwitchInFlight,
                !allowDuringWorkspaceSwitch,
@@ -1290,8 +1290,8 @@ extension AgentModeViewModel {
                     return running ? .running : .idle
                 }
                 return .idle
-            case .success(nil): .notFound
-            case .failure: .ambiguous
+            case .success(nil): return .notFound
+            case .failure: return .ambiguous
             }
         })
     }
@@ -1500,13 +1500,18 @@ extension AgentModeViewModel {
                 }
             }
             func validateRebindCommit() async throws {
+                let sourceCurrent: Bool = if let sourceToken {
+                    await runtimeHost.w25_persistentBindingTransitionIsCurrent(sourceToken)
+                } else {
+                    true
+                }
                 guard !Task.isCancelled, !hasPreparedForWindowClose,
                       await visitIsCurrent(),
                       bindingCommitIsCurrent?() != false,
                       workspaceManager?.activeWorkspaceID == sourceWorkspaceID,
                       !workspaceLink || workspaceManager?.isSwitchingWorkspace == false,
                       await runtimeHost.w25_persistentBindingTransitionIsCurrent(targetToken),
-                      await (sourceToken == nil || runtimeHost.w25_persistentBindingTransitionIsCurrent(sourceToken!))
+                      sourceCurrent
                 else { throw PersistentBindingMutationError.staleTransition }
                 if let owners, await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: requestedSessionID) {
                     throw PersistentBindingMutationError.blockedByOwnership

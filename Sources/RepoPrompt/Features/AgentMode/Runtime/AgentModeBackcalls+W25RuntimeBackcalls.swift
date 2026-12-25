@@ -4,6 +4,7 @@ import MCP
 import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared
 

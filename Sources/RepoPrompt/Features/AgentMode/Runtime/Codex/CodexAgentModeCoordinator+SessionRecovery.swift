@@ -293,13 +293,15 @@ extension CodexAgentModeCoordinator {
             taskLabelKind: taskLabelKind,
             allowsAgentExternalControlTools: allowsAgentExternalControlTools
         )
-        let routingStateOwnerCheck = routingStateOwner
+        let routingStateOwnerClosure: (@MainActor @Sendable () -> Bool)? = routingStateOwner.map { check in
+            { @MainActor @Sendable in check() }
+        }
         return MCPBootstrapLease(
             spec: leaseSpec,
             perfRecorder: perfRecorder,
             mcpServerEnabler: mcpServerEnabler,
             policyInstaller: MCPBootstrapLease.agentModePolicyInstaller(connectionPolicyInstaller),
-            routingStateOwner: routingStateOwnerCheck == nil ? nil : { routingStateOwnerCheck?() ?? true },
+            routingStateOwner: routingStateOwnerClosure,
             routingOwner: routingOwner,
             originatingContextSource: originatingContextSource,
             processRegistrationProvider: { await (reusingController as? CodexNativeSessionController)?.routingProcessRegistration() }

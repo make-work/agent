@@ -286,7 +286,8 @@ struct AgentManageMCPToolService {
             }
             let registered = await Self.cleanupRunIsActive(sessionID: id)
             try Task.checkCancellation()
-            if registered || !(await AgentSessionMCPBridge.isOracleIdleForDeletion(id)) {
+            let oracleIdle = registered ? false : await AgentSessionMCPBridge.isOracleIdleForDeletion(id)
+            if registered || !oracleIdle {
                 active += 1
                 continue
             }

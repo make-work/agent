@@ -690,7 +690,7 @@ extension AgentModeViewModel {
             },
             submitTurn: { [weak self] tabID, trimmedText, codexAttemptID in
                 guard let self else {
-                    return (.blocked("The session changed. Retry the turn."), nil)
+                    return (.blocked(message: "The session changed. Retry the turn."), nil)
                 }
                 let previousSelectedWorkflow = selectedWorkflow
                 if tabID == currentTabID { selectedWorkflow = workflow }

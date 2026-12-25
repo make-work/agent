@@ -105,10 +105,10 @@ extension AgentSessionRuntimeHost {
             descriptor: descriptor,
             register: { [weak self] run in
                 guard let self else { throw MCPFileToolAuthorityFailure.superseded }
-                try registerDiscoveryRun(run, origin: origin, sessionObjectID: sessionObjectID)
+                try await registerDiscoveryRun(run, origin: origin, sessionObjectID: sessionObjectID)
             },
             unregister: { [weak self] runID in
-                self?.unregisterDiscoveryRun(runID: runID)
+                await self?.unregisterDiscoveryRun(runID: runID)
             }
         )
     }
@@ -158,7 +158,8 @@ extension AgentSessionRuntimeHost {
             command: origin.command,
             connectionID: origin.connection.connectionID,
             validatesOrigin: {
-                await (try? origin.requireCurrent()) != nil && await isCurrentOnMain()
+                guard (try? await origin.requireCurrent()) != nil else { return false }
+                return await isCurrentOnMain()
             }
         )
         return (origin.contextRevision(in: receipt ?? current), activation.savedContextRevision)
@@ -427,7 +428,7 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
         directory.flushPendingBatch()
         guard let entry = directory.snapshot.entry(
             scopeID: originCommandIdentity.scopeID,
-            tabID: originConnection.tabID
+            tabID: originConnection.tab.tabID
         ) else { return false }
         return !Task.isCancelled
             && originRoute.contextBuilderRuns[id] === self

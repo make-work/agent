@@ -186,7 +186,7 @@ extension AgentModeViewModel {
     /// No activation is published until consent and asynchronous eligibility both succeed.
     func armComputerUseForLocalUser(
         session: TabSession,
-        inputIsCurrent: @MainActor () -> Bool = { true },
+        inputIsCurrent: @escaping @MainActor () -> Bool = { true },
         confirmOptIn: (() async -> Bool)? = nil
     ) async -> String? {
         guard let tabID = w25_tabID(for: session) else {
@@ -203,7 +203,7 @@ extension AgentModeViewModel {
     func armComputerUseForLocalUser(
         tabID: UUID,
         expectedSessionIdentity: ObjectIdentifier,
-        inputIsCurrent: @MainActor () -> Bool = { true },
+        inputIsCurrent: @escaping @MainActor () -> Bool = { true },
         confirmOptIn: (() async -> Bool)? = nil
     ) async -> String? {
         guard inputIsCurrent(),
@@ -288,7 +288,7 @@ extension AgentModeViewModel {
         let (beforeHydrationOK, _) = await verifyStillCurrent()
         guard beforeHydrationOK else { return CodexComputerUseWorkflow.ineligibleMessage }
         let hydrated = await ensureSessionReady(tabID: tabID)
-        guard hydrated.map(ObjectIdentifier.init) == expectedSessionIdentity else {
+        guard ObjectIdentifier(hydrated) == expectedSessionIdentity else {
             return CodexComputerUseWorkflow.ineligibleMessage
         }
         let (afterHydrationOK, admissionFailure) = await verifyStillCurrent()
@@ -607,11 +607,11 @@ extension AgentModeViewModel {
             }
             guard snapshot.isUnsentForegroundComposer else { return false }
             let draftText = tabDraftText[tabID]?.text ?? snapshot.draftText
-            let unsentText = AgentUnsentTextStore.shared.text(for: tabID, in: workspaceID) ?? ""
+            let hasUnsent = AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: workspaceID)
             return tabID == currentTabID
                 || tab.isPinned
                 || !draftText.isEmpty
-                || !unsentText.isEmpty
+                || hasUnsent
                 || !snapshot.pendingUserTurnState.attachments.isEmpty
                 || !snapshot.pendingUserTurnState.taggedFileAttachments.isEmpty
                 || snapshot.isCreating

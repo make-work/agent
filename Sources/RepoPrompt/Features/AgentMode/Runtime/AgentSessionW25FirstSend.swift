@@ -572,7 +572,7 @@ extension AgentSessionRuntimeHost {
     struct W25LocalComposerBridge {
         let projectBinding: @Sendable (UUID, UUID, UUID) async -> Void
         let movePending: @Sendable (UUID, UUID) async -> Void
-        let armComputerUse: (AgentTabSession, () -> Bool) async -> String?
+        let armComputerUse: (AgentTabSession, @escaping @MainActor () -> Bool) async -> String?
     }
 
     func w25SendFromForegroundDraft(

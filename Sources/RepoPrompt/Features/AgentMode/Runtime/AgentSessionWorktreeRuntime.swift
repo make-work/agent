@@ -702,7 +702,7 @@ final class AgentSessionWorktreeRuntime {
 
     private static func resolvedWorktreeIndicator(
         for summary: AgentSessionWorktreeBindingSummary,
-        sessionSettings: GlobalSettingsStore.SessionSettings = GlobalSettingsStore.sharedSessionSettings()
+        sessionSettings: AgentSessionSettingsSnapshot = GlobalSettingsStore.sharedSessionSettings()
     ) -> AgentWorktreeIndicator {
         let resolvedIdentity = sessionSettings.resolvedWorktreeVisualIdentity(
             repositoryID: summary.repositoryID,

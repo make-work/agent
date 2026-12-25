@@ -318,7 +318,7 @@ extension AgentSessionRuntimeHost {
               sourceSession.currentRestorationBindingToken == bindingToken,
               sourceSession.operationAdmissionFailureMessage == nil
         else {
-            throw PersistentBindingMutationError.staleTransition
+            throw AgentModeViewModel.PersistentBindingMutationError.staleTransition
         }
         let worktreeSnapshot = try scope.handoff.captureHandoffSourceWorktreeSnapshot(
             sourceTabID: sourceTabID,
@@ -350,7 +350,7 @@ extension AgentSessionRuntimeHost {
               sourceSession.currentRestorationBindingToken == expectedBindingToken,
               sourceSession.operationAdmissionFailureMessage == nil
         else {
-            throw PersistentBindingMutationError.staleTransition
+            throw AgentModeViewModel.PersistentBindingMutationError.staleTransition
         }
         return AgentSessionCreationClaim(workspaceID: workspaceID)
     }
@@ -923,7 +923,7 @@ extension AgentSessionRuntimeHost {
 
     struct W25ProviderSwitchBudgetAndReference {
         let budget: AgentProviderHandover.Budget
-        let reference: AgentProviderHandover.HistoryReference
+        let reference: AgentProviderHandover.HistoryReference?
     }
 
     struct W25ProviderSwitchPostProjection {

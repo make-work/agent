@@ -242,7 +242,7 @@ final class MCPHostRouteResources {
         fileprivate let bindingID: UUID
         /// Nil for a call that brought its own tab.
         fileprivate let registration: DomainConnectionRegistration?
-        fileprivate let policyID: UUID?
+        let policyID: UUID?
         let tab: MCPTabContextSnapshot
 
         var savedCarrierSessionID: UUID? {

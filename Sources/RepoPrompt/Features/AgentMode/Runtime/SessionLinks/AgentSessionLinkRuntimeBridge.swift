@@ -835,7 +835,8 @@ final class AgentSessionLinkRuntimeBridge {
         let installOnMain: () -> Void = { [weak self] in
             Task { [weak self] in
                 let tokenID = await MainActor.run { () -> UUID in
-                    enabledLock.withLock { $0 = tools.isEnabled(name) }
+                    let isCurrentlyEnabled = tools.isEnabled(name)
+                    enabledLock.withLock { $0 = isCurrentlyEnabled }
                     let sub = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
                         .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
                         .removeDuplicates().dropFirst()

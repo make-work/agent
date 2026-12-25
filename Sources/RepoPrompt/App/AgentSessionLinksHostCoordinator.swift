@@ -16,7 +16,7 @@ struct AgentSessionDelegationPlacementProjection: Equatable, Sendable {
     let delegationScopeID: UUID?
 }
 
-private struct AgentSessionLaneBindingLocation: Hashable {
+fileprivate struct AgentSessionLaneBindingLocation: Hashable {
     let workspaceID: UUID
     let tabID: UUID
 }
@@ -38,7 +38,7 @@ struct AgentSessionLaneBindingCensus {
     private var ephemeralLocations: Set<AgentSessionLaneBindingLocation> = []
     private var duplicateWithinWindow = false
 
-    mutating func record(
+    fileprivate mutating func record(
         location: AgentSessionLaneBindingLocation, windowID: Int, duplicate: Bool, ephemeral: Bool, active: Bool
     ) {
         duplicateWithinWindow = duplicateWithinWindow || duplicate
@@ -786,8 +786,9 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
         else { return }
         preparedOversightCleanupDirty = true
         guard preparedOversightCleanupTask == nil else { return }
-        let task = Task { [weak self] in
-            await self?.drainPreparedOversightCleanupLoop()
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.drainPreparedOversightCleanupLoop()
         }
         preparedOversightCleanupTask = task
         Task { @MainActor [weak windowStatesManager] in

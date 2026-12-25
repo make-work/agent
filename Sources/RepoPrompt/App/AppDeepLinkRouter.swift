@@ -974,7 +974,7 @@ final class AppDeepLinkRouter {
     ) async {
         // A link that names one unloaded chat exactly must not wait here for that chat before it raises the window.
         if revealed == nil, let sourceURL, let sessionID = route.sessionID, windowStatesManager.hasLinkDestination,
-           let tab = unloadedOpenTab(workspaceID: route.workspaceID, sessionID: sessionID), tab.tabID == route.tabID,
+           let tab = await unloadedOpenTab(workspaceID: route.workspaceID, sessionID: sessionID), tab.tabID == route.tabID,
            let components = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false),
            let lookup = AgentSessionLookupDeepLinkRoute(components, opensWorkspace: true)
         {

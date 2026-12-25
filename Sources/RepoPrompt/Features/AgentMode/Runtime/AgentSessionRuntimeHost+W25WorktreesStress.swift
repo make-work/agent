@@ -7,6 +7,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -20,23 +21,6 @@ import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
     // MARK: - Worktrees, Worktree Merge, In-App Git Branch Switch & Legacy Migration
-
-    private func w25_runtimeCommand(
-        sessionID: UUID,
-        requirement: AgentSessionRuntimeStore.CommandRequirement = .restored
-    ) throws -> AgentSessionRuntimeStore.Command? {
-        switch scope.resolveWriter(sessionID: sessionID) {
-        case .unavailable(.absent):
-            return nil
-        case .unavailable, .conflicting:
-            throw AgentModeViewModel.PersistentBindingMutationError.staleTransition
-        case let .unique(writer):
-            guard writer.scope === scope else {
-                throw AgentModeViewModel.PersistentBindingMutationError.staleTransition
-            }
-            return try writer.admitCommand(requirement).get()
-        }
-    }
 
     private func w25_mergeAdmission(sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
         guard let command = try w25_runtimeCommand(sessionID: sessionID) else {
@@ -276,7 +260,7 @@ extension AgentSessionRuntimeHost {
         tabID: UUID,
         isPrimaryRoot: Bool,
         candidatePaths: [String],
-        branch: String?,
+        branch: String,
         head: String?,
         noteText: String,
         activeRunAtSwitchStart: Bool
@@ -305,10 +289,11 @@ extension AgentSessionRuntimeHost {
         tabID: UUID
     ) async -> Bool {
         AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: sessionID) == .live
-            && scope.persistence.permitsRestore(
+            && LegacyWorkspaceSessionMigration.permitsRestore(
+                tabID: tabID,
                 sessionID: sessionID,
-                inWorkspaceID: workspaceID,
-                tabID: tabID
+                workspaceID: workspaceID,
+                in: scope
             )
     }
 
@@ -647,16 +632,16 @@ extension AgentSessionRuntimeHost {
             scope.linkExecution?.test_agentSessionLinkManagedMetadataProof = hook
         }
 
-        func w25_testBindingTransitionToken(tabID: UUID) async -> PersistentBindingTransitionToken? {
+        func w25_testBindingTransitionToken(tabID: UUID) async -> AgentPersistentBindingTransitionToken? {
             scope.sessions[tabID]?.persistentBindingTransitionToken()
         }
 
-        func w25_testSaveCommitToken(tabID: UUID, workspace: WorkspaceModel) async -> SessionSaveCommitToken? {
+        func w25_testSaveCommitToken(tabID: UUID, workspace: WorkspaceModel) async -> AgentSessionSaveCommitToken? {
             guard let session = scope.sessions[tabID] else { return nil }
             return scope.persistence.makeSaveCommitToken(for: session, workspace: workspace)
         }
 
-        func w25_testIsSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) async -> Bool {
+        func w25_testIsSaveCommitTokenCurrent(_ token: AgentSessionSaveCommitToken) async -> Bool {
             scope.persistence.isSaveCommitTokenCurrent(token, requireWorkspaceMatch: false)
         }
 
@@ -919,8 +904,8 @@ extension AgentSessionRuntimeHost {
         func w25_stressResetLiveSessionForPersistedStage(
             tabID: UUID,
             sessionID: UUID,
-            agentKindRaw: String,
-            agentModelRaw: String,
+            agentKindRaw: String?,
+            agentModelRaw: String?,
             agentReasoningEffortRaw: String?
         ) async -> W25TabSessionSnapshot? {
             guard let liveSession = scope.sessions[tabID],

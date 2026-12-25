@@ -36,10 +36,6 @@ extension AgentSessionRuntimeHost {
         let transitionToken: AgentPersistentBindingTransitionToken
     }
 
-    func w25HasWorkspaceActivation() async -> Bool {
-        workspaceActivation != nil
-    }
-
     func w25RouteID() async -> Int {
         routeID
     }
@@ -1155,6 +1151,17 @@ extension AgentSessionRuntimeStore {
             tokenBySessionID: tokens,
             writerStateBySessionID: states
         )
+    }
+
+    func w25SpotlightWriterStates(
+        for sessionIDs: Set<UUID>
+    ) async -> [UUID: SpotlightSessionCaptureFacts.WriterState] {
+        var states: [UUID: SpotlightSessionCaptureFacts.WriterState] = [:]
+        states.reserveCapacity(sessionIDs.count)
+        for sid in sessionIDs {
+            states[sid] = Self.w25SpotlightWriterState(from: resolveWriter(sessionID: sid))
+        }
+        return states
     }
 
     func w25RetainedSessionIDs() async -> Set<UUID> {

@@ -23,8 +23,8 @@ extension AgentModeViewModel {
         switch providerSwitchTransitionAdmission(
             session, ownsComposerClaim: ownsComposerClaim, resolvingHandoff: resolvingHandoff
         ) {
-        case .clear: nil
-        case let .hard(message): message
+        case .clear: return nil
+        case let .hard(message): return message
         case let .forceable(cause):
             let name = sessions.first(where: { $0.value === session }).flatMap {
                 runtimeHost.w25_providerSwitchSelectedAgentDisplayName(tabID: $0.key)

@@ -1816,7 +1816,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     // MARK: - Transcript restoration presentation (§4.1)
 
-    let transcriptRestoration = MainActorTranscriptRestorationStore()
+    let transcriptRestoration = AgentTranscriptRestorationStore()
 
     // MARK: - W25 Main-Actor Projections & Runtime Host Bridge
 

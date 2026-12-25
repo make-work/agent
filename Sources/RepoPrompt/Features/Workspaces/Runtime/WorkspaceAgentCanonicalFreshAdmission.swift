@@ -183,8 +183,14 @@ final class WorkspaceAgentCanonicalFreshAdmission {
             false
         }
         let receipt = Self.receipt(publication: publication, snapshot: currentCarrier != nil ? after : nil)
-        let bindingStillCurrent = sourceUnchanged && (await adapters.sourceIsCurrent()) && (await adapters.ownsWriter())
-            && currentCarrier != nil && sourceSharesSnapshot
+        let bindingStillCurrent: Bool
+        if sourceUnchanged, currentCarrier != nil, sourceSharesSnapshot {
+            let sourceCurrent = await adapters.sourceIsCurrent()
+            let writerOwned = sourceCurrent ? await adapters.ownsWriter() : false
+            bindingStillCurrent = sourceCurrent && writerOwned
+        } else {
+            bindingStillCurrent = false
+        }
         let resolvedLifecycleAuthority: AgentSessionLifecycleAuthority
         if let existing = lifecycleAuthority {
             resolvedLifecycleAuthority = existing
@@ -220,7 +226,11 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         adapters: Adapters, timing: WorkspaceAgentAdmissionTiming
     ) async throws -> Publication? {
         let validateOrigin: @MainActor @Sendable () async -> Bool = {
-            await adapters.validateSource() && (await adapters.sourceIsCurrent()) && (await adapters.ownsWriter()) && !Task.isCancelled
+            guard !Task.isCancelled else { return false }
+            guard await adapters.validateSource() else { return false }
+            guard await adapters.sourceIsCurrent() else { return false }
+            guard await adapters.ownsWriter() else { return false }
+            return !Task.isCancelled
         }
         var current = baseline
         var model = workspace

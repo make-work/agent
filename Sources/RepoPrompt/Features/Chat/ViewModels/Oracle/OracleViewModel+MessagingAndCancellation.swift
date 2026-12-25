@@ -404,7 +404,7 @@ extension OracleViewModel {
                         self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery)
                 }
                 func shouldContinueStreaming() async -> Bool {
-                    guard !Task.isCancelled, canPublish() else { return false }
+                    guard !Task.isCancelled, await canPublish() else { return false }
                     return await backgroundJob?.isCancellationRequested != true
                 }
                 guard await shouldContinueStreaming() else {

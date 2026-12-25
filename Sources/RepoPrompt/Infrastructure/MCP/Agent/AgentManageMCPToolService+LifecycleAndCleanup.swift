@@ -653,9 +653,12 @@ extension AgentManageMCPToolService {
                 continue
             }
 
-            guard candidate.isMCPOriginated
-                || await AgentSessionMCPBridge.permitsAgentDeletingUnoriginatedSessions(caller: cleanupCaller)
-            else {
+            let permitsUnoriginatedDelete: Bool = if candidate.isMCPOriginated {
+                true
+            } else {
+                await AgentSessionMCPBridge.permitsAgentDeletingUnoriginatedSessions(caller: cleanupCaller)
+            }
+            guard permitsUnoriginatedDelete else {
                 skippedSessions.append([
                     "session_id": .string(sessionID.uuidString),
                     "name": .string(candidate.name),

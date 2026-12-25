@@ -1500,7 +1500,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_effectiveWorkflowRouteToolSupport() async -> AgentWorkflowRouteToolSupport {
+    func w25_effectiveWorkflowRouteToolSupport() async -> MCPRouteToolSupport {
         effectiveWorkflowRouteToolSupport
     }
 

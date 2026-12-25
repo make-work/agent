@@ -360,7 +360,7 @@ enum WindowStateCompositionFactory {
             )
         }
         agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
-        agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared
+        agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared.agentSessionLinksHost
         W25WindowSessionWorktreeCache.ObserverStore.register(viewModel: agentModeViewModel)
         let allowDebugCensusFallback = domainRuntime == nil || agentModeViewModelFactory != nil
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in

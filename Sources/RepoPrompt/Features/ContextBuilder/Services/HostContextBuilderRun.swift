@@ -31,7 +31,8 @@ class HostContextBuilderRun {
     private nonisolated let discoveryClosedMirror = OSAllocatedUnfairLock(initialState: false)
     private(set) var closedDiscovery = false {
         didSet {
-            discoveryClosedMirror.withLock { $0 = closedDiscovery }
+            let value = closedDiscovery
+            discoveryClosedMirror.withLock { $0 = value }
         }
     }
     private(set) var admittedConnectionID: UUID?

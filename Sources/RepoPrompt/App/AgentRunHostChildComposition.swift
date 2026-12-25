@@ -210,7 +210,8 @@ extension AgentRunHostStartTransaction {
                     bindings, command: command, intent: .initialSend, startupContext: context,
                     initializationHintsByBindingID: hints, revalidateAuthority: requireCurrent
                 )
-                currentBindings.withLock { $0 = session.worktreeBindings }
+                let updatedBindings = await session.worktreeBindings
+                currentBindings.withLock { $0 = updatedBindings }
             }
         )
         try await requireCurrent()

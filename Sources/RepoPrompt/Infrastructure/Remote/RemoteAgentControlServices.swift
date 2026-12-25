@@ -1198,9 +1198,10 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         _ sessionID: UUID,
         in context: WindowContext
     ) async -> Bool {
-        if context.agentMode.sessionIndex[sessionID] != nil
-            || (await context.agentMode.runtimeHost.w25HasLiveSession(sessionID: sessionID))
-        {
+        if context.agentMode.sessionIndex[sessionID] != nil {
+            return true
+        }
+        if await context.agentMode.runtimeHost.w25HasLiveSession(sessionID: sessionID) {
             return true
         }
         guard let workspace = context.workspaceManager.activeWorkspace else {

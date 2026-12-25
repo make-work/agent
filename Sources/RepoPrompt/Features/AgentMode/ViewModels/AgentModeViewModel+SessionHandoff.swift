@@ -412,6 +412,18 @@ extension AgentModeViewModel {
             // The background tab is visible, so also hold the existing initial-worktree send gate:
             // the destination must not start a provider turn on the primary checkout mid-install.
             do {
+                let beforeInstall: (@MainActor @Sendable () async -> Void)?
+                #if DEBUG
+                    if test_beforeHandoffDestinationWorktreeInstall != nil {
+                        beforeInstall = { @MainActor @Sendable [weak self] in
+                            await self?.test_beforeHandoffDestinationWorktreeInstall?()
+                        }
+                    } else {
+                        beforeInstall = nil
+                    }
+                #else
+                    beforeInstall = nil
+                #endif
                 try await sourceHost.w25_installHandoffDestinationWorktreeBindings(
                     sourceWorktreeSnapshot,
                     sourceTabID: sourceTabID,
@@ -431,15 +443,7 @@ extension AgentModeViewModel {
                             creationHandle: destinationCreation
                         )
                     },
-                    beforeInstall: {
-                        #if DEBUG
-                            return test_beforeHandoffDestinationWorktreeInstall != nil
-                                ? { [weak self] in await self?.test_beforeHandoffDestinationWorktreeInstall?() }
-                                : nil
-                        #else
-                            return nil
-                        #endif
-                    }()
+                    beforeInstall: beforeInstall
                 )
             } catch {
                 throw SessionAdminPartialForkError(

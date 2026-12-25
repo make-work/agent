@@ -700,7 +700,7 @@ enum AgentSessionMCPBridge {
     static func sessionResumePrecheck(
         _ session: AgentTabSession?,
         sessionID: UUID
-    ) async -> (hadMatchingMCPControl: Bool, transitionToken: AgentPersistentSessionBindingTransitionToken?) {
+    ) async -> (hadMatchingMCPControl: Bool, transitionToken: AgentPersistentBindingTransitionToken?) {
         guard let session else { return (false, nil) }
         return (
             session.mcpControlContext?.sessionID == sessionID,
@@ -716,7 +716,7 @@ enum AgentSessionMCPBridge {
 
     static func sessionResumeCatchState(
         _ session: AgentTabSession?,
-        expectedToken: AgentPersistentSessionBindingTransitionToken?
+        expectedToken: AgentPersistentBindingTransitionToken?
     ) async -> (isActiveOrChanged: Bool, hasControlContext: Bool) {
         guard let session else { return (false, false) }
         let isActiveOrChanged = session.runState.isActive || session.persistentBindingTransitionToken() != expectedToken
@@ -947,7 +947,7 @@ enum AgentSessionMCPBridge {
         let workspaceID: UUID
         let workspaceName: String
         let registeredDocumentURL: URL?
-        let customStoragePath: String?
+        let customStoragePath: URL?
         let isEphemeral: Bool
         let sourceTabID: UUID
         let endpoint: DomainAgentSessionLinkEndpointIdentity

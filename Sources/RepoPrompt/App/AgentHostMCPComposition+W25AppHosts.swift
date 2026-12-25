@@ -2,12 +2,15 @@ import Combine
 import Foundation
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 /// Lock-backed mirror of per-window `AgentModeViewModel.runtimeSessionStore.id` and
 /// `ownerValidatedSessionIndex` worktree summaries so synchronous `@AgentSessionActor`
@@ -425,7 +428,7 @@ enum W25AppHostMainActorBridge {
         scope: AgentSessionRuntimeStore.Scope,
         scopeID: UUID,
         sessionObjectID: ObjectIdentifier,
-        attachment: UUID?,
+        attachment: AgentSessionPresentationRuntime.Attachment?,
         authority: DomainWorkspaceAuthorityClient,
         originConnection: MCPHostRouteResources.FileReadConnection,
         selector: SessionAdminMCPToolService.WorkspaceSelector,
@@ -453,7 +456,7 @@ enum W25AppHostMainActorBridge {
                 return !entry.isRetiring
                     && entry.sessionID == endpoint.sessionID
                     && entry.workspaceID == endpoint.workspaceID
-                    && entry.bindingGeneration == endpoint.bindingGeneration
+                    && entry.bindingGeneration == endpoint.persistentBindingGeneration
                     && entry.runState.isActive
             },
             presentationIsCurrent: {

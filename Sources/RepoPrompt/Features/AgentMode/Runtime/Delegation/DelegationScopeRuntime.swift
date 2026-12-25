@@ -1602,11 +1602,14 @@ final class DelegationScopeRuntime {
             }
             return
         }
-        guard let presentation = Self.loadedPresentation(forTab: pending.tabID, in: windows()),
-              let (isClosing, session) = MainActor.assumeIsolated({
-                  (presentation.window.isClosing, presentation.window.agentModeViewModel.sessions[pending.tabID])
-              }),
-              !isClosing,
+        guard let presentation = Self.loadedPresentation(forTab: pending.tabID, in: windows()) else {
+            decisions.removeValue(forKey: sessionID)
+            return
+        }
+        let (isClosing, session) = MainActor.assumeIsolated {
+            (presentation.window.isClosing, presentation.window.agentModeViewModel.sessions[pending.tabID])
+        }
+        guard !isClosing,
               presentation.sessionID == sessionID,
               let session,
               pending.stopFence.permitsQueuedDelivery(to: session)

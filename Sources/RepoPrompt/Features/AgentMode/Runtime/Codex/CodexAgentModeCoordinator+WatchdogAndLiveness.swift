@@ -287,7 +287,10 @@ extension CodexAgentModeCoordinator {
     }
 
     func isCodexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
-        codexHookApprovalSettings.sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+        if let store = codexHookApprovalSettings as? GlobalSettingsStore {
+            return store.sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+        }
+        return codexHookApprovalSettings.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
     }
 
     func isCodexHookApprovalStrictModeEnabled(for session: AgentTabSession) -> Bool {

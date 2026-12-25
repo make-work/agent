@@ -1525,11 +1525,12 @@ extension AgentModeViewModel {
     ) async -> Bool {
         let identity = claim.identity
         let state = await runtimeHost.w25_provisionalClaimState(claim)
-        return state == .provisional
-            && identity.tabID == target.tabID
-            && identity.sessionID == target.sessionID
-            && mcpSessionTargetDiscardAuthorityIsCurrent(target)
-            && await runtimeHost.w25_outstandingProvisionalTargetMatchesAsync(target)
+        guard state == .provisional,
+              identity.tabID == target.tabID,
+              identity.sessionID == target.sessionID,
+              mcpSessionTargetDiscardAuthorityIsCurrent(target)
+        else { return false }
+        return await runtimeHost.w25_outstandingProvisionalTargetMatchesAsync(target)
     }
 
     private func detachProvisionalMCPSessionTarget(_ target: MCPSessionTarget) async {

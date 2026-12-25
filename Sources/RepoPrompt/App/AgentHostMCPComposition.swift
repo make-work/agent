@@ -113,14 +113,14 @@ extension MCPHostRouteResources {
                 let host = session.host
                 if fileTools.contains(name) {
                     guard let connection = try? fileReadConnection(metadata: invocation.metadata),
-                          host.hostFileCommand(connection) != nil,
-                          let lease = host.workspaceActivation?.catalogFileLease
+                          await host.hostFileCommand(connection) != nil,
+                          let lease = await host.workspaceActivation?.catalogFileLease
                     else { throw MCPFileToolAuthorityFailure.unavailable }
-                    guard let binding = host.makeHostFileReadResources(lease).binding(named: name, route: self) else {
+                    guard let binding = await host.makeHostFileReadResources(lease).binding(named: name, route: self) else {
                         throw MCPFileToolAuthorityFailure.unavailable
                     }
                     let reply = try await binding(args)
-                    guard host.hostFileCommand(connection) != nil else {
+                    guard await host.hostFileCommand(connection) != nil else {
                         return try MCPFileToolProvider.authorityFailureValue(toolName: name, args: args, failure: .superseded)
                     }
                     return reply
@@ -488,6 +488,7 @@ extension AgentSessionRuntimeHost {
         metadata: MCPRequestMetadata
     ) async throws -> Value {
         guard let ownsOrigin = route.captureWorkspaceOpenOrigin(invocation),
+              let originConnection = try? route.fileReadConnection(metadata: invocation.metadata),
               let origin = route.canonicalHostInvocation(invocation.metadata), origin.host === self,
               let activation = workspaceActivation,
               let attempt = origin.command.writer.session.activeRunAttemptID
@@ -508,7 +509,7 @@ extension AgentSessionRuntimeHost {
             sessionObjectID: ObjectIdentifier(session),
             attachment: attachment,
             authority: activation.authority,
-            originConnection: origin.connection,
+            originConnection: originConnection,
             selector: selector,
             endpoint: endpoint,
             metadata: metadata
