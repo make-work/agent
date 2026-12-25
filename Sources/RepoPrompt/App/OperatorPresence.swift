@@ -272,7 +272,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 windowID: target.windowID, workspaceID: target.workspaceID, tabID: target.tabID,
                 isHere: record.isHere, deadline: record.deadline
             )
-        } else { nil }
+        } else {
+            nil
+        }
         listed.withLock { $0[sessionID] = entry }
     }
 

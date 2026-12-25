@@ -760,12 +760,12 @@ final class WindowOperatorPresenceTests: XCTestCase {
         let session = UUID()
         let index = try makeIndex(sharing: session, now: { now })
         let presence = WindowOperatorPresence(index: index), second = WindowOperatorPresence(index: index)
-        let shown = pane(session), workspaceID = self.workspaceID, tabID = self.tabID
+        let shown = pane(session), project = workspaceID, shownTab = tabID
         func listed(tab: UUID? = nil) -> String? {
-            let tab = tab ?? tabID, time = now, answer = OSAllocatedUnfairLock<String?>(initialState: nil)
+            let tab = tab ?? shownTab, time = now, answer = OSAllocatedUnfairLock<String?>(initialState: nil)
             let answered = DispatchSemaphore(value: 0)
             DispatchQueue.global().async {
-                let state = index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tab, at: time)
+                let state = index.listedState(windowID: 1, workspaceID: project, tabID: tab, at: time)
                 answer.withLock { $0 = state }
                 answered.signal()
             }
