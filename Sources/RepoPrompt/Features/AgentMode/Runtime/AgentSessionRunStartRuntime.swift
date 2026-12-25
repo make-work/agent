@@ -54,7 +54,7 @@ final class AgentSessionRunStartRuntime {
         defer {
             // Run preparation has no rollback for ordinary non-Codex rows. An explicit retained
             // startup refusal closes here; a launched runner owns acceptance/terminal settlement.
-            if !candidateTransferred {
+            if !candidateTransferred, startOutcome?.returnsUnsentMessage != true {
                 session.settleLocalComposerOrigin(directStartOptions.localComposerCandidate, disposition: .retained)
             }
         }

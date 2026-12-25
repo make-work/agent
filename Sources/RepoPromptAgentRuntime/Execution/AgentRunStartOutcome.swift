@@ -402,7 +402,8 @@ package final class AgentRunStartOutcomeRecorder {
     }
 
     /// The composer takes this message back if it is refused before sending, and shows the reason.
-    /// The runner then reports the reason here instead of adding an error row to the chat.
+    /// The runner then reports the reason here instead of adding an error row to the chat. It also leaves
+    /// marking the row as composer input to the composer, which can only remove an unchanged row.
     package var returnsUnsentMessage = false
     package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
     package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?

@@ -32,7 +32,9 @@ final class HeadlessAgentModeRunner {
         let opening = AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome)
         var candidateTransferred = false
         defer {
-            if !candidateTransferred { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
+            if !candidateTransferred, startOutcome?.returnsUnsentMessage != true {
+                session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+            }
         }
         guard stopFence?.permitsStart(of: session) ?? true,
               await providerLaunchInput?.validate(for: session) ?? true,
