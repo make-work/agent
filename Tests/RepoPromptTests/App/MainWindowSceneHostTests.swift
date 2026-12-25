@@ -774,12 +774,26 @@ final class MainWindowSceneHostTests: XCTestCase {
         try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
             try await saveChat(sessionID, in: tab, of: workspace, wakesPeriodically: true)
             let claude = MonitorFakeNativeController()
+            @MainActor final class Progress {
+                var steps: [String] = []
+            }
+            let progress = Progress()
             await claude.installOwnedRouteConnector { receipt in
-                _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tab.id)
+                progress.steps.append("route requested")
+                do {
+                    _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tab.id)
+                    progress.steps.append("route installed")
+                } catch {
+                    progress.steps.append("route failed: \(error)")
+                    throw error
+                }
             }
             let owner = manager()
             let (host, state, window) = try agentDetailScene(in: owner) { host, _ in
-                host.claudeControllerFactoryForTesting = { _, _, _, _ in claude }
+                host.claudeControllerFactoryForTesting = { _, _, _, _ in
+                    progress.steps.append("Claude created")
+                    return claude
+                }
             }
             let view = NSHostingView(rootView: HostedAgent(host: host))
             window.contentView = view
@@ -789,9 +803,31 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await open(workspace, tabID: tab.id, in: state)
             // This test's windows are not the ones the shared oversight service looks in.
             vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            // No run starts for a provider that isn't connected, and tests have no saved connection.
+            state.apiSettingsViewModel.isClaudeCodeConnected = true
             loading.finish()
+            /// Where the message got to, for a wait that runs out.
+            @MainActor func chatState() async -> String {
+                let session = vm.sessions[tab.id]
+                let rows = session?.items.suffix(4).map { "\($0.kind): \($0.text.prefix(200))" } ?? []
+                return await """
+                runState=\(String(describing: session?.runState)) runID=\(String(describing: session?.runID)) \
+                loaded=\(session?.hasLoadedPersistedState == true) pendingInstructions=\(session?.pendingInstructions.count ?? -1) \
+                hasClaude=\(session?.claudeController != nil) steps=\(progress.steps) \
+                starts=\(claude.startOrResumeExistingSessionIDs.count) sent=\(claude.sentCount) shutdowns=\(claude.shutdownCount) \
+                rows=\(rows)
+                """
+            }
+            @MainActor func wait(for what: String, until isDone: @escaping @MainActor () async -> Bool) async throws {
+                do {
+                    try await AsyncTestWait.waitUntil(what, timeout: 60, condition: isDone)
+                } catch {
+                    await XCTFail("\(what): \(chatState())")
+                    throw error
+                }
+            }
             @MainActor func waitUntilClaudeReceives(_ text: String) async throws {
-                try await AsyncTestWait.waitUntil("Claude receives: \(text)") {
+                try await wait(for: "Claude receives: \(text)") {
                     await claude.sentMessages.contains { $0.contains(text) }
                 }
                 view.layoutSubtreeIfNeeded()
@@ -802,7 +838,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
 
             // Nothing asks for this chat, but its saved wake only counts down once it is loaded.
-            try await AsyncTestWait.waitUntil("The chat loads by itself and its wake counts down") {
+            try await wait(for: "The chat loads by itself and its wake counts down") {
                 vm.sessions[tab.id]?.oversight.periodicDeadline != nil
             }
             XCTAssertNil(host.presented)
@@ -829,14 +865,17 @@ final class MainWindowSceneHostTests: XCTestCase {
                 liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
                 commitAuthorization: { .committed }
             )
-            guard case .delivered = delivery else { return XCTFail("The message was refused: \(delivery)") }
+            // A delivered message may also be only saved, or saved with a run that failed to start.
+            guard case let .delivered(sent) = delivery, sent.deliveryState == .runStarted else {
+                return await XCTFail("No run started: \(delivery) \(chatState())")
+            }
             try await waitUntilClaudeReceives("Run the tests")
 
             XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab.id, rawDraftSnapshot: "Then the docs"), .queued)
             await claude.completeLastTurn(text: "Done")
             try await waitUntilClaudeReceives("Then the docs")
             await claude.completeLastTurn(text: "Done")
-            try await AsyncTestWait.waitUntil("The chat is idle") {
+            try await wait(for: "The chat is idle") {
                 AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session)
             }
 
@@ -851,7 +890,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await waitUntilClaudeReceives("[Periodic wake-up.")
             session.oversight.periodicIdleWakeEnabled = false
             await claude.completeLastTurn(text: "Nothing due")
-            try await AsyncTestWait.waitUntil("The wake finished") { !session.runState.isActive }
+            try await wait(for: "The wake finished") { !session.runState.isActive }
 
             window.contentView = nil
             let runtime = vm.runtimeHost
