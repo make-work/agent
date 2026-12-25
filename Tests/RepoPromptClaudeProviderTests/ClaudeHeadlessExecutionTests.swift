@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -154,28 +155,46 @@ private struct HeadlessResolver: ClaudeCodeLaunchEnvironmentResolving {
     }
 }
 
-private final class HeadlessRecordingHost: ClaudeHeadlessHosting {
+private final class HeadlessRecordingHost: ClaudeHeadlessHosting, @unchecked Sendable {
+    private struct State {
+        var calls: [String] = []
+        var policyMarker = "initial"
+    }
+
     let journal: HeadlessJournal
-    var calls: [String] = []
-    var policyMarker = "initial"
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var calls: [String] {
+        state.withLock { $0.calls }
+    }
+
+    var policyMarker: String {
+        get { state.withLock { $0.policyMarker } }
+        set { state.withLock { $0.policyMarker = newValue } }
+    }
+
     init(journal: HeadlessJournal) {
         self.journal = journal
     }
 
+    private func recordCall(_ value: String) {
+        state.withLock { $0.calls.append(value) }
+    }
+
     func currentPromptDelivery() -> ClaudeHeadlessPromptDelivery {
         let marker = policyMarker
-        calls.append("prompt:\(marker)")
+        recordCall("prompt:\(marker)")
         return ClaudeHeadlessPromptDelivery(userMessage: { [self] user, _ in
-            calls.append("user:\(marker)")
+            recordCall("user:\(marker)")
             return user
         }, nativeSystemPromptOverride: { [self] _ in
-            calls.append("override:\(marker)")
+            recordCall("override:\(marker)")
             return nil
         })
     }
 
     func buildArguments(config: ClaudeCodeAgentConfig, context: ClaudeHeadlessAgentContext, resumeSessionID: String?, systemPromptOverride: String?) -> [String] {
-        calls.append("arguments:\(policyMarker)")
+        recordCall("arguments:\(policyMarker)")
         return []
     }
 
@@ -184,7 +203,7 @@ private final class HeadlessRecordingHost: ClaudeHeadlessHosting {
     }
 
     func expectedClientName(for variant: ClaudeCodeRuntimeVariant) -> String? {
-        calls.append("client")
+        recordCall("client")
         return "fixture-client"
     }
 
@@ -197,7 +216,7 @@ private final class HeadlessRecordingHost: ClaudeHeadlessHosting {
     }
 
     func startTracking(runID: UUID, clientNameHint: String, continuation: AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error>.Continuation) {
-        calls.append("tracking:\(clientNameHint)")
+        recordCall("tracking:\(clientNameHint)")
         continuation.yield(.init(type: "system", text: "tracking started"))
     }
 

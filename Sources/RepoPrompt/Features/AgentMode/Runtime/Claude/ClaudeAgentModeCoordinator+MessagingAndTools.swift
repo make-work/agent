@@ -735,6 +735,7 @@ extension ClaudeAgentModeCoordinator {
                     return .superseded
                 }
                 let instructions = agentModeInstructionInjection(for: session)
+                let promptDelivery = ClaudeAgentToolPreferences.agentModePromptDelivery()
                 guard let configurationProof,
                       configurationIsCurrent(),
                       !launchSettingsMismatch(),
@@ -756,7 +757,11 @@ extension ClaudeAgentModeCoordinator {
                 let oracle = announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
                 let ordinaryText = released.text(textWithNote)
-                let providerBoundText = announcing ? ordinaryText : providerBoundUserMessage(oracle?.decorating(ordinaryText) ?? ordinaryText, instructions: instructions)
+                let providerBoundText = announcing ? ordinaryText : providerBoundUserMessage(
+                    oracle?.decorating(ordinaryText) ?? ordinaryText,
+                    instructions: instructions,
+                    delivery: promptDelivery
+                )
                 let inputInbox = controllerListeners[session.tabID]?.subscription
                 inputInbox?.beginInputHandoff()
                 defer { inputInbox?.endInputHandoff() }
@@ -1568,17 +1573,24 @@ extension ClaudeAgentModeCoordinator {
         )
     }
 
-    func agentModeSystemPromptOverride(for session: AgentTabSession) -> String? {
-        ClaudeAgentToolPreferences.agentModePromptDelivery().nativeSystemPromptOverride(
+    func agentModeSystemPromptOverride(
+        for session: AgentTabSession,
+        promptDelivery: ClaudeAgentToolPreferences.AgentModePromptDelivery? = nil
+    ) -> String? {
+        (promptDelivery ?? ClaudeAgentToolPreferences.agentModePromptDelivery()).nativeSystemPromptOverride(
             instructions: agentModeInstructionInjection(for: session)
         )
     }
 
-    private func providerBoundUserMessage(_ outboundText: String, instructions: String) -> String {
+    private func providerBoundUserMessage(
+        _ outboundText: String,
+        instructions: String,
+        delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery
+    ) -> String {
         ClaudeCompatiblePluginBridge.providerBoundUserMessage(
             outboundText,
             instructions: instructions,
-            delivery: ClaudeAgentToolPreferences.agentModePromptDelivery()
+            delivery: delivery
         )
     }
 }

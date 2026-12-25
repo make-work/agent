@@ -516,6 +516,56 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         XCTAssertEqual(writes.count, 3)
     }
 
+    func testNativeControllerApprovalsAndMessagesCompleteWhileMainThreadIsBlocked() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(cooperativeInitFrame, to: controller)
+        let full = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "bypassPermissions", allowsSessionToolGrants: true)))
+        let applied = await controller.applyStagedPermissionPolicy(revision: full)
+        XCTAssertFalse(applied)
+
+        let permissionData = try JSONSerialization.data(withJSONObject: permissionFrame(id: "off-main-bash", tool: "Bash"))
+        let releaseMain = DispatchSemaphore(value: 0)
+        let outcome = try await Task.detached { () async throws -> (approved: Bool, admissionOnMain: Bool, writeCount: Int) in
+            defer { releaseMain.signal() }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    _ = releaseMain.wait(timeout: .now() + 10)
+                }
+            }
+
+            let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+            guard case let .applied(proof) = application else {
+                return (false, true, writes.count)
+            }
+            _ = try await controller.sendUserMessage("off-main message", configuration: proof, delivery: .standard)
+            await controller.test_receiveConfigurationResponseLine(permissionData)
+
+            var receipt: String?
+            for await event in await controller.events {
+                if case let .approvalRequest(request) = event {
+                    receipt = request.requestID.displayValue
+                    break
+                }
+            }
+            guard let receipt else { return (false, true, writes.count) }
+
+            let ranOnMain = OSAllocatedUnfairLock(initialState: true)
+            let approved = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { _ in
+                ranOnMain.withLock { $0 = Thread.isMainThread }
+                return .automatic
+            }
+            return (approved, ranOnMain.withLock { $0 }, writes.count)
+        }.value
+
+        XCTAssertTrue(outcome.approved, "Async admission must auto-approve off the main thread while main is blocked")
+        XCTAssertFalse(outcome.admissionOnMain, "Provider admission callback must not require the main thread")
+        XCTAssertEqual(outcome.writeCount, 2)
+    }
+
     func testRefusedSwitchToFullAccessKeepsToolsAllowedForTheSession() async throws {
         let controller = await controller()
         await controller.test_installConfigurationTransport(write: { _ in })

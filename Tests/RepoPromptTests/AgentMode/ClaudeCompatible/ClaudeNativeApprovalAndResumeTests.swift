@@ -4551,6 +4551,81 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await cleanup(f)
     }
 
+    func testClaudeTurnSettlesWhileMainThreadIsBlocked() async throws {
+        try XCTSkipIf(true, "Skipped until W4 switches Claude session runtime from @MainActor to @AgentSessionActor.")
+
+        let writes = ClaudeNativeApprovalAndResumeTests.WrittenLines()
+        let f = try await fixture(
+            config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default", allowNativeBashTool: false, mcpStrictMode: true),
+            write: { writes.append($0) }
+        )
+        let coordinator = f.harness.host.claudeCoordinator
+        coordinator.test_setControllerLaunchSettings(.init(
+            runtimeVariant: .standard,
+            workspacePath: nil,
+            permissionMode: "default",
+            allowNativeBashTool: false,
+            mcpStrictMode: true,
+            allowsSessionToolGrants: true
+        ), for: f.session)
+
+        let suite = "ClaudeBlockedMainTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        ClaudeAgentToolPreferences.setPermissionLevel(.fullAccess, defaults: defaults)
+        ClaudeAgentToolPreferences.setBashToolEnabled(false, defaults: defaults)
+        ClaudeAgentToolPreferences.setMCPStrictModeEnabled(true, defaults: defaults)
+        let preferences = AgentModeProviderBindingService(preferences: .init(defaults: defaults))
+        permissionPreferences = preferences
+        coordinator.installHostCapabilities(coordinator.hostCapabilities, providerBindingService: preferences)
+        coordinator.handlePermissionPreferencesChanged(for: f.session)
+        let settledPolicy = await coordinator.awaitPermissionUpdates(for: f.session, while: { true })
+        XCTAssertTrue(settledPolicy)
+
+        let assistantData = try JSONSerialization.data(withJSONObject: assistant("off-main reply"))
+        let permissionData = try JSONSerialization.data(withJSONObject: [
+            "type": "control_request",
+            "request_id": "off-main-bash",
+            "request": ["subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo ok"]]
+        ])
+        let resultData = try JSONSerialization.data(withJSONObject: result("off-main reply"))
+
+        let session = f.session
+        let controller = f.controller
+        let releaseMain = DispatchSemaphore(value: 0)
+        let completedWhileMainBlocked = await Task.detached { () -> Bool in
+            defer { releaseMain.signal() }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    _ = releaseMain.wait(timeout: .now() + 10)
+                }
+            }
+
+            await controller.test_receiveConfigurationResponseLine(assistantData)
+            await controller.test_receiveConfigurationResponseLine(permissionData)
+            await controller.test_receiveConfigurationResponseLine(resultData)
+
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while ContinuousClock.now < deadline {
+                let state = await session.runState
+                let hasTask = await session.agentTask != nil
+                if state == .completed && !hasTask && writes.count >= 1 {
+                    return true
+                }
+                await Task.yield()
+            }
+            return false
+        }.value
+
+        XCTAssertTrue(completedWhileMainBlocked, "Claude events, permission auto-approval, and turn settlement must finish off main")
+        XCTAssertEqual(f.session.runState, .completed)
+        XCTAssertTrue(f.session.items.contains { $0.kind == .assistant && $0.text.contains("off-main reply") })
+        XCTAssertTrue(f.session.pendingApprovals.isEmpty)
+        XCTAssertEqual(writes.count, 1)
+        await cleanup(f)
+    }
+
     func testMidTurnMessageWaitsForALowerLevelToBeConfirmed() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)

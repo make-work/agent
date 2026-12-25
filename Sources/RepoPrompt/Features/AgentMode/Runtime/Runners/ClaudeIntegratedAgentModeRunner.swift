@@ -826,20 +826,21 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
             case let .approvalRequest(request):
                 if case let .claudeControl(receipt) = request.requestID, let controller = session.claudeController {
-                    let isCurrent: @MainActor @Sendable () -> Bool = {
-                        !Task.isCancelled && session.claudeController === controller && session.runID == runID
-                            && session.activeRunAttemptID == runAttemptID
-                            && session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
-                    }
-                    if await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { appliedMode in
-                        guard isCurrent() else { return .stale }
-                        return claudeCoordinator.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                    if await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { [weak self, weak session] appliedMode in
+                        guard let self, let session else { return .stale }
+                        return await self.admitIncomingPermissionRequest(
+                            appliedMode: appliedMode, session: session, controller: controller,
+                            runID: runID, runAttemptID: runAttemptID, ingressOwner: ingressOwner
+                        )
                     }) {
                         // It never reaches the screen, so nothing else wakes a steer waiting for it.
                         session.monitorObservationSignal.send(())
                         continue eventLoop
                     }
-                    guard isCurrent() else { continue eventLoop }
+                    guard isCurrentIncomingPermission(
+                        session: session, controller: controller, runID: runID,
+                        runAttemptID: runAttemptID, ingressOwner: ingressOwner
+                    ) else { continue eventLoop }
                 }
                 if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: ownership, kind: .interaction, stage: .waitingForInteraction)
@@ -954,6 +955,33 @@ final class ClaudeIntegratedAgentModeRunner {
             errorText: ClaudeCoordinatorPolicy.unexpectedStreamEndMessage,
             shouldShutdownSession: false
         )
+    }
+
+    private func isCurrentIncomingPermission(
+        session: AgentTabSession,
+        controller: any NativeAgentRuntimeControlling,
+        runID: UUID,
+        runAttemptID: UUID,
+        ingressOwner: AgentRunOwnership
+    ) -> Bool {
+        !Task.isCancelled && session.claudeController === controller && session.runID == runID
+            && session.activeRunAttemptID == runAttemptID
+            && session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
+    }
+
+    private func admitIncomingPermissionRequest(
+        appliedMode: String,
+        session: AgentTabSession,
+        controller: any NativeAgentRuntimeControlling,
+        runID: UUID,
+        runAttemptID: UUID,
+        ingressOwner: AgentRunOwnership
+    ) -> NativeAgentRuntimePermissionAdmission {
+        guard isCurrentIncomingPermission(
+            session: session, controller: controller, runID: runID,
+            runAttemptID: runAttemptID, ingressOwner: ingressOwner
+        ) else { return .stale }
+        return claudeCoordinator.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
     }
 
     /// A plural answer is one boundary: retire every target before deciding whether to return.

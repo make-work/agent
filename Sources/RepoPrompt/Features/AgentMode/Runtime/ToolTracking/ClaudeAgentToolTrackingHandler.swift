@@ -357,15 +357,18 @@ final class ClaudeAgentToolTrackingHandler {
                 )
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let waiter = ackWaitersByID.removeValue(forKey: waiterID) {
-                    waiter.continuation.resume()
-                }
+            Task { [weak self] in
+                await self?.cancelAckWaiter(id: waiterID)
             }
         }
 
         try Task.checkCancellation()
+    }
+
+    private func cancelAckWaiter(id waiterID: UUID) {
+        if let waiter = ackWaitersByID.removeValue(forKey: waiterID) {
+            waiter.continuation.resume()
+        }
     }
 
     func explicitProviderToolResultAckSnapshot(
