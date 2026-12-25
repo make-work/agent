@@ -35,7 +35,7 @@ struct AgentPersistedLoadAttempt: Equatable {
     }
 }
 
-enum AgentPersistedLoadExit: Equatable {
+enum AgentPersistedLoadExit: Equatable, Sendable {
     case payloadApplied
     case missingPayload
     case loadFailed
@@ -49,13 +49,20 @@ struct AgentMissingPayloadOrigin: Equatable {
     let directory: URL
     let document: URL
 
-    @MainActor
-    init(writer: AgentSessionRuntimeStore.WriterIdentity, workspace: some AgentSessionWorkspaceTarget, document: URL) {
+    init(writer: AgentSessionRuntimeStore.WriterIdentity, directory: URL, document: URL) {
         self.writer = writer
-        directory = WorkspaceSessionSidecarMigration.workspaceDirectory(
-            for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
-        ).standardizedFileURL
+        self.directory = directory.standardizedFileURL
         self.document = document.standardizedFileURL
+    }
+
+    init(writer: AgentSessionRuntimeStore.WriterIdentity, workspace: some AgentSessionWorkspaceTarget, document: URL) {
+        self.init(
+            writer: writer,
+            directory: WorkspaceSessionSidecarMigration.workspaceDirectory(
+                for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
+            ),
+            document: document
+        )
     }
 }
 

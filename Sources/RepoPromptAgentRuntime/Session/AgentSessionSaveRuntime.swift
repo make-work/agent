@@ -17,7 +17,9 @@ package enum AgentSessionCreationSave {
 /// needed to build, write, validate configuration, or acknowledge a configured first save.
 @MainActor
 package enum AgentSessionSaveRuntime {
-    package struct PreparationFailure: LocalizedError {
+    package typealias CurrentNameProvider = @MainActor () -> String
+
+    package struct PreparationFailure: LocalizedError, Sendable {
         package let message: String
         package var errorDescription: String? {
             message
@@ -104,9 +106,9 @@ package enum AgentSessionSaveRuntime {
         canonicalItemCount: Int,
         writer: AgentSessionRuntimeStore.Writer,
         token: AgentSessionSaveCommitToken,
-        storageIsCurrent: () async -> Bool,
-        currentName: () -> String,
-        observingPhase: ((AgentSessionRequiredSavePhase) -> Void)? = nil,
+        storageIsCurrent: AgentSessionPayloadWriter.StorageCurrencyCheck,
+        currentName: CurrentNameProvider,
+        observingPhase: AgentSessionPayloadWriter.PhaseObserver? = nil,
         saver: AgentSessionPayloadWriter.Saver
     ) async throws -> Outcome {
         let session = writer.session

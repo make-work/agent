@@ -74,8 +74,10 @@ package enum AgentSessionRequiredSavePhase: Equatable {
 @MainActor
 package enum AgentSessionPayloadWriter {
     package typealias Saver = @MainActor (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
+    package typealias StorageCurrencyCheck = @MainActor () async -> Bool
+    package typealias PhaseObserver = @MainActor (AgentSessionRequiredSavePhase) -> Void
 
-    package enum Outcome {
+    package enum Outcome: Sendable {
         case rejectedBeforeWrite
         case supersededAfterWrite(URL)
         case written(URL)
@@ -88,8 +90,8 @@ package enum AgentSessionPayloadWriter {
         writer: AgentSessionRuntimeStore.Writer,
         token: AgentSessionSaveCommitToken,
         creationHandle: AgentSessionCreationHandle? = nil,
-        storageIsCurrent: () async -> Bool,
-        observingPhase: ((AgentSessionRequiredSavePhase) -> Void)? = nil,
+        storageIsCurrent: StorageCurrencyCheck,
+        observingPhase: PhaseObserver? = nil,
         saver: Saver
     ) async throws -> Outcome {
         // Validate payload placement as well as the capability. A valid capability cannot be

@@ -2,8 +2,8 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package struct AgentSessionPersistenceFailure: Error, Equatable {
-    package enum Operation: String, Equatable { case save, delete }
+package struct AgentSessionPersistenceFailure: Error, Equatable, Sendable {
+    package enum Operation: String, Equatable, Sendable { case save, delete }
     package let operation: Operation
     package let tabID: UUID
     package let message: String
@@ -15,13 +15,13 @@ package struct AgentSessionPersistenceFailure: Error, Equatable {
     }
 }
 
-package enum AgentSessionSaveResult {
+package enum AgentSessionSaveResult: Sendable {
     case saved, notRequired
     case deferred(String)
     case failed(AgentSessionPersistenceFailure)
 }
 
-package enum AgentSessionSaveKind {
+package enum AgentSessionSaveKind: Sendable {
     case required, periodic, quitting
 }
 
@@ -40,7 +40,8 @@ package final class AgentSessionPersistenceRuntime {
     package typealias TabSession = AgentTabSession
     package typealias SessionSaveCommitToken = AgentSessionSaveCommitToken
     package typealias RequiredSavePhase = AgentSessionRequiredSavePhase
-    package typealias Saver = @MainActor (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
+    package typealias Saver = AgentSessionPayloadWriter.Saver
+    package typealias Debounce = @MainActor () async throws -> Void
 
     /// Existing owner saves resolve their writer normally. A command's required write can only
     /// narrow that authority to the claim captured before any queue or preparation suspension.
@@ -70,43 +71,55 @@ package final class AgentSessionPersistenceRuntime {
 
     /// A point read from the existing canonical authority. No cached workspace or new catalog
     /// is kept here; IO placement is re-read before the write and before acknowledgment.
-    package struct CanonicalStorage {
-        package let workspaceID: UUID
-        package let readWorkspace: (UUID) async -> (any AgentSessionWorkspaceTarget)?
+    package struct CanonicalStorage: Sendable {
+        package typealias WorkspaceReader = @Sendable (UUID) async -> (any AgentSessionWorkspaceTarget)?
 
-        package init(workspaceID: UUID, readWorkspace: @escaping (UUID) async -> (any AgentSessionWorkspaceTarget)?) {
+        package let workspaceID: UUID
+        package let readWorkspace: WorkspaceReader
+
+        package init(workspaceID: UUID, readWorkspace: @escaping WorkspaceReader) {
             self.workspaceID = workspaceID
             self.readWorkspace = readWorkspace
         }
     }
 
+    @MainActor
     package struct Composition {
-        package let workspace: () -> (any AgentSessionWorkspaceTarget)?
-        package let workspaceWithID: (UUID) -> (any AgentSessionWorkspaceTarget)?
-        package let displayName: (UUID) -> String
-        package let isSuppressed: () -> Bool
-        package let bypassesSuppression: () -> Bool
-        package let isPreparedSavedHost: () -> Bool
-        package var saveAdmission: (AgentTabSession) -> String? = { _ in nil }
-        package let creationIsCurrent: (AgentSessionCreationHandle) -> Bool
-        package let admitBinding: (AgentTabSession) -> Admission?
-        package var isRestoringConfiguration: () -> Bool = { false }
+        package typealias WorkspaceLookup = @MainActor () -> (any AgentSessionWorkspaceTarget)?
+        package typealias WorkspaceByIDLookup = @MainActor (UUID) -> (any AgentSessionWorkspaceTarget)?
+        package typealias DisplayNameLookup = @MainActor (UUID) -> String
+        package typealias Flag = @MainActor () -> Bool
+        package typealias SaveAdmissionCheck = @MainActor (AgentTabSession) -> String?
+        package typealias CreationCurrencyCheck = @MainActor (AgentSessionCreationHandle) -> Bool
+        package typealias BindingAdmitter = @MainActor (AgentTabSession) -> Admission?
+        package typealias CanonicalDisplayNameLookup = @Sendable (any AgentSessionWorkspaceTarget, UUID) -> String?
+
+        package let workspace: WorkspaceLookup
+        package let workspaceWithID: WorkspaceByIDLookup
+        package let displayName: DisplayNameLookup
+        package let isSuppressed: Flag
+        package let bypassesSuppression: Flag
+        package let isPreparedSavedHost: Flag
+        package var saveAdmission: SaveAdmissionCheck = { _ in nil }
+        package let creationIsCurrent: CreationCurrencyCheck
+        package let admitBinding: BindingAdmitter
+        package var isRestoringConfiguration: Flag = { false }
         package var canonicalStorage: CanonicalStorage?
-        package var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+        package var canonicalDisplayName: CanonicalDisplayNameLookup?
 
         package init(
-            workspace: @escaping () -> (any AgentSessionWorkspaceTarget)?,
-            workspaceWithID: @escaping (UUID) -> (any AgentSessionWorkspaceTarget)?,
-            displayName: @escaping (UUID) -> String,
-            isSuppressed: @escaping () -> Bool,
-            bypassesSuppression: @escaping () -> Bool,
-            isPreparedSavedHost: @escaping () -> Bool,
-            saveAdmission: @escaping (AgentTabSession) -> String? = { _ in nil },
-            creationIsCurrent: @escaping (AgentSessionCreationHandle) -> Bool,
-            admitBinding: @escaping (AgentTabSession) -> Admission?,
-            isRestoringConfiguration: @escaping () -> Bool = { false },
+            workspace: @escaping WorkspaceLookup,
+            workspaceWithID: @escaping WorkspaceByIDLookup,
+            displayName: @escaping DisplayNameLookup,
+            isSuppressed: @escaping Flag,
+            bypassesSuppression: @escaping Flag,
+            isPreparedSavedHost: @escaping Flag,
+            saveAdmission: @escaping SaveAdmissionCheck = { _ in nil },
+            creationIsCurrent: @escaping CreationCurrencyCheck,
+            admitBinding: @escaping BindingAdmitter,
+            isRestoringConfiguration: @escaping Flag = { false },
             canonicalStorage: CanonicalStorage? = nil,
-            canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)? = nil
+            canonicalDisplayName: CanonicalDisplayNameLookup? = nil
         ) {
             self.workspace = workspace
             self.workspaceWithID = workspaceWithID
@@ -120,6 +133,35 @@ package final class AgentSessionPersistenceRuntime {
             self.isRestoringConfiguration = isRestoringConfiguration
             self.canonicalStorage = canonicalStorage
             self.canonicalDisplayName = canonicalDisplayName
+        }
+
+        package static func withValues(
+            workspace: (any AgentSessionWorkspaceTarget)? = nil,
+            displayName: String = AgentSessionRestoreSupport.normalizedSessionTitle(nil),
+            isSuppressed: Bool = false,
+            bypassesSuppression: Bool = false,
+            isPreparedSavedHost: Bool = true,
+            isRestoringConfiguration: Bool = false,
+            saveAdmission: @escaping SaveAdmissionCheck = { _ in nil },
+            creationIsCurrent: @escaping CreationCurrencyCheck,
+            admitBinding: @escaping BindingAdmitter,
+            canonicalStorage: CanonicalStorage? = nil,
+            canonicalDisplayName: CanonicalDisplayNameLookup? = nil
+        ) -> Self {
+            .init(
+                workspace: { workspace },
+                workspaceWithID: { id in workspace?.id == id ? workspace : nil },
+                displayName: { _ in displayName },
+                isSuppressed: { isSuppressed },
+                bypassesSuppression: { bypassesSuppression },
+                isPreparedSavedHost: { isPreparedSavedHost },
+                saveAdmission: saveAdmission,
+                creationIsCurrent: creationIsCurrent,
+                admitBinding: admitBinding,
+                isRestoringConfiguration: { isRestoringConfiguration },
+                canonicalStorage: canonicalStorage,
+                canonicalDisplayName: canonicalDisplayName
+            )
         }
 
         package func displayName(for tabID: UUID, in workspace: any AgentSessionWorkspaceTarget) -> String {
@@ -146,18 +188,23 @@ package final class AgentSessionPersistenceRuntime {
     }
 
     package struct Presentation {
-        package let currentTabID: () -> UUID?
-        package let isActivelyPresenting: (AgentTabSession) -> Bool
-        package let didRefreshDerivedState: (AgentTabSession) -> Void
-        package let requestRefresh: (AgentTabSession) -> Void
-        package let didCommit: (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+        package typealias TabIDLookup = @MainActor () -> UUID?
+        package typealias SessionPredicate = @MainActor (AgentTabSession) -> Bool
+        package typealias SessionAction = @MainActor (AgentTabSession) -> Void
+        package typealias CommitHandler = @MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+
+        package let currentTabID: TabIDLookup
+        package let isActivelyPresenting: SessionPredicate
+        package let didRefreshDerivedState: SessionAction
+        package let requestRefresh: SessionAction
+        package let didCommit: CommitHandler
 
         package init(
-            currentTabID: @escaping () -> UUID?,
-            isActivelyPresenting: @escaping (AgentTabSession) -> Bool,
-            didRefreshDerivedState: @escaping (AgentTabSession) -> Void,
-            requestRefresh: @escaping (AgentTabSession) -> Void,
-            didCommit: @escaping (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+            currentTabID: @escaping TabIDLookup,
+            isActivelyPresenting: @escaping SessionPredicate,
+            didRefreshDerivedState: @escaping SessionAction,
+            requestRefresh: @escaping SessionAction,
+            didCommit: @escaping CommitHandler
         ) {
             self.currentTabID = currentTabID
             self.isActivelyPresenting = isActivelyPresenting
@@ -202,7 +249,7 @@ package final class AgentSessionPersistenceRuntime {
         package var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)?
     #endif
 
-    package var debounce: () async throws -> Void = { try await Task.sleep(nanoseconds: 1_000_000_000) }
+    package var debounce: Debounce = { try await Task.sleep(nanoseconds: 1_000_000_000) }
     private var sessions: [UUID: AgentTabSession] {
         scope?.sessions ?? [:]
     }
@@ -677,7 +724,9 @@ package final class AgentSessionPersistenceRuntime {
                     return true
                 },
                 currentName: { displayName(in: lastValidatedWorkspace) },
-                observingPhase: observingPhase,
+                observingPhase: observingPhase.map { observer -> AgentSessionPayloadWriter.PhaseObserver in
+                    { phase in observer(phase) }
+                },
                 saver: saver
             )
             let receipt: AgentSessionSaveRuntime.Receipt
@@ -901,7 +950,7 @@ package final class AgentSessionPersistenceRuntime {
     /// ordinary save, never invent a retry on behalf of a stale exact operation.
     private func withPreservedOwnerDebounce<Value>(
         for session: TabSession, writer: AgentSessionRuntimeStore.Writer,
-        operation: () async -> Value
+        operation: @MainActor () async -> Value
     ) async -> Value {
         let binding = session.persistentSessionBindingIdentity
         let hadPendingDebounce = session.saveDebounceRequestID != nil
