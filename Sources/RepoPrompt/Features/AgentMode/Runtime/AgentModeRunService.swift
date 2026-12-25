@@ -1154,8 +1154,7 @@ final class AgentModeRunService {
         // that never crossed that boundary and whose original writer still owns cleanup.
         let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
         if !unsent.isEmpty, session.holdWaitingMessages() { hooks.presentation.requestUIRefresh(session, true) }
-        let returned = unsent.filter { !$0.draftText.isEmpty || !$0.attachments.isEmpty || !$0.taggedFileAttachments.isEmpty }
-        session.withdrawUnsentRows(Set(returned.compactMap(\.optimisticUserItemID)))
+        withdrawUnsentClaudeRows(unsent, session: session)
         restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
         let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, unsent.map(\.returnedInput))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1163,6 +1162,14 @@ final class AgentModeRunService {
         guard !drafts.isEmpty else { return }
         let combined = drafts.joined(separator: "\n")
         hooks.queuedWorkRecovery.restoreDraftText(session, combined, "Restored queued steering messages", strategy)
+    }
+
+    private func withdrawUnsentClaudeRows(_ unsent: [AgentTabSession.ClaudeSteeringInstruction], session: AgentTabSession) {
+        // Managed messages have no draft to restore or trigger a compensating save.
+        if session.withdrawUnsentRows(Set(unsent.compactMap(\.optimisticUserItemID)), includingNonLocal: true) {
+            hooks.persistence.scheduleSave(session)
+            hooks.presentation.requestUIRefresh(session, true)
+        }
     }
 
     /// Takes the messages no provider has out of a closing chat, in the order sent, with their rows.
@@ -1174,9 +1181,10 @@ final class AgentModeRunService {
         var unsent = (followUps + takeScheduledACPFollowUps(session)).flatMap(\.restorableDrafts)
         unsent += session.pendingACPSteeringInstructions
             .filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }.map(\.returnedInput)
-        unsent += session.pendingClaudeSteeringInstructions
-            .filter { $0.runtimeInputAdmission?.ownsCleanup() != false }.map(\.returnedInput)
         session.withdrawUnsentRows(Set(unsent.compactMap { $0.draft.queuedID }))
+        let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
+        withdrawUnsentClaudeRows(claude, session: session)
+        unsent += claude.map(\.returnedInput)
         // Codex withdraws its own rows when it empties this queue.
         for entry in session.codexFallbackQueue {
             guard case .manual = entry.origin else { continue }
@@ -1249,6 +1257,7 @@ final class AgentModeRunService {
         let acp = session.pendingACPSteeringInstructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
         // Files prepend, so the steers' files go last to end up above the queue's, like their text.
         let followUps = restoreLocalFollowUpInputs(session)
+        withdrawUnsentClaudeRows(claude, session: session)
         restoreQueuedFiles(
             session: session, attachments: claude.flatMap(\.attachments) + acp.flatMap(\.attachments),
             tags: claude.flatMap(\.taggedFileAttachments) + acp.flatMap(\.taggedFileAttachments)

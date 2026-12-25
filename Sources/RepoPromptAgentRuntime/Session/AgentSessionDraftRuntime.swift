@@ -552,18 +552,29 @@ package final class AgentSessionDraftRuntime {
 }
 
 package extension AgentTabSession {
-    /// Removes the rows of messages that go back to the composer. Left here they would look sent.
+    /// Draft recovery owns only local rows. A provider queue can also prove nonlocal input was never written.
     @discardableResult
-    func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
-        let rows = items.filter { ids.contains($0.id) && $0.kind == .user && !$0.hasNonLocalProvenance }.map(\.id)
+    func withdrawUnsentRows(_ ids: Set<UUID>, includingNonLocal: Bool = false) -> Bool {
+        guard !ids.isEmpty else { return false }
+        var rows = items.filter { ids.contains($0.id) && $0.kind == .user && (includingNonLocal || !$0.hasNonLocalProvenance) }.map(\.id)
+        if rows.count < ids.count {
+            // Older requests may already live only in the compacted transcript.
+            let missing = ids.subtracting(items.map(\.id))
+            rows += transcript.turns.compactMap { turn in
+                guard let request = turn.request, missing.contains(request.id),
+                      includingNonLocal || !request.hasNonLocalProvenance else { return nil }
+                return request.id
+            }
+        }
         guard !rows.isEmpty else { return false }
         for id in rows.reversed() {
+            retireRequestTurn(id)
             // Each removal can rebuild the chat at once and trim older rows, which moves the others.
             guard let index = items.lastIndex(where: { $0.id == id }) else { continue }
-            retireRequestTurn(id)
             _ = removeItem(at: index)
         }
-        pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
+        let withdrawn = Set(rows)
+        pendingTurnRuntimeAnchors.removeAll { withdrawn.contains($0.userItemID) }
         isDirty = true
         return true
     }
@@ -571,11 +582,13 @@ package extension AgentTabSession {
     /// Call right before removing the row of a message taken back, since the removal can trigger a refresh.
     /// The positional merge would otherwise keep this turn, or fill its slot with the next request and
     /// retain that request twice. Output below the message is still in `items` and is rebuilt from there.
-    /// A compacted turn cannot be rebuilt and stays.
+    /// A compacted turn cannot be rebuilt, so preserve its output and retire only its request.
     func retireRequestTurn(_ id: UUID) {
         let turns = transcript.turns
-        guard let slot = turns.firstIndex(where: { $0.request?.id == id && $0.retentionTier == .full }) else { return }
-        if slot == turns.firstIndex(where: { $0.retentionTier == .full }), let reply = leadingResponse(excluding: id) {
+        guard let slot = turns.firstIndex(where: { $0.request?.id == id }) else { return }
+        if turns[slot].retentionTier != .full {
+            transcript.turns[slot].request = nil
+        } else if slot == turns.firstIndex(where: { $0.retentionTier == .full }), let reply = leadingResponse(excluding: id) {
             // Exposing a reply creates a requestless turn before the next request.
             transcript.turns[slot] = .init(id: reply.id, startedAt: reply.timestamp)
         } else {

@@ -361,6 +361,25 @@
             XCTAssertEqual(Set(shownMessages().map(\.id)).count, shownMessages().count, "Nothing is shown twice")
         }
 
+        func testWithdrawingAnOlderRequestPreservesItsCompactedAnswerInTheNextSave() throws {
+            let chat = makeFixture().twin
+            let waiting = AgentChatItem.user("Second waiting", sequenceIndex: 240)
+            append(finishedTurns(60) + [waiting], to: chat)
+            rebuildDirectly(chat)
+            var older = try XCTUnwrap(chat.transcript.turns.first { $0.retentionTier != .full && $0.request != nil })
+            let id = try XCTUnwrap(older.request?.id)
+            XCTAssertFalse(chat.items.contains { $0.id == id })
+            older.request = nil
+
+            XCTAssertTrue(chat.withdrawUnsentRows([id, waiting.id]))
+            let saved = AgentSessionTranscriptRefreshRuntime.persistableTranscriptSnapshot(
+                for: chat, workingItems: chat.items, existingTranscript: chat.transcript, importPolicy: .canonical
+            )
+            XCTAssertFalse(saved.transcript.hasRequest(id))
+            XCTAssertFalse(saved.transcript.hasRequest(waiting.id))
+            XCTAssertEqual(saved.transcript.turns.first { $0.id == older.id }, older)
+        }
+
         func testWithdrawingTwoRequestsSurvivesARebuildThatTrimsOlderRows() {
             let chat = makeFixture().twin
             let waiting = [AgentChatItem.user("First waiting"), .user("Second waiting")]

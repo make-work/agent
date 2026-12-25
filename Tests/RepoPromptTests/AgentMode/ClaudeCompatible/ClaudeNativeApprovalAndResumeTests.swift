@@ -1537,7 +1537,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("host input is registered") { !session.claudeExpectedTurnIDs.isEmpty }
         let originalMessages = await controller.sentMessages
         h.host.storeDraftText(for: session.tabID, "private composer")
-        let managedRow = AgentChatItem.user("managed recovery witness", sequenceIndex: session.nextSequenceIndex)
+        let managedRow = AgentChatItem.user(
+            "unsent direction", sequenceIndex: session.nextSequenceIndex,
+            crossSessionAttribution: .init(sourceSessionID: UUID(), sourceName: "Observer", linkID: UUID())
+        )
         session.appendItem(managedRow)
         session.pendingClaudeSteeringInstructions.append(.init(
             id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
@@ -1555,7 +1558,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), "private composer")
         XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
-        XCTAssertTrue(session.items.contains { $0.id == managedRow.id }, "The accepted managed row remains the recovery witness, never a composer draft")
+        XCTAssertFalse(session.items.contains { $0.id == managedRow.id }, "The managed message never reached the provider")
         await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
