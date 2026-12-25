@@ -1763,80 +1763,30 @@ import XCTest
             return limit
         }
 
-        /// 40 windows share one workspace of 350 tabs and about 3.4 MB, each showing its own chat, because every
-        /// save reads that whole file. "Saved chat 40" is open too, long and idle, to switch to. The other 10
-        /// each show a Git worktree workspace with 365 saved chats.
+        /// Opens the windows of `FullSizeProfile`, with "Saved chat 40" open too, long and idle, to switch to. The workspaces that have a window of their own show a Git worktree.
         private func openLoadWindows(
             fixture: DurableAgentAdmissionFixture,
             git: ReviewGitRepositoryFixture
         ) async throws -> [LoadWindow] {
             let repository = try git.makeRepository(named: "repository", files: ["README.md": "fixture\n"])
-            let savedItems = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: 3)
-            let savedTranscript = AgentTranscriptIO.buildTranscript(
-                from: savedItems.items, terminalState: .completed, nextSequenceIndex: savedItems.nextSequenceIndex, compact: true
-            )
             let longItems = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: 100)
-            let longTranscript = AgentTranscriptIO.buildTranscript(
-                from: longItems.items, terminalState: .completed, nextSequenceIndex: longItems.nextSequenceIndex, compact: true
-            )
-            let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: fixture.window.windowID)
-            var placements: [(workspaceID: UUID, tabID: UUID)] = []
-            for index in 0 ... 10 {
-                let isShared = index == 0
-                var root = repository
-                if !isShared {
-                    root = git.sandbox.appendingPathComponent("worktree-\(index)")
-                    try git.runGit(["worktree", "add", "--detach", root.path, "HEAD"], at: repository)
-                }
-                let saved = (0 ..< (isShared ? 350 : 365)).map {
-                    AgentSession(
-                        id: UUID(), name: "Saved chat \($0)", transcript: isShared && $0 == 40 ? longTranscript : savedTranscript
-                    )
-                }
-                let tabs = saved.enumerated().map { offset, session in
-                    let isOpen = offset < (isShared ? 41 : 1)
-                    // A fixed folder keeps the file size the same wherever the test runs. These tabs stay closed.
-                    let folder = "/Users/developer/projects/example/Sources/Feature\(offset % 20)"
-                    let paths = isShared && !isOpen ? (0 ..< 46).map { "\(folder)/Component\($0).swift" } : []
-                    let ranges = [1, 101, 201].map { LineRange(start: $0, end: $0 + 40) }
-                    return ComposeTabState(
-                        name: session.name,
-                        activeAgentSessionID: session.id,
-                        selection: StoredSelection(selectedPaths: paths, slices: Dictionary(uniqueKeysWithValues: paths.map { ($0, ranges) }))
-                    )
-                }
-                let open = Array(tabs.prefix(isShared ? 41 : 1))
-                let workspace = WorkspaceModel(
-                    name: "Load \(index)",
-                    repoPaths: [root.path],
-                    composeTabs: open,
-                    activeComposeTabID: open[0].id,
-                    stashedTabs: tabs.dropFirst(open.count).map { StashedTab(tab: $0) }
+            let placements = try await FullSizeProfile.write(
+                to: DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: fixture.window.windowID),
+                chats: .shared,
+                root: { index in
+                    guard index > 0 else { return repository.path }
+                    let worktree = git.sandbox.appendingPathComponent("worktree-\(index)")
+                    try git.runGit(["worktree", "add", "--detach", worktree.path, "HEAD"], at: repository)
+                    return worktree.path
+                },
+                fileURL: { fixture.window.workspaceManager.workspaceFileURL(for: $0) },
+                idleTranscript: AgentTranscriptIO.buildTranscript(
+                    from: longItems.items, terminalState: .completed, nextSequenceIndex: longItems.nextSequenceIndex, compact: true
                 )
-                let url = fixture.window.workspaceManager.workspaceFileURL(for: workspace)
-                guard try await authority.create(workspace, fileURL: url).disposition == .applied else {
-                    throw AdmissionTestError.fixtureSetup("load workspace \(index) was not created")
-                }
-                await WorkspaceDiskWriterComposition.processWriter.flush(url: url)
-                if isShared {
-                    let snapshot = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
-                    let bytes = try XCTUnwrap(snapshot).document.documentBytes.count
-                    print("MAIN_THREAD_WORKSPACE bytes=\(bytes) tabs=\(tabs.count)")
-                    XCTAssertTrue((3_000_000 ... 3_800_000).contains(bytes), "The shared workspace is \(bytes) bytes")
-                }
-                for (tab, chat) in zip(tabs, saved) {
-                    var session = chat
-                    session.workspaceID = workspace.id
-                    session.composeTabID = tab.id
-                    _ = try await AgentSessionDataService.shared.saveAgentSession(
-                        session, for: workspace, preparation: .alreadyCanonicalTranscript
-                    )
-                }
-                placements += open.prefix(40).map { (workspaceID: workspace.id, tabID: $0.id) }
-            }
+            )
 
             var windows: [LoadWindow] = []
-            for (workspaceID, tabID) in placements {
+            for (workspaceID, tabID) in placements.map({ ($0.workspace.id, $0.tabID) }) {
                 // Discovery stays off, so no provider is started.
                 let state = try await fixture.makePeerWindow(showing: workspaceID, discoversProviderModels: false)
                 await state.promptManager.switchComposeTab(tabID)
