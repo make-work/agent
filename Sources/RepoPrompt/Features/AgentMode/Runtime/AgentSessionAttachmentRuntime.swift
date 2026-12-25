@@ -293,10 +293,7 @@ final class AgentSessionAttachmentRuntime {
                 items[index].attachments = repaired(items[index].attachments)
             }
         }
-        if !AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-            for: session,
-            projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)
-        ) {
+        if !AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session) {
             // Drain pending working-row mutations before committing canonical-only repairs.
             AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
         }

@@ -458,9 +458,9 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let first = AgentTranscriptProjectionBuilder.buildWithCaches(from: original, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
         var changed = original
         changed.turns[1].responseSpans[1].quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: nil)
-        let reused = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: first.projection, previousProtection: .none, previousExcludingQuiet: true, previousReplyPresentation: true, reusableFrozenPrefixTurnCount: 1, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true))
+        let reused = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: first.projection, previousExcludingQuiet: true, previousReplyPresentation: true, reusableFrozenPrefixTurnCount: 1, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true))
         let fresh = AgentTranscriptProjectionBuilder.buildWithCaches(from: changed, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
-        let wrongMode = AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: first.projection, previousProtection: .none, previousExcludingQuiet: false, previousReplyPresentation: true, reusableFrozenPrefixTurnCount: 1, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true)
+        let wrongMode = AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: first.projection, previousExcludingQuiet: false, previousReplyPresentation: true, reusableFrozenPrefixTurnCount: 1, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true)
         XCTAssertNil(wrongMode)
         XCTAssertEqual(reused.projection, fresh.projection)
         XCTAssertGreaterThan(first.projection.workingBlocks.count, reused.projection.workingBlocks.count)
@@ -545,7 +545,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let before = AgentTranscriptProjectionBuilder.buildWithCaches(from: original, turnCaches: [:])
         var changed = original
         changed.turns[1].startedAt = changed.turns[1].startedAt.addingTimeInterval(300)
-        let reused = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: before.projection, previousProtection: .none, reusableFrozenPrefixTurnCount: 1, turnCaches: before.updatedTurnCaches))
+        let reused = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: before.projection, reusableFrozenPrefixTurnCount: 1, turnCaches: before.updatedTurnCaches))
         let fresh = AgentTranscriptProjectionBuilder.buildWithCaches(from: changed, turnCaches: [:])
         XCTAssertEqual(reused.projection, fresh.projection)
         XCTAssertEqual(reused.projection.workingBlocks.flatMap(\.rows).first { $0.text == "synthetic" }?.timestamp, changed.turns[1].startedAt)

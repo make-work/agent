@@ -280,23 +280,11 @@ package enum AgentSessionRestoreSupport {
             && session.itemCount == 0
     }
 
-    package static func transcriptProjectionProtection(
-        for transcript: AgentTranscript,
-        viewportState: AgentTranscriptViewportState
-    ) -> AgentTranscriptProjectionProtection {
-        guard !transcript.turns.isEmpty else { return .none }
-        return AgentTranscriptProjectionBuilder.projectionProtection(
-            for: transcript,
-            viewportState: viewportState
-        )
-    }
-
     package static func buildTranscriptPresentation(
         from transcript: AgentTranscript,
         sourceItems: [AgentChatItem],
         selectedAgent: AgentProviderKind,
         previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
-        projectionProtection: AgentTranscriptProjectionProtection,
         isCompressedHistoryRevealed: Bool,
         isColdLoad: Bool
     ) -> AgentBuiltTranscriptPresentation {
@@ -305,7 +293,6 @@ package enum AgentSessionRestoreSupport {
             sourceItems: sourceItems,
             selectedAgent: selectedAgent,
             previousPerformanceSnapshot: previousPerformanceSnapshot,
-            projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: isCompressedHistoryRevealed,
             isColdLoad: isColdLoad
         )

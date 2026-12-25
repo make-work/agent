@@ -584,7 +584,7 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             }
             XCTAssertTrue(observedSeal)
             XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: UInt64(wake), ordinaryThrough: 0))
-            XCTAssertEqual(f.session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: f.session, projectionProtection: f.session.transcriptProjectionProtection))
+            XCTAssertEqual(f.session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: f.session))
             XCTAssertEqual(f.session.transcript.turns.last?.retentionTier, .full)
             XCTAssertEqual(f.session.transcript.turns.last?.quietLocal?.completedAt, initialCompletedAt)
             previousWakeIDs.insert(f.wakeID)

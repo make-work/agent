@@ -38,7 +38,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let existingTranscript = session.transcript
         let previousBaseProjection = session.baseTranscriptProjection
         let previousProjection = session.transcriptProjection
-        let previousProjectionProtection = session.transcriptProjectionProtection
         if !session.runState.isActive {
             let repairedCount = AgentTranscriptIO.finalizePendingToolCalls(
                 in: &workingItemsSnapshot,
@@ -64,10 +63,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 #endif
             }
         }
-        var projectionProtection = transcriptProjectionProtection(
-            for: session,
-            transcript: session.transcript
-        )
         let importPolicy = AgentTranscriptImportPolicy.liveSession(
             hidePendingQuestionToolCall: session.hasPendingQuestionUI
         )
@@ -77,16 +72,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
             let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
             refreshDerivedTranscriptState(for: session, reason: scheduledReason)
             didRefreshDerivedState(session)
-            projectionProtection = transcriptProjectionProtection(
-                for: session,
-                transcript: session.transcript
-            )
         }
-        let canReusePresentation = !shouldRefreshAfterPreparation
-            && canReuseDerivedTranscriptForSave(
-                for: session,
-                projectionProtection: projectionProtection
-            )
+        let canReusePresentation = !shouldRefreshAfterPreparation && isDerivedTranscriptCurrent(for: session)
         let builtPresentation: AgentBuiltTranscriptPresentation?
         let persistableSnapshot: AgentPersistableTranscriptSnapshot
         if canReusePresentation {
@@ -98,8 +85,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 workingItems: workingItemsSnapshot,
                 terminalState: session.runState,
                 nextSequenceIndex: session.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+                policy: importPolicy
             )
             let appliedPresentation = applyTranscriptPresentation(
                 transcriptSnapshot,
@@ -126,8 +112,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 for: session,
                 workingItems: workingItemsSnapshot,
                 existingTranscript: existingTranscript,
-                importPolicy: importPolicy,
-                projectionProtection: projectionProtection
+                importPolicy: importPolicy
             )
             // The file now holds more than the applied transcript. Until a full rebuild is applied,
             // no periodic save may write that older transcript over it.
@@ -148,7 +133,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             session.transcript != existingTranscript
                 || session.baseTranscriptProjection != previousBaseProjection
                 || session.transcriptProjection != previousProjection
-                || session.transcriptProjectionProtection != previousProjectionProtection
         )
         if isActiveOwnedForSave, let builtPresentation {
             let shouldReconcileWorkingItems = session.items == workingItemsSnapshot
@@ -166,10 +150,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 )
                 if trimmedWorkingItems != session.items {
                     session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
-                    markDerivedTranscriptSynchronized(
-                        for: session,
-                        projectionProtection: builtPresentation.projectionProtection
-                    )
+                    markDerivedTranscriptSynchronized(for: session)
                     workingItemsSnapshot = trimmedWorkingItems
                     shouldRefreshAfterPreparation = true
                 }
@@ -192,8 +173,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         #endif
     }
 
-    private static func markDerivedTranscriptSynchronized(for session: AgentTabSession, projectionProtection: AgentTranscriptProjectionProtection) {
-        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
+    private static func markDerivedTranscriptSynchronized(for session: AgentTabSession) {
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session)
     }
 
     private static func retireScheduledRefresh(for session: AgentTabSession) {
@@ -220,7 +201,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let archivedSnapshot: AgentArchivedTranscriptSnapshot
         let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
         let turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache]
-        let previousProjectionProtection: AgentTranscriptProjectionProtection
         let performanceSnapshot: AgentTranscriptPerformanceSnapshot
         let isCompressedHistoryRevealed: Bool
         let quietDisplayCandidate: AgentRunQuietDisplayCandidate?
@@ -273,10 +253,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             reason: reason,
             items: session.items,
             mutationSummary: reason == .liveMutation ? session.pendingSourceItemsMutationSummary : nil,
-            syncState: AgentSessionTranscriptRuntime.syncState(
-                for: session,
-                projectionProtection: transcriptProjectionProtection(for: session)
-            ),
+            syncState: AgentSessionTranscriptRuntime.syncState(for: session),
             hasPendingAskUser: session.pendingAskUser != nil,
             payloadByItemID: session.ephemeralToolResultPayloadByItemID,
             payloadRevisionByItemID: session.ephemeralToolResultPayloadRevisionByItemID,
@@ -288,7 +265,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             archivedSnapshot: session.archivedTranscriptSnapshot,
             analyticsSnapshot: session.transcriptAnalyticsSnapshot,
             turnProjectionCaches: session.turnProjectionCaches,
-            previousProjectionProtection: session.transcriptProjectionProtection,
             performanceSnapshot: session.transcriptPerformanceSnapshot,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             quietDisplayCandidate: session.quietDisplayCandidate,
@@ -303,7 +279,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let workingItemsSnapshot = input.items
         let existingTranscript = input.transcript
         let pendingMutationSummary = input.mutationSummary
-        let projectionProtection = input.syncState.projectionProtection
         #if DEBUG
             let debugMetricsEnabled = AgentTranscriptDebugInstrumentation.isEnabled
             let debugPendingMutationSummary: String?
@@ -337,7 +312,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     "runState=\(input.syncState.runState.rawValue)",
                     "agent=\(input.syncState.selectedAgent.rawValue)",
                     "hidePendingQuestion=\(input.syncState.hidePendingQuestionToolCall)",
-                    "projectionProtection=\(String(describing: projectionProtection))",
                     "compressedRevealed=\(input.isCompressedHistoryRevealed)"
                 ])
             } else {
@@ -389,8 +363,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 earliestChangedIndex: mutationSummary.earliestChangedIndex,
                 terminalState: input.syncState.runState,
                 nextSequenceIndex: input.syncState.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+                policy: importPolicy
             ) {
                 importedTranscript = incrementalUpdate.transcript
                 if incrementalUpdate.preservedAllPrecedingTurns,
@@ -419,8 +392,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     workingItems: workingItemsSnapshot,
                     terminalState: input.syncState.runState,
                     nextSequenceIndex: input.syncState.nextSequenceIndex,
-                    policy: importPolicy,
-                    protection: projectionProtection
+                    policy: importPolicy
                 )
                 importedTranscript = rebuilt.transcript
                 if rebuilt.preservedFrozenPrefixTurnCount > 0 {
@@ -463,8 +435,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 workingItems: workingItemsSnapshot,
                 terminalState: input.syncState.runState,
                 nextSequenceIndex: input.syncState.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+                policy: importPolicy
             )
             importedTranscript = rebuilt.transcript
             if reason != .coldLoad, rebuilt.preservedFrozenPrefixTurnCount > 0 {
@@ -484,7 +455,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     nextSequenceIndex: input.syncState.nextSequenceIndex,
                     runState: input.syncState.runState.rawValue,
                     selectedAgent: input.syncState.selectedAgent.rawValue,
-                    projectionProtection: String(describing: projectionProtection),
                     pendingMutationSummary: debugPendingMutationSummary,
                     incrementalPath: debugIncrementalPath,
                     inputSignature: debugRefreshInputSignature
@@ -523,8 +493,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             previousArchivedSnapshot: input.archivedSnapshot,
             previousAnalyticsSnapshot: input.analyticsSnapshot,
             previousTurnProjectionCaches: input.turnProjectionCaches,
-            previousProjectionProtection: input.previousProjectionProtection,
-            projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: input.isCompressedHistoryRevealed,
             isColdLoad: reason == .coldLoad,
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
@@ -567,7 +535,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
     /// since the copy; added or updated output is fine, because the next rebuild covers it.
     /// A retry also accepts messages and inserted or removed rows, which a running agent can cause
     /// faster than a long chat is built. The next rebuild is then a full one.
-    /// Scrolling may have moved projection protection to another turn; the caller then rebuilds once more.
     static func canApplyRebuild(
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
@@ -719,10 +686,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             else {
                 return false
             }
-            markDerivedTranscriptSynchronized(
-                for: session,
-                projectionProtection: builtPresentation.projectionProtection
-            )
+            markDerivedTranscriptSynchronized(for: session)
             return true
         }()
         if !didApplyIncrementalSummaryOnlyCompaction,
@@ -739,10 +703,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 )
             if canApplyWorkingItems, trimmedWorkingItems != session.items {
                 session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
-                markDerivedTranscriptSynchronized(
-                    for: session,
-                    projectionProtection: builtPresentation.projectionProtection
-                )
+                markDerivedTranscriptSynchronized(for: session)
             }
         }
         #if DEBUG || EDIT_FLOW_PERF
@@ -866,27 +827,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         return nil
     }
 
-    package nonisolated static func transcriptProjectionProtection(
-        for transcript: AgentTranscript,
-        viewportState: AgentTranscriptViewportState
-    ) -> AgentTranscriptProjectionProtection {
-        guard !transcript.turns.isEmpty else { return .none }
-        return AgentTranscriptProjectionBuilder.projectionProtection(
-            for: transcript,
-            viewportState: viewportState
-        )
-    }
-
-    package static func transcriptProjectionProtection(
-        for session: AgentTabSession,
-        transcript: AgentTranscript? = nil
-    ) -> AgentTranscriptProjectionProtection {
-        transcriptProjectionProtection(
-            for: transcript ?? session.transcript,
-            viewportState: session.transcriptViewportState
-        )
-    }
-
     private nonisolated static func persistableSnapshot(
         from transcript: AgentTranscript,
         previousSanitizedTranscript: AgentTranscript?,
@@ -920,16 +860,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
         for session: AgentTabSession,
         workingItems: [AgentChatItem],
         existingTranscript: AgentTranscript,
-        importPolicy: AgentTranscriptImportPolicy,
-        projectionProtection: AgentTranscriptProjectionProtection
+        importPolicy: AgentTranscriptImportPolicy
     ) -> AgentPersistableTranscriptSnapshot {
         let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
             existingTranscript: existingTranscript,
             workingItems: workingItems,
             terminalState: session.runState,
             nextSequenceIndex: session.nextSequenceIndex,
-            policy: importPolicy,
-            protection: projectionProtection
+            policy: importPolicy
         )
         return Self.persistableSnapshot(
             from: transcriptSnapshot,
@@ -938,18 +876,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    package static func canReuseDerivedTranscriptForSave(
-        for session: AgentTabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) -> Bool {
-        session.derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(
-            for: session,
-            projectionProtection: projectionProtection
-        )
-    }
-
-    static func isDerivedTranscriptCurrent(for session: AgentTabSession) -> Bool {
-        canReuseDerivedTranscriptForSave(for: session, projectionProtection: transcriptProjectionProtection(for: session))
+    package static func isDerivedTranscriptCurrent(for session: AgentTabSession) -> Bool {
+        session.derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(for: session)
     }
 
     private static func appliedTranscriptSnapshot(for session: AgentTabSession) -> AgentPersistableTranscriptSnapshot {
@@ -972,7 +900,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             turnProjectionCaches: session.turnProjectionCaches,
             archivedSnapshot: session.archivedTranscriptSnapshot,
             reusesPreviousArchive: false,
-            projectionProtection: session.transcriptProjectionProtection,
             canonicalVisibleRowCount: session.transcriptCanonicalVisibleRowCount,
             projectionCounts: session.transcriptProjectionCounts,
             analyticsSnapshot: session.transcriptAnalyticsSnapshot,
@@ -1014,10 +941,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         isColdLoad: Bool = false
     ) -> AgentBuiltTranscriptPresentation {
         let canonicalSourceItems = sourceItems ?? session.items
-        let projectionProtection = transcriptProjectionProtection(
-            for: session,
-            transcript: transcript
-        )
         let builtPresentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
             from: transcript,
             sourceItems: canonicalSourceItems,
@@ -1029,8 +952,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             previousSanitizedTranscript: session.transcript,
             previousBaseProjection: session.baseTranscriptProjection,
             previousTurnProjectionCaches: session.turnProjectionCaches,
-            previousProjectionProtection: session.transcriptProjectionProtection,
-            projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             isColdLoad: isColdLoad,
             quietDisplayCandidate: session.quietDisplayCandidate

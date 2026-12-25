@@ -198,7 +198,7 @@ extension AgentSavedSessionTargetLoader {
             payload = try await readPayload(.init(
                 workspace: workspace, tabID: session.tabID, sessionID: sessionID,
                 resolvedDisplayName: target.entry.name, hasPendingQuestionUI: false,
-                transcriptViewportState: .liveBottom, isCompressedHistoryRevealed: false,
+                isCompressedHistoryRevealed: false,
                 initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
             ))
         } catch {

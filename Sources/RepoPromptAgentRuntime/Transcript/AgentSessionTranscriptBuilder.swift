@@ -17,7 +17,6 @@ package struct AgentBuiltTranscriptPresentation {
     /// Semantic reuse evidence from the validated sanitizer prefix, not a claim that
     /// building the archive projection avoided traversal or reused its storage.
     package let reusesPreviousArchive: Bool
-    package let projectionProtection: AgentTranscriptProjectionProtection
     package let canonicalVisibleRowCount: Int
     package let projectionCounts: AgentTranscriptProjectionCounts
     package let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
@@ -35,7 +34,6 @@ package struct AgentBuiltTranscriptPresentation {
         turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache],
         archivedSnapshot: AgentArchivedTranscriptSnapshot,
         reusesPreviousArchive: Bool,
-        projectionProtection: AgentTranscriptProjectionProtection,
         canonicalVisibleRowCount: Int,
         projectionCounts: AgentTranscriptProjectionCounts,
         analyticsSnapshot: AgentTranscriptAnalyticsSnapshot,
@@ -52,7 +50,6 @@ package struct AgentBuiltTranscriptPresentation {
         self.turnProjectionCaches = turnProjectionCaches
         self.archivedSnapshot = archivedSnapshot
         self.reusesPreviousArchive = reusesPreviousArchive
-        self.projectionProtection = projectionProtection
         self.canonicalVisibleRowCount = canonicalVisibleRowCount
         self.projectionCounts = projectionCounts
         self.analyticsSnapshot = analyticsSnapshot
@@ -68,22 +65,19 @@ package struct AgentDerivedTranscriptSyncState: Equatable {
     package let runState: AgentSessionRunState
     package let selectedAgent: AgentProviderKind
     package let hidePendingQuestionToolCall: Bool
-    package let projectionProtection: AgentTranscriptProjectionProtection
 
     package init(
         sourceItemsRevision: Int,
         nextSequenceIndex: Int,
         runState: AgentSessionRunState,
         selectedAgent: AgentProviderKind,
-        hidePendingQuestionToolCall: Bool,
-        projectionProtection: AgentTranscriptProjectionProtection
+        hidePendingQuestionToolCall: Bool
     ) {
         self.sourceItemsRevision = sourceItemsRevision
         self.nextSequenceIndex = nextSequenceIndex
         self.runState = runState
         self.selectedAgent = selectedAgent
         self.hidePendingQuestionToolCall = hidePendingQuestionToolCall
-        self.projectionProtection = projectionProtection
     }
 }
 
@@ -104,8 +98,6 @@ package enum AgentSessionTranscriptBuilder {
         previousArchivedSnapshot: AgentArchivedTranscriptSnapshot? = nil,
         previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot? = nil,
         previousTurnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
-        previousProjectionProtection: AgentTranscriptProjectionProtection = .none,
-        projectionProtection: AgentTranscriptProjectionProtection = .none,
         isCompressedHistoryRevealed: Bool = false,
         isColdLoad: Bool = false,
         trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
@@ -242,7 +234,6 @@ package enum AgentSessionTranscriptBuilder {
         func rebuildProjection() -> AgentTranscriptProjectionBuildResult {
             AgentTranscriptProjectionBuilder.buildWithCaches(
                 from: localDisplayTranscript,
-                protection: projectionProtection,
                 turnCaches: previousTurnProjectionCaches,
                 context: processingContext,
                 excludingQuiet: true,
@@ -264,8 +255,6 @@ package enum AgentSessionTranscriptBuilder {
                previousTranscript: previousSanitizedTranscript,
                previousBaseProjection: previousBaseProjection,
                previousWorkingProjection: previousWorkingProjection,
-               previousProtection: previousProjectionProtection,
-               protection: projectionProtection,
                turnCaches: previousTurnProjectionCaches,
                context: processingContext,
                excludingQuiet: true,
@@ -295,10 +284,8 @@ package enum AgentSessionTranscriptBuilder {
                     from: localDisplayTranscript,
                     previousTranscript: previousSanitizedTranscript,
                     previousProjection: previousBaseProjection,
-                    previousProtection: previousProjectionProtection,
                     previousExcludingQuiet: true,
                     previousReplyPresentation: true,
-                    protection: projectionProtection,
                     reusableFrozenPrefixTurnCount: projectionReusableTurnCount,
                     validatedEqualPrefixTurnCount: sanitizeMetrics.reusedTurnCount,
                     turnCaches: previousTurnProjectionCaches,
@@ -361,15 +348,14 @@ package enum AgentSessionTranscriptBuilder {
             baseProjection,
             isColdLoad: isColdLoad
         )
-        // The sanitizer already validated the equal prefix. With the same protection and no
-        // archived turns at or after `reusedTurnCount`, no archived projection block can change.
+        // The sanitizer already validated the equal prefix. With no archived turns at or
+        // after `reusedTurnCount`, no archived projection block can change.
         // Forward that existing proof; do not compare/scan the archive a second time here.
         let reusesPreviousArchive: Bool = {
             guard !isColdLoad,
                   quietDisplayCandidate == nil,
                   previousBaseProjection != nil,
                   previousArchivedSnapshot != nil,
-                  projectionProtection == previousProjectionProtection,
                   sanitizeMetrics.reusedTurnCount > 0,
                   let previousSanitizedTranscript
             else {
@@ -534,7 +520,6 @@ package enum AgentSessionTranscriptBuilder {
             turnProjectionCaches: updatedTurnProjectionCaches,
             archivedSnapshot: archivedSnapshot,
             reusesPreviousArchive: reusesPreviousArchive,
-            projectionProtection: projectionProtection,
             canonicalVisibleRowCount: canonicalVisibleRowCount,
             projectionCounts: projectionCounts,
             analyticsSnapshot: analytics,

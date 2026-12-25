@@ -695,27 +695,6 @@ extension AgentModeViewModel {
         return sessionIndexPresentationOwner()
     }
 
-    private func isActivationTargetedPersistedHydration(for session: TabSession) -> Bool {
-        if session.tabID == currentTabID {
-            return true
-        }
-        return activeSessionLoadInProgressTabID == session.tabID
-            && activeTranscriptPresentation.tabID == session.tabID
-    }
-
-    func persistedHydrationTranscriptViewportState(for session: TabSession) -> AgentTranscriptViewportState {
-        guard isActivationTargetedPersistedHydration(for: session) else {
-            return session.transcriptViewportState
-        }
-        // AgentModeView's activation restore target is always `.liveBottom`.
-        // Cold hydration for an activation-targeted tab should build the initial
-        // projection for that target instead of protecting a stale detached viewport
-        // persisted from a prior activation. During deferred/workspace restore,
-        // `currentTabID` may lag, so the active loading snapshot also declares the
-        // activation target.
-        return .liveBottom
-    }
-
     func performPersistedSessionLoad(
         for session: TabSession,
         hydrationToken: AgentPersistedHydrationCommitToken?,
@@ -811,7 +790,6 @@ extension AgentModeViewModel {
             sessionID: sessionID,
             resolvedDisplayName: resolvedSessionDisplayName(for: session.tabID),
             hasPendingQuestionUI: session.hasPendingQuestionUI,
-            transcriptViewportState: persistedHydrationTranscriptViewportState(for: session),
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
         )
@@ -1282,7 +1260,7 @@ extension AgentModeViewModel {
                 let request = AgentSessionHydrationRequest(
                     workspace: workspace, tabID: tabID, sessionID: sessionID,
                     resolvedDisplayName: resolvedSessionDisplayName(for: tabID), hasPendingQuestionUI: false,
-                    transcriptViewportState: .liveBottom, isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+                    isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
                 )
                 trace?.mark(.hydrationStart)
                 let prepared = try? await dataService.preparePersistedHydration(request)
@@ -1367,7 +1345,6 @@ extension AgentModeViewModel {
             sessionID: sessionID,
             resolvedDisplayName: resolvedSessionDisplayName(for: tabID),
             hasPendingQuestionUI: session.hasPendingQuestionUI,
-            transcriptViewportState: persistedHydrationTranscriptViewportState(for: session),
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
         )

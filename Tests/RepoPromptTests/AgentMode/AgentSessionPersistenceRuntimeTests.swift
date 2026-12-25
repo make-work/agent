@@ -414,7 +414,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         await save.value
         XCTAssertNil(owner, "Completed source work does not retain a hidden owner")
         XCTAssertFalse(session.isDirty)
-        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)))
+        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: XCTUnwrap(session.activeAgentSessionID), for: workspace)
         XCTAssertEqual(saved?.effectiveItemCount, 3)
     }
@@ -429,7 +429,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         session.appendItem(.init(kind: .assistant, text: "Second", sequenceIndex: 1))
         XCTAssertEqual(session.derivedTranscriptRefreshGeneration, generation)
         await refresh.value
-        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)))
+        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
         session.appendItem(.init(kind: .assistant, text: "Old object", sequenceIndex: 2))
         let staleRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
         let replacement = scope.makeSession(tabID: session.tabID)
@@ -449,7 +449,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         session.appendItem(.init(kind: .assistant, text: "Readmitted", sequenceIndex: 4))
         let readmittedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
         await readmittedRefresh.value
-        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)))
+        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
     }
 
     func testObservedRunStateHonorsRestorationAndCanPersistDuringOriginatingDrain() async throws {
@@ -1160,7 +1160,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         ))
         let prepared = try await AgentSessionDataService.shared.preparePersistedHydration(AgentSessionHydrationRequest(
             workspace: f.placement.workspace, tabID: session.tabID, sessionID: sessionID,
-            resolvedDisplayName: f.placement.tabName, hasPendingQuestionUI: false, transcriptViewportState: .liveBottom,
+            resolvedDisplayName: f.placement.tabName, hasPendingQuestionUI: false,
             isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
         ))
         let payload = try XCTUnwrap(prepared)

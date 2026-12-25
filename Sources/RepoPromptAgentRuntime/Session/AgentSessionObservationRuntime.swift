@@ -235,8 +235,7 @@ package final class AgentSessionObservationRuntime {
     ) -> Bool {
         guard canSynchronizeDerivedTranscript(for: session) else { return false }
         guard !session.items.isEmpty || !session.transcript.turns.isEmpty else { return false }
-        let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session, transcript: session.transcript)
-        let canReuse = AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: session, projectionProtection: protection)
+        let canReuse = AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session)
         let projectionLooksStale = validateProjectionIntegrity && canReuse && derivedTranscriptProjectionLooksStale(for: session)
         guard !canReuse || projectionLooksStale else { return false }
         if keepsAppliedWhileRebuilding, session.derivedTranscriptRefreshTask != nil,
@@ -458,8 +457,7 @@ package final class AgentSessionObservationRuntime {
             return
         }
         Refresh.applyRebuild(output, from: input, newerOutput: changes, trimmedItems: trimmedItems, to: session)
-        // Scrolling to a turn that must keep its detail also needs another rebuild, but never holds back this one.
-        if changes != nil || Refresh.transcriptProjectionProtection(for: session) != input.syncState.projectionProtection {
+        if changes != nil {
             startRefreshTask(for: session, owner: owner, delayed: delaysForBackground(session, owner: owner))
         }
         owner.presentation.derivedTranscriptChanged(session)

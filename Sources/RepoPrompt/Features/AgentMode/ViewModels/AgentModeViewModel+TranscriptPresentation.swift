@@ -407,7 +407,6 @@ extension AgentModeViewModel {
     ) -> ActiveTranscriptFollowBindingState {
         ActiveTranscriptFollowBindingState(
             tabID: session.tabID,
-            viewportState: session.transcriptViewportState,
             armingState: session.transcriptAutoFollowArmingState
         )
     }
@@ -1279,11 +1278,7 @@ extension AgentModeViewModel {
             return
         }
         guard session.tabID == currentTabID || promptManager == nil else { return }
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: .liveBottom,
-            armingState: .armed
-        )
+        applyTranscriptAutoFollowArmingState(.armed, to: session)
         if session.tabID == currentTabID {
             syncActiveTranscriptFollowBindings(from: session)
         }
@@ -1293,37 +1288,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         state: AgentTranscriptAutoFollowArmingState
     ) {
-        let session = session(for: tabID)
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: session.transcriptViewportState,
-            armingState: state
-        )
-    }
-
-    func setTranscriptDetachedFromLiveBottom(
-        tabID: UUID,
-        isDetached: Bool,
-        armingState: AgentTranscriptAutoFollowArmingState? = nil
-    ) {
-        let session = session(for: tabID)
-        if !isDetached {
-            applyTranscriptViewportBindingState(
-                to: session,
-                viewportState: .liveBottom,
-                armingState: .armed
-            )
-            return
-        }
-
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: AgentTranscriptViewportState(
-                isDetachedFromLiveBottom: true,
-                detachedAuthority: nil
-            ),
-            armingState: armingState
-        )
+        applyTranscriptAutoFollowArmingState(state, to: session(for: tabID))
     }
 
     func refreshDerivedTranscriptState(
@@ -1351,16 +1316,6 @@ extension AgentModeViewModel {
             // Retained cancelled-drift scope: publish this already-built local projection (§4.3).
             publishRetainedLocalProjection(session)
         }
-    }
-
-    private func markDerivedTranscriptSynchronized(
-        for session: TabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) {
-        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
-            for: session,
-            projectionProtection: projectionProtection
-        )
     }
 
     @discardableResult

@@ -1026,10 +1026,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
         command.writer.scope.observation.prepareTerminalPublication(for: fixture.session)
         XCTAssertNil(fixture.session.derivedTranscriptRefreshTask)
-        let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: fixture.session)
-        XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-            for: fixture.session, projectionProtection: protection
-        ))
+        XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: fixture.session))
         XCTAssertFalse(fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session))
         await pending?.value
     }

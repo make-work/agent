@@ -311,7 +311,6 @@ package struct AgentConversationReplaySerialization: Equatable {
         package let nextSequenceIndex: Int
         package let runState: String
         package let selectedAgent: String
-        package let projectionProtection: String
         package let pendingMutationSummary: String
         package let incrementalPath: String
         package let inputSignature: String
@@ -326,7 +325,6 @@ package struct AgentConversationReplaySerialization: Equatable {
             nextSequenceIndex: Int,
             runState: String,
             selectedAgent: String,
-            projectionProtection: String,
             pendingMutationSummary: String,
             incrementalPath: String,
             inputSignature: String,
@@ -340,7 +338,6 @@ package struct AgentConversationReplaySerialization: Equatable {
             self.nextSequenceIndex = nextSequenceIndex
             self.runState = runState
             self.selectedAgent = selectedAgent
-            self.projectionProtection = projectionProtection
             self.pendingMutationSummary = pendingMutationSummary
             self.incrementalPath = incrementalPath
             self.inputSignature = inputSignature
@@ -592,7 +589,6 @@ package struct AgentConversationReplaySerialization: Equatable {
             nextSequenceIndex: Int,
             runState: String,
             selectedAgent: String,
-            projectionProtection: String,
             pendingMutationSummary: String,
             incrementalPath: String,
             inputSignature: String
@@ -612,7 +608,6 @@ package struct AgentConversationReplaySerialization: Equatable {
                 nextSequenceIndex: nextSequenceIndex,
                 runState: runState,
                 selectedAgent: selectedAgent,
-                projectionProtection: projectionProtection,
                 pendingMutationSummary: pendingMutationSummary,
                 incrementalPath: incrementalPath,
                 inputSignature: inputSignature,

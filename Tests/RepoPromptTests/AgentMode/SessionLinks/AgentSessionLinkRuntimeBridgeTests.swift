@@ -11328,7 +11328,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
             }
         }
         let dormant = AgentTranscript(turns: (0 ..< 8).map { _ in AgentQuietCheckInReplay.toolHeavyTurn(date: .distantPast) })
-        let dormantOldCache = AgentTranscriptProjectionBuilder.buildWithCaches(from: dormant, protection: .none, turnCaches: [:])
+        let dormantOldCache = AgentTranscriptProjectionBuilder.buildWithCaches(from: dormant, turnCaches: [:])
         sources[299].transcript = AgentTranscriptCompactor.compact(dormant)
         XCTAssertTrue(sources[299].transcript.allActivities.isEmpty)
         let dormantInputs = dormantOldCache.updatedTurnCaches.values.flatMap(\.workingBlocks).flatMap(\.displaySummaryInputs)

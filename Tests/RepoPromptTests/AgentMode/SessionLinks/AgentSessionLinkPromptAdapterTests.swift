@@ -4231,7 +4231,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
             existingTranscript: .empty, workingItems: history + session.items, terminalState: .idle,
             nextSequenceIndex: session.nextSequenceIndex,
-            policy: .liveSession(hidePendingQuestionToolCall: false), protection: .none
+            policy: .liveSession(hidePendingQuestionToolCall: false)
         )
         var seed = AgentSessionLinkRetainedLocalInputIndex.Seed(trackedIDs: [a.id])
         for request in session.transcript.turns.compactMap(\.request) {
@@ -4279,7 +4279,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             session.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
                 existingTranscript: .empty, workingItems: session.items, terminalState: .idle,
                 nextSequenceIndex: session.nextSequenceIndex,
-                policy: .liveSession(hidePendingQuestionToolCall: false), protection: .none
+                policy: .liveSession(hidePendingQuestionToolCall: false)
             )
             session.installLocalInputSeed(.init())
             session.setItemsSilentlyForRetentionCompaction([])
@@ -4311,7 +4311,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
             existingTranscript: .empty, workingItems: session.items, terminalState: .idle,
             nextSequenceIndex: session.nextSequenceIndex,
-            policy: .liveSession(hidePendingQuestionToolCall: false), protection: .none
+            policy: .liveSession(hidePendingQuestionToolCall: false)
         )
         func installCanonicalSeed() {
             var seed = AgentSessionLinkRetainedLocalInputIndex.Seed(trackedIDs: Set(session.localInputIndex.records.map(\.itemID)))

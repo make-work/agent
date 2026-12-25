@@ -69,7 +69,6 @@ package enum AgentTranscriptIO {
         nextSequenceIndex: Int? = nil,
         policy: AgentTranscriptImportPolicy = .canonical,
         compact: Bool = true,
-        protection: AgentTranscriptProjectionProtection = .none,
         quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
         unchangedActivities: [UUID: AgentTranscriptActivity] = [:],
         includeSummaries: Bool = true
@@ -82,7 +81,7 @@ package enum AgentTranscriptIO {
             unchangedActivities: unchangedActivities,
             includeSummaries: includeSummaries
         )
-        return compact ? AgentTranscriptCompactor.compact(transcript, protection: protection) : transcript
+        return compact ? AgentTranscriptCompactor.compact(transcript) : transcript
     }
 
     /// Stage only the current final source unit, before any grouping/counting/anchor work.
@@ -181,21 +180,12 @@ package enum AgentTranscriptIO {
         }, uniquingKeysWith: { _, _ in AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: nil, completedAt: nil) })
     }
 
-    package static func runtimeNormalizedTranscript(
-        _ transcript: AgentTranscript,
-        protection: AgentTranscriptProjectionProtection = .none
-    ) -> AgentTranscript {
-        AgentTranscriptCompactor.compact(transcript, protection: protection)
+    package static func runtimeNormalizedTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
+        AgentTranscriptCompactor.compact(transcript)
     }
 
-    package static func persistedTranscript(
-        _ transcript: AgentTranscript,
-        protection: AgentTranscriptProjectionProtection = .none
-    ) -> AgentTranscript {
-        AgentTranscriptPolicyPipeline.persistedTranscript(
-            from: transcript,
-            protection: protection
-        ).transcript
+    package static func persistedTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
+        AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
     }
 
     package static func normalizedTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
@@ -372,8 +362,7 @@ package enum AgentTranscriptIO {
         earliestChangedIndex: Int? = nil,
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
-        policy: AgentTranscriptImportPolicy = .canonical,
-        protection: AgentTranscriptProjectionProtection = .none
+        policy: AgentTranscriptImportPolicy = .canonical
     ) -> AgentTranscript {
         rebuiltTranscriptPreservingCompactedPrefixWithStatus(
             existingTranscript: existingTranscript,
@@ -381,8 +370,7 @@ package enum AgentTranscriptIO {
             earliestChangedIndex: earliestChangedIndex,
             terminalState: terminalState,
             nextSequenceIndex: nextSequenceIndex,
-            policy: policy,
-            protection: protection
+            policy: policy
         ).transcript
     }
 
@@ -392,8 +380,7 @@ package enum AgentTranscriptIO {
         earliestChangedIndex: Int? = nil,
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
-        policy: AgentTranscriptImportPolicy = .canonical,
-        protection: AgentTranscriptProjectionProtection = .none
+        policy: AgentTranscriptImportPolicy = .canonical
     ) -> (transcript: AgentTranscript, preservedFrozenPrefixTurnCount: Int) {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
@@ -410,8 +397,7 @@ package enum AgentTranscriptIO {
                earliestChangedIndex: earliestChangedIndex,
                terminalState: terminalState,
                nextSequenceIndex: nextSequenceIndex,
-               policy: policy,
-               protection: protection
+               policy: policy
            )
         {
             #if DEBUG
@@ -425,7 +411,6 @@ package enum AgentTranscriptIO {
                 nextSequenceIndex: nextSequenceIndex,
                 policy: policy,
                 compact: false,
-                protection: protection,
                 quietLocalBaselines: quietLocalBaselines(in: existingWorkingTranscript)
             )
             restoreSettledOutcomes(from: existingWorkingTranscript, in: &rebuiltWorkingTranscript)
@@ -445,7 +430,6 @@ package enum AgentTranscriptIO {
         let compactionOutcome = AgentTranscriptCompactor.compactWithOutcome(
             mergedTranscript,
             mode: requestedCompactionMode,
-            protection: protection,
             validatedFrozenPrefixTurnCount: (reusableFrozenPrefixTurnCount ?? 0) > 0 ? reusableFrozenPrefixTurnCount : nil
         )
         let compacted = compactionOutcome.transcript
@@ -506,8 +490,7 @@ package enum AgentTranscriptIO {
         earliestChangedIndex: Int,
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
-        policy: AgentTranscriptImportPolicy = .canonical,
-        protection: AgentTranscriptProjectionProtection = .none
+        policy: AgentTranscriptImportPolicy = .canonical
     ) -> AgentTranscript? {
         incrementallyUpdatedTranscriptForFinalTurnWithStatus(
             existingTranscript: existingTranscript,
@@ -515,8 +498,7 @@ package enum AgentTranscriptIO {
             earliestChangedIndex: earliestChangedIndex,
             terminalState: terminalState,
             nextSequenceIndex: nextSequenceIndex,
-            policy: policy,
-            protection: protection
+            policy: policy
         )?.transcript
     }
 
@@ -526,8 +508,7 @@ package enum AgentTranscriptIO {
         earliestChangedIndex: Int,
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
-        policy: AgentTranscriptImportPolicy = .canonical,
-        protection: AgentTranscriptProjectionProtection = .none
+        policy: AgentTranscriptImportPolicy = .canonical
     ) -> IncrementalFinalTurnUpdateResult? {
         guard !items.isEmpty,
               !existingTranscript.turns.isEmpty,
@@ -555,7 +536,6 @@ package enum AgentTranscriptIO {
             nextSequenceIndex: nextSequenceIndex,
             policy: policy,
             compact: false,
-            protection: protection,
             quietLocalBaselines: existingTranscript.turns.last.map { quietLocalBaselines(in: .init(turns: [$0])) } ?? [:],
             unchangedActivities: unchangedActivities,
             includeSummaries: false
@@ -573,7 +553,6 @@ package enum AgentTranscriptIO {
         let outcome = AgentTranscriptCompactor.compactWithOutcome(
             updatedTranscript,
             mode: frozenPrefixTurnCount > 0 ? .preserveDurableFrontier : .recomputeAll,
-            protection: protection,
             alreadyTrimmedPrecedingTurns: true,
             validatedFrozenPrefixTurnCount: frozenPrefixTurnCount > 0 ? frozenPrefixTurnCount : nil
         )

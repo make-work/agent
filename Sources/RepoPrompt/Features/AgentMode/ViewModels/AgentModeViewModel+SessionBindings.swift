@@ -433,19 +433,9 @@ extension AgentModeViewModel {
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(indexEntry.periodicIdleWakeIntervalSeconds)
     }
 
-    func applyTranscriptViewportBindingState(
-        to session: TabSession,
-        viewportState: AgentTranscriptViewportState,
-        armingState: AgentTranscriptAutoFollowArmingState? = nil
-    ) {
-        let nextArmingState = armingState ?? session.transcriptAutoFollowArmingState
-        guard session.transcriptViewportState != viewportState
-            || session.transcriptAutoFollowArmingState != nextArmingState
-        else {
-            return
-        }
-        session.transcriptViewportState = viewportState
-        session.transcriptAutoFollowArmingState = nextArmingState
+    func applyTranscriptAutoFollowArmingState(_ state: AgentTranscriptAutoFollowArmingState, to session: TabSession) {
+        guard session.transcriptAutoFollowArmingState != state else { return }
+        session.transcriptAutoFollowArmingState = state
         guard session.tabID == currentTabID else { return }
         updateBindingsFromSession(session)
     }

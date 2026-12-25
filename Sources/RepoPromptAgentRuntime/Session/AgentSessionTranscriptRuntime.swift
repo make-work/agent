@@ -25,17 +25,13 @@ package enum AgentSessionTranscriptRuntime {
         return turns.reversed()
     }
 
-    package static func syncState(
-        for session: AgentTabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) -> AgentDerivedTranscriptSyncState {
+    package static func syncState(for session: AgentTabSession) -> AgentDerivedTranscriptSyncState {
         .init(
             sourceItemsRevision: session.sourceItemsRevision,
             nextSequenceIndex: session.nextSequenceIndex,
             runState: session.runState,
             selectedAgent: session.selectedAgent,
-            hidePendingQuestionToolCall: session.hasPendingQuestionUI,
-            projectionProtection: projectionProtection
+            hidePendingQuestionToolCall: session.hasPendingQuestionUI
         )
     }
 
@@ -79,7 +75,6 @@ package enum AgentSessionTranscriptRuntime {
         }
         session.transcriptProjection = materializedProjection(for: session)
         if reconcilesQuietSourceRetirement { session.reconcileQuietSourceIDs(previousAnchors: previousQuietSourceAnchors) }
-        session.transcriptProjectionProtection = presentation.projectionProtection
         session.transcriptCanonicalVisibleRowCount = presentation.canonicalVisibleRowCount
         session.transcriptProjectionCounts = presentation.projectionCounts
         session.transcriptAnalyticsSnapshot = presentation.analyticsSnapshot
@@ -89,7 +84,7 @@ package enum AgentSessionTranscriptRuntime {
         #else
             session.transcriptPerformanceSnapshot = .empty
         #endif
-        session.derivedTranscriptSyncState = preparedHydrationSyncState ?? syncState(for: session, projectionProtection: presentation.projectionProtection)
+        session.derivedTranscriptSyncState = preparedHydrationSyncState ?? syncState(for: session)
         return true
     }
 }
