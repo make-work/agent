@@ -275,6 +275,20 @@ def write_profile():
     return chats, prompts, places
 
 
+def add_unsent_texts(chats, tab_chat, state):
+    """Leaves unsent text, in the file newer versions use, for the open chat of each minimised window.
+
+    Build 73 has no such file. A newer version moves the text below the chat's queued messages, but only once that
+    chat has loaded. So the chat's own file shows from outside whether it loaded."""
+    for number, (workspace, chat) in tab_chat.items():
+        unsent, saved = f'Unsent {number}x0 end', state['chats'][chat]
+        folder = next((STATE / 'Workspaces').glob(f'Workspace-*-{workspace}'))
+        write(folder / 'UnsentText.json', {saved[2]: [dict(text=unsent, attachments=[], tags=[])]})
+        chats[chat]['texts'].append(unsent)
+        saved[3].append(unsent)
+        saved[4] += '\n' + unsent
+
+
 def make_keychain():
     """Build 73 keeps secrets in the Keychain, and a new home folder has none."""
     path = HOME / 'Library/Keychains/launch.keychain-db'
@@ -343,9 +357,9 @@ def check_saved(label, state, chats):
     if not check(state['windows'] == expected, f'{label}: saved {len(expected)} windows, {len(minimised)} minimised'):
         print(f'      expected {expected}\n      saved    {state["windows"]}')
     everything = '\n'.join(path.read_text(errors='replace') for path in STATE.rglob('*.json'))
-    queued = [text for chat in chats.values() for text in chat['texts'] if text.startswith('Queued')]
+    queued = [text for chat in chats.values() for text in chat['texts'] if text.startswith(('Queued', 'Unsent'))]
     wrong = {text: everything.count(text) for text in queued if everything.count(text) != 1}
-    check(not wrong, f'{label}: saved each of the {len(queued)} queued messages once')
+    check(not wrong, f'{label}: saved each of the {len(queued)} queued messages and unsent texts once')
     if wrong:
         print(f'      {wrong}')
 
@@ -434,7 +448,30 @@ class Launch:
         (self.output / 'opened-window.txt').write_text(screen)
         check(texts[5] in screen, f'{self.label}: the opened window shows its chat (after {time.monotonic() - asked:.0f}s)')
         times = [screen.count(text) for text in texts[6:]]
-        check(times == [1, 1], f'{self.label}: its queued messages appear once each (appear {times})')
+        check(times == [1] * len(times), f'{self.label}: its queued messages and unsent text appear once each (appear {times})')
+
+    def check_loaded(self, chats, tab_chat):
+        """Chats in minimised windows load by themselves and keep their unsent text."""
+        for number in sorted(minimised):
+            workspace, chat = tab_chat[number]
+            file = next((STATE / 'Workspaces').glob(f'Workspace-*-{workspace}/AgentSessions/AgentSession-{chat}.json'))
+            wanted, asked, saved = '\n'.join(chats[chat]['texts'][6:]), time.monotonic(), None
+            while saved != wanted and time.monotonic() - asked < 20:
+                saved = '\n'.join(draft['text'] for draft in json.loads(file.read_text()).get('pendingComposerQueueRecovery') or [])
+                time.sleep(0.5)
+            if not check(saved == wanted, f'{self.label}: the chat in minimised window {number} loaded and its file has its unsent text'):
+                print(f'      expected {wanted!r}\n      saved    {saved!r}')
+
+    def check_undrawn(self, moment):
+        """The latest line for a window says whether its contents still wait for it to be shown."""
+        waiting = {}
+        for line in self.startup_lines():
+            fields = dict(part.split('=', 1) for part in line.split() if '=' in part)
+            waiting[int(fields['window'])] = fields.get('deferred') == '1'
+        waiting = sorted(window for window, waits in waiting.items() if waits)
+        expected = sorted(int(window) for window, name in window_names(self.reply).items() if int(name.split()[1]) in minimised)
+        check(waiting == expected and len(expected) == len(minimised), f'{self.label}: {moment}, only the {len(minimised)} minimised windows are undrawn '
+                                   f'(deferred=1 for {waiting}, minimised {expected})')
 
     def startup_lines(self):
         """The app's own record of whether macOS already called each window minimised when it arrived."""
@@ -488,18 +525,20 @@ def dictionaries(value):
 
 def shown_windows(reply):
     """The workspace name of each window, sorted. Nothing when the app did not answer."""
-    if reply is None:
-        return None
+    return None if reply is None else sorted(window_names(reply).values())
+
+
+def window_names(reply):
     windows = {}
-    for item in dictionaries(reply):
+    for item in dictionaries(reply or ''):
         if 'window_id' in item:
             name = re.search(r'Example \d+', json.dumps(item))
             if name:
                 windows[item['window_id']] = name.group()
-    return sorted(windows.values())
+    return windows
 
 
-def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=None, tab_chat=None):
+def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=None, tab_chat=None, waits=False):
     run('defaults', 'write', BUNDLE, 'NSQuitAlwaysKeepsWindows', '-bool', str(macos_restores).lower(), env=ENVIRONMENT)
     remembered = [path for home in {HOME, Path.home()} if (path := home / f'Library/Saved Application State/{BUNDLE}.savedState').exists()]
     if not macos_restores:
@@ -530,9 +569,14 @@ def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=
             owners = launch.tool('owners')
             check('SecurityAgent' not in owners and 'CoreServicesUIAgent' not in owners,
                   f'{label}: macOS asks for no password or permission to open it (on screen: {owners})')
+            if waits:
+                launch.check_loaded(chats, tab_chat)
+                launch.check_undrawn('before opening one')
             if opens is not None:
                 launch.open_window(opens, chats, tab_chat)
                 launch.check_on_screen()
+            if waits:
+                launch.check_undrawn('after opening one')
         while launch.process.poll() is None and launch.elapsed() < SECONDS:
             time.sleep(1)
         check(launch.process.poll() is None, f'{label}: still running after {SECONDS} seconds (status {launch.process.poll()})')
@@ -597,7 +641,11 @@ def main():
     check(sum(len(chat[3]) for chat in first['chats'].values()) == sum(len(chat['texts']) for chat in chats.values()),
           '1-build-73: kept every generated message')
     check({tab: value[4] for tab, value in first['tabs'].items() if value[4]} == prompts, '1-build-73: kept every generated prompt')
-    for label, app, options in (('2-new-app', new, dict(opens=5)), ('3-build-73-again', old, {}),
+    # The rehearsal has build 73 on both sides, which draws every window and has no file for unsent text.
+    newer = int(plistlib.loads((new / 'Contents/Info.plist').read_bytes())['CFBundleVersion']) > 73
+    if newer:
+        add_unsent_texts(chats, tab_chat, first)
+    for label, app, options in (('2-new-app', new, dict(opens=5, waits=newer)), ('3-build-73-again', old, {}),
                                 ('4-new-app-reopens-windows-itself', new, dict(macos_restores=False, opens=3))):
         state = visit(label, app, chats, tab_chat=tab_chat, **options)
         check_saved(label, state, chats)
