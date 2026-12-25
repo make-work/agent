@@ -299,7 +299,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     private func handleLocalInputEvent(_ event: NSEvent) -> NSEvent? {
         if let state = OperatorPresenceShortcut.state(for: event) {
-            perform(state)
+            performUIAction(state)
             return nil
         }
         noteInput(event)
@@ -709,6 +709,19 @@ final class OperatorPresenceCoordinator: ObservableObject {
         reconcile(record)
     }
 
+    fileprivate func setSharing(_ share: Bool, _ record: Record) {
+        preferencesChanged()
+        guard isLive(record), sessionModes != nil else { return publish(record.sessionID) }
+        let autoDefault = autoParticipates(record, preferences)
+        let targetMode: OperatorPresencePreferences.Mode = share == autoDefault ? .auto : (share ? .on : .off)
+        setMode(targetMode, record)
+    }
+
+    private func autoParticipates(_ record: Record, _ preferences: OperatorPresencePreferences) -> Bool {
+        preferences.scope == .overseersAndOptedIn
+            && (record.role?.withLiveGrant { true } == true || record.parkable.contains { isParked($0.key, $0.value) })
+    }
+
     private func participates(_ record: Record) -> Bool {
         participates(record, preferences, sessionModes)
     }
@@ -717,9 +730,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         switch OperatorPresencePreferences.mode(for: record.sessionID, in: modes) {
         case .on: true
         case .off, nil: false
-        case .auto:
-            preferences.scope == .overseersAndOptedIn
-                && (record.role?.withLiveGrant { true } == true || record.parkable.contains { isParked($0.key, $0.value) })
+        case .auto: autoParticipates(record, preferences)
         }
     }
 
@@ -1077,6 +1088,18 @@ final class OperatorPresenceCoordinator: ObservableObject {
     struct Showing {
         let windowID: Int
         let window: @MainActor () -> NSWindow?
+    }
+
+    /// App UI actions: I'm Back wakes and shows sharing chats; I'm Away marks sharing chats Away
+    /// silently without waking idle agents.
+    @discardableResult
+    func performUIAction(_ state: OperatorPresenceState) -> Task<Outcome, Never> {
+        switch state {
+        case .here:
+            perform(.here, announces: true, presents: true)
+        case .away:
+            perform(.away, announces: false, presents: false)
+        }
     }
 
     /// The one operation behind I'm Back, I'm Away and extended CLI requests. States and idle checks settle
@@ -1441,6 +1464,12 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
 
     func setMode(_ mode: OperatorPresencePreferences.Mode) {
         if let record { index.setMode(mode, record) }
+    }
+
+    /// Stores `.auto` when the desired state matches this chat's `Auto` default, or an explicit
+    /// `.on`/`.off` override otherwise.
+    func setSharing(_ share: Bool) {
+        if let record { index.setSharing(share, record) }
     }
 
     /// Ends this presentation. The writer keeps its state and deadline.

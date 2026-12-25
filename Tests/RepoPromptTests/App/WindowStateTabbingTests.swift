@@ -709,16 +709,20 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertNil(AgentOperatorPresencePill(presence: presence, tabID: UUID()).presentation(lookup: lookup))
 
         let excluded = try XCTUnwrap(pill.presentation(lookup: lookup))
-        XCTAssertEqual(excluded.status, "Off for this chat")
+        XCTAssertEqual(excluded.status, "Not shared")
+        XCTAssertEqual(excluded.systemImage, "person.slash")
         excluded.perform { $0.setHere(true) }
         XCTAssertEqual(presence.state, "away")
         excluded.perform { $0.setMode(.on) }
         let shared = try XCTUnwrap(pill.presentation(lookup: lookup))
         XCTAssertEqual(shared.status, "Away")
+        XCTAssertEqual(shared.systemImage, "moon.fill")
         shared.perform { $0.setHere(true) }
-        XCTAssertEqual(pill.presentation(lookup: lookup)?.status, "Here")
-        XCTAssertEqual(AgentOperatorPresencePill.countdown(.seconds(61)), "Away in 2 min")
-        XCTAssertEqual(AgentOperatorPresencePill.countdown(nil), "Until you set Away")
+        let here = try XCTUnwrap(pill.presentation(lookup: lookup))
+        XCTAssertEqual(here.status, "Here")
+        XCTAssertEqual(here.systemImage, "person.fill")
+        XCTAssertEqual(AgentOperatorPresencePill.countdown(.seconds(61)), "Away after 2 min without activity")
+        XCTAssertEqual(AgentOperatorPresencePill.countdown(nil), "Stays Here until you choose I'm Away")
 
         displayed = nil
         XCTAssertNil(pill.presentation(lookup: lookup))
@@ -1083,7 +1087,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         let observation = presence.objectWillChange.sink { changes += 1 }
         defer { observation.cancel() }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Off for this chat"), (.overseersAndOptedIn, "Away")] {
+        for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Not shared"), (.overseersAndOptedIn, "Away")] {
             changes = 0
             defaults.set(scope.rawValue, forKey: OperatorPresencePreferences.scopeKey)
             XCTAssertEqual(presence.participates, scope == .overseersAndOptedIn, "The stored scope applies at once")
@@ -1688,7 +1692,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
             index.refresh(hidden)
             if ending == "replaced" {
                 try choose(1)
-                try await AsyncTestWait.waitUntil("the newer result shows") { @MainActor in items().last?.title == "Away · 1 unavailable" }
+                try await AsyncTestWait.waitUntil("the newer result shows") { @MainActor in items().last?.title == "Away" }
             } else {
                 controller.stop()
             }
@@ -1697,8 +1701,63 @@ final class WindowOperatorPresenceTests: XCTestCase {
             for _ in 0 ..< 10 {
                 await Task.yield()
             }
-            XCTAssertEqual(items().last?.title, ending == "replaced" ? "Away · 1 unavailable" : "I'm Away", ending)
+            XCTAssertEqual(items().last?.title, ending == "replaced" ? "Away" : "I'm Away", ending)
         }
+    }
+
+    func testOperatorPresenceSharingCheckboxUsesAutoForDefaultAndOverrideOtherwise() async throws {
+        let regular = UUID(), observer = UUID(), peer = UUID()
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let saved = bridge.bookkeepingByReference
+        defer { bridge.bookkeepingByReference = saved }
+        let authority = makeAuthority()
+        let index = try makeIndex(authority: authority)
+        let regularPresence = WindowOperatorPresence(index: index)
+        let observerPresence = WindowOperatorPresence(index: index)
+        defer {
+            regularPresence.clear()
+            observerPresence.clear()
+        }
+        regularPresence.install(windowID: 1, pane: pane(regular, tabID: UUID()))
+        observerPresence.install(windowID: 2, pane: pane(observer, tabID: UUID()))
+        _ = pane(peer, tabID: UUID())
+        _ = try await link(observer, to: peer, scope: UUID(), revision: 1, in: authority, index: index)
+        try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in observerPresence.participates }
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+
+        // Regular chat defaults to false under overseersAndOptedIn: checking saves .on, unchecking returns to .auto.
+        XCTAssertFalse(regularPresence.participates)
+        XCTAssertEqual(regularPresence.mode, .auto)
+        regularPresence.setSharing(true)
+        XCTAssertTrue(regularPresence.participates)
+        XCTAssertEqual(regularPresence.mode, .on)
+        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString], "on")
+        regularPresence.setSharing(false)
+        XCTAssertFalse(regularPresence.participates)
+        XCTAssertEqual(regularPresence.mode, .auto)
+        XCTAssertNil(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString])
+
+        // Overseer defaults to true under overseersAndOptedIn: unchecking saves .off, re-checking returns to .auto.
+        XCTAssertTrue(observerPresence.participates)
+        XCTAssertEqual(observerPresence.mode, .auto)
+        observerPresence.setSharing(false)
+        XCTAssertFalse(observerPresence.participates)
+        XCTAssertEqual(observerPresence.mode, .off)
+        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[observer.uuidString], "off")
+        observerPresence.setSharing(true)
+        XCTAssertTrue(observerPresence.participates)
+        XCTAssertEqual(observerPresence.mode, .auto)
+        XCTAssertNil(OperatorPresencePreferences.sessionModes(in: defaults)?[observer.uuidString])
+
+        // Because the overseer returned to .auto, changing global scope to optedInOnly disables it automatically.
+        defaults.set(OperatorPresencePreferences.Scope.optedInOnly.rawValue, forKey: OperatorPresencePreferences.scopeKey)
+        index.preferencesChanged()
+        XCTAssertFalse(observerPresence.participates)
+        observerPresence.setSharing(true)
+        XCTAssertEqual(observerPresence.mode, .on)
+        observerPresence.setSharing(false)
+        XCTAssertEqual(observerPresence.mode, .auto)
     }
 
     func testOperatorPresenceShortcutsYieldToAnyAssignment() throws {

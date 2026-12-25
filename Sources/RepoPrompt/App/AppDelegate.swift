@@ -541,7 +541,7 @@ final class OperatorPresenceMenuController: NSObject {
     }
 
     private func perform(_ state: OperatorPresenceState) {
-        let action = index.perform(state)
+        let action = index.performUIAction(state)
         lastChoice += 1
         Task { [choice = lastChoice] in
             let result = await action.value.summary(state)
