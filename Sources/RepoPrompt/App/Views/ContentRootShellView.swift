@@ -99,35 +99,42 @@ struct ContentRootShellView: View {
     }
 }
 
-/// Observes the per-window MCP model directly so a settlement recovery redraws
-/// without depending on an unrelated `ContentViewModel` publication.
-private struct CodeStructureSettlementLimitNoticeBanner: View {
-    @ObservedObject var server: MCPServerViewModel
+/// Follows only its own notice: the per-window MCP model also changes with every tool call.
+struct CodeStructureSettlementLimitNoticeBanner: View {
+    let server: MCPServerViewModel
+    @State private var notice: MCPServerViewModel.CodeStructureSettlementLimitNotice?
 
     var body: some View {
-        if let notice = server.codeStructureSettlementLimitNotice {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.title3)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(notice.title)
-                        .font(.headline)
-                    Text(notice.message)
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
+        ZStack {
+            if let notice {
+                content(notice)
             }
-            .padding(12)
-            .frame(maxWidth: 720, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.orange.opacity(0.5), lineWidth: 1)
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(notice.title). \(notice.message)")
         }
+        .onReceive(server.$codeStructureSettlementLimitNotice) { notice = $0 }
+    }
+
+    private func content(_ notice: MCPServerViewModel.CodeStructureSettlementLimitNotice) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(notice.title)
+                    .font(.headline)
+                Text(notice.message)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: 720, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(.orange.opacity(0.5), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(notice.title). \(notice.message)")
     }
 }

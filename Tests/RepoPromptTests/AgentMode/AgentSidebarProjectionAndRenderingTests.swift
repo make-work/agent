@@ -1590,6 +1590,14 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         await settleButton()
         XCTAssertEqual(renderedState, .canCollapse, "The first link must enable the button")
 
+        let shownTabs = fixture.state.promptManager.currentComposeTabs
+        fixture.state.promptManager.setCurrentComposeTabs([])
+        await settleButton()
+        XCTAssertEqual(renderedState, .unavailable, "Without chats there is nothing to fold")
+        fixture.state.promptManager.setCurrentComposeTabs(shownTabs)
+        await settleButton()
+        XCTAssertEqual(renderedState, .canCollapse, "The button must follow the open chats by itself")
+
         let link = try XCTUnwrap(fixture.vm.monitorPillPropsByEndpoint.values.flatMap(\.outbound).first)
         let stopped = await bridge.stopMonitorLink(
             observerSessionID: observerID, targetSessionID: targetID, linkID: link.linkID, generation: link.generation
@@ -1598,6 +1606,45 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         await bridge.test_settleProjections()
         await settleButton()
         XCTAssertEqual(renderedState, .unavailable, "Removing the last link must disable the button")
+    }
+
+    /// These notices don't follow their whole model, so each must still appear and clear by itself.
+    func testRareNoticesAppearAndClearWithoutOtherUpdates() async throws {
+        let fixture = try await makeFixture()
+        let session = try XCTUnwrap(fixture.vm.sessions[fixture.tabs[0].id])
+        let recovery = NSHostingView(rootView: AgentSessionRestorationRecoveryView(
+            session: session, viewModel: fixture.vm, onRemove: {}
+        ).frame(width: 600))
+        let server = fixture.state.mcpServer
+        let codeMaps = NSHostingView(rootView: CodeStructureSettlementLimitNoticeBanner(server: server).frame(width: 600))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        recovery.frame = NSRect(x: 0, y: 0, width: 600, height: 200)
+        codeMaps.frame = NSRect(x: 0, y: 200, width: 600, height: 200)
+        container.addSubview(recovery)
+        container.addSubview(codeMaps)
+        fixture.window.contentView = container
+
+        func settle() async {
+            for _ in 0 ..< 3 {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                container.layoutSubtreeIfNeeded()
+            }
+        }
+        await settle()
+        XCTAssertEqual(recovery.fittingSize.height, 0)
+        XCTAssertEqual(codeMaps.fittingSize.height, 0)
+
+        session.recordRestorationTerminal(.missingPayload)
+        server.presentCodeStructureSettlementLimitNotice(generation: 1)
+        await settle()
+        XCTAssertGreaterThan(recovery.fittingSize.height, 0, "A chat that couldn't be restored must say so")
+        XCTAssertGreaterThan(codeMaps.fittingSize.height, 0, "Unavailable tools must be reported")
+
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        server.clearCodeStructureSettlementLimitNotice(generation: 1)
+        await settle()
+        XCTAssertEqual(recovery.fittingSize.height, 0, "A restored chat must drop the notice")
+        XCTAssertEqual(codeMaps.fittingSize.height, 0, "Recovered tools must drop the notice")
     }
 
     /// Clicks are not deliverable in CI XCTest (see `AgentSidebarRunningTapTests`), so this pins the
