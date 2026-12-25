@@ -380,6 +380,10 @@ final class AgentSessionLinkRuntimeBridge {
         return (live.filter { $0.level != .messages }, persisted)
     }
 
+    func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent] {
+        await intentStore?.unsavedRemovals(touching: sessionID) ?? []
+    }
+
     /// Durable oversight intent, installed by app composition.
     ///
     /// Deliberately not constructed here. The bridge is a process singleton, so a self-bootstrapping

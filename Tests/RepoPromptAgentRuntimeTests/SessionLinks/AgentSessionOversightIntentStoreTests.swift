@@ -180,6 +180,8 @@ final class AgentSessionOversightIntentStoreTests: XCTestCase {
             _ = try await store.remove(value, ifCurrent: XCTUnwrap(current))
             let saved = await store.removalIsSaved(of: [value])
             XCTAssertEqual(saved, expected)
+            let unsaved = await store.unsavedRemovals(touching: value.targetSessionID)
+            XCTAssertEqual(unsaved.contains(value), !expected)
         }
     }
 

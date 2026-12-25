@@ -1567,7 +1567,7 @@ struct AgentMonitorPopoverView: View {
     /// Revokes immediately, then offers recovery only for the outcome that proves this action
     /// performed the removal.
     ///
-    /// `.failed` removed nothing or could not save the removal, so there is no settled removal to
+    /// `.failed` removed nothing and `.stoppedNotSaved` is not settled, so there is no removal to
     /// undo; `.alreadyStopped` means some other path removed it, and offering to recreate a link this
     /// click did not end would be a different decision than the one the user made.
     private func performUnlink(

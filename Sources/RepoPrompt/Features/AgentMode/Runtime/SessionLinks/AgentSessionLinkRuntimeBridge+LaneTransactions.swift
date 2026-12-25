@@ -794,9 +794,7 @@ extension AgentSessionLinkRuntimeBridge {
             retirementAuthorization: authorization
         )
         switch stop {
-        // The link has ended and only its save is outstanding.
-        case .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed):
-            return .unlinkedNotStashed(sessionID: targetSessionID)
+        case .stoppedNotSaved: return .unlinkedNotStashed(sessionID: targetSessionID)
         case .failed: return .notRetired(sessionID: targetSessionID, reason: .stopFailed)
         case .alreadyStopped: return .notRetired(sessionID: targetSessionID, reason: .alreadyStopped)
         case .stopped: break
