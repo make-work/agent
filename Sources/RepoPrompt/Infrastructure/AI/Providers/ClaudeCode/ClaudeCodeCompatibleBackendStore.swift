@@ -24,6 +24,9 @@ final class ClaudeCodeCompatibleBackendStore: @unchecked Sendable {
     // catalog (sync), launch resolution (async), and settings UI (MainActor) can touch
     // this shared store safely without a larger actor refactor.
     private let lock = NSLock()
+    /// Held while a key and its address are written, so two windows can't mix theirs. The Keychain may
+    /// prompt meanwhile, so `lock` stays free for readers.
+    private let keyWriteLock = NSLock()
 
     init(
         defaults: UserDefaults = .standard,
@@ -108,14 +111,45 @@ final class ClaudeCodeCompatibleBackendStore: @unchecked Sendable {
         try await secureService.getAPIKey(for: id.secureStorageAccount, accessMode: accessMode)
     }
 
-    func saveSecret(_ secret: String, for id: ClaudeCodeCompatibleBackendID) async throws {
-        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            try await deleteSecret(for: id)
-            return
+    func saveSecret(_ secret: String, address: String, for id: ClaudeCodeCompatibleBackendID) async throws {
+        try changeAddress(to: address, for: id) {
+            try secureService.saveAPIKey(secret, for: id.secureStorageAccount)
         }
-        try secureService.saveAPIKey(trimmed, for: id.secureStorageAccount)
         _ = setConfigured(true, for: id)
+    }
+
+    /// Writes a key together with the address it was entered for. See `AIProviderFactory.interruptedAddress`.
+    func changeAddress(to address: String, for id: ClaudeCodeCompatibleBackendID, writeKey: () throws -> Void) throws {
+        keyWriteLock.lock()
+        defer { keyWriteLock.unlock() }
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard address != config(for: id).baseURL else { return try writeKey() }
+        let saved = lock.withLock { loadConfigsLocked()[id.rawValue] }
+        func update(_ change: (inout ClaudeCodeCompatibleBackendConfig?) -> Void) {
+            lock.withLock {
+                var configs = loadConfigsLocked()
+                change(&configs[id.rawValue])
+                saveConfigsLocked(configs)
+            }
+        }
+        func store(_ address: String) {
+            update {
+                var config = $0 ?? id.defaultPreset
+                config.baseURL = address
+                config.httpCredentialConsentEndpoint = nil
+                config.updatedAt = Date()
+                $0 = config
+            }
+        }
+        store(AIProviderFactory.interruptedAddress)
+        defaults.synchronize()
+        do {
+            try writeKey()
+        } catch {
+            update { $0 = saved }
+            throw error
+        }
+        store(address)
     }
 
     func deleteSecret(for id: ClaudeCodeCompatibleBackendID) async throws {

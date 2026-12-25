@@ -10,12 +10,14 @@ extension CLIProvidersSettingsView {
 
     func validateAndSaveZAIKey() {
         isLoadingZAI = true
+        let address = backendAddressDrafts[.glmZAI] ?? viewModel.compatibleBackendConfig(for: .glmZAI).baseURL
         Task {
             do {
-                let isValid = try await viewModel.validateZAICodingPlanKey()
+                let isValid = try await viewModel.validateZAICodingPlanKey(address: address)
                 await MainActor.run {
                     isLoadingZAI = false
                     if isValid {
+                        backendAddressDrafts[.glmZAI] = nil
                         onAPIKeyUpdated?()
                     } else {
                         alertMessage = "Unable to validate Z.ai Coding Plan. Please check that your key is correct and that your GLM Coding Plan subscription is active."
@@ -55,31 +57,33 @@ extension CLIProvidersSettingsView {
 
     // MARK: - Compatible backend secret actions
 
-    func saveCompatibleBackendSecret(for backendID: ClaudeCodeCompatibleBackendID) {
-        let input: String
-        switch backendID {
-        case .kimi:
-            input = kimiSecretInput
-        case .custom:
-            input = customSecretInput
-        case .glmZAI:
-            return
+    /// Saves the typed Base URL and key together.
+    func saveCompatibleBackend(_ backendID: ClaudeCodeCompatibleBackendID) {
+        let input = switch backendID {
+        case .kimi: kimiSecretInput
+        case .custom: customSecretInput
+        case .glmZAI: viewModel.zaiApiKey
         }
+        let isAddressEdited = hasEditedBackendAddress(backendID)
+        // The Z.ai key alone is saved by its own button, which tests it.
+        guard isAddressEdited || (backendID != .glmZAI && !input.isEmpty) else { return }
+        let address = backendAddressDrafts[backendID] ?? viewModel.compatibleBackendConfig(for: backendID).baseURL
         setSavingSpinner(for: backendID, value: true)
         Task {
             do {
-                try await viewModel.saveCompatibleBackendSecret(input, for: backendID)
+                try await viewModel.saveCompatibleBackend(backendID, address: address, secret: input)
                 await MainActor.run {
                     setSavingSpinner(for: backendID, value: false)
                     clearSecretInput(for: backendID)
-                    alertMessage = backendSavedAlertMessage(for: backendID)
+                    backendAddressDrafts[backendID] = nil
+                    alertMessage = isAddressEdited ? "Base URL saved." : backendSavedAlertMessage(for: backendID)
                     showAlert = true
                     onAPIKeyUpdated?()
                 }
             } catch {
                 await MainActor.run {
                     setSavingSpinner(for: backendID, value: false)
-                    alertMessage = "Error saving API key: \(error.asFriendlyString())"
+                    alertMessage = "Error saving these settings: \(error.asFriendlyString())"
                     showAlert = true
                 }
             }
@@ -112,7 +116,7 @@ extension CLIProvidersSettingsView {
         switch backendID {
         case .kimi: isSavingKimiSecret = value
         case .custom: isSavingCustomSecret = value
-        case .glmZAI: break
+        case .glmZAI: isLoadingZAI = value
         }
     }
 

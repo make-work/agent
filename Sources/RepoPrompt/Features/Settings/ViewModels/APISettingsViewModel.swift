@@ -255,7 +255,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published var compatibleBackendSecretPresence: [ClaudeCodeCompatibleBackendID: Bool] = [:]
     @Published private(set) var compatibleBackendLastTestResult: [ClaudeCodeCompatibleBackendID: ClaudeCompatibleBackendTestResult] = [:]
 
-    let compatibleBackendStore: ClaudeCodeCompatibleBackendStore = .shared
+    let compatibleBackendStore: ClaudeCodeCompatibleBackendStore
 
     let defaultZAIModels = ["glm-5.2", "glm-5.1", "glm-5", "glm-5-turbo", "glm-4.7", "glm-4.7-flash", "glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash"]
 
@@ -671,11 +671,13 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
-        featureSettings: GlobalSettingsStore = .shared
+        featureSettings: GlobalSettingsStore = .shared,
+        compatibleBackendStore: ClaudeCodeCompatibleBackendStore = .shared
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.featureSettings = featureSettings
+        self.compatibleBackendStore = compatibleBackendStore
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider

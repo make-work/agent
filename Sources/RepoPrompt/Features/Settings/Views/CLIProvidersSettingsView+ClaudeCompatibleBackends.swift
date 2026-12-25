@@ -454,7 +454,7 @@ extension CLIProvidersSettingsView {
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
             HStack(spacing: 10) {
-                Button(action: { saveCompatibleBackendSecret(for: .kimi) }) {
+                Button(action: { saveCompatibleBackend(.kimi) }) {
                     Text(hasSecret ? "Change" : "Save")
                         .frame(maxWidth: .infinity)
                 }
@@ -551,15 +551,7 @@ extension CLIProvidersSettingsView {
                 Text("Base URL")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                TextField("https://api.example.com/anthropic", text: Binding(
-                    get: { viewModel.compatibleBackendConfig(for: .custom).baseURL },
-                    set: { newValue in
-                        var updated = viewModel.compatibleBackendConfig(for: .custom)
-                        updated.baseURL = newValue
-                        viewModel.saveCompatibleBackendConfig(updated)
-                    }
-                ))
-                .textFieldStyle(RoundedBorderTextFieldStyle())
+                backendAddressField(for: .custom, placeholder: "https://api.example.com/anthropic")
             }
 
             customBackendLimitField("Request timeout (milliseconds)", keyPath: \.requestTimeoutMilliseconds, isTimeout: true)
@@ -612,7 +604,7 @@ extension CLIProvidersSettingsView {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
 
                 HStack(spacing: 10) {
-                    Button(action: { saveCompatibleBackendSecret(for: .custom) }) {
+                    Button(action: { saveCompatibleBackend(.custom) }) {
                         Text(hasSecret ? "Change" : "Save")
                             .frame(maxWidth: .infinity)
                     }
@@ -632,6 +624,38 @@ extension CLIProvidersSettingsView {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.05))
         .cornerRadius(6)
+    }
+
+    /// Edits stay in the field until they are saved, so nothing is sent to a half-typed address.
+    @ViewBuilder
+    func backendAddressField(for id: ClaudeCodeCompatibleBackendID, placeholder: String) -> some View {
+        TextField(placeholder, text: Binding(
+            get: { backendAddressDrafts[id] ?? viewModel.compatibleBackendConfig(for: id).baseURL },
+            set: { backendAddressDrafts[id] = $0 }
+        ))
+        .textFieldStyle(RoundedBorderTextFieldStyle())
+        .onSubmit { saveCompatibleBackend(id) }
+        if hasEditedBackendAddress(id) {
+            HStack {
+                Text("Not saved yet. The API key entered for this address is saved with it.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button("Save") { saveCompatibleBackend(id) }
+                    .buttonStyle(CustomButtonStyle())
+            }
+        }
+    }
+
+    func hasEditedBackendAddress(_ id: ClaudeCodeCompatibleBackendID) -> Bool {
+        backendAddressDrafts[id].map { $0 != viewModel.compatibleBackendConfig(for: id).baseURL } ?? false
+    }
+
+    /// Leaves the preset address to be saved with its key if one is saved for another address.
+    func resetCompatibleBackend(_ id: ClaudeCodeCompatibleBackendID) {
+        viewModel.resetCompatibleBackendPreset(id)
+        backendAddressDrafts[id] = id.defaultPreset.baseURL
+        if !hasEditedBackendAddress(id) { backendAddressDrafts[id] = nil }
     }
 
     func keyFieldLabel(for auth: ClaudeCodeCompatibleBackendConfig.Auth) -> String {
@@ -817,7 +841,7 @@ extension CLIProvidersSettingsView {
             }
 
             HStack {
-                Button(action: { viewModel.resetCompatibleBackendPreset(backendID) }) {
+                Button(action: { resetCompatibleBackend(backendID) }) {
                     Text(resetTitle)
                 }
                 .buttonStyle(CustomButtonStyle())
@@ -945,15 +969,7 @@ extension CLIProvidersSettingsView {
                         Text("Base URL")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        TextField(backendID.defaultPreset.baseURL, text: Binding(
-                            get: { viewModel.compatibleBackendConfig(for: backendID).baseURL },
-                            set: { newValue in
-                                var updated = viewModel.compatibleBackendConfig(for: backendID)
-                                updated.baseURL = newValue
-                                viewModel.saveCompatibleBackendConfig(updated)
-                            }
-                        ))
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        backendAddressField(for: backendID, placeholder: backendID.defaultPreset.baseURL)
                     }
 
                     compatibleHTTPConsentView(for: backendID)
@@ -979,7 +995,7 @@ extension CLIProvidersSettingsView {
                     }
 
                     HStack {
-                        Button(action: { viewModel.resetCompatibleBackendPreset(backendID) }) {
+                        Button(action: { resetCompatibleBackend(backendID) }) {
                             Text("Reset to defaults")
                         }
                         .buttonStyle(CustomButtonStyle())

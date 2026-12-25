@@ -3,7 +3,7 @@ import RepoPromptAIContracts
 import RepoPromptHTTPProviders
 
 struct CustomProviderConfiguration: Codable {
-    let url: String
+    var url: String
     let defaultModel: String
     let headers: [String: String]
     let name: String
@@ -76,14 +76,29 @@ struct CustomProviderConfiguration: Codable {
     }
 
     /// If the key can't be written, the endpoint stays too: an old key must not go to a new endpoint.
-    static func save(_ config: CustomProviderConfiguration, apiKey: String, keyManager: KeyManager) async throws {
+    /// Throws if the provider changed since `revision`.
+    static func save(
+        _ config: CustomProviderConfiguration, apiKey: String, keyManager: KeyManager, unchangedSince revision: Int? = nil
+    ) async throws {
         try ProviderEndpointConsent.validate(config.url, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: apiKey, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
         let data = try JSONEncoder().encode(config)
-        let storeAddress: @Sendable () -> Void = { UserDefaults.standard.set(data, forKey: "CustomProviderConfig") }
         if apiKey.isEmpty {
-            try await keyManager.deleteAPIKey(for: .customProvider, storeAddress: storeAddress)
-        } else {
-            try await keyManager.saveAPIKey(apiKey, for: .customProvider, storeAddress: storeAddress)
+            try await keyManager.deleteAPIKey(for: .customProvider, unchangedSince: revision) { deleteKey in
+                try deleteKey()
+                UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
+            }
+            return
+        }
+        var interrupted = config
+        interrupted.url = AIProviderFactory.interruptedAddress
+        let meanwhile = try JSONEncoder().encode(interrupted)
+        try await keyManager.saveAPIKey(apiKey, for: .customProvider, unchangedSince: revision) { writeKey in
+            if AIProviderFactory.storedAddress(for: .customProvider) == config.url {
+                try writeKey()
+                UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
+            } else {
+                try AIProviderFactory.replaceAddress(in: "CustomProviderConfig", with: data, meanwhile: meanwhile, writeKey: writeKey)
+            }
         }
     }
 

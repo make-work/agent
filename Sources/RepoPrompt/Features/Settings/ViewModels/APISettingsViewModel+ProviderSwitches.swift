@@ -165,10 +165,25 @@ extension APISettingsViewModel {
     /// Every window shares one key manager. A change made in any of them replaces this window's copy.
     func installStoredKeyObserver() {
         NotificationCenter.default.publisher(for: .storedKeyDidChange, object: keyManager)
-            .compactMap { $0.userInfo?["account"] as? SecureStorageAccount }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.reloadStoredKey(in: $0) }
+            .sink { [weak self] change in
+                guard let self, let account = change.userInfo?["account"] as? SecureStorageAccount else { return }
+                reloadStoredConsent(in: account)
+                if change.userInfo?["consentOnly"] == nil { reloadStoredKey(in: account) }
+            }
             .store(in: &cliConnectionCancellables)
+    }
+
+    /// Azure keeps its consent with the key.
+    private func reloadStoredConsent(in account: SecureStorageAccount) {
+        switch account {
+        case .openAIAPI:
+            openAIHTTPConsentEndpoint = UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
+        case .customProviderAPI:
+            customProviderHTTPConsentEndpoint = (try? CustomProviderConfiguration.load())?.httpCredentialConsentEndpoint
+        default:
+            break
+        }
     }
 
     func reloadStoredKey(in account: SecureStorageAccount) {
@@ -184,7 +199,6 @@ extension APISettingsViewModel {
             guard shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
             if provider == .openAI {
                 openAIBaseURL = AIProviderFactory.storedAddress(for: .openAI) ?? ""
-                openAIHTTPConsentEndpoint = UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
             } else if provider == .customProvider,
                       customProviderConsentURL != AIProviderFactory.storedAddress(for: .customProvider) ?? ""
             {
