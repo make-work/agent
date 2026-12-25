@@ -293,6 +293,43 @@
             XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: f.session))
         }
 
+        func testRefusedMessageDoesNotReturnWithALateResult() async {
+            let f = makeFixture()
+            let output = AgentChatItem.assistant("Second")
+            let message = AgentChatItem.user("Refused")
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+                append([.user("Question"), .assistant("First")], to: chat)
+            }
+            await settle(f.session)
+
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(output)
+            await fulfillment(of: [started], timeout: 10)
+            f.session.appendItem(message)
+            let retried = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [retried], timeout: 10)
+
+            f.session.removeItem(at: 3)
+            let last = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [last], timeout: 10)
+            XCTAssertFalse(f.session.transcript.turns.contains { $0.request?.id == message.id })
+            XCTAssertFalse(f.session.workingTranscriptProjection.workingRows.contains { $0.id == message.id })
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0)
+
+            f.twin.appendItem(output)
+            rebuildDirectly(f.twin)
+            XCTAssertEqual(f.session.items.map(\.text), f.twin.items.map(\.text))
+            XCTAssertEqual(
+                f.session.workingTranscriptProjection.workingRows.map(\.text),
+                f.twin.workingTranscriptProjection.workingRows.map(\.text)
+            )
+        }
+
         func testStateChangeDuringEveryRebuildNeverBuildsDirectly() async {
             let f = makeFixture()
             let request = AgentChatItem.user("Question")

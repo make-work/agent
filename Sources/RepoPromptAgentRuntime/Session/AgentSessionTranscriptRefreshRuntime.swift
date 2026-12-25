@@ -555,9 +555,13 @@ package enum AgentSessionTranscriptRefreshRuntime {
               session.quietDisplayCandidate == input.quietDisplayCandidate
         else { return false }
         guard let newerOutput else { return true }
+        let firstChanged = newerOutput.earliestChangedIndex
+        // A message whose start was refused is back in the composer. An old result would show it as sent.
+        let messageIDs = Set(session.items.dropFirst(firstChanged).lazy.filter { $0.kind == .user }.map(\.id))
+        guard input.items.dropFirst(firstChanged).allSatisfy({ $0.kind != .user || messageIDs.contains($0.id) })
+        else { return false }
         // Turn caches do not record quiet certificates, so an old result could keep hiding a row
         // that has since lost its certificate.
-        let firstChanged = newerOutput.earliestChangedIndex
         let certificates = Dictionary(
             session.items.dropFirst(firstChanged).compactMap { item in item.quietCheckInWakeID.map { (item.id, $0) } },
             uniquingKeysWith: { first, _ in first }
