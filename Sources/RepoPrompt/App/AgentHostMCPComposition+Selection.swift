@@ -11,7 +11,20 @@ import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
     func makeHostFileReadResources(_ lease: AgentHostWorkspaceResources.Lease) -> MCPFileReadResources {
-        .init(workspace: lease, settings: modelRouterSettingsStore, contentEffects: .init(
+        let route = self.route
+        let hostObjectID = ObjectIdentifier(self)
+        let savedCarrierTab: ComposeTabState? = if let activation = workspaceActivation,
+                                                   let savedSessionID = activation.savedCarrierSessionID,
+                                                   let workspaceID = activation.key.owner.workspaceID,
+                                                   let session = scope.sessions.values.first(where: { $0.activeAgentSessionID == savedSessionID })
+        {
+            activation.executionTab(
+                in: lease.snapshot, workspaceID: workspaceID, tabID: session.tabID, sessionID: savedSessionID
+            )
+        } else {
+            nil
+        }
+        return .init(workspace: lease, settings: modelRouterSettingsStore, contentEffects: .init(
             artifact: { [weak self] requested, translated, start, count, _, lookup, worktreeScope in
                 guard let self else { throw MCPFileToolAuthorityFailure.superseded }
                 return try await readHostSelectedGitArtifact(requested: requested, translated: translated, start: start, count: count, lookup: lookup, worktreeScope: worktreeScope)
@@ -32,11 +45,44 @@ extension AgentSessionRuntimeHost {
                 }
                 return try await applyHostReadSelection(connection, snapshot: snapshot, validateResources: validateResources, lookup: lookup, files: paths, slices: slices)
             }
-        ), hostExecutionTab: { [weak self] snapshot, connection in
-            guard let self else { return nil }
-            if let discovery = route.discoveryRun(connection) as? AppHostContextBuilderRun, discovery.host === self { return discovery.tab }
-            guard let command = hostFileCommand(connection) else { return nil }
-            return workspaceActivation?.executionTab(in: snapshot, command: command)
+        ), hostExecutionTab: { snapshot, connection in
+            if let runID = connection.runID,
+               let discovery = route.contextBuilderRuns[runID] as? AppHostContextBuilderRun,
+               discovery.hostObjectID == hostObjectID,
+               discovery.admits(connection.connectionID),
+               connection.writerAtBinding == discovery.originCommandIdentity
+            {
+                return discovery.tab
+            }
+            guard snapshot.document.workspaceID == connection.context.workspaceID,
+                  snapshot.health != .removed,
+                  route.fileReadConnectionIsCurrent(connection),
+                  let sessionID = connection.lookupSource.activeAgentSessionID,
+                  connection.runID != nil
+            else { return nil }
+            if let savedCarrierTab {
+                guard connection.savedCarrierSessionID == savedCarrierTab.activeAgentSessionID,
+                      connection.context.contextID == savedCarrierTab.id,
+                      sessionID == savedCarrierTab.activeAgentSessionID
+                else { return nil }
+                let hasContext = snapshot.contexts.contains {
+                    $0.metadata.identity.contextID == savedCarrierTab.id && $0.health != .removed
+                }
+                if hasContext { return savedCarrierTab }
+                guard let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
+                      workspace.composeTabs.contains(where: { $0.id == savedCarrierTab.id })
+                      || workspace.stashedTabs.contains(where: { $0.tab.id == savedCarrierTab.id })
+                else { return nil }
+                return savedCarrierTab
+            }
+            guard connection.savedCarrierSessionID == nil else { return nil }
+            let tabID = connection.context.contextID
+            let matches = snapshot.contexts.filter { $0.metadata.identity.contextID == tabID && $0.health != .removed }
+            guard matches.count == 1, let carrier = matches.first,
+                  let tab = try? JSONDecoder().decode(ComposeTabState.self, from: carrier.metadata.documentBytes),
+                  tab.id == tabID, tab.activeAgentSessionID == sessionID
+            else { return nil }
+            return tab
         })
     }
 
@@ -98,7 +144,8 @@ extension AgentSessionRuntimeHost {
             let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
             let source = try await origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: route.workspaceStorageDirectory)
             let gitContext = source.reviewGitContext.capturingCompleteDiffRoot(source.reviewGitContext.completeDiffRootPath.map(GitRepoRootAuthorization.canonicalPath))
-            rendered = try await origin.copyContext(workspace: workspace).render(
+            let copyContext = try await origin.copyContext(workspace: workspace)
+            rendered = try await copyContext.render(
                 selection: next,
                 prompt: tab.contextOverrides.useOverridePrompt ? tab.contextOverrides.overridePromptText : tab.promptText,
                 tabID: tab.id,
@@ -126,8 +173,10 @@ extension AgentSessionRuntimeHost {
     ) async throws -> DomainWorkspaceSnapshot? {
         guard let activation = workspaceActivation else { throw MCPFileToolAuthorityFailure.superseded }
         if let discovery = origin.discovery {
-            guard await validatesOrigin(), discovery.accepts(origin.connection.connectionID), discovery.tab.selection == origin.tab.selection else { throw MCPFileToolAuthorityFailure.superseded }
-            discovery.tab.selection = selection
+            guard await validatesOrigin() else { throw MCPFileToolAuthorityFailure.superseded }
+            try await discovery.commitStagedSelection(
+                selection, replacing: origin.tab.selection, connectionID: origin.connection.connectionID
+            )
             return nil
         }
         return try await activation.commitHostSelection(selection, replacing: origin.tab.selection, in: snapshot, command: origin.command, connectionID: origin.connection.connectionID, validatesOrigin: validatesOrigin)

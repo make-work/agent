@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -27,7 +28,11 @@ enum AgentRunHostChildComposition {
               let execution = routeResources.owner.acquire(.execution)
         else { throw MCPFileToolAuthorityFailure.unavailable }
         let route = routeResources.owner.route
-        let settings = environment.modelRouterSettings ?? GlobalSettingsStore.shared
+        let settings: GlobalSettingsStore = if let configured = environment.modelRouterSettings {
+            configured
+        } else {
+            await W25AppHostMainActorBridge.sharedGlobalSettingsStore()
+        }
         let diagnostics = AppAgentSessionLinkCatalogEventSink()
         let perf = AppAgentModePerfRecorder()
         let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
@@ -74,6 +79,7 @@ enum AgentRunHostChildComposition {
             }
             try await parent.requireCurrent()
             try await activation.retainHostFileResources(rootIDs: folders.roots.map(\.id))
+            let skillCatalogEntries = await W25AppHostMainActorBridge.sharedSkillCatalogEntries()
             try child.installHostRunExecution(
                 sessionTitle: { [weak activation, weak child] session in
                     if let activation,
@@ -83,7 +89,8 @@ enum AgentRunHostChildComposition {
                         return title
                     }
                     return displayName(session.tabID)
-                }, settings: settings, perf: perf, diagnostics: diagnostics
+                }, settings: settings, perf: perf, diagnostics: diagnostics,
+                skillCatalogEntries: skillCatalogEntries
             )
             try await child.registerHostCatalog(service: routeResources.transport)
             try await parent.requireCurrent()
@@ -189,23 +196,23 @@ extension AgentRunHostStartTransaction {
                 throw MCPError.invalidParams("agent_run.start child worktree bindings conflict with the routed source.")
             }
         }
-        let coordinator = AgentMCPStartWorktreeCoordinator(
-            operationName: "agent_run.start", vcsService: .shared, gitTargetResolver: .init(),
-            startupPhaseEventSink: AppWorktreeStartupPhaseEventSink()
-        )
-        try await coordinator.prepare(request: request, authority: .init(
-            sessionID: command.identity.sessionID, files: lease.resources.files,
-            requireCurrent: requireCurrent, roots: { (fallbackPath, lease.roots) }, primaryRoot: { fallbackPath },
-            bindings: { session.worktreeBindings }, transition: { bindings, context, hints in
+        let currentBindings = OSAllocatedUnfairLock(initialState: session.worktreeBindings)
+        try await W25AppHostMainActorBridge.prepareStartWorktree(
+            request: request,
+            sessionID: command.identity.sessionID,
+            files: lease.resources.files,
+            fallbackPath: fallbackPath,
+            roots: lease.roots,
+            requireCurrent: { try await requireCurrent() },
+            bindings: { currentBindings.withLock { $0 } },
+            transition: { bindings, context, hints in
                 _ = try await host.scope.worktrees.transition(
                     bindings, command: command, intent: .initialSend, startupContext: context,
                     initializationHintsByBindingID: hints, revalidateAuthority: requireCurrent
                 )
-            },
-            // Canonical transitions publish the root projection with the binding. If those
-            // exact roots did not survive, refuse rather than installing an unfenced fallback.
-            materialize: { _ in false }
-        ))
+                currentBindings.withLock { $0 = session.worktreeBindings }
+            }
+        )
         try await requireCurrent()
         return try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(
             bindings: session.worktreeBindings, fallbackWorkspacePath: fallbackPath

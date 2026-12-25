@@ -178,7 +178,8 @@ struct AgentRunHostAdmission {
         arguments: [String: Value], resolvedTabID: UUID?
     ) async throws -> AgentMCPSelectionResolver.ResolvedSelection {
         try await requireCurrent()
-        let availability = try await providerEnvironment().settings.agentModeAvailabilityContext
+        let settings = try await providerEnvironment().settings
+        let availability = await W25AppHostMainActorBridge.agentModeAvailabilityContext(settings: settings)
         try await requireCurrent()
         return try AgentMCPSelectionResolver.resolve(
             modelID: AgentMCPToolHelpers.normalizedString(arguments["model_id"]),

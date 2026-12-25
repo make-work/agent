@@ -33,9 +33,43 @@ extension AgentSessionRuntimeHost {
         }
     }
 
+    func captureDiscoveryFileInvocation(
+        _ discovery: AppHostContextBuilderRun,
+        invocation: ToolInvocationContext
+    ) async throws -> HostFileInvocation {
+        guard let origin = hostDiscoveryOrigin(for: discovery.runID) else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        let connection = try route.fileReadConnection(metadata: invocation.metadata)
+        let route = self.route
+        func validate() async throws -> DomainWorkspaceSnapshot {
+            let snapshot = try await origin.currentWorkspace()
+            let accepted = await W25AppHostMainActorBridge.discoveryAccepts(discovery, connectionID: connection.connectionID)
+            guard await ServerNetworkManager.shared.validateToolInvocationContext(
+                invocation, expectedWindowID: route.identity.routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
+            ), accepted, route.fileReadConnectionIsCurrent(connection)
+            else { throw MCPFileToolAuthorityFailure.superseded }
+            return snapshot
+        }
+        let snapshot = try await validate()
+        let lease = try await origin.lease.capture(workspaceID: connection.context.workspaceID, authority: .canonical) { $0 == snapshot }
+        let stagedTab = await W25AppHostMainActorBridge.discoveryTab(discovery)
+        return .init(
+            lease: lease,
+            tab: stagedTab,
+            lookup: origin.lookup,
+            command: origin.command,
+            connection: connection,
+            discovery: discovery,
+            requireRetainedWorkspace: validate,
+            selectionCommit: .init(),
+            currentWorkspace: validate
+        )
+    }
+
     func captureHostFileInvocation(_ invocation: ToolInvocationContext) async throws -> HostFileInvocation {
         if let discovery = route.discoveryRun(invocation.metadata) as? AppHostContextBuilderRun {
-            return try await discovery.fileInvocation(invocation)
+            return try await captureDiscoveryFileInvocation(discovery, invocation: invocation)
         }
         guard let activation = workspaceActivation, let base = activation.catalogFileLease else {
             throw MCPFileToolAuthorityFailure.unavailable

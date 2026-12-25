@@ -60,143 +60,31 @@ enum WindowStateCompositionFactory {
             )
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        let leases = MCPHostRouteResources.LeaseOwner(
-            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        let resourcesWithContexts = resources.withContexts(runtime.contextStore)
+        return try await AppSavedAgentSessionExecution.prepareVisibleAgentHost(
+            workspace: workspace,
+            owner: owner,
+            activations: activations,
+            resourcesWithContexts: resourcesWithContexts,
+            settingsLease: settings,
+            settingsStore: settingsStore,
+            runtime: runtime,
+            providerResources: providerResources,
+            claudeControllerFactory: claudeControllerFactory,
+            installExecutionAndCatalog: installExecutionAndCatalog
         )
-        guard let executionLease = leases.acquire(.execution) else {
-            AgentModeViewModel.workspaceActivationLog.error("Execution route lease refused. epoch=\(owner.activationEpoch)")
-            settings.release()
-            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-        }
-        let route = leases.route
-        let authority = route.workspaceAuthority
-        let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
-            StandardizedPath.canonicalWorkspaceRootPaths(
-                workspace.isSystemWorkspace ? [] : workspace.repoPaths
-            ).first
-        }
-        let host = AgentSessionRuntimeHost(
-            route: route, executionRouteLease: executionLease,
-            workspacePath: paths.sessionWorkspacePath, runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
-            connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
-            modelRouterSettingsStore: settingsStore, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
-            perfRecorder: AppAgentModePerfRecorder(), providerResources: providerResources,
-            claudeControllerFactory: claudeControllerFactory
-        )
-        // This physical route is exclusive to the activation; the UI attaches to the scope,
-        // not the route. Disposal now waits for the one execution lease's acknowledgement.
-        await leases.requestTerminalDisposal()
-        var stage = "check presenter epoch"
-        do {
-            try Task.checkCancellation()
-            guard activations.latestSessionIndexOwner == owner else {
-                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-            }
-            if !workspace.isEphemeral, await authority.canonicalWorkspaceSnapshot(workspace.id) == nil {
-                stage = "bootstrap canonical workspace store"
-                _ = await runtime.workspaceStore.snapshot()
-                try Task.checkCancellation()
-                guard activations.latestSessionIndexOwner == owner else {
-                    throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-                }
-            }
-            stage = "compose workspace activation"
-            let activation = try AgentSessionHostWorkspaceActivation(
-                windowID: host.routeID, authority: authority, activations: activations,
-                resources: resources.withContexts(runtime.contextStore), settings: settings
-            )
-            stage = "install workspace activation"
-            try await host.installWorkspaceActivation(
-                activation, attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory,
-                suppressesAttachmentPersistence: AppLaunchConfiguration.current.suppressesAgentSessionPersistence
-            )
-            try Task.checkCancellation()
-            stage = "check installed presenter currency"
-            guard activation.isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            stage = "prepare Agent workspace resources"
-            let workspaceLease = try await activation.prepareVisibleWorkspace(
-                fileSystemSettings: settingsStore.fileSystemSettingsSnapshot()
-            )
-            stage = "install execution and model catalog"
-            try await installExecutionAndCatalog(host, workspaceLease)
-            stage = "validate composed host"
-            let current = await authority.canonicalWorkspaceSnapshot(workspace.id)
-            try Task.checkCancellation()
-            let checks = [
-                ("workspace present", current.map { $0.health != .removed } == true),
-                ("workspace paths match", current?.document.metadata.canonicalLoadableRepoPaths == workspaceLease.snapshot.document.metadata.canonicalLoadableRepoPaths),
-                ("presenter current", activation.isPresenterCurrent),
-                ("workspace resources current", workspaceLease.rootsAreCurrent),
-                ("no sessions admitted", host.scope.sessions.isEmpty),
-                ("execution installed", host.scope.execution != nil),
-                ("link execution installed", host.scope.linkExecution != nil),
-                ("interactions installed", host.scope.installedInteractions != nil),
-                ("persistence installed", host.scope.persistence.composition != nil),
-                ("model catalog route current", route.hasCurrentModelCatalogRoute)
-            ]
-            let failedChecks = checks.filter { !$0.1 }.map(\.0)
-            guard failedChecks.isEmpty else {
-                stage = "validate composed host: \(failedChecks.joined(separator: ", "))"
-                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-            }
-            if let current { _ = activation.acceptOversightMetadata(current) }
-            return host
-        } catch {
-            let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }
-                ?? String(describing: type(of: error))
-            AgentModeViewModel.workspaceActivationLog.error(
-                "Host preparation failed. route=\(host.routeID) epoch=\(owner.activationEpoch) stage=\(stage, privacy: .public) failure=\(failure, privacy: .public)"
-            )
-            await host.discardUnpublishedVisibleCandidate()
-            if host.workspaceActivation == nil { settings.release() }
-            throw error
-        }
     }
 
     private static func installVisibleExecution(
         _ host: AgentSessionRuntimeHost, workspaceLease: AgentHostWorkspaceResources.Lease,
         settings: GlobalSettingsStore, service: MCPService
     ) async throws {
-        guard let activation = host.workspaceActivation, activation.workspaceLease === workspaceLease,
-              let workspace = try? WorkspaceModel.sessionWorkspace(from: workspaceLease.snapshot.document)
-        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let storage = AgentSessionStorageInputs(
-            workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
-            displayName: { _ in AgentSessionRestoreSupport.normalizedSessionTitle(nil) }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
-            attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
+        try await AppSavedAgentSessionExecution.installVisibleExecution(
+            host,
+            workspaceLease: workspaceLease,
+            settings: settings,
+            service: service
         )
-        var persistence = storage.persistenceComposition(
-            scope: host.scope,
-            canonicalStorage: .init(workspaceID: workspace.id, snapshot: activation.authority.canonicalWorkspaceSnapshot)
-        )
-        persistence.canonicalDisplayName = { workspace, tabID in
-            guard let workspace = workspace as? WorkspaceModel else { return nil }
-            let tab = workspace.composeTabs.first { $0.id == tabID }
-                ?? workspace.stashedTabs.first { $0.tab.id == tabID }?.tab
-            return tab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) }
-        }
-        host.scope.persistence.composition = persistence
-        host.scope.persistence.observeRetainedVisibleDrain = { drain in
-            WindowStatesManager.shared.observeAgentHostDrainRecovery(drain)
-        }
-        let perf = AppAgentModePerfRecorder()
-        host.scope.persistence.perfRecorder = perf
-        try host.installHostRunExecution(
-            sessionTitle: { [weak activation, weak host] session in
-                if let activation,
-                   let endpoint = host?.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
-                   let title = activation.executionSessionTitle(for: endpoint)
-                {
-                    return title
-                }
-                return persistence.displayName(for: session.tabID, in: workspace)
-            }, settings: settings,
-            perf: perf, diagnostics: AppAgentSessionLinkCatalogEventSink()
-        )
-        host.scope.mcp.codexCoordinator = host.codexCoordinator
-        host.scope.mcp.claudeCoordinator = host.claudeCoordinator
-        _ = host.scope.interactions(routeID: host.routeID, approvalStore: .shared)
-        try await host.registerHostCatalog(service: service)
     }
 
     static func make(
@@ -442,8 +330,8 @@ enum WindowStateCompositionFactory {
         if let agentModeViewModelFactory {
             agentModeViewModel = agentModeViewModelFactory(windowID, promptManager, workspaceManager, mcpServer)
         } else {
-            let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders { [weak workspaceManager] in
-                workspaceManager?.activeWorkspace?.repoPaths.first
+            let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
+                MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.activeWorkspace?.repoPaths.first
             }
             let runtimeHost = AgentSessionRuntimeHost(
                 route: routeResources,
@@ -473,26 +361,13 @@ enum WindowStateCompositionFactory {
         }
         agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
         agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared
+        W25WindowSessionWorktreeCache.ObserverStore.register(viewModel: agentModeViewModel)
+        let allowDebugCensusFallback = domainRuntime == nil || agentModeViewModelFactory != nil
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in
-            guard let id = session.activeAgentSessionID else { return false }
-            if let binding = session.persistentSessionBindingIdentity,
-               case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id, expectedWorkspaceID: binding.workspaceID),
-               let host = writer.scope.executableHost, let activation = host.workspaceActivation
-            {
-                return writer.session === session && writer.isCurrent && activation.owns(scope: writer.scope, route: host.route)
-            }
-            #if DEBUG
-                guard domainRuntime == nil || agentModeViewModelFactory != nil else { return false }
-                let census = AgentSessionCarrierResolver.capture(
-                    windows: WindowStatesManager.shared.allWindows,
-                    sessionIDs: [id],
-                    includeRuntimeOwners: true
-                )
-                return census.isCurrent() && !census.ambiguousSessionIDs.contains(id)
-                    && !census.placementConflictSessionIDs.contains(id) && census.uniqueRuntimeOwners[id]?.session === session
-            #else
-                return false
-            #endif
+            AgentMCPCanonicalSessionResolver.isExactProviderSwitchOwner(
+                session,
+                allowDebugCensusFallback: allowDebugCensusFallback
+            )
         }
 
         #if DEBUG
