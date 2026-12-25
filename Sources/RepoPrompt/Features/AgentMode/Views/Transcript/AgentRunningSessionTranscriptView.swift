@@ -310,6 +310,12 @@ private struct AgentSharedSessionPendingInteractionView: View {
 /// This pane keeps its own scroll and input state. Only value snapshots
 /// arrive here. The existing owner handles every submission, stop, and approval.
 struct AgentSharedSessionView: View {
+    private struct SharedTranscriptHostInputs: Equatable {
+        let transcriptID: ObjectIdentifier
+        let windowID: Int
+        let projectionID: ObjectIdentifier
+    }
+
     let projection: AgentWindowSessionProjection
     @ObservedObject var transcript: AgentRunningSessionTranscript
     let windowID: Int
@@ -381,8 +387,16 @@ struct AgentSharedSessionView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             Divider()
-            AgentSessionTranscriptRows(transcript: transcript, windowID: windowID, projection: projection)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            AgentTranscriptFixedSizeHost(
+                inputs: SharedTranscriptHostInputs(
+                    transcriptID: ObjectIdentifier(transcript),
+                    windowID: windowID,
+                    projectionID: ObjectIdentifier(projection)
+                )
+            ) { environment in
+                AgentSessionTranscriptRows(transcript: transcript, windowID: windowID, projection: projection)
+                    .applyingTranscriptHostEnvironment(environment)
+            }
             Divider()
             // Preserve the pending send and its result across a writer detach or reload.
             AgentSharedSessionComposerBar(

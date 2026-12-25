@@ -6,7 +6,7 @@ import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-extension AgentModeChatDetailView {
+extension AgentTranscriptPaneView {
     var chatTranscript: some View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in

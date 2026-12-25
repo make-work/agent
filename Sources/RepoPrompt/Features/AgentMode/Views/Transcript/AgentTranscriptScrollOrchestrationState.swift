@@ -34,8 +34,6 @@ struct TranscriptPresentationViewState {
     var showCompressedHistory = false
     var transcriptBlockExpansion: [String: Bool] = [:]
     var transcriptBlockDefaultExpansion: [String: Bool] = [:]
-    var composerBottomInset: CGFloat = 0
-    var transcriptBottomClearance: CGFloat = 0
 }
 
 struct AgentTranscriptBottomAffordanceState: Equatable {

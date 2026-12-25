@@ -5,7 +5,7 @@ import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-extension AgentModeChatDetailView {
+extension AgentTranscriptPaneView {
     func recordScrollIntent(_ reason: AgentTranscriptScrollReason) {
         #if DEBUG
             guard isStressHarnessEnabled else { return }
@@ -815,7 +815,7 @@ extension AgentModeChatDetailView {
             _ = agentModeVM.retryTranscriptRestoration(retry)
         }
         if reason == .missing, let tabID = retry.target.tabID, let session = agentModeVM.sessions[tabID] {
-            Button("Close Tab…") { requestUnavailableTabRemoval(session, retry: retry) }
+            Button("Close Tab…") { onRequestUnavailableTabRemoval(session, retry) }
         }
         Button("New Session") {
             Task { await agentModeVM.openNewAgentComposer() }
@@ -859,7 +859,7 @@ extension AgentModeChatDetailView {
                         } else {
                             agentModeVM.selectWorkflow(workflow.definition)
                         }
-                        isInputFocused = true
+                        onFocusInput()
                     },
                     editAction: {
                         NotificationCenter.default.post(
