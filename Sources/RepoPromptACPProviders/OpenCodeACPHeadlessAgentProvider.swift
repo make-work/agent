@@ -12,7 +12,7 @@ package final class OpenCodeACPHeadlessAgentProvider: HeadlessAgentProvider {
     package typealias ProviderFactory = @Sendable (_ config: OpenCodeAgentConfig) -> any ACPAgentProvider
     package typealias ControllerFactory = ACPHeadlessAgentProviderBridge.ControllerFactory
 
-    package typealias SelectedModel = (_ config: OpenCodeAgentConfig) -> String?
+    package typealias SelectedModel = @Sendable (_ config: OpenCodeAgentConfig) -> String?
 
     private let config: OpenCodeAgentConfig
     private let bridge: ACPHeadlessAgentProviderBridge

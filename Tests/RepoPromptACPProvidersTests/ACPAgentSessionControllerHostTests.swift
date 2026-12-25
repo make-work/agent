@@ -1919,12 +1919,24 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
             let cleared = expectation(description: "\(consumer) terminal processes released")
             cleared.expectedFulfillmentCount = 2
             let host = RecordingHost(clearedExpectation: cleared, allowsDiagnostics: true)
-            var configuredModels: [AIModel] = []
+            final class ModelBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var values: [AIModel] = []
+
+                func append(_ model: AIModel) {
+                    lock.withLock { values.append(model) }
+                }
+
+                var snapshot: [AIModel] {
+                    lock.withLock { values }
+                }
+            }
+            let configuredModels = ModelBox()
             let cli = makeCLI(consumer: consumer, fixture: fixture.provider, host: host) { model in
                 configuredModels.append(model)
                 return model == consumer.model("second") ? "second" : "first"
             }
-            XCTAssertTrue(configuredModels.isEmpty, "Construction must not eagerly snapshot request policy")
+            XCTAssertTrue(configuredModels.snapshot.isEmpty, "Construction must not eagerly snapshot request policy")
             for name in ["first", "second"] {
                 let result = try await cli.completeMessage(AIMessage(systemPrompt: "", userMessage: "Execute"), model: consumer.model(name), maxTokens: nil)
                 XCTAssertEqual(result.text, name, "Injected config must reach the actual provider process for this request")
@@ -1932,7 +1944,7 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
             await fulfillment(of: [cleared], timeout: 10)
             await cli.dispose()
             await cli.dispose()
-            XCTAssertEqual(configuredModels, [consumer.model("first"), consumer.model("second")])
+            XCTAssertEqual(configuredModels.snapshot, [consumer.model("first"), consumer.model("second")])
             XCTAssertEqual(host.events().count(where: { $0 == "register" }), 2)
             XCTAssertEqual(host.events().count(where: { $0 == "clear" }), 2)
             let methods = try recordedMethods(at: fixture.observations)
@@ -2025,7 +2037,7 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
         consumer: Consumer,
         fixture: FixtureProvider,
         host: RecordingHost,
-        resolveConfiguration: @escaping (AIModel) -> String
+        resolveConfiguration: @escaping @Sendable (AIModel) -> String
     ) -> any AIProvider {
         switch consumer {
         case .cursor:

@@ -674,7 +674,8 @@ extension ACPIntegratedAgentModeRunner {
     ) async throws {
         guard let model = try Self.explicitSelectedModel(
             agentKind: runRequest.agentKind,
-            modelString: runRequest.modelString
+            modelString: runRequest.modelString,
+            resolvedModelSnapshot: resolvedModelSnapshot
         ) else {
             return
         }
@@ -692,7 +693,10 @@ extension ACPIntegratedAgentModeRunner {
 
     static func explicitSelectedModel(
         agentKind: AgentProviderKind,
-        modelString: String?
+        modelString: String?,
+        resolvedModelSnapshot: ModelSnapshotResolver = {
+            AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: $0)
+        }
     ) throws -> String? {
         guard agentKind == .openCode || agentKind == .cursor || agentKind == .grokBuild || agentKind == .antigravity || agentKind == .devin else { return nil }
         guard let model = modelString?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -703,7 +707,7 @@ extension ACPIntegratedAgentModeRunner {
         }
         if agentKind == .grokBuild || agentKind == .antigravity,
            let providerID = agentKind.acpProviderID,
-           AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: providerID)?.contains(rawModel: model) != true
+           resolvedModelSnapshot(providerID)?.contains(rawModel: model) != true
         {
             // These ACP providers have no provider-side alias surface: an unknown
             // concrete model fails instead of silently running the provider's default.
