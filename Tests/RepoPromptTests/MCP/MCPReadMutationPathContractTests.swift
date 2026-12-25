@@ -388,7 +388,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 let progressed = await progress.waitUntilEntered()
                 let entryCount = await entries.count
                 let completionCount = await completed.count
-                let heldFences = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: relativePath)
+                let heldFences = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: relativePath)
                 XCTAssertTrue(progressed, path)
                 XCTAssertEqual(entryCount, 0, path)
                 XCTAssertEqual(completionCount, 1, path)
@@ -433,7 +433,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 await deletion.enterAndWait()
             }
             await service.setCreateFileDataPreparationForTesting { value in
-                let fences = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: relativePath)
+                let fences = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: relativePath)
                 XCTAssertGreaterThan(fences, 0, "Creation must retain its legitimate mutation fence")
                 await prepared.record()
                 return Data(value.utf8)
@@ -460,7 +460,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let entryCount = await entries.count
             let completionCount = await completed.count
             let preparationCount = await prepared.count
-            let heldFences = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: relativePath)
+            let heldFences = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: relativePath)
             XCTAssertTrue(progressed)
             XCTAssertEqual(entryCount, 0)
             XCTAssertEqual(completionCount, 1)
@@ -476,7 +476,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), content)
             let record = await store.file(rootID: root.id, relativePath: relativePath)
             XCTAssertEqual(record?.standardizedFullPath, StandardizedPath.absolute(destination.path))
-            let remaining = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: relativePath)
+            let remaining = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: relativePath)
             XCTAssertEqual(remaining, 0)
         }
 
@@ -528,7 +528,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             }
             let entered = await deletion.waitUntilEntered()
             let held = await store.file(rootID: root.id, relativePath: "Target.swift")
-            let fenceCount = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: "Target.swift")
+            let fenceCount = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "Target.swift")
             let completionCount = await completed.count
             XCTAssertTrue(entered)
             XCTAssertEqual(held?.id, record.id)
@@ -539,7 +539,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             if !finished { watcher.release() }
             let result = await task.result
             let after = await store.file(rootID: root.id, relativePath: "Target.swift")
-            let remaining = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: "Target.swift")
+            let remaining = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "Target.swift")
             await store.setWatcherSinkWillApplyHandler(nil)
             watcher.release()
             await store.clearExactFileCandidateProbeGateForTesting()
@@ -659,7 +659,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             }
             let entered = await deletion.waitUntilEntered()
             XCTAssertTrue(entered)
-            let heldFences = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: "Target.swift")
+            let heldFences = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "Target.swift")
             XCTAssertEqual(heldFences, 1)
             task.cancel()
             deletion.release()
@@ -667,7 +667,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             if !finished { watcher.release() }
             let result = await task.result
             let after = await store.file(rootID: root.id, relativePath: "Target.swift")
-            let remaining = await store.codemapPathFenceCountForTesting(rootID: root.id, relativePath: "Target.swift")
+            let remaining = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "Target.swift")
             await store.setWatcherSinkWillApplyHandler(nil)
             watcher.release()
             await store.clearExactFileCandidateProbeGateForTesting()
@@ -2343,7 +2343,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             } catch {
                 XCTFail("Expected CancellationError, got \(error)")
             }
-            let fenceHeld = await store.codemapRootMutationFenceIsHeldForTesting(rootID: root.id)
+            let fenceHeld = await store.rootMutationTokenIsHeldForTesting(rootID: root.id)
             XCTAssertFalse(fenceHeld)
             let waiterCount = await store.codemapCleanupWaiterCountForTesting(rootID: root.id)
             XCTAssertEqual(waiterCount, 0)
@@ -2400,7 +2400,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 XCTFail("Expected CancellationError, got \(error)")
             }
 
-            let fenceCountAfterCancel = await store.codemapPathFenceCountForTesting(
+            let fenceCountAfterCancel = await store.pathMutationTokenCountForTesting(
                 rootID: root.id,
                 relativePath: "Deleted.swift"
             )

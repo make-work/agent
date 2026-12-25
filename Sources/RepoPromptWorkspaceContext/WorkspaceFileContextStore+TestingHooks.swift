@@ -730,7 +730,7 @@ extension WorkspaceFileContextStore {
             interactiveReadFingerprintDidResolveHandler = handler
         }
 
-        func setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting(
+        func setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting(
             _ handler: (@Sendable (FileSystemService) async -> Void)?
         ) {
             explicitMaterializationDidAcquireCodemapFenceHandler = handler
@@ -923,10 +923,31 @@ extension WorkspaceFileContextStore {
             return true
         }
 
-        func codemapRootMutationFenceIsHeldForTesting(rootID: UUID) -> Bool {
+        func rootMutationTokenIsHeldForTesting(rootID: UUID) -> Bool {
             guard let state = rootStatesByID[rootID] else { return false }
             let epoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
             return codemapRootMutationFenceTokensByRootEpoch[epoch] != nil
+        }
+
+        /// Root mutations waiting for their turn, behind another root mutation or a path mutation.
+        func rootMutationWaiterCountForTesting(rootID: UUID) -> Int {
+            guard let state = rootStatesByID[rootID] else { return 0 }
+            let epoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
+            return (codemapRootMutationFenceWaitersByRootEpoch[epoch]?.count ?? 0) +
+                (codemapPathQuiescenceWaitersByRootEpoch[epoch]?.count ?? 0)
+        }
+
+        /// Runs `body` holding the root token. Returns false when the token was not granted.
+        func withRootMutationTokenForTesting(
+            rootID: UUID,
+            _ body: @Sendable () async -> Void
+        ) async -> Bool {
+            guard let token = await beginCodemapRootMutationFence(rootID: rootID, command: .catalogAdvanced) else {
+                return false
+            }
+            await body()
+            finishCodemapRootMutationFence(token, didCommitMutation: false)
+            return true
         }
 
         func codemapCleanupIsPendingForTesting(rootID: UUID) -> Bool {
