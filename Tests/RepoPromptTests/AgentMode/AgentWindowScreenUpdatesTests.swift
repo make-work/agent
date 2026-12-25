@@ -210,6 +210,63 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(redraws.transcript, 1)
     }
 
+    /// Nothing suspends here, so the scheduled rebuild can't start before `finishRebuild` replaces it.
+    func testOwnMessageIsShownBeforeItsRebuildAndDrawnOnce() throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.viewModel
+        let session = viewModel.session(for: fixture.tabID)
+        let updates = fixture.ui.screenUpdates
+        let window = makeWindow()
+        updates.attach(to: window)
+        defer { updates.attach(to: nil) }
+        updates.run()
+        let redraws = Redraws(fixture.ui)
+
+        viewModel.testAppendMockTranscriptMessage(tabID: fixture.tabID, role: .user, text: "Mine")
+        updates.run()
+
+        XCTAssertNotNil(session.derivedTranscriptRefreshTask, "precondition: the rebuild has not ended")
+        XCTAssertEqual(session.transcript.turns.count, 1, "precondition: the rebuild has not ended")
+        XCTAssertEqual(fixture.ui.transcript.snapshot.presentation.visibleRows.map(\.text), ["Start", "Mine"])
+        XCTAssertEqual(
+            fixture.ui.transcript.snapshot.presentation.metadata.latestUserMessageID, session.items.last?.id,
+            "The view scrolls to the message"
+        )
+        XCTAssertEqual(redraws.transcript, 1)
+
+        finishRebuild(of: fixture.tabID, in: viewModel)
+        updates.run()
+        XCTAssertEqual(session.transcript.turns.count, 2)
+        XCTAssertEqual(fixture.ui.transcript.snapshot.presentation.visibleRows.map(\.text), ["Start", "Mine"])
+        XCTAssertEqual(redraws.transcript, 1, "The finished rebuild changes nothing on screen")
+    }
+
+    func testSwitchingChatsBeforeARebuildEndsKeepsEachMessageInItsChat() throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.viewModel
+        let other = ComposeTabState(name: "Other")
+        var workspace = try XCTUnwrap(fixture.workspace.activeWorkspace)
+        workspace.composeTabs.append(other)
+        fixture.workspace.workspaces = [workspace]
+        try loadChat(tabID: other.id, in: viewModel)
+        func shownRows() -> [String] {
+            fixture.ui.transcript.snapshot.presentation.visibleRows.map(\.text)
+        }
+
+        viewModel.testAppendMockTranscriptMessage(tabID: fixture.tabID, role: .user, text: "Mine")
+        XCTAssertEqual(viewModel.session(for: fixture.tabID).transcript.turns.count, 1, "precondition: the rebuild has not ended")
+        viewModel.test_setCurrentTabIDOverride(other.id)
+        viewModel.testAppendMockTranscriptMessage(tabID: other.id, role: .user, text: "Theirs")
+        XCTAssertEqual(shownRows(), ["Theirs"])
+
+        finishRebuild(of: fixture.tabID, in: viewModel)
+        XCTAssertEqual(shownRows(), ["Theirs"])
+
+        viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+        viewModel.requestUIRefresh(tabID: fixture.tabID, urgent: true)
+        XCTAssertEqual(shownRows(), ["Start", "Mine"])
+    }
+
     func testTwoAnswerEditsBeforeARedrawKeepBothAndRedrawOnce() async throws {
         let fixture = try makeFixture()
         let viewModel = fixture.viewModel

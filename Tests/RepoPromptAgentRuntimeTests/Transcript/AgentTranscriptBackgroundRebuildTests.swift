@@ -262,6 +262,42 @@
             assertMatchesTwin(f)
         }
 
+        func testMessageInALongChatIsAppendedBeforeItsRebuildEnds() async throws {
+            let f = makeFixture()
+            let history = finishedTurns(60)
+            for chat in [f.session, f.twin] {
+                append(history, to: chat)
+                rebuildDirectly(chat)
+            }
+            func shown() -> AgentTranscriptProjection {
+                AgentTranscriptProjectionBuilder.appendingRequests(
+                    of: AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: f.session), to: f.session.workingTranscriptProjection
+                )
+            }
+            let applied = f.session.workingTranscriptProjection
+            XCTAssertEqual(shown(), applied, "Built messages are not added again")
+            let buildsBefore = f.gate.mainThreadBuilds
+
+            let request = AgentChatItem.user("My message")
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(request)
+            await fulfillment(of: [started], timeout: 10)
+
+            XCTAssertEqual(f.session.workingTranscriptProjection, applied, "precondition: the rebuild has not ended")
+            XCTAssertEqual(shown().workingRows.map(\.id), applied.workingRows.map(\.id) + [request.id])
+            let early = try XCTUnwrap(shown().workingBlocks.last)
+            f.gate.release()
+            await settle(f.session)
+
+            f.twin.appendItem(request)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+            XCTAssertEqual(shown(), f.session.workingTranscriptProjection, "The rebuilt row replaces the added one")
+            XCTAssertEqual(shown().workingBlocks.filter { $0.id == early.id }, [early], "The row does not change when it is rebuilt")
+            XCTAssertEqual(shown().workingRows.last?.id, request.id)
+            XCTAssertEqual(f.gate.mainThreadBuilds, buildsBefore, "Showing the message does not build")
+        }
+
         func testNewRowAppearsAfterOneRebuildWhileScrollingContinues() async {
             let f = makeFixture()
             let turns = (0 ..< 3).flatMap { [AgentChatItem.user("Question \($0)"), .assistant("Answer \($0)")] }

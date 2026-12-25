@@ -12,6 +12,19 @@ package enum AgentSessionTranscriptRuntime {
         )
     }
 
+    /// Messages sent since the applied transcript was copied, as the turns its next rebuild will add.
+    /// Views append them, so a message shows at once however long that rebuild takes.
+    package static func unbuiltRequestTurns(for session: AgentTabSession) -> [AgentTranscriptTurn] {
+        let firstUnbuiltIndex = session.transcript.nextSequenceIndex
+        var turns: [AgentTranscriptTurn] = []
+        for item in session.items.reversed() {
+            guard item.sequenceIndex >= firstUnbuiltIndex else { break }
+            guard item.kind == .user, session.fullTranscriptProjection.rowAnchorIndex[item.id] == nil else { continue }
+            turns.append(.init(id: item.id, request: AgentTranscriptRequestAnchor(from: item), startedAt: item.timestamp))
+        }
+        return turns.reversed()
+    }
+
     package static func syncState(
         for session: AgentTabSession,
         projectionProtection: AgentTranscriptProjectionProtection

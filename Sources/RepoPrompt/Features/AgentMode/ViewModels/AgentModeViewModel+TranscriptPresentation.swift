@@ -81,8 +81,15 @@ extension AgentModeViewModel {
         from session: TabSession,
         revision: Int
     ) -> AgentTranscriptPresentationSnapshot {
-        let visibleProjection = session.transcriptProjection
-        let workingProjection = session.workingTranscriptProjection
+        let unbuiltTurns = AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: session)
+        let visibleProjection = AgentTranscriptProjectionBuilder.appendingRequests(
+            of: unbuiltTurns, to: session.transcriptProjection
+        )
+        let workingProjection = AgentTranscriptProjectionBuilder.appendingRequests(
+            of: unbuiltTurns, to: session.workingTranscriptProjection
+        )
+        var transcript = session.transcript
+        if !unbuiltTurns.isEmpty { transcript.turns += unbuiltTurns }
         let archivedHistoryState = session.archivedTranscriptSnapshot.historyState
         let nextVisibleBlocks = visibleProjection.archivedBlocks.isEmpty
             ? visibleProjection.workingBlocks
@@ -111,7 +118,7 @@ extension AgentModeViewModel {
             metadata: Self.transcriptPresentationMetadata(
                 from: nextVisibleRows,
                 workingBlocks: workingProjection.workingBlocks,
-                transcript: session.transcript,
+                transcript: transcript,
                 runState: session.runState
             ),
             rawToolResultPayloadRenderRevisionByItemID: session.rawToolResultPayloadRenderRevisionByItemID
