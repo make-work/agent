@@ -66,26 +66,11 @@ extension ModelDestination {
     /// Destination for the MCP default model (planningModel).
     /// PromptViewModel enforces Oracle/Built-in Chat sync when the global toggle is enabled.
     /// This model is used for all MCP chat connections: ask_oracle/oracle_send and context_builder plan/review/question.
-    /// - Parameter postNotification: Whether to post `.recommendationsShouldRefresh` after applying (default: true)
-    ///   Note: We use `.recommendationsShouldRefresh` (not `.recommendationsDidApply`) because a user manually
-    ///   picking a model is semantically different from the recommendation engine applying changes.
-    ///   This triggers the wizard to recompute without side effects like discarding window overlays.
-    static func planningModel(promptVM: PromptViewModel, postNotification: Bool = true) -> ModelDestination {
+    static func planningModel(promptVM: PromptViewModel) -> ModelDestination {
         ModelDestination(
             id: "planningModel",
             getter: { promptVM.planningModelName },
-            applier: { rawValue in
-                promptVM.planningModelName = rawValue
-
-                if postNotification {
-                    DispatchQueue.main.async {
-                        NotificationCenter.default.post(
-                            name: .recommendationsShouldRefresh,
-                            object: nil
-                        )
-                    }
-                }
-            }
+            applier: { promptVM.planningModelName = $0 }
         )
     }
 }

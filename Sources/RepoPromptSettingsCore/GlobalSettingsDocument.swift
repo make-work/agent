@@ -3,9 +3,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 
-/// Persisted, non-secret record that the user explicitly connected Claude account usage for one
-/// Claude config profile. It holds no token, account identifier, or token-derived value. A grant
-/// for a different profile than the active one is inert; it is only ever written from the UI.
+/// Saved consent of the removed usage-limits feature, kept only so it survives loading and saving.
 package struct ClaudeAccountUsageGrant: Codable, Equatable {
     /// Canonical Claude config-directory identity (e.g. resolved `CLAUDE_CONFIG_DIR` path).
     package let credentialProfileID: String
@@ -15,13 +13,9 @@ package struct ClaudeAccountUsageGrant: Codable, Equatable {
         self.credentialProfileID = credentialProfileID
         self.grantedAt = grantedAt
     }
-
-    package func applies(toProfileID profileID: String) -> Bool {
-        !credentialProfileID.isEmpty && credentialProfileID == profileID
-    }
 }
 
-/// Explicit consent for the CLI-owned usage collector; legacy OAuth grants never authorize it.
+/// Saved consent of the removed usage-limits feature, kept only so it survives loading and saving.
 package struct ClaudeCLIUsageGrant: Codable, Equatable {
     package let credentialProfileID: String
     package let grantedAt: Date
@@ -34,14 +28,6 @@ package struct ClaudeCLIUsageGrant: Codable, Equatable {
         self.grantedAt = grantedAt
         self.consentVersion = consentVersion
         self.setupCompleted = setupCompleted
-    }
-
-    package var isReady: Bool {
-        setupCompleted != false
-    }
-
-    package func applies(toProfileID profileID: String) -> Bool {
-        consentVersion == 1 && !credentialProfileID.isEmpty && credentialProfileID == profileID
     }
 }
 
@@ -294,38 +280,9 @@ package enum AgentModelsEditingScope: Hashable {
     }
 }
 
-/// Stable identity for one Agent Models operation. The source workspace drives
-/// workspace-local wizard bookkeeping while `scope` is the exact durable profile
-/// the operation may read or mutate.
-package struct AgentModelsOperationIdentity: Hashable {
-    package let sourceWorkspaceID: UUID
-    package let scope: AgentModelsEditingScope
-
-    package init(sourceWorkspaceID: UUID, scope: AgentModelsEditingScope) {
-        self.sourceWorkspaceID = sourceWorkspaceID
-        self.scope = scope
-    }
-
-    package init(sourceWorkspaceID: UUID, inheritanceMode: AgentModelsInheritanceMode) {
-        self.sourceWorkspaceID = sourceWorkspaceID
-        scope = AgentModelsEditingScope.resolve(
-            workspaceID: sourceWorkspaceID,
-            inheritanceMode: inheritanceMode
-        )
-    }
-
-    package func matches(sourceWorkspaceID: UUID, inheritanceMode: AgentModelsInheritanceMode) -> Bool {
-        self == AgentModelsOperationIdentity(
-            sourceWorkspaceID: sourceWorkspaceID,
-            inheritanceMode: inheritanceMode
-        )
-    }
-}
-
 package enum ContextBuilderSettingsWriteIntent {
     case preserveExistingOwnership
     case userInitiated
-    case automaticSeed
 }
 
 package struct AgentModelsSettingsProfile: Codable, Equatable {
@@ -1170,19 +1127,12 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var codexToolSuggestionsEnabled: Bool?
         package var codexHookApprovalStrictModeEnabled: Bool?
         package var codexHookApprovalStrictModeWorkspaceOverrides: [String: Bool]?
-        /// Default-off opt-in flags only; quota readings themselves are never persisted.
-        /// `codexUsageQuotaEnabled` authorizes the Codex app-server quota source.
+        /// Saved by the removed usage-limits feature. Nothing reads these; they are kept so an
+        /// older build still finds them.
         package var codexUsageQuotaEnabled: Bool?
-        /// Allows explicit Antigravity CLI usage reads, never background collection.
         package var antigravityUsageQuotaEnabled: Bool?
-        /// Legacy name. Gates passive Claude run rate-limit telemetry only; it never authorizes
-        /// an account usage read and is never migrated into `claudeAccountUsageGrant`.
         package var claudeUsageQuotaEnabled: Bool?
-        /// Master presentation switch ("Show usage limits when available"). `nil` means
-        /// "never chosen"; the store derives it from the legacy per-provider flags.
-        /// Presentation only: it never authorizes acquisition by itself.
         package var usageLimitsDisplayEnabled: Bool?
-        /// Explicit, UI-only consent to read Claude account usage for one config profile.
         package var claudeAccountUsageGrant: ClaudeAccountUsageGrant?
         package var claudeCLIUsageGrant: ClaudeCLIUsageGrant?
         package var claudeBalancingRefreshGrant: ClaudeCLIUsageGrant?

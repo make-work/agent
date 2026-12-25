@@ -38,12 +38,9 @@ extension Notification.Name {
     static let showModelPresetsTab = Notification.Name("showModelPresetsTab")
     /// Posted when the UI should show the Chat Presets settings tab
     static let showChatPresetsTab = Notification.Name("showChatPresetsTab")
-    /// Posted when recommendation wizard applies settings - triggers PromptViewModel to reload
+    /// Posted when several settings are changed at once from outside a window's own controls;
+    /// open windows reload them.
     static let recommendationsDidApply = Notification.Name("recommendationsDidApply")
-    /// Posted when underlying inputs for recommendations change (not an "apply" event).
-    /// Triggers wizard to recompute without affecting other VMs.
-    /// userInfo may include: ["workspaceID": UUID, "reason": String]
-    static let recommendationsShouldRefresh = Notification.Name("recommendationsShouldRefresh")
     /// Posted when the UI should show the Context Builder settings tab.
     static let showContextBuilderSettingsTab = Notification.Name("showContextBuilderSettingsTab")
     /// Posted when the UI should show the Updates settings tab.

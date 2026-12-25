@@ -7,7 +7,6 @@ import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptProcess
-import RepoPromptProviderQuota
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -529,8 +528,6 @@ public enum RepoPromptApplication {
     }
 
     public static func main() {
-        if let code = ClaudeCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
-        if let code = AntigravityCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
         // Set the app's soft limit before the first HostResourceCapacity.baseline sample.
         raiseDescriptorLimitAtLaunch()
         // Before defaults migration, provider launch snapshots, property wrappers,

@@ -5,7 +5,6 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptProcess
-import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 import XCTest
 
@@ -45,13 +44,11 @@ final class ACPProviderSessionIdentityTests: XCTestCase {
         let service = AntigravityACPModelPollingService(client: Client(error: trustError), registry: registry, logFailure: { _ in })
         let outcome = await service.refreshNow(workspacePath: nil)
         XCTAssertEqual(outcome.connectionError, trustError.localizedDescription)
-        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: trustError).message, trustError.localizedDescription)
         await service.shutdown()
 
         let spawnError = ProcessLauncherError.spawnFailed(errno: Int32(EACCES))
         let expected = "Could not start Antigravity: \(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)).localizedDescription)"
         XCTAssertEqual(AntigravityACPModelPollingService.RefreshOutcome.failed(spawnError).connectionError, expected)
-        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: spawnError).message, expected)
     }
 
     func testAntigravitySignInHintDoesNotExposeUnclassifiedProviderErrors() {

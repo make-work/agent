@@ -3,7 +3,6 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptProcess
-import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 
 @MainActor
@@ -25,7 +24,6 @@ final class ClaudeIntegratedAgentModeRunner {
     private let claudeCoordinator: ClaudeAgentModeCoordinator
     private let hooks: AgentModeRunService.Hooks
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
-    private let quotaService: ClaudeRunRateLimitTelemetryService
     /// Host-owned callback, fired once per started attempt: after its first message is sent, or once a
     /// start that sent nothing has been cleaned up.
     var onOpeningInputSettled: (@MainActor (AgentTabSession, UUID) -> Void)?
@@ -44,13 +42,11 @@ final class ClaudeIntegratedAgentModeRunner {
     init(
         claudeCoordinator: ClaudeAgentModeCoordinator,
         hooks: AgentModeRunService.Hooks,
-        terminalCommitBarrier: AgentRunTerminalCommitBarrier,
-        quotaService: ClaudeRunRateLimitTelemetryService = WindowStatesManager.shared.providerQuotaRuntime.claudeTelemetry
+        terminalCommitBarrier: AgentRunTerminalCommitBarrier
     ) {
         self.claudeCoordinator = claudeCoordinator
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
-        self.quotaService = quotaService
     }
 
     /// Whether cancelling an attempt on `runID` must keep that run's committed MCP route.
@@ -625,15 +621,6 @@ final class ClaudeIntegratedAgentModeRunner {
         startOutcome?.recordAccepted()
     }
 
-    /// The Claude config directory the native `claude` process is launched with: the same
-    /// environment composition as `ClaudeNativeProcessSessionController` (cached shell env
-    /// layered over the app env), so `CLAUDE_CONFIG_DIR` set only in a shell profile counts.
-    private static func claudeRunUsageProfileID() async -> String {
-        let environment = await ProcessEnvironmentBuilder.build(ProcessEnvironmentRequest(purpose: .claudeNative)).environment
-        let filtered = await ProviderEnvironmentFiltering.filter(environment, for: .claudeCode)
-        return ClaudeUsageCredentialProfile.current(environment: filtered).id
-    }
-
     #if DEBUG
         func testConsumeAndFinalizeQuietEvents(
             _ events: AsyncStream<NativeAgentRuntimeEvent>,
@@ -706,28 +693,6 @@ final class ClaudeIntegratedAgentModeRunner {
         var unprotectedTurnStatus: NativeAgentRuntimeTurnStatus = .completed
         var answeredUnprotected = false
         var hostIDsAtFirstSuccessor: Set<UUID>?
-        // Only first-party Claude owns this subscription telemetry. No extra request or
-        // process is started; compatible launchers cannot populate Claude account usage.
-        var quotaLease: UUID?
-        if session.selectedAgent == .claudeCode,
-           session.runID == runID, session.activeRunAttemptID == runAttemptID,
-           let ingressOwner = session.activeRunOwnership,
-           session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
-        {
-            // Diagnostics toggle OR connected Claude usage display (see
-            // `GlobalSettingsStore.claudeRunTelemetryRecordingEnabled`): the pill stays current
-            // during runs by default, and this per-run sync never switches that off.
-            let recordsTelemetry = GlobalSettingsStore.shared.claudeRunTelemetryRecordingEnabled(
-                profileID: ClaudeUsageCredentialProfile.current().id
-            )
-            await quotaService.setEnabled(recordsTelemetry)
-            // Attribute the run to its Claude config directory so the usage pill only adopts
-            // telemetry from the same profile it reads usage for.
-            let profileID = recordsTelemetry ? await Self.claudeRunUsageProfileID() : nil
-            if session.runID == runID, session.activeRunAttemptID == runAttemptID {
-                quotaLease = await quotaService.beginObservation(credentialProfileID: profileID)
-            }
-        }
 
         func strongest(_ current: NativeAgentRuntimeTurnStatus, _ next: NativeAgentRuntimeTurnStatus) -> NativeAgentRuntimeTurnStatus {
             switch (current, next) {
@@ -848,10 +813,6 @@ final class ClaudeIntegratedAgentModeRunner {
                     }
                 #endif
                 await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
-            case let .rateLimit(info):
-                if session.selectedAgent == .claudeCode, let quotaLease {
-                    await quotaService.observe(info, lease: quotaLease, observedAt: Date())
-                }
             case let .runtimeInit(status):
                 // Only the window is recomputed, so usage provenance and vouches are left as they are.
                 if claudeCoordinator.observeRuntimeInit(status, session: session) {

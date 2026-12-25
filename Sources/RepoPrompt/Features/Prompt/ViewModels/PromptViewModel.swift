@@ -351,7 +351,6 @@ class PromptViewModel: ObservableObject {
                 contextBuilderAgentModelRaw = defaultModelRaw(for: contextBuilderAgent)
             }
             persistContextBuilderSelectionToEffectiveProfile()
-            postRecommendationsShouldRefresh(reason: "contextBuilderAgentChanged")
         }
     }
 
@@ -373,7 +372,6 @@ class PromptViewModel: ObservableObject {
                 return
             }
             persistContextBuilderSelectionToEffectiveProfile(modelRaw: effectiveRaw)
-            postRecommendationsShouldRefresh(reason: "contextBuilderAgentModelChanged")
         }
     }
 
@@ -383,12 +381,9 @@ class PromptViewModel: ObservableObject {
         set { selectContextBuilderAgentModel(rawModel: newValue.rawValue) }
     }
 
-    var contextBuilderAgentModelDisplayName: String {
-        AgentModelCatalog.displayName(
-            for: contextBuilderAgentModelRaw,
-            agentKind: contextBuilderAgent,
-            availability: agentAvailabilityContext
-        )
+    /// Names what a run uses, not `contextBuilderAgent`, which keeps its last value when nothing can run.
+    var contextBuilderTitle: String {
+        apiSettingsViewModel?.contextBuilderTitle(for: currentAgentModelsProfile()) ?? "None available"
     }
 
     var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
@@ -404,20 +399,7 @@ class PromptViewModel: ObservableObject {
     }
 
     func resolvedPersistedContextBuilderSelection() -> AgentModelCatalog.NormalizedAgentSelection? {
-        guard let apiSettingsViewModel,
-              apiSettingsViewModel.isContextBuilderProviderValidationComplete
-        else {
-            return nil
-        }
-        let profile = currentAgentModelsProfile()
-        let agentRaw = profile.contextBuilderAgentRaw
-        let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
-        return AutoRecommendationEngine.resolveContextBuilderSelection(
-            persistedAgentRaw: agentRaw,
-            persistedModelRaw: modelRaw,
-            availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
-            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
-        )
+        apiSettingsViewModel?.contextBuilderSelection(for: currentAgentModelsProfile())
     }
 
     func selectContextBuilderAgentModel(rawModel: String) {
@@ -428,7 +410,7 @@ class PromptViewModel: ObservableObject {
         AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
-    func handleAgentProviderAvailabilityChanged(reason: String) {
+    func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgentKinds()
         guard let normalizedContextBuilder = resolvedPersistedContextBuilderSelection() else { return }
         if normalizedContextBuilder.agent != contextBuilderAgent ||
@@ -438,7 +420,6 @@ class PromptViewModel: ObservableObject {
             contextBuilderAgent = normalizedContextBuilder.agent
             contextBuilderAgentModelRaw = normalizedContextBuilder.modelRaw
             isSyncingSettings = false
-            postRecommendationsShouldRefresh(reason: reason)
         }
     }
 
@@ -446,19 +427,6 @@ class PromptViewModel: ObservableObject {
     /// when the user re-selects the same runtime fallback and observers do not fire.
     func commitContextBuilderSettings() {
         persistContextBuilderSelectionToEffectiveProfile()
-        postRecommendationsShouldRefresh(reason: "contextBuilderSettingsCommitted")
-    }
-
-    func postRecommendationsShouldRefresh(reason: String) {
-        var userInfo: [String: Any] = ["reason": reason]
-        if case let .workspace(workspaceID) = currentAgentModelsEditingScope {
-            userInfo["workspaceID"] = workspaceID
-        }
-        NotificationCenter.default.post(
-            name: .recommendationsShouldRefresh,
-            object: nil,
-            userInfo: userInfo
-        )
     }
 
     /// Temporary storage for customizations during preset transitions
@@ -1304,7 +1272,7 @@ class PromptViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Reload settings when recommendations are applied
+        // Reload settings changed from outside this window
         NotificationCenter.default.publisher(for: .recommendationsDidApply)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in
@@ -1318,7 +1286,7 @@ class PromptViewModel: ObservableObject {
                         return
                     }
                     // Discard window overlay so we read fresh values from global store
-                    // (recommendations are applied directly to GlobalSettingsStore, bypassing WindowSettingsManager overlay)
+                    // (these changes go directly to GlobalSettingsStore, bypassing WindowSettingsManager overlay)
                     settingsManager.discardWindowOverrides(for: targetWorkspaceID)
                     if Self.debugLoggingEnabled {
                         print("[PromptVM] Discarded window overlays for workspace \(targetWorkspaceID) before sync")

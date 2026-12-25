@@ -38,9 +38,6 @@ package protocol ClaudeNativeSessionHosting: Sendable {
     func isReasoningExtractionEnabled() -> Bool
     func appendReasoningDebug(_ line: String)
     func isRepoPromptToolName(_ name: String) -> Bool
-    #if DEBUG
-        func debugStatusLineArguments(launchArguments: [String], isFirstParty: Bool, providerArguments: [String]) -> [String]
-    #endif
     func isMCPServerRunning() async -> Bool
     func prepareMCPLaunchConfig() async throws -> any ClaudeNativeConfigLease
     func registerExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID) async

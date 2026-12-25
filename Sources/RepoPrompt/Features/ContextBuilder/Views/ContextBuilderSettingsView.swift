@@ -73,7 +73,7 @@ struct ContextBuilderSettingsView: View {
                     Text("Context Builder Agent")
                         .font(fontPreset.font).bold()
                         .foregroundColor(.primary)
-                    Text("Currently: \(promptVM.contextBuilderAgent.displayName) · \(promptVM.contextBuilderAgentModelDisplayName). Configure which CLI agent and model Context Builder uses in Agent Models.")
+                    Text("Currently: \(promptVM.contextBuilderTitle). Configure which CLI agent and model Context Builder uses in Agent Models.")
                         .font(fontPreset.captionFont)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

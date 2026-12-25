@@ -244,32 +244,16 @@ extension ContextBuilderAgentViewModel {
         profile.contextBuilderAgentRaw = selectedAgent.rawValue
         profile = profile.replacingContextBuilderModel(selectedModelRaw, for: selectedAgent.rawValue)
 
-        let wroteWorkspaceID: UUID? = if let workspaceID = currentWorkspaceID,
-                                         settingsManager.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
+        if let workspaceID = currentWorkspaceID,
+           settingsManager.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
         {
-            workspaceID
-        } else {
-            nil
-        }
-        if let wroteWorkspaceID {
-            settingsManager.setWorkspaceAgentModelsProfile(workspaceID: wroteWorkspaceID, profile: profile)
+            settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         } else {
             settingsManager.setGlobalAgentModelsProfile(
                 profile,
                 contextBuilderWriteIntent: .userInitiated
             )
         }
-
-        // Notify recommendation system that inputs have changed.
-        var userInfo: [String: Any] = ["reason": "discoverAgentChanged"]
-        if let wroteWorkspaceID {
-            userInfo["workspaceID"] = wroteWorkspaceID
-        }
-        NotificationCenter.default.post(
-            name: .recommendationsShouldRefresh,
-            object: nil,
-            userInfo: userInfo
-        )
     }
 
     @MainActor

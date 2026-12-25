@@ -71,12 +71,8 @@ private final class ManagedLogoutParticipant: CodexManagedSessionShutdownPartici
     }
 }
 
-/// The managed-auth authority reports established credentials so owners of long-lived
-/// app-server processes can replace them. Routine reads of an unchanged account and the
-/// launch-time check must not report, or every recovery read would restart those processes.
-final class CodexManagedAuthTransitionTests: XCTestCase {
-    /// Scripted `account/read` answers (an empty ID means signed out); `account/logout`
-    /// always succeeds.
+final class CodexManagedAccountRefreshTests: XCTestCase {
+    /// Scripted `account/read` answers (an empty ID means signed out).
     private final class ScriptedAccountClient: CodexManagedAuthRPCClient, @unchecked Sendable {
         private let lock = NSLock()
         private var accountReads: [String?]
@@ -92,7 +88,6 @@ final class CodexManagedAuthTransitionTests: XCTestCase {
         func stop() async {}
 
         func request(method: String, params _: [String: Any]?, timeout _: TimeInterval?) async throws -> [String: Any] {
-            if method == "account/logout" { return [:] }
             lock.lock()
             let accountID = accountReads.isEmpty ? "" : accountReads.removeFirst()
             lock.unlock()
@@ -106,32 +101,6 @@ final class CodexManagedAuthTransitionTests: XCTestCase {
         func subscribeNotifications() async -> AsyncStream<CodexAppServerClient.Notification> {
             AsyncStream { $0.finish() }
         }
-    }
-
-    private final class Collected: @unchecked Sendable {
-        private let lock = NSLock()
-        private var items: [CodexManagedAuthTransition] = []
-
-        var values: [CodexManagedAuthTransition] {
-            lock.lock()
-            defer { lock.unlock() }
-            return items
-        }
-
-        func append(_ item: CodexManagedAuthTransition) {
-            lock.lock()
-            items.append(item)
-            lock.unlock()
-        }
-    }
-
-    private func waitForCount(_ collected: Collected, _ count: Int) async -> Bool {
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline {
-            if collected.values.count >= count { return true }
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        return false
     }
 
     func testColdTimeoutDoesNotClaimSignOutOrEraseKnownAccount() async {
@@ -221,48 +190,6 @@ final class CodexManagedAuthTransitionTests: XCTestCase {
         }
         XCTAssertTrue(settings.isCodexConnected)
         XCTAssertTrue(defaults.bool(forKey: key))
-    }
-
-    func testReportsRecoveryAndAccountChangeOnlyAndOrdersSignOutInTheSameStream() async {
-        // Each read uses a fresh client; the script is shared across them.
-        let client = ScriptedAccountClient(accountReads: ["acct-A", "acct-A", "", "acct-A", "acct-B", "acct-B"])
-        let service = CodexManagedAuthRecoveryService(clientFactory: { client }, refreshRequestTimeout: 1)
-        let collected = Collected()
-        let stream = await service.authTransitions()
-        let collector = Task {
-            for await transition in stream {
-                collected.append(transition)
-            }
-        }
-
-        _ = await service.refreshManagedAccount() // launch-time check: unknown -> acct-A, silent
-        _ = await service.refreshManagedAccount() // unchanged account, silent
-        _ = await service.refreshManagedAccount() // requires login
-        _ = await service.refreshManagedAccount() // recovered after observed sign-out
-        let recovered = await waitForCount(collected, 1)
-        XCTAssertTrue(recovered)
-        _ = await service.refreshManagedAccount() // account change
-        let changed = await waitForCount(collected, 2)
-        XCTAssertTrue(changed)
-
-        let logout = await service.logoutManagedAccount()
-        XCTAssertEqual(logout, .signedOut)
-        let signOutReported = await waitForCount(collected, 3)
-        XCTAssertTrue(signOutReported)
-
-        _ = await service.refreshManagedAccount() // same account, but after a sign-out
-        let afterSignOut = await waitForCount(collected, 4)
-        XCTAssertTrue(afterSignOut)
-
-        // Earlier sign-ins carry the pre-sign-out generation; the sign-out and everything
-        // after it carry the generation the sign-out moved to.
-        XCTAssertEqual(collected.values, [
-            .established(accountID: "acct-A", generation: 0),
-            .established(accountID: "acct-B", generation: 0),
-            .signOutStarted(generation: 1),
-            .established(accountID: "acct-B", generation: 1)
-        ])
-        collector.cancel()
     }
 }
 

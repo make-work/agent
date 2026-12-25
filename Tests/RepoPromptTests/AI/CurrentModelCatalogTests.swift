@@ -225,8 +225,6 @@ final class CurrentModelCatalogTests: XCTestCase {
             XCTAssertLessThan(sonnet55, sonnet45)
             XCTAssertFalse(list.contains(.claudeMythos51))
         }
-        XCTAssertEqual(BestPracticeProfiles.bestInAppPlanningReview.agentModel, .gpt61SolHigh)
-        XCTAssertEqual(BestPracticeProfiles.bestPlanning.modelString, "gpt-6.1-sol")
     }
 }
 

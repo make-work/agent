@@ -1217,7 +1217,7 @@ extension PromptViewModel {
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in
-            self?.handleAgentProviderAvailabilityChanged(reason: "agentAvailabilityChanged")
+            self?.handleAgentProviderAvailabilityChanged()
         }
         .store(in: &apiSettingsCancellables)
     }
