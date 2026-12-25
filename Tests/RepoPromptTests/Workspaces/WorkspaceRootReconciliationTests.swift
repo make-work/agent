@@ -937,10 +937,17 @@ import XCTest
                 fixture.manager.rootReconciliationGateForTesting = nil
                 XCTAssertTrue(unloadedByOtherOwner)
                 XCTAssertEqual(ready.roots.map(\.id), desiredIDs)
+                let pendingFile = URL(fileURLWithPath: unwantedPath)
+                    .appendingPathComponent("pending.swift").standardizedFileURL.path
+                fixture.files.installStoredSelection(StoredSelection(selectedPaths: [pendingFile]))
                 for _ in 0 ..< 2 {
                     let repeated = await fixture.files.unloadRootFolder(unwantedRef, kind: .primaryWorkspace)
                     XCTAssertEqual(repeated, .alreadyAbsent)
                 }
+                XCTAssertTrue(
+                    fixture.files.storedSelection.selectedPaths.contains(pendingFile),
+                    "Stale alreadyAbsent teardown must not drop pending selections for the same path"
+                )
                 let roots = await store.roots()
                 XCTAssertFalse(roots.contains { $0.id == unwanted.id })
                 XCTAssertEqual(Set(roots.filter { $0.kind == .primaryWorkspace }.map(\.id)), Set(desiredIDs))
