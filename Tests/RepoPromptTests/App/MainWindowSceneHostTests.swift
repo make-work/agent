@@ -564,14 +564,30 @@ final class MainWindowSceneHostTests: XCTestCase {
         }
     }
 
-    private func saveChat(_ sessionID: UUID, in tab: ComposeTabState, of workspace: WorkspaceModel) async throws {
+    private func saveChat(
+        _ sessionID: UUID, in tab: ComposeTabState, of workspace: WorkspaceModel, wakesPeriodically: Bool = false
+    ) async throws {
         _ = try await AgentSessionDataService.shared.saveAgentSession(
             .init(
                 id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name,
                 items: [AgentChatItemPersist(from: .user("Saved", sequenceIndex: 0))],
-                agentKind: AgentProviderKind.claudeCode.rawValue
+                agentKind: AgentProviderKind.claudeCode.rawValue,
+                periodicIdleWakeEnabled: wakesPeriodically, periodicIdleWakeAllowsStandalone: wakesPeriodically
             ), for: workspace
         )
+    }
+
+    /// Chats of this window wait before they load, until the returned stream is finished.
+    private func holdLoading(in vm: AgentModeViewModel) -> AsyncStream<Void>.Continuation {
+        let (held, release) = AsyncStream<Void>.makeStream()
+        let released = Task { for await _ in held {} }
+        vm.test_beforePersistedHydrationExecution = { await released.value }
+        return release
+    }
+
+    private func unsentTextFile(of workspace: WorkspaceModel) throws -> URL {
+        try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+            .deletingLastPathComponent().appendingPathComponent(AgentUnsentTextStore.filename)
     }
 
     private func releaseWriters(of hosts: [AgentSessionRuntimeHost]) async {
@@ -592,8 +608,7 @@ final class MainWindowSceneHostTests: XCTestCase {
 
     private func verifyFirstShow(of model: WorkspaceModel, tab: ComposeTabState) async throws {
         let unsent = "Never sent 🪴"
-        let file = try CanonicalSavedWorkspaceFixture.documentURL(for: model)
-            .deletingLastPathComponent().appendingPathComponent(AgentUnsentTextStore.filename)
+        let file = try unsentTextFile(of: model)
         // As the previous run left it.
         try JSONEncoder().encode([tab.id.uuidString: [AgentQueuedDraft(text: unsent, tags: [], workflow: nil)]]).write(to: file)
         func savedTexts(_ tabID: UUID) throws -> [String]? {
@@ -616,9 +631,11 @@ final class MainWindowSceneHostTests: XCTestCase {
             XCTAssertTrue(log.events("created").isEmpty, moment)
             XCTAssertFalse(descendants(view).contains { $0 is NSSplitView || $0 is NSTextView }, moment)
         }
+        let loading = holdLoading(in: vm)
+        defer { loading.finish() }
         try await open(model, tabID: tab.id, in: state)
         assertNothingDrawn("After the project opened")
-        XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true, "Nothing needs this chat yet")
+        XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true)
 
         // Another chat's text rewrites the whole file; quitting then writes it once more.
         let otherTab = UUID()
@@ -629,6 +646,7 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertEqual(try savedTexts(tab.id), [unsent], "A chat that isn't loaded keeps its text")
         XCTAssertEqual(try savedTexts(otherTab), ["Elsewhere"])
 
+        loading.finish()
         let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: model.id)
         XCTAssertEqual(vm.draftRuntime.text(for: tab.id), unsent)
         await AgentUnsentTextStore.shared.flushAll()
@@ -682,6 +700,58 @@ final class MainWindowSceneHostTests: XCTestCase {
         await releaseWriters(of: [runtime])
     }
 
+    func testTextTypedBeforeTheChatOfANewlyShownWindowLoadsJoinsItsSavedText() async throws {
+        let sessionID = UUID()
+        let tab = ComposeTabState(name: "Current", activeAgentSessionID: sessionID)
+        let model = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
+            try await saveChat(sessionID, in: tab, of: workspace)
+            let file = try unsentTextFile(of: workspace)
+            try JSONEncoder().encode([tab.id.uuidString: [AgentQueuedDraft(text: "Saved text", tags: [], workflow: nil)]])
+                .write(to: file)
+            func savedTexts() throws -> [String]? {
+                try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: file))[tab.id.uuidString]?.map(\.text)
+            }
+            let owner = manager()
+            let (host, state, window) = try agentDetailScene(in: owner)
+            let vm = state.agentModeViewModel
+            let view = NSHostingView(rootView: HostedAgent(host: host))
+            window.contentView = view
+            defer { window.contentView = nil }
+            let loading = holdLoading(in: vm)
+            defer { loading.finish() }
+            try await open(workspace, tabID: tab.id, in: state)
+
+            window.deminiaturize(nil)
+            func composer() -> AttachmentAwareTextView? {
+                view.layoutSubtreeIfNeeded()
+                return descendants(view).lazy.compactMap { $0 as? AttachmentAwareTextView }.first
+            }
+            try await AsyncTestWait.waitUntil("The composer is drawn") { vm.isAgentModeActive && composer() != nil }
+            for text in ["Typed", " text"] {
+                let editor = try XCTUnwrap(composer())
+                editor.insertText(text, replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+            }
+            try await AsyncTestWait.waitUntil("The typed text is kept") { vm.draftRuntime.text(for: tab.id) == "Typed text" }
+            XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true)
+            await AgentUnsentTextStore.shared.flushAll()
+            XCTAssertEqual(try savedTexts(), ["Saved text", "Typed text"], "A quit now loses neither")
+
+            loading.finish()
+            _ = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: workspace.id)
+            let both = "Saved text\nTyped text"
+            XCTAssertEqual(vm.draftRuntime.text(for: tab.id), both)
+            try await AsyncTestWait.waitUntil("The composer shows both texts") { composer()?.string == both }
+            await AgentUnsentTextStore.shared.flushAll()
+            XCTAssertEqual(try savedTexts(), [both])
+
+            window.contentView = nil
+            let runtime = vm.runtimeHost
+            await tearDown(owner, windows: [window])
+            await releaseWriters(of: [runtime])
+        }
+    }
+
     func testToolCallLinkedMessageQueuedMessageAndWakeReachAChatWhoseWindowWasNeverDrawn() async throws {
         let settings = GlobalSettingsStore.shared
         let paused = settings.scalarPreferences.agentMode?.automaticWakesPaused
@@ -691,7 +761,7 @@ final class MainWindowSceneHostTests: XCTestCase {
         let tab = ComposeTabState(name: "Hidden", activeAgentSessionID: sessionID)
         let model = WorkspaceModel(name: "Hidden", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
         try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
-            try await saveChat(sessionID, in: tab, of: workspace)
+            try await saveChat(sessionID, in: tab, of: workspace, wakesPeriodically: true)
             let claude = MonitorFakeNativeController()
             await claude.installOwnedRouteConnector { receipt in
                 _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tab.id)
@@ -702,8 +772,13 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             let view = NSHostingView(rootView: HostedAgent(host: host))
             window.contentView = view
-            try await open(workspace, tabID: tab.id, in: state)
             let vm = state.agentModeViewModel
+            let loading = holdLoading(in: vm)
+            defer { loading.finish() }
+            try await open(workspace, tabID: tab.id, in: state)
+            // This test's windows are not the ones the shared oversight service looks in.
+            vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            loading.finish()
             @MainActor func waitUntilClaudeReceives(_ text: String) async throws {
                 try await AsyncTestWait.waitUntil("Claude receives: \(text)") {
                     await claude.sentMessages.contains { $0.contains(text) }
@@ -714,6 +789,13 @@ final class MainWindowSceneHostTests: XCTestCase {
                 XCTAssertFalse(vm.isAgentModeActive, text)
                 XCTAssertEqual(window.fronts + window.restores, 0, text)
             }
+
+            // Nothing asks for this chat, but its saved wake only counts down once it is loaded.
+            try await AsyncTestWait.waitUntil("The chat loads by itself and its wake counts down") {
+                vm.sessions[tab.id]?.oversight.periodicDeadline != nil
+            }
+            XCTAssertNil(host.presented)
+            XCTAssertNil(vm.pendingTabIDForLoad, "The first show opens the tab chosen by then, not this one")
 
             // Every chat tool starts here.
             let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: workspace.id)
@@ -747,9 +829,6 @@ final class MainWindowSceneHostTests: XCTestCase {
                 AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session)
             }
 
-            vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
-            session.oversight.periodicIdleWakeEnabled = true
-            session.oversight.periodicIdleWakeAllowsStandalone = true
             let wake = AgentSessionLinkAutoWakeAttempt(
                 wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
                 wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,

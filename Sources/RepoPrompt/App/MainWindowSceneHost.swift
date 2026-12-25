@@ -417,7 +417,11 @@ final class MainWindowSceneHost: ObservableObject {
                 guard let self, let window, window === nsWindow else { return }
                 requestContent()
             }
-        if !canWaitForFirstShow(state, in: window) { firstShowEvents = nil }
+        if canWaitForFirstShow(state, in: window) {
+            state.agentModeViewModel.loadOpenChatBeforeFirstShow()
+        } else {
+            firstShowEvents = nil
+        }
     }
 
     func requestContent() {

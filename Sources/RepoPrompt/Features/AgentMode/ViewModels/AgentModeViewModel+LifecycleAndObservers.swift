@@ -1286,6 +1286,11 @@ extension AgentModeViewModel {
         }
     }
 
+    func loadOpenChatBeforeFirstShow() {
+        loadsOpenChatBeforeFirstShow = true
+        if let tabID = pendingTabIDForLoad { onTabChanged(tabID) }
+    }
+
     /// Toggle whether agent mode UI is active (used to defer heavy session loads).
     func setAgentModeActive(_ isActive: Bool) {
         #if DEBUG
@@ -1294,6 +1299,7 @@ extension AgentModeViewModel {
             let workspaceIDForLog = workspaceManager?.activeWorkspace?.id
         #endif
         isAgentModeActive = isActive
+        loadsOpenChatBeforeFirstShow = false
         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
         guard isActive else {
             #if DEBUG

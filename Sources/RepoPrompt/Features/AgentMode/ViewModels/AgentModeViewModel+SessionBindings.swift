@@ -75,7 +75,7 @@ extension AgentModeViewModel {
             clearBindings()
             return
         }
-        guard isAgentModeActive else {
+        guard isAgentModeActive || loadsOpenChatBeforeFirstShow else {
             // Only a committed canonical host has settled independently of the
             // UI. The legacy path still needs activation before a passive editor
             // refresh may allocate a session in the selected tab.
@@ -86,6 +86,8 @@ extension AgentModeViewModel {
             pendingTabIDForLoad = tabID
             return
         }
+        // Otherwise the first show would go back to this tab after a later switch.
+        pendingTabIDForLoad = nil
 
         guard let session = session(for: tabID, createIfNeeded: draftRuntime.hasUnshownText(for: tabID)) else {
             if workspaceSwitchInFlight,
