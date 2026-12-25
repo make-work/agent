@@ -2158,6 +2158,49 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await checkQueuedReset(.manual)
     }
 
+    func testAgentMessageStaysInTheSavedChatWhenItsConfirmationFails() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let controller = fixture.controller
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.unconfirmedSteer")
+        let prime = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "prime", attachments: []
+        )
+        XCTAssertEqual(prime, .sent)
+        controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: controller
+        )
+        func submit(_ text: String) async {
+            let attempt = session.codexSteerAckTracker.beginAttempt()
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(
+                text: text, tabID: fixture.tabID, codexAttemptID: attempt, isLocalComposerInput: false
+            ), .submitted)
+            session.codexSteerAckTracker.authorizeDispatch(attemptID: attempt)
+            _ = await session.codexSteerAckTracker.awaitTerminalState(attemptID: attempt, timeoutSeconds: 5)
+        }
+        await submit("accepted")
+        var written: UUID?
+        controller.steerHandler = { @MainActor _, _ in
+            // The chat already shows the message when its confirmation is lost.
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+            written = session.items.last { $0.kind == .user && $0.text == "unconfirmed" }?.id
+            throw URLError(.networkConnectionLost)
+        }
+        defer { controller.steerHandler = nil }
+        await submit("unconfirmed")
+        let id = try XCTUnwrap(written)
+        try await AsyncTestWait.waitUntil("the unconfirmed row to be removed", timeout: 5) {
+            await MainActor.run { !session.items.contains { $0.id == id } }
+        }
+
+        let saved = AgentSessionTranscriptRefreshRuntime.prepareSave(
+            for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "test"
+        ).snapshot.transcript
+        XCTAssertTrue(saved.hasRequest(id), "Codex may act on this message")
+    }
+
     private enum QueuedResetCase { case controlled, linked, linkedWithHandoff, leading, manual }
 
     private func checkQueuedReset(_ scenario: QueuedResetCase) async throws {

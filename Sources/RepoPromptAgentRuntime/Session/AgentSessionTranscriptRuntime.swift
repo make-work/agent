@@ -54,6 +54,7 @@ package enum AgentSessionTranscriptRuntime {
         session.baseTranscriptProjection = presentation.baseProjection
         session.fullTranscriptProjection = presentation.fullProjection
         session.workingTranscriptProjection = presentation.workingProjection
+        session.transcriptProjectionsAreStale = false
         session.turnProjectionCaches = presentation.turnProjectionCaches
         // Only a live refresh of this exact transcript may retain the installed archive. Explicit
         // apply/hydration, replacement and reset remain writers, even at the same revision.

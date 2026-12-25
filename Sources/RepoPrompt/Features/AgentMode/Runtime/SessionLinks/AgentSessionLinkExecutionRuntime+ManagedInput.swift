@@ -280,7 +280,10 @@ extension AgentSessionLinkExecutionRuntime {
             turn.sink.resolve(.unconfirmed(message: "The originating writer changed before input settlement."))
             return
         }
-        if let index = session.items.firstIndex(where: { $0.id == row.id }) { _ = session.removeItem(at: index) }
+        if let index = session.items.firstIndex(where: { $0.id == row.id }) {
+            session.retireRequestTurn(row.id)
+            _ = session.removeItem(at: index)
+        }
         command.writer.scope.turnTiming.rollbackAgentTurnUserAnchor(rollback, session: session)
         command.writer.scope.presentation.bindingChanged(session)
         command.writer.scope.persistence.scheduleSave(for: session)
@@ -437,7 +440,10 @@ extension AgentSessionLinkExecutionRuntime {
                 sink?.resolve(.unconfirmed(message: message))
                 return
             }
-            if let index = session.items.firstIndex(where: { $0.id == row.id }) { _ = session.removeItem(at: index) }
+            if let index = session.items.firstIndex(where: { $0.id == row.id }) {
+                session.retireRequestTurn(row.id)
+                _ = session.removeItem(at: index)
+            }
             owner.turnTiming.rollbackAgentTurnUserAnchor(rollback, session: session)
             owner.presentation.requestUIRefresh(for: session, urgent: true)
             owner.persistence.scheduleSave(for: session)

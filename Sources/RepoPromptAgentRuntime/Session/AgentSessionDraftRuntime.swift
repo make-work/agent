@@ -557,10 +557,37 @@ package extension AgentTabSession {
     func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
         let rows = items.indices.filter { ids.contains(items[$0].id) && items[$0].kind == .user && !items[$0].hasNonLocalProvenance }
         guard !rows.isEmpty else { return false }
-        rows.reversed().forEach { _ = removeItem(at: $0) }
+        for index in rows.reversed() {
+            retireRequestTurn(items[index].id)
+            _ = removeItem(at: index)
+        }
         pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
         isDirty = true
         return true
+    }
+
+    /// Call right before removing the row of a message taken back, since the removal can trigger a refresh.
+    /// The positional merge would otherwise keep this turn, or fill its slot with the next request and
+    /// retain that request twice. Output below the message is still in `items` and is rebuilt from there.
+    /// A compacted turn cannot be rebuilt and stays.
+    func retireRequestTurn(_ id: UUID) {
+        let turns = transcript.turns
+        guard let slot = turns.firstIndex(where: { $0.request?.id == id && $0.retentionTier == .full }) else { return }
+        if slot == turns.firstIndex(where: { $0.retentionTier == .full }), let reply = leadingResponse(excluding: id) {
+            // Exposing a reply creates a requestless turn before the next request.
+            transcript.turns[slot] = .init(id: reply.id, startedAt: reply.timestamp)
+        } else {
+            transcript.turns.remove(at: slot)
+        }
+        transcriptProjectionsAreStale = true
+    }
+
+    private func leadingResponse(excluding id: UUID) -> AgentChatItem? {
+        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: hasPendingQuestionUI)
+        let first = items.lazy.filter {
+            $0.id != id && AgentTranscriptIO.shouldIncludeLegacyItem($0, policy: policy)
+        }.min { ($0.sequenceIndex, $0.timestamp) < ($1.sequenceIndex, $1.timestamp) }
+        return first?.kind == .user ? nil : first
     }
 }
 

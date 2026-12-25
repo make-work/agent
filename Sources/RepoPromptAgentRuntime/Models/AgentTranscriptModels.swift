@@ -773,6 +773,14 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
     /// `nil` means no cap was needed; frozen caps limit this turn but do not reserve global tail budget.
     public var frozenDetailedToolTailLimit: Int?
 
+    /// Import creates one empty span with the request, before any provider activity.
+    package var hasOnlyItsRequest: Bool {
+        retentionTier == .full && conclusionActivityID == nil && quietLocal == nil && responseSpans.count <= 1
+            && responseSpans.allSatisfy {
+                $0.activities.isEmpty && $0.providerTurnID == nil && $0.quietLocal == nil && $0.collapsedSummary == nil
+            }
+    }
+
     public init(
         id: UUID = UUID(),
         request: AgentTranscriptRequestAnchor? = nil,
