@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -13,7 +14,7 @@ import XCTest
 /// deleting a saved link because a window that was abandoned rather than observed did not come back,
 /// requeueing an entry after the user watched oversight end, and dropping the user's saved
 /// management / auto-approval delegation across a relaunch.
-@MainActor
+@AgentSessionActor
 final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     // MARK: - Fixture
 
@@ -21,8 +22,8 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     private var observerSessionID = UUID()
     private var targetSessionID = UUID()
 
-    override func setUpWithError() throws {
-        try super.setUpWithError()
+    override func setUp() async throws {
+        try await super.setUp()
         directory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("oversight-launch-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -31,11 +32,11 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         AgentSessionDeletionRegistry.shared.test_reset()
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
         AgentSessionDeletionRegistry.shared.test_reset()
-        try super.tearDownWithError()
+        try await super.tearDown()
     }
 
     private var pair: AgentSessionOversightIntent {
@@ -331,16 +332,20 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         try seedLinkRows([pair])
         let fixture = makeFixture()
         defer { fixture.bridge.freezeForTermination() }
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "link-readiness-\(UUID())"))
-        let tools = ToolAvailabilityStore(defaults: defaults)
+        let tools = try await MainActor.run {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "link-readiness-\(UUID())"))
+            return ToolAvailabilityStore(defaults: defaults)
+        }
         let name = MCPWindowToolName.agentSessionLink
         fixture.bridge.observeCommunicationAvailability(tools)
+        await Task.yield()
+        await MainActor.run {}
         let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
         let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
         replaceTopology(fixture, with: [a, b])
         let authority = fixture.authority
 
-        @MainActor func checkWithdrawal() async throws {
+        @AgentSessionActor func checkWithdrawal() async throws {
             guard let before = await authority.communicationPage(for: a.domainEndpoint),
                   let forward = await authority.communicationProof(sender: a.domainEndpoint, destinationSessionID: b.sessionID),
                   let inverse = await authority.communicationProof(sender: b.domainEndpoint, destinationSessionID: a.sessionID)
@@ -348,10 +353,12 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             for proof in [forward, inverse] {
                 XCTAssertTrue(try proof.withLiveProof { true })
             }
-            tools.debugDisableAndReenableWithoutPersistenceForTesting(name)
-            // Both publications completed without yielding to a queued audit.
-            for proof in [forward, inverse] {
-                XCTAssertThrowsError(try proof.withLiveProof { true })
+            try await MainActor.run {
+                tools.debugDisableAndReenableWithoutPersistenceForTesting(name)
+                // Both publications completed without yielding to a queued audit.
+                for proof in [forward, inverse] {
+                    XCTAssertThrowsError(try proof.withLiveProof { true })
+                }
             }
             try await AsyncTestWait.waitUntil("Tool recovery installed a new membership") {
                 guard let page = await authority.communicationPage(for: a.domainEndpoint) else { return false }
@@ -383,7 +390,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     private enum ComputerUseInput: CaseIterable {
         case arming, pending, controller
 
-        @MainActor
+        @AgentSessionActor
         func set(_ active: Bool, on session: AgentTabSession) {
             switch self {
             case .arming:
@@ -680,10 +687,10 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
                 true
             }
 
-            func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @MainActor () async -> Void) {}
+            func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @AgentSessionActor () async -> Void) {}
             func beginPreparedOversightPreparation(_ id: UUID) {}
             func endPreparedOversightPreparation(_ id: UUID) {}
-            func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool {
+            func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @AgentSessionActor () -> Bool) async -> Bool {
                 preparations += 1
                 return false
             }
@@ -700,7 +707,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         XCTAssertEqual(registry.preparations, 0, "Ordinary unscoped links restore lazily, not as full background compositions")
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class DormantFixture: AgentSessionOversightLaunchHost, AgentSessionOversightLaunchCoordinatorDelegate {
         let topology = AgentSessionOversightRestoreTopologyState.settledWithDormantShells(dormant: 2, abandoned: 1)
         var coverage: AgentSessionDormantCoverage?
@@ -1358,7 +1365,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let fence = TestReleaseFence(name: "Delegated unlink after admission")
         var authorized = true
         fixture.bridge.test_afterStopAdmission = { await fence.enterAndWait() }
-        let stop = Task { @MainActor in
+        let stop = Task { @AgentSessionActor in
             await fixture.bridge.stopMonitorLink(
                 observerSessionID: self.observerSessionID, targetSessionID: self.targetSessionID,
                 linkID: reference.linkID, generation: reference.generation,
@@ -1383,7 +1390,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let reference = try XCTUnwrap(original)
         let fence = TestReleaseFence(name: "Unlink admitted before close")
         fixture.bridge.test_afterStopAdmission = { await fence.enterAndWait() }
-        let stop = Task { @MainActor in
+        let stop = Task { @AgentSessionActor in
             await fixture.bridge.stopMonitorLink(
                 observerEndpoint: observer.domainEndpoint, targetEndpoint: target.domainEndpoint,
                 expectedReference: reference
@@ -1672,17 +1679,21 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     }
 
     func testWorkspaceDeletionDoesNotParkOversightLinksAndRemovesIntent() async throws {
-        let coordinator = WorkspaceActivityCoordinator()
         let (fixture, observer, target) = try await makeRestoredFixture()
         let maybeOldReference = await liveReference(fixture)
         let oldReference = try XCTUnwrap(maybeOldReference)
 
-        XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
-        let deletionClaim = coordinator.claimDeletion(workspaceIDs: [observer.workspaceID])
-        XCTAssertTrue(coordinator.isDeleting(workspaceID: observer.workspaceID))
+        let (coordinator, deletionClaim, isDeletingDuringClaim) = await MainActor.run {
+            let coordinator = WorkspaceActivityCoordinator()
+            XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+            let deletionClaim = coordinator.claimDeletion(workspaceIDs: [observer.workspaceID])
+            let isDeleting = coordinator.isDeleting(workspaceID: observer.workspaceID)
+            XCTAssertTrue(isDeleting)
+            return (coordinator, deletionClaim, isDeleting)
+        }
 
         // Deletion skips `noteOversightWorkspaceSwitching` and revokes directly.
-        if !coordinator.isDeleting(workspaceID: observer.workspaceID) {
+        if !isDeletingDuringClaim {
             fixture.bridge.noteOversightWorkspaceSwitching(
                 windowID: observer.windowID,
                 workspaceID: observer.workspaceID
@@ -1695,8 +1706,10 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             reason: .workspaceSwitched
         )
         await fixture.bridge.test_settleLaunchReconciliation()
-        coordinator.releaseDeletion(deletionClaim.lease)
-        XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+        await MainActor.run {
+            coordinator.releaseDeletion(deletionClaim.lease)
+            XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+        }
 
         let retiredGrant = await fixture.authority.activeGrant(for: oldReference)
         let remainingToken = await fixture.store.token(for: pair)

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 @testable import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -11,15 +12,18 @@ import XCTest
 
 final class AgentRunLifecycleIntegrationTests: XCTestCase {
     @MainActor
-    func testSessionLivenessDoesNotCreateTranscriptOrContextBuilderLogRows() {
-        let agentSession = AgentModeViewModel.TabSession(tabID: UUID())
-        let agentOwnership = agentSession.beginRunAttempt(source: "test")
-        agentSession.recordRunProgress(
-            ownership: agentOwnership,
-            kind: .heartbeat,
-            stage: .running
-        )
-        XCTAssertTrue(agentSession.items.isEmpty)
+    func testSessionLivenessDoesNotCreateTranscriptOrContextBuilderLogRows() async {
+        let agentItemsEmpty = await AgentSessionActor.run {
+            let agentSession = AgentModeViewModel.TabSession(tabID: UUID())
+            let agentOwnership = agentSession.beginRunAttempt(source: "test")
+            agentSession.recordRunProgress(
+                ownership: agentOwnership,
+                kind: .heartbeat,
+                stage: .running
+            )
+            return agentSession.items.isEmpty
+        }
+        XCTAssertTrue(agentItemsEmpty)
 
         let contextBuilderSession = ContextBuilderAgentViewModel.TabSession(tabID: UUID())
         let contextOwnership = contextBuilderSession.beginRunAttempt(source: "test")
@@ -161,149 +165,205 @@ final class AgentReconnectTests: XCTestCase {
         let session: AgentTabSession
 
         @MainActor
-        func action() throws -> AgentReconnectAction? {
+        func syncSnapshot() async {
+            if let snapshot = await vm.runtimeHost.w25_tabSessionSnapshot(forTabID: session.tabID) {
+                vm.w25_applyTabSessionSnapshot(snapshot)
+            }
+        }
+
+        @MainActor
+        func action() async throws -> AgentReconnectAction? {
+            await syncSnapshot()
             let workspaceID = try XCTUnwrap(workspace.activeWorkspaceID)
-            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let rawSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
+            let sessionID = try XCTUnwrap(rawSessionID)
             return vm.reconnectAction(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID) { true }
         }
     }
 
-    private func fixture(_ agent: AgentProviderKind) throws -> Fixture {
+    private func fixture(_ agent: AgentProviderKind) async throws -> Fixture {
         let vm = AgentModeViewModel(
             testWindowID: 1, testWorkspacePath: FileManager.default.temporaryDirectory.path,
             shouldManageCodexTooling: false,
             codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
         )
         let tabID = UUID()
-        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: tabID, name: "Reconnect")
-        let session = vm.session(for: tabID)
-        session.selectedAgent = agent
-        session.hasLoadedPersistedState = true
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        session.runState = .completed
-        _ = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
-        _ = vm.runService
-        return Fixture(vm: vm, workspace: workspace, session: session)
+        let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(on: vm, tabID: tabID, name: "Reconnect")
+        let session = await vm.session(for: tabID)
+        await AgentSessionActor.run {
+            session.selectedAgent = agent
+            session.hasLoadedPersistedState = true
+        }
+        let binding = await vm.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(binding)
+        await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.runState = .completed
+            _ = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
+        }
+        _ = await vm.w25_ensureRunService()
+        let f = Fixture(vm: vm, workspace: workspace, session: session)
+        await f.syncSnapshot()
+        return f
     }
 
-    func testTitlebarOffersReconnectOnlyForLiveControllerAndDisablesItWhileBusy() throws {
-        let f = try fixture(.claudeCode)
+    func testTitlebarOffersReconnectOnlyForLiveControllerAndDisablesItWhileBusy() async throws {
+        let f = try await fixture(.claudeCode)
+        let sessionID = await AgentSessionActor.run { f.session.activeAgentSessionID }
         let target = try AgentChatOptionsMenuTarget(
             windowID: 1, workspaceID: XCTUnwrap(f.workspace.activeWorkspaceID), tabID: f.session.tabID,
-            agentSessionID: f.session.activeAgentSessionID, tabName: "T1"
+            agentSessionID: sessionID, tabName: "T1"
         )
+        var currentAction: AgentReconnectAction?
         let actions = AgentChatOptionsMenuActions(
             togglePin: { _ in }, rename: { _ in }, stash: { _ in }, copyHandoffPrompt: { _ in },
-            copySessionID: { _ in }, delete: { _ in }, reconnect: { _ in try? f.action() }
+            copySessionID: { _ in }, delete: { _ in }, reconnect: { _ in currentAction }
         )
-        func item() -> NSMenuItem? {
-            AgentChatOptionsMenuPresenter.makeMenu(snapshot: .init(target: target, isPinned: false), actions: actions)
+        func item() async throws -> NSMenuItem? {
+            currentAction = try await f.action()
+            return AgentChatOptionsMenuPresenter.makeMenu(snapshot: .init(target: target, isPinned: false), actions: actions)
                 .item(withTitle: "Reconnect Agent")
         }
-        XCTAssertNil(item())
-        f.session.claudeController = MonitorFakeNativeController()
-        XCTAssertEqual(item()?.isEnabled, true)
-        f.session.runState = .running
-        XCTAssertEqual(item()?.isEnabled, false)
+        let beforeItem = try await item()
+        XCTAssertNil(beforeItem)
+        await AgentSessionActor.run {
+            f.session.claudeController = MonitorFakeNativeController()
+        }
+        let readyItem = try await item()
+        XCTAssertEqual(readyItem?.isEnabled, true)
+        await AgentSessionActor.run {
+            f.session.runState = .running
+        }
+        let busyItem = try await item()
+        XCTAssertEqual(busyItem?.isEnabled, false)
     }
 
     func testClaudeReconnectPreservesBindingTranscriptDraftOversightAndLatestResumeIdentity() async throws {
-        let f = try fixture(.claudeCode)
+        let f = try await fixture(.claudeCode)
         let session = f.session
         let controller = MonitorFakeNativeController()
-        session.claudeController = controller
-        session.providerSessionID = "earlier"
-        session.appendItem(.assistant("previous answer", sequenceIndex: session.nextSequenceIndex))
-        let rows = session.items.map(\.id)
-        f.vm.storeDraftText(for: session.tabID, "unfinished")
         let peer = UUID()
-        session.oversight.autoWakeTargetSessionIDs = [peer]
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(f.vm, tabID: session.tabID)
-        let action = try XCTUnwrap(f.action())
+        let rows: [UUID] = await AgentSessionActor.run {
+            session.claudeController = controller
+            session.providerSessionID = "earlier"
+            session.appendItem(.assistant("previous answer", sequenceIndex: session.nextSequenceIndex))
+            session.oversight.autoWakeTargetSessionIDs = [peer]
+            return session.items.map(\.id)
+        }
+        f.vm.storeDraftText(for: session.tabID, "unfinished")
+        let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(f.vm, tabID: session.tabID)
+        let rawAction = try await f.action()
+        let action = try XCTUnwrap(rawAction)
         await controller.setTurnInFlight(true)
         let refused = await action.reconnect()
         XCTAssertFalse(refused)
-        XCTAssertTrue(session.claudeController === controller)
+        let stillAttached = await AgentSessionActor.run { session.claudeController === controller }
+        XCTAssertTrue(stillAttached)
         await controller.setTurnInFlight(false)
         let accepted = await action.reconnect()
         XCTAssertTrue(accepted)
         let shutdowns = await controller.shutdownCount
         XCTAssertEqual(shutdowns, 1)
-        XCTAssertNil(session.claudeController)
-        XCTAssertNil(session.runID)
-        XCTAssertEqual(session.providerSessionID, "monitor-native-session")
-        XCTAssertEqual(session.runState, .completed)
-        XCTAssertEqual(session.items.map(\.id), rows)
-        XCTAssertEqual(session.draftText, "unfinished")
-        XCTAssertEqual(session.oversight.autoWakeTargetSessionIDs, [peer])
-        XCTAssertEqual(try AgentSessionLinkEndpointTestSupport.endpoint(f.vm, tabID: session.tabID), endpoint)
-        XCTAssertNil(try f.action())
+        await AgentSessionActor.run {
+            XCTAssertNil(session.claudeController)
+            XCTAssertNil(session.runID)
+            XCTAssertEqual(session.providerSessionID, "monitor-native-session")
+            XCTAssertEqual(session.runState, .completed)
+            XCTAssertEqual(session.items.map(\.id), rows)
+            XCTAssertEqual(session.draftText, "unfinished")
+            XCTAssertEqual(session.oversight.autoWakeTargetSessionIDs, [peer])
+        }
+        let endpointAfter = try await AgentSessionLinkEndpointTestSupport.endpoint(f.vm, tabID: session.tabID)
+        XCTAssertEqual(endpointAfter, endpoint)
+        let actionAfter = try await f.action()
+        XCTAssertNil(actionAfter)
     }
 
     func testStaleMenuCannotCancelQueuedWorkSteeringOrReplacement() async throws {
-        let f = try fixture(.claudeCode)
+        let f = try await fixture(.claudeCode)
         let session = f.session
         let original = MonitorFakeNativeController()
-        session.claudeController = original
-        let action = try XCTUnwrap(f.action())
+        await AgentSessionActor.run {
+            session.claudeController = original
+        }
+        let rawAction = try await f.action()
+        let action = try XCTUnwrap(rawAction)
         XCTAssertTrue(action.isEnabled)
-        let runID = session.runID
-        session.pendingInstructions = [.providerOnly("queued")]
+        let runID = await AgentSessionActor.run {
+            let runID = session.runID
+            session.pendingInstructions = [.providerOnly("queued")]
+            return runID
+        }
         let queued = await action.reconnect()
         XCTAssertFalse(queued)
-        XCTAssertEqual(session.pendingInstructions.count, 1)
-        session.pendingInstructions = []
-        session.pendingClaudeSteeringInstructions = [.init(
-            id: UUID(), targetRunID: runID, targetRunAttemptID: nil, providerText: "steer", attachments: [],
-            taggedFileAttachments: [], draftText: "steer", optimisticUserItemID: nil, createdAt: Date()
-        )]
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.pendingInstructions.count, 1)
+            session.pendingInstructions = []
+            session.pendingClaudeSteeringInstructions = [.init(
+                id: UUID(), targetRunID: runID, targetRunAttemptID: nil, providerText: "steer", attachments: [],
+                taggedFileAttachments: [], draftText: "steer", optimisticUserItemID: nil, createdAt: Date()
+            )]
+        }
         let steering = await action.reconnect()
         XCTAssertFalse(steering)
-        XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
-        session.pendingClaudeSteeringInstructions = []
         let successor = MonitorFakeNativeController()
-        session.claudeController = successor
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
+            session.pendingClaudeSteeringInstructions = []
+            session.claudeController = successor
+        }
         let stale = await action.reconnect()
         XCTAssertFalse(stale)
-        XCTAssertTrue(session.claudeController === successor)
-        XCTAssertEqual(session.runID, runID)
+        await AgentSessionActor.run {
+            XCTAssertTrue(session.claudeController === successor)
+            XCTAssertEqual(session.runID, runID)
+        }
         let shutdowns = await original.shutdownCount
         XCTAssertEqual(shutdowns, 0)
     }
 
     func testCodexRechecksWorkAfterProbeAndSerializesConcurrentClicks() async throws {
-        let f = try fixture(.codexExec)
+        let f = try await fixture(.codexExec)
         let session = f.session
         let controller = ReconnectCodexController()
         defer { controller.probe.release() }
-        session.codexController = controller
-        session.codexConversationID = "thread"
-        session.codexRolloutPath = "/rollout"
-        let action = try XCTUnwrap(f.action())
+        await AgentSessionActor.run {
+            session.codexController = controller
+            session.codexConversationID = "thread"
+            session.codexRolloutPath = "/rollout"
+        }
+        let rawAction = try await f.action()
+        let action = try XCTUnwrap(rawAction)
         let first = Task { await action.reconnect() }
         guard await controller.probe.waitUntilEntered() else { return XCTFail("Missing provider idle probe") }
         let duplicate = await action.reconnect()
         XCTAssertFalse(duplicate)
-        session.mcpFollowUpRunPending = true
+        await AgentSessionActor.run {
+            session.mcpFollowUpRunPending = true
+        }
         controller.probe.release()
         let raced = await first.value
         XCTAssertFalse(raced)
-        XCTAssertTrue(session.codexController === controller)
+        let keptController = await AgentSessionActor.run { session.codexController === controller }
+        XCTAssertTrue(keptController)
         XCTAssertEqual(controller.recorder.events, ["probe"])
-        session.mcpFollowUpRunPending = false
+        await AgentSessionActor.run {
+            session.mcpFollowUpRunPending = false
+        }
         let accepted = await action.reconnect()
         XCTAssertTrue(accepted)
         XCTAssertEqual(controller.recorder.events, ["probe", "probe", "shutdown"])
-        XCTAssertNil(session.codexController)
-        XCTAssertNil(session.runID)
-        XCTAssertTrue(session.codexNeedsReconnect)
-        XCTAssertEqual(session.codexConversationID, "thread")
-        XCTAssertEqual(session.codexRolloutPath, "/rollout")
+        await AgentSessionActor.run {
+            XCTAssertNil(session.codexController)
+            XCTAssertNil(session.runID)
+            XCTAssertTrue(session.codexNeedsReconnect)
+            XCTAssertEqual(session.codexConversationID, "thread")
+            XCTAssertEqual(session.codexRolloutPath, "/rollout")
+        }
     }
 
     func testACPReconnectClosesLiveTransportWithoutLosingLoadIDOrSendingPrompt() async throws {
-        let f = try fixture(.antigravity)
+        let f = try await fixture(.antigravity)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -315,27 +375,36 @@ final class AgentReconnectTests: XCTestCase {
         addTeardownBlock { await controller.shutdown() }
         let identity = try await controller.bootstrap().providerSessionIdentity
         let session = f.session
-        session.acpController = controller
         let loadID = try XCTUnwrap(identity.loadSessionID ?? identity.runtimeSessionID)
-        session.providerSessionID = loadID
-        let action = try XCTUnwrap(f.action())
-        session.pendingACPSteeringInstructions = [.init(
-            id: UUID(), targetRunID: session.runID, targetRunAttemptID: nil, providerText: "later", attachments: [],
-            taggedFileAttachments: [], draftText: "later", optimisticUserItemID: nil, createdAt: Date()
-        )]
+        await AgentSessionActor.run {
+            session.acpController = controller
+            session.providerSessionID = loadID
+        }
+        let rawAction = try await f.action()
+        let action = try XCTUnwrap(rawAction)
+        await AgentSessionActor.run {
+            session.pendingACPSteeringInstructions = [.init(
+                id: UUID(), targetRunID: session.runID, targetRunAttemptID: nil, providerText: "later", attachments: [],
+                taggedFileAttachments: [], draftText: "later", optimisticUserItemID: nil, createdAt: Date()
+            )]
+        }
         let refused = await action.reconnect()
         XCTAssertFalse(refused)
         let live = await controller.hasReusableSession
         XCTAssertTrue(live)
-        session.pendingACPSteeringInstructions = []
-        let runID = session.runID
+        let runID = await AgentSessionActor.run {
+            session.pendingACPSteeringInstructions = []
+            return session.runID
+        }
         await controller.handlePermissionRequest(id: .int(7), params: [
             "sessionId": loadID, "toolCall": ["toolCallId": "late", "status": "completed"]
         ])
         let duringPermission = await action.reconnect()
         XCTAssertFalse(duringPermission)
-        XCTAssertTrue(session.acpController === controller)
-        XCTAssertEqual(session.runID, runID)
+        await AgentSessionActor.run {
+            XCTAssertTrue(session.acpController === controller)
+            XCTAssertEqual(session.runID, runID)
+        }
         let remaining = await controller.permissionStorageKeyByApprovalID.count
         XCTAssertEqual(remaining, 1)
         await controller.cancelPendingPermissionRequestsLocally()
@@ -343,9 +412,11 @@ final class AgentReconnectTests: XCTestCase {
         XCTAssertTrue(accepted)
         let stillLive = await controller.hasReusableSession
         XCTAssertFalse(stillLive)
-        XCTAssertNil(session.acpController)
-        XCTAssertNil(session.runID)
-        XCTAssertEqual(session.providerSessionID, loadID)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.acpController)
+            XCTAssertNil(session.runID)
+            XCTAssertEqual(session.providerSessionID, loadID)
+        }
         XCTAssertFalse(FileManager.default.fileExists(atPath: promptLog.path))
     }
 }
@@ -378,7 +449,7 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         let backgroundHostsAfterRelease: Int
     }
 
-    @MainActor
+    @AgentSessionActor
     func testBackgroundProjectHostSnapshotAndUnsettledExecutionTrackStoreLifecycle() async throws {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
@@ -395,8 +466,13 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         )
         scope.appHooks.backgroundProjectHostInfo = { currentInfo }
 
+        func hasUnsettled() async -> Bool {
+            await MainActor.run { AppDelegate.hasUnsettledAgentExecution(store: store) }
+        }
+
         store.retainExecutableHostStorage(owner, for: scope)
-        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let unsettledBefore = await hasUnsettled()
+        XCTAssertFalse(unsettledBefore)
         XCTAssertEqual(store.backgroundProjectHostSnapshots().first?.hasBoundSessions, false)
 
         let session = scope.makeSession(tabID: tabID)
@@ -412,14 +488,16 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         XCTAssertEqual(initialSnapshot.lastPresentedAt, firstDate)
         XCTAssertTrue(initialSnapshot.hasBoundSessions)
         XCTAssertFalse(initialSnapshot.hasRunningBoundSession)
-        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let unsettledBound = await hasUnsettled()
+        XCTAssertFalse(unsettledBound)
 
         let changes = store.observeBackgroundProjectHostChanges()
         var iterator = changes.makeAsyncIterator()
 
         session.runState = .running
         XCTAssertEqual(store.backgroundProjectHostSnapshots().first?.hasRunningBoundSession, true)
-        XCTAssertTrue(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let unsettledRunning = await hasUnsettled()
+        XCTAssertTrue(unsettledRunning)
         let notified = await iterator.next()
         XCTAssertNotNil(notified)
 
@@ -431,7 +509,8 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         XCTAssertEqual(updatedSnapshot.workspaceName, "Project Beta")
         XCTAssertEqual(updatedSnapshot.lastPresentedAt, secondDate)
         XCTAssertFalse(updatedSnapshot.hasRunningBoundSession)
-        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let unsettledIdle = await hasUnsettled()
+        XCTAssertFalse(unsettledIdle)
 
         let noOpJoin = AgentSessionHostDrainRuntime.EffectJoin(
             hasPending: { _ in false },
@@ -449,17 +528,19 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
                 probe: { _, current in current() }
             )
         )
-        XCTAssertTrue(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let unsettledDraining = await hasUnsettled()
+        XCTAssertTrue(unsettledDraining)
 
         drain.attemptRecovery()
         let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
         XCTAssertEqual(outcome, .released)
-        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let unsettledAfterRelease = await hasUnsettled()
+        XCTAssertFalse(unsettledAfterRelease)
         XCTAssertTrue(store.backgroundProjectHostSnapshots().isEmpty)
     }
 
-    @MainActor
-    func testTerminationFreezeLatchesNonisolatedAndSchedulesCleanupIdempotently() {
+    @AgentSessionActor
+    func testTerminationFreezeLatchesNonisolatedAndSchedulesCleanupIdempotently() async {
         let authority = DomainAgentSessionLinkAuthority(
             identity: .init(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date())
         )
@@ -501,7 +582,7 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         XCTAssertEqual(outcome.backgroundHostsAfterRelease, 0)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func runOffMainRunOwnerAndHostScenario() async throws -> OffMainRunOwnerOutcome {
         _ = GlobalSettingsStore.sharedSessionSettings()
 
