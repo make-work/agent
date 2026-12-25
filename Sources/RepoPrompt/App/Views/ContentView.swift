@@ -34,6 +34,7 @@ struct ContentView: View {
 
             // Evaluate initial route (workspace entry vs main) and auto-onboarding
             viewModel.evaluateInitialRouteIfNeeded()
+            viewModel.showSetupGuideIfWanted()
             showMCPStatusIfWanted()
         }
         .onReceive(
@@ -55,7 +56,7 @@ struct ContentView: View {
         ))
         .modifier(ContentViewNotificationHandler(
             windowState: viewModel.state,
-            onShowWizard: { viewModel.presentSetupGuide() },
+            onShowWizard: { viewModel.showSetupGuideIfWanted() },
             onShowCreatePresetSheet: { showCreatePresetSheet = true },
             onShowMCPStatusSheet: { showMCPStatusIfWanted() },
             onAppWillRestartForUpdate: { closeAllSheets() }

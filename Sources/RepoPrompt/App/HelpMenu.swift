@@ -9,7 +9,7 @@ struct HelpMenu: View {
             )
 
             Button("Setup Guide…") {
-                NotificationCenter.default.post(name: .showAgentOnboardingWizard, object: nil)
+                MCPBackgroundModeCoordinator.shared.showSetupGuide()
             }
 
             Link(

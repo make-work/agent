@@ -794,6 +794,58 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertTrue(target.state.wantsMCPStatusSheet, "Kept for the contents, which are only now being drawn")
     }
 
+    /// The calling tool waits for this answer, and only the window's contents can ask for it.
+    func testAWorkspaceSwitchThatNeedsAnAnswerShowsItsUndrawnWindow() async throws {
+        let owner = manager()
+        let scene = try agentDetailScene(in: owner)
+        let sibling = try agentDetailScene(in: owner)
+        let tab = ComposeTabState(name: "Current")
+        let current = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        let next = WorkspaceModel(name: "Next", repoPaths: [])
+        await seedAgentDetailWorkspace(current, in: scene.state)
+        let workspaces = scene.state.workspaceManager
+        workspaces.workspaces = [current, next]
+        workspaces.acceptedCatalogMembership = ([current.id, next.id], [])
+        workspaces.registerSwitchSessionProvider(StaticWorkspaceSwitchSessionProvider(id: "busy"))
+        XCTAssertNil(scene.host.presented)
+
+        let request = Task { await workspaces.requestWorkspaceSwitch(to: next) }
+        try await AsyncTestWait.waitUntil("The window comes up with its question") { scene.host.presented === scene.state }
+        XCTAssertEqual(scene.window.restores, 1)
+        XCTAssertEqual(scene.window.fronts, 0, "Shown without taking the keyboard")
+        let question = try XCTUnwrap(workspaces.pendingSwitchConfirmation, "Showing it answers nothing")
+        XCTAssertNil(sibling.host.presented)
+        XCTAssertEqual(sibling.window.restores, 0)
+
+        workspaces.resolveSwitchConfirmation(id: question.id, allow: false)
+        let result = await request.value
+        XCTAssertFalse(result.didSwitch)
+        XCTAssertEqual(workspaces.activeWorkspaceID, current.id)
+    }
+
+    func testTheSetupGuideOpensInAWindowThatWasNeverDrawnAndStaysOpen() async throws {
+        let target = try agentDetailScene(in: .shared)
+        let tab = ComposeTabState(name: "Current")
+        await seedAgentDetailWorkspace(
+            WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id), in: target.state
+        )
+        MCPBackgroundModeCoordinator.shared.showSetupGuide()
+        XCTAssertTrue(target.host.presented === target.state)
+        XCTAssertTrue(target.state.wantsSetupGuide, "Kept for the contents, which are only now being drawn")
+
+        // What the contents do when they first appear.
+        let model = ContentViewModel(state: target.state)
+        model.evaluateInitialRouteIfNeeded()
+        XCTAssertEqual(model.rootRoute, .main)
+        model.showSetupGuideIfWanted()
+        try await AsyncTestWait.waitUntil("The guide opened") { !target.state.wantsSetupGuide }
+        let settled = expectation(description: "Every route update queued before now has run")
+        RunLoop.main.perform { settled.fulfill() }
+        await fulfillment(of: [settled], timeout: 5)
+        XCTAssertEqual(model.rootRoute, .workspaceEntry)
+        XCTAssertEqual(model.workspaceEntryTab, .setupGuide)
+    }
+
     func testFirstShowOfAReaderBuildsItsProjectionWithoutAcquiringWriter() async throws {
         let sessionID = UUID()
         let tab = ComposeTabState(name: "Shared", activeAgentSessionID: sessionID)

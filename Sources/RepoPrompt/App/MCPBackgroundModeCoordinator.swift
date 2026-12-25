@@ -66,13 +66,22 @@ final class MCPBackgroundModeCoordinator: NSObject {
     }
 
     func showConnectionsDashboard() {
+        if let target = preferredWindow { showConnectionsDashboard(in: target) }
+    }
+
+    func showSetupGuide() {
+        guard let target = preferredWindow, canShow(target) else { return }
+        target.wantsSetupGuide = true
+        show(target)
+        NotificationCenter.default.post(name: .showAgentOnboardingWizard, object: nil, userInfo: ["windowID": target.windowID])
+    }
+
+    private var preferredWindow: WindowState? {
         let windows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing && $0.nsWindow != nil }
         let keyWindow = NSApplication.shared.keyWindow
-        let target = windows.first { $0.nsWindow === (keyWindow?.sheetParent ?? keyWindow) }
+        return windows.first { $0.nsWindow === (keyWindow?.sheetParent ?? keyWindow) }
             ?? windows.last { $0.nsWindow?.isVisible == true }
             ?? windows.last
-        guard let target else { return }
-        showConnectionsDashboard(in: target)
     }
 
     func showConnectionsDashboard(windowID: Int) {
@@ -81,18 +90,24 @@ final class MCPBackgroundModeCoordinator: NSObject {
     }
 
     private func showConnectionsDashboard(in target: WindowState) {
-        guard !WindowStatesManager.shared.isTerminating,
-              NSApplication.shared.modalWindow == nil,
-              !target.isClosing, let window = target.nsWindow, window.attachedSheet == nil
-        else { return }
+        guard canShow(target) else { return }
+        target.wantsMCPStatusSheet = true
+        show(target)
+        NotificationCenter.default.post(name: .showMCPStatusWindow, object: nil, userInfo: ["windowID": target.windowID])
+    }
+
+    private func canShow(_ target: WindowState) -> Bool {
+        !WindowStatesManager.shared.isTerminating && NSApplication.shared.modalWindow == nil
+            && !target.isClosing && target.nsWindow.map { $0.attachedSheet == nil } == true
+    }
+
+    private func show(_ target: WindowState) {
         if backgroundedWindowID == target.windowID {
             restore()
         } else {
-            if window.isMiniaturized { window.deminiaturize(nil) }
+            if target.nsWindow?.isMiniaturized == true { target.nsWindow?.deminiaturize(nil) }
             target.focusWindowIfPossible()
         }
-        target.wantsMCPStatusSheet = true
-        NotificationCenter.default.post(name: .showMCPStatusWindow, object: nil, userInfo: ["windowID": target.windowID])
     }
 
     @objc private func showConnectionsDashboardAction(_ sender: Any?) {

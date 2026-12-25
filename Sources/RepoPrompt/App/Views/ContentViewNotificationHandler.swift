@@ -11,8 +11,10 @@ struct ContentViewNotificationHandler: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onReceive(NotificationCenter.default.publisher(for: .showAgentOnboardingWizard)) { _ in
-                onShowWizard()
+            .onReceive(NotificationCenter.default.publisher(for: .showAgentOnboardingWizard)) { note in
+                if note.userInfo?["windowID"] as? Int == windowState.windowID {
+                    onShowWizard()
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .showCreatePresetSheet)) { note in
                 // Only react if the notification's windowID matches this window

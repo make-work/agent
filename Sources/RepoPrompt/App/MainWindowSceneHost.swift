@@ -401,7 +401,18 @@ final class MainWindowSceneHost: ObservableObject {
             .merge(with: window.publisher(for: \.tabGroup?.windows, options: [.new]).map { _ in () })
             .merge(with: window.publisher(for: \.tabGroup?.selectedWindow, options: [.new]).map { _ in () })
             .merge(with: window.publisher(for: \.tabGroup?.isOverviewVisible, options: [.new]).map { _ in () })
-        firstShowEvents = events.merge(with: activation, visible, ownershipChanged, membership)
+        // A tool's workspace switch waits for this answer, so the window has to come up to ask for it.
+        let question = state.workspaceManager.$pendingSwitchConfirmation
+            .receive(on: DispatchQueue.main)
+            .filter { [weak state] _ in
+                guard let state, !state.isClosing else { return false }
+                return state.workspaceManager.pendingSwitchConfirmation != nil
+            }
+            .handleEvents(receiveOutput: { [weak window] _ in
+                if let window { MCPBackgroundModeCoordinator.present(window, activate: false) }
+            })
+            .map { _ in () }
+        firstShowEvents = events.merge(with: activation, visible, ownershipChanged, membership, question)
             .sink { [weak self, weak window] _ in
                 guard let self, let window, window === nsWindow else { return }
                 requestContent()

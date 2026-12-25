@@ -1009,6 +1009,7 @@ class WindowState: ObservableObject {
 
     /// Taken by the window's contents, at once or when they are first drawn.
     var wantsMCPStatusSheet = false
+    var wantsSetupGuide = false
 
     #if DEBUG
         /// Receives the entry session capture would record each time an MCP tools intent change
