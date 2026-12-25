@@ -200,7 +200,6 @@ final class CursorACPAgentProviderOwnerTests: XCTestCase {
             launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: [:], shellEnvironmentSource: nil) },
             supplementalPathProvider: { $0 },
             probeRunner: { _, _, _, _ in throw NSError(domain: "UnexpectedCursorProbe", code: 1) },
-            failureRecorder: { _, _ in XCTFail("Unexpected Cursor discovery") },
             nowProvider: { ProcessInfo.processInfo.systemUptime },
             deadlineWaiter: { deadline in await CursorACPLaunchResolver.defaultDeadlineWaiter(deadline) },
             aggregateProbeTimeout: 10

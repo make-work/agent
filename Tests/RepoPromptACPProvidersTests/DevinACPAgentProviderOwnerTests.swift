@@ -216,8 +216,7 @@ final class DevinACPAgentProviderOwnerTests: XCTestCase {
         let resolver = DevinACPLaunchResolver(
             launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: source) },
             supplementalPathProvider: { $0 },
-            environmentFilter: { value, _ in value },
-            failureRecorder: { _, _ in }
+            environmentFilter: { value, _ in value }
         )
         let provider = DevinACPAgentProvider(
             config: DevinAgentConfig(commandName: commandName ?? executable.path, additionalPathHints: [], enableDebugLogging: true, includeRepoPromptMCPServer: includeMCP),

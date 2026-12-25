@@ -1490,8 +1490,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             launchResolver: DevinACPLaunchResolver(
                 launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: [:]) },
                 supplementalPathProvider: { $0 },
-                environmentFilter: { value, _ in value },
-                failureRecorder: { _, _ in }
+                environmentFilter: { value, _ in value }
             ),
             isolateForeignMCPImports: false,
             toolNames: ACPToolNameResolution(isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil }, isRepoPromptToolNameWithServerPrefix: { _ in false }),

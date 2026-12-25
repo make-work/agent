@@ -72,8 +72,7 @@ final class DevinACPLaunchResolverOwnerTests: XCTestCase {
                 var filtered = environment
                 filtered["RPCE_DEVIN_PROBE_MODE"] = await mode.current()
                 return filtered
-            },
-            failureRecorder: { _, _ in XCTFail("Valid executable must not report path failure") }
+            }
         )
         let config = DevinAgentConfig(commandName: "devin", additionalPathHints: [])
         let canonicalPath = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: executable.path).canonicalPath
@@ -155,24 +154,19 @@ final class DevinACPLaunchResolverOwnerTests: XCTestCase {
     func testSuppliedPathsAndEnvironmentSourceReachFailureDiagnostics() async throws {
         let directory = try makeTestDirectory(name: "DevinDiagnosticPath")
         let hintDirectory = try makeTestDirectory(name: "DevinDiagnosticHint")
-        let recorder = FailureRecorder()
         let resolver = DevinACPLaunchResolver(
             launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: ["PATH": directory.path, "SHELL": "/bin/false"], shellEnvironmentSource: .enrichedFallback) },
             supplementalPathProvider: { paths in
                 XCTAssertEqual(paths, ["configured-hint"])
                 return [hintDirectory.path]
             },
-            environmentFilter: { environment, _ in environment },
-            failureRecorder: { recorder.record($0, $1) }
+            environmentFilter: { environment, _ in environment }
         )
         let support = try await resolver.probeSupport(for: DevinAgentConfig(additionalPathHints: ["configured-hint"]))
         guard case let .unsupported(reason) = support else { return XCTFail("Expected missing command failure") }
         XCTAssertTrue(reason.contains(directory.appendingPathComponent("devin").path), reason)
         XCTAssertTrue(reason.contains(hintDirectory.appendingPathComponent("devin").path), reason)
         XCTAssertTrue(reason.contains("fallback PATH"), reason)
-        let recorded = try XCTUnwrap(recorder.snapshot())
-        XCTAssertEqual(recorded.0, .enrichedFallback)
-        XCTAssertEqual(recorded.1, 2)
     }
 
     private actor ProbeMode {
@@ -183,18 +177,6 @@ final class DevinACPLaunchResolverOwnerTests: XCTestCase {
 
         func set(_ value: String) {
             self.value = value
-        }
-    }
-
-    private final class FailureRecorder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: (ShellEnvironmentSource?, Int)?
-        func record(_ source: ShellEnvironmentSource?, _ count: Int) {
-            lock.withLock { value = (source, count) }
-        }
-
-        func snapshot() -> (ShellEnvironmentSource?, Int)? {
-            lock.withLock { value }
         }
     }
 
@@ -211,8 +193,7 @@ final class DevinACPLaunchResolverOwnerTests: XCTestCase {
         DevinACPLaunchResolver(
             launchEnvironmentProvider: launchEnvironmentProvider,
             supplementalPathProvider: { CLILaunchProfiles.providerSpecificPathsSupplementedWithNativeDefaults($0) },
-            environmentFilter: { environment, _ in environment },
-            failureRecorder: { _, _ in }
+            environmentFilter: { environment, _ in environment }
         )
     }
 

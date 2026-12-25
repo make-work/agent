@@ -36,25 +36,21 @@ package enum OpenCodeACPLaunchResolutionError: Error, Equatable, LocalizedError 
 package final class OpenCodeACPLaunchResolver: @unchecked Sendable {
     package typealias EnvironmentProvider = @Sendable (_ enableDebugLogging: Bool) async -> ACPLaunchEnvironment
     package typealias ProbeRunner = @Sendable (_ launch: OpenCodeACPResolvedLaunch, _ config: OpenCodeAgentConfig) async throws -> CLIProcessRunner.Result
-    package typealias FailureRecorder = @Sendable (_ source: ShellEnvironmentSource?, _ candidateCount: Int) -> Void
 
     private static let launchArguments = ["acp"]
 
     private let environmentProvider: EnvironmentProvider
     private let probeRunner: ProbeRunner
-    private let recordFailure: FailureRecorder
     private let probeMutex = AsyncMutex()
     private let lock = NSLock()
     private var cachedLaunchByKey: [String: OpenCodeACPResolvedLaunch] = [:]
 
     package init(
         launchEnvironmentProvider: @escaping EnvironmentProvider,
-        probeRunner: @escaping ProbeRunner,
-        recordFailure: @escaping FailureRecorder
+        probeRunner: @escaping ProbeRunner
     ) {
         environmentProvider = launchEnvironmentProvider
         self.probeRunner = probeRunner
-        self.recordFailure = recordFailure
     }
 
     package func resolvedLaunch(for config: OpenCodeAgentConfig) throws -> OpenCodeACPResolvedLaunch {
@@ -237,7 +233,6 @@ package final class OpenCodeACPLaunchResolver: @unchecked Sendable {
         if failures.isEmpty {
             throw OpenCodeACPLaunchResolutionError.exactPathNotFound(configuredCommand)
         }
-        recordFailure(shellEnvironmentSource, candidates.count)
         throw OpenCodeACPLaunchResolutionError.noValidLaunchCandidate(configuredCommand, failures, shellEnvironmentSource)
     }
 
