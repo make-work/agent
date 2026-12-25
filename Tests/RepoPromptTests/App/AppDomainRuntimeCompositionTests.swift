@@ -658,13 +658,12 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertTrue(host.makeHostFileReadResources(lease).settings === settings)
         XCTAssertTrue(host.makeCanonicalInputEnvironment()(session).settings === settings)
 
-        settings.setCodeMapsGloballyDisabled(true, commit: false)
         let selection = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.manageSelection, metadata: metadata)
         do {
             _ = try await host.executeHostSelection(args: ["mode": .string("codemap_only")], invocation: selection)
-            XCTFail("Expected the injected codemap restriction")
+            XCTFail("Expected the removed selection mode to be rejected")
         } catch let MCPError.invalidParams(message) {
-            XCTAssertEqual(message, MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
+            XCTAssertEqual(message, MCPSelectionArguments.codeMapsRemovedMCPMessage)
         }
 
         var profile = settings.globalAgentModelsProfile()

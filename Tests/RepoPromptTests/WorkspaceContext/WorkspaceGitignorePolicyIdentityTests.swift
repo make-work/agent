@@ -71,13 +71,6 @@ final class WorkspaceGitignorePolicyIdentityTests: XCTestCase {
             }
             let selection = await store.lookupSelectionPaths(requests)
             let reader = WorkspaceReadableFileService(store: store)
-            let codemapSeeds = try await MCPCodeStructureRead.resolveFiles(
-                paths: toggledPaths,
-                store: store,
-                lookupRootScope: .visibleWorkspace,
-                maximumSeedCount: 10
-            )
-            XCTAssertEqual(codemapSeeds.map(\.standardizedRelativePath), respectGitignore ? [] : toggledPaths)
             for path in toggledPaths {
                 let name = URL(fileURLWithPath: path).lastPathComponent
                 XCTAssertEqual(tree.content.contains(name), !respectGitignore)

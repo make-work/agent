@@ -119,20 +119,6 @@ import XCTest
             }
         }
 
-        func testCodemapViewFiltersRowsSlicesAndTotalsOnMixedSelection() {
-            let rows = ["slice", "full", "codemap"].enumerated().map { index, mode in
-                ToolResultDTOs.SelectedFileInfo(path: mode, tokens: index + 1, renderMode: mode, ranges: nil, isAuto: false, codemapOrigin: nil, copyPreset: nil)
-            }
-            let reply = ToolResultDTOs.SelectionReply(files: rows, totalTokens: 6, status: "ok", blocks: ["body"], fileSlices: [.init(path: "slice", ranges: [])], tokenStats: .init(total: 16, files: 6))
-            let filtered = reply.filtered(view: "codemaps")
-            XCTAssertEqual(filtered.files, [rows[2]])
-            XCTAssertEqual(filtered.totalTokens, 3)
-            XCTAssertEqual(filtered.summary?.codemapCount, 1)
-            XCTAssertEqual(filtered.fileSlices, [])
-            XCTAssertNil(filtered.blocks)
-            XCTAssertEqual(filtered.tokenStats, reply.tokenStats)
-        }
-
         func testContextOnlyDiscoveryWaitsForInitialDevinAvailability() async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
                 let workspaceID = driver.fixture.workspace.id

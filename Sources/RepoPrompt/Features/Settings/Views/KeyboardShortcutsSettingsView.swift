@@ -54,12 +54,6 @@ enum KeyboardShortcutCatalog {
                 .init(id: "agent-new", title: "New Agent chat", detail: nil, name: .agentNewChat),
                 .init(id: "toggle-sidebar", title: "Toggle session sidebar", detail: "Show or hide the Agent sessions list.", name: .toggleNavigationSidebar),
                 .init(
-                    id: "toggle-context-composer",
-                    title: "Toggle Context Composer",
-                    detail: "Show or hide the Context Composer",
-                    name: .toggleContextComposer
-                ),
-                .init(
                     id: "agent-next-attention",
                     title: "Next session needing attention",
                     detail: "Cycle through sessions with an unseen completed, failed, or waiting badge in this window.",

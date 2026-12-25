@@ -33,7 +33,6 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(SettingsTab.experimental.section, .general)
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
-        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
     }
 
     func testOperatorPresenceIsItsOwnAgentModePage() {
