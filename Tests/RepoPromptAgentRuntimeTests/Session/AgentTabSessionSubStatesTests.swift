@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -7,8 +8,8 @@ import RepoPromptSettingsCore
 import XCTest
 
 final class AgentTabSessionSubStatesTests: XCTestCase {
-    @MainActor
-    func testComputerUseReadinessSignalsBothEdgesButNotUnrelatedNegotiation() {
+    @AgentSessionActor
+    func testComputerUseReadinessSignalsBothEdgesButNotUnrelatedNegotiation() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let previous = AgentSessionLinkCandidateReadinessSignal.onChange
         defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
@@ -63,8 +64,8 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         XCTAssertTrue(store.revisionByItemID.isEmpty)
     }
 
-    @MainActor
-    func testToolResultChangedTwiceInOneEventIsCheckedOnce() {
+    @AgentSessionActor
+    func testToolResultChangedTwiceInOneEventIsCheckedOnce() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         func raw(_ output: String) -> String {
             #"{"status":"success","output":"\#(output)","exit_code":0}"#
@@ -170,16 +171,16 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         XCTAssertNil(state.remappedReadinessAfterRefusedTransition(previousReadiness))
     }
 
-    @MainActor
+    @AgentSessionActor
     func testReadyMessageCheckRunsOncePerBurstAndOnlyWhileActive() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         func waiting(_ text: String, _ delivery: AgentQueuedComposerTurn.Delivery) -> AgentRunPendingInstruction {
             let turn = AgentQueuedComposerTurn(displayText: text, tags: [], workflow: nil, workflowGeneration: 0, delivery: delivery)
             return .init(providerText: text, localDraftText: text, queuedTurn: turn)
         }
-        // Tasks on the main actor run in order, so this returns after any check already scheduled.
+        // Tasks on the session actor run in order, so this returns after any check already scheduled.
         func settle() async {
-            await Task { @MainActor in }.value
+            await Task { @AgentSessionActor in }.value
         }
         var checks = 0
         session.onSteerWhenReady = { checked in
@@ -218,8 +219,8 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         XCTAssertEqual(checks, 1, "A held message no longer sends itself")
     }
 
-    @MainActor
-    func testSteerSlotFollowsLedgerAndRollover() {
+    @AgentSessionActor
+    func testSteerSlotFollowsLedgerAndRollover() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let ownership = session.beginRunAttempt(source: "steer-slot-test")
         let ledger = AgentACPSteeringAttemptLedger(ownership: ownership, initiallyReady: true)
@@ -251,7 +252,7 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         XCTAssertTrue(session.acpSteerSlotIsTaken, "A rolled-over steer goes before newer input")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testNonCancellingSteerReleaseFreesSlotAndTriggersReadyCheck() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let ownership = session.beginRunAttempt(source: "non-cancelling-slot-test")
@@ -281,14 +282,14 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         // Cancel-first default leaves the slot taken after write confirmation.
         ledger.recordConfirmedWrite(batchID: batch1, messages: [])
         XCTAssertTrue(session.acpSteerSlotIsTaken)
-        await Task { @MainActor in }.value
+        await Task { @AgentSessionActor in }.value
         XCTAssertEqual(checks, 0)
 
         // Non-cancelling release frees the slot and schedules the waiting-message check.
         ledger.recordConfirmedWrite(batchID: batch1, messages: [], releasesSlot: true)
         XCTAssertFalse(session.acpSteerSlotIsTaken)
         XCTAssertEqual(ledger.phase, .ready)
-        await Task { @MainActor in }.value
+        await Task { @AgentSessionActor in }.value
         XCTAssertEqual(checks, 1)
 
         // A second steer can reserve and release immediately while the first RPC is still pending.

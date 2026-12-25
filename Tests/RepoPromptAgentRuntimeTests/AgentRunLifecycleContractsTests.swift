@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import XCTest
 
@@ -55,24 +56,24 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
         XCTAssertEqual(heartbeatSnapshot.lastRealProgressUptimeNanoseconds, 200)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testTerminalCommitRejectsStaleDrainAndDoesNotRepublishResolvedRevision() async throws {
         try await exerciseTerminalCommit(preservingStaleInput: nil)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testStalePublicationPreservesOnlyEditableQueuedInput() async throws {
         for preserve in [true, false] {
             try await exerciseTerminalCommit(preservingStaleInput: preserve)
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testResolvedTerminalCommitDispatchesOnlyOneQueuedInstruction() async throws {
         try await exerciseTerminalCommit(preservingStaleInput: nil, enqueue: true)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testTerminalCommitPreservesEndOfTurnOrderingAndPublicationBeforeSuccessor() async throws {
         for usesProviderSuccessor in [false, true] {
             var trace: [String] = []
@@ -153,7 +154,7 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private func exerciseTerminalCommit(preservingStaleInput preserve: Bool?, enqueue: Bool = false) async throws {
         let expected: AgentRunTerminalPublicationResult = preserve == nil ? .accepted(successorEpoch: nil) : .stale
         var starts = 0
