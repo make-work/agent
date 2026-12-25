@@ -39,23 +39,33 @@ package struct AgentSessionSaveCommitToken: Equatable {
         self.saveRequestGeneration = saveRequestGeneration
         self.allowsNewerContent = allowsNewerContent
     }
+}
 
-    /// Only a match after the write may mark the chat as saved, so only `beforeWrite` can skip the content.
-    @MainActor
-    package func matches(
-        _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil, beforeWrite: Bool = false
+@MainActor
+extension AgentSessionSaveCommitToken {
+    /// Verifies session object, tab, binding incarnation, and save readiness without checking
+    /// content or save-request generations.
+    package func matchesIdentity(
+        _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil
     ) -> Bool {
         ObjectIdentifier(session) == sessionIdentity
             && session.tabID == tabID
             && session.persistentSessionBindingIdentity == binding
             && session.bindingTransitionGeneration == bindingTransitionGeneration
             && !session.bindingTransitionInProgress
-            && (beforeWrite && allowsNewerContent || session.sourceItemsRevision == sourceItemsRevision
-                && session.persistenceMutationGeneration == persistenceMutationGeneration
-                && session.saveRequestGeneration == saveRequestGeneration)
             // A transient refusal of new operations does not revoke an admitted writer's IO.
             // Binding/revision/claim/storage fences still qualify this exact originating save.
             && (session.qualifiedRestorationReadiness.permitsBoundOperationAndSave || creationHandle.map { session.creationHandleIsCurrent($0) } == true)
+    }
+
+    /// Only a match after the write may mark the chat as saved, so only `beforeWrite` can skip the content.
+    package func matches(
+        _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil, beforeWrite: Bool = false
+    ) -> Bool {
+        matchesIdentity(session, creationHandle: creationHandle)
+            && (beforeWrite && allowsNewerContent || session.sourceItemsRevision == sourceItemsRevision
+                && session.persistenceMutationGeneration == persistenceMutationGeneration
+                && session.saveRequestGeneration == saveRequestGeneration)
     }
 }
 

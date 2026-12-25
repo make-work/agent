@@ -595,12 +595,12 @@ package final class AgentSessionPersistenceRuntime {
             }
             await refresh.value
         }
-        let workspace = await composition?.readWorkspace()
+        let initialWorkspace = await composition?.readWorkspace()
         guard membership.isCurrent else {
             return .deferred("The originating writer changed before persistence.")
         }
         if let failure = admissionFailure() { return failure }
-        guard let workspace else {
+        guard var workspace = initialWorkspace else {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
         let leavesNewerOutput = refreshesInBackground && session.runState.isActive
@@ -615,43 +615,7 @@ package final class AgentSessionPersistenceRuntime {
         session.nextSaveMustBeComplete = false
         let allowsNewerContent = effectiveCreationSave == nil
             && (kind == .quitting || kind == .periodic && session.runState.isActive)
-        let isActiveOwnedForSave = presentation?.isActivelyPresenting(session) == true
-        let preparation = AgentSessionTranscriptRefreshRuntime.prepareSave(
-            for: session, isActiveOwnedForSave: isActiveOwnedForSave, leavesNewerOutput: leavesNewerOutput,
-            perfRecorder: perfRecorder, diagnosticPresentationID: perfRecorder.shortID(presentation?.currentTabID()),
-            didRefreshDerivedState: { [self] session in
-                presentation?.didRefreshDerivedState(session)
-                scope?.presentation.transcriptSnapshotChanged(session)
-            }
-        )
-        let persistableSnapshot = preparation.snapshot
-        let shouldRefreshAfterPreparation = preparation.shouldRefreshPresentation
-        if shouldRefreshAfterPreparation {
-            // Only refresh sessions that can publish active bindings now. Inactive
-            // persistence-only saves must not feed back into UI projection work.
-            if isActiveOwnedForSave {
-                #if DEBUG
-                    perfRecorder.increment("save.session.innerRefresh", tabID: tabID)
-                    perfRecorder.event("save.session.innerRefresh", tabID: tabID)
-                #endif
-                presentation?.requestRefresh(session)
-            } else {
-                #if DEBUG
-                    perfRecorder.increment("save.session.innerRefreshSkippedInactive", tabID: tabID)
-                    perfRecorder.event(
-                        "save.session.innerRefreshSkipped",
-                        tabID: tabID,
-                        fields: [
-                            "reason": "inactiveTab",
-                            "currentTabID": perfRecorder.shortID(presentation?.currentTabID())
-                        ]
-                    )
-                #endif
-            }
-        }
 
-        // Build the persisted session only for the binding generation captured below.
-        let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
         func displayName(in workspace: any AgentSessionWorkspaceTarget) -> String {
             if let pending = session.unpublishedCarrier, pending.ownerID == creationOwnerID {
                 return composition?.canonicalDisplayName?(workspace, tabID)
@@ -663,139 +627,221 @@ package final class AgentSessionPersistenceRuntime {
             if tabName == pending.name { pendingNames[sessionID] = nil }
             return pending.name
         }
-        let sessionName = displayName(in: workspace)
-        var lastValidatedWorkspace = workspace
-        let agentSession = AgentSessionPayloadBuilder.makePayload(
-            session: session, sessionID: sessionID, workspaceID: workspace.id,
-            name: sessionName, snapshot: persistableSnapshot
-        )
-        guard let saveToken = makeSaveCommitToken(for: session, workspace: workspace, allowsNewerContent: allowsNewerContent),
-              isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
-        else {
-            if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
-                requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
+
+        /// Re-validates writer, binding, admission, and unchanged storage placement before retrying
+        /// a required save superseded strictly by concurrent content mutations on the same session.
+        func retryWorkspaceAfterContentSupersession(
+            for token: SessionSaveCommitToken,
+            writer: AgentSessionRuntimeStore.Writer
+        ) async -> (any AgentSessionWorkspaceTarget)? {
+            guard !Task.isCancelled, membership.isCurrent, admissionFailure() == nil,
+                  writer.isCurrent, session.isDirty,
+                  token.matchesIdentity(session, creationHandle: nil),
+                  session.sourceItemsRevision != token.sourceItemsRevision
+                      || session.persistenceMutationGeneration != token.persistenceMutationGeneration
+            else { return nil }
+            guard let refreshed = await composition?.readWorkspace(withID: token.workspaceID),
+                  refreshed.id == token.workspaceID,
+                  sessionSaveWorkspaceDirectoryPath(for: refreshed) == token.workspaceDirectoryPath
+            else { return nil }
+            if composition?.canonicalStorage == nil {
+                guard let currentWorkspace = composition?.workspace(),
+                      currentWorkspace.id == token.workspaceID,
+                      sessionSaveWorkspaceDirectoryPath(for: currentWorkspace) == token.workspaceDirectoryPath
+                else { return nil }
             }
-            return .deferred("The session or its storage location changed before persistence could commit.")
+            guard !Task.isCancelled, membership.isCurrent, admissionFailure() == nil,
+                  writer.isCurrent, session.isDirty,
+                  token.matchesIdentity(session, creationHandle: nil)
+            else { return nil }
+            return refreshed
         }
 
-        guard case let .unique(writer) = scope?.resolveWriter(
-            workspaceID: workspace.id, sessionID: sessionID
-        ), writer.session === session else {
-            // Unknown placement and conflicting identities are not transient save retries.
-            // Keep dirty state and fail required flushes honestly; do not guess a workspace,
-            // bypass writer admission, or spin a debounce loop while the conflict remains.
-            return .deferred("The session does not have a unique runtime writer for this workspace.")
-        }
-        if case let .exact(expected) = expectation {
-            guard expected.identity == writer.identity, expected.session === writer.session,
-                  permits(expectation, tabID: tabID)
+        let maxContentSupersessionRetries = 3
+        for attempt in 0 ... maxContentSupersessionRetries {
+            if attempt > 0 {
+                session.saveRequestGeneration &+= 1
+            }
+            let targetWorkspace = workspace
+            let isActiveOwnedForSave = presentation?.isActivelyPresenting(session) == true
+            let preparation = AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: session, isActiveOwnedForSave: isActiveOwnedForSave, leavesNewerOutput: leavesNewerOutput,
+                perfRecorder: perfRecorder, diagnosticPresentationID: perfRecorder.shortID(presentation?.currentTabID()),
+                didRefreshDerivedState: { [self] session in
+                    presentation?.didRefreshDerivedState(session)
+                    scope?.presentation.transcriptSnapshotChanged(session)
+                }
+            )
+            let persistableSnapshot = preparation.snapshot
+            let shouldRefreshAfterPreparation = preparation.shouldRefreshPresentation
+            if shouldRefreshAfterPreparation {
+                // Only refresh sessions that can publish active bindings now. Inactive
+                // persistence-only saves must not feed back into UI projection work.
+                if isActiveOwnedForSave {
+                    #if DEBUG
+                        perfRecorder.increment("save.session.innerRefresh", tabID: tabID)
+                        perfRecorder.event("save.session.innerRefresh", tabID: tabID)
+                    #endif
+                    presentation?.requestRefresh(session)
+                } else {
+                    #if DEBUG
+                        perfRecorder.increment("save.session.innerRefreshSkippedInactive", tabID: tabID)
+                        perfRecorder.event(
+                            "save.session.innerRefreshSkipped",
+                            tabID: tabID,
+                            fields: [
+                                "reason": "inactiveTab",
+                                "currentTabID": perfRecorder.shortID(presentation?.currentTabID())
+                            ]
+                        )
+                    #endif
+                }
+            }
+
+            // Build the persisted session only for the binding generation captured below.
+            let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
+            let sessionName = displayName(in: targetWorkspace)
+            var lastValidatedWorkspace = targetWorkspace
+            let agentSession = AgentSessionPayloadBuilder.makePayload(
+                session: session, sessionID: sessionID, workspaceID: targetWorkspace.id,
+                name: sessionName, snapshot: persistableSnapshot
+            )
+            guard let saveToken = makeSaveCommitToken(for: session, workspace: targetWorkspace, allowsNewerContent: allowsNewerContent),
+                  isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
             else {
-                return .deferred("The originating writer changed before persistence could commit.")
-            }
-        }
-        let terminalAtSave = session.runState.isActive ? nil : session.lastTerminalCommitRevision
-        let preparedWrite: AgentSessionSaveRuntime.PreparedWrite
-        do {
-            preparedWrite = try AgentSessionSaveRuntime.prepare(
-                payload: agentSession, session: session, creation: effectiveCreationSave,
-                leavesNewerOutput: leavesNewerOutput
-            )
-        } catch {
-            return .failed(.init(operation: .save, tabID: tabID, message: error.localizedDescription))
-        }
-        do {
-            let outcome = try await AgentSessionSaveRuntime.commit(
-                preparedWrite,
-                workspace: workspace,
-                canonicalItemCount: canonicalItemCount,
-                writer: writer,
-                token: saveToken,
-                storageIsCurrent: { [self] in
-                    guard let current = await composition?.readWorkspace(withID: workspace.id),
-                          current.id == workspace.id, admissionFailure() == nil,
-                          isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
-                    else { return false }
-                    guard WorkspaceSessionSidecarMigration.workspaceDirectory(
-                        for: current, root: AgentSessionDataService.defaultWorkspaceRootURL()
-                    ).standardizedFileURL.path == saveToken.workspaceDirectoryPath,
-                        composition?.canonicalDisplayName == nil || displayName(in: current) == sessionName
-                    else { return false }
-                    lastValidatedWorkspace = current
-                    return true
-                },
-                currentName: { displayName(in: lastValidatedWorkspace) },
-                observingPhase: observingPhase.map { observer -> AgentSessionPayloadWriter.PhaseObserver in
-                    { phase in observer(phase) }
-                },
-                saver: saver
-            )
-            let receipt: AgentSessionSaveRuntime.Receipt
-            switch outcome {
-            case let .deferred(message, requestFreshSave):
-                // A stale exact operation cannot dirty or request a retry through its successor.
-                // Independently queued owner saves still drain through the existing queue defer.
-                if requestFreshSave, operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
-                    requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
-                }
-                return .deferred(message)
-            case let .committed(committed):
-                receipt = committed
-            }
-            guard permits(expectation, tabID: tabID) else {
-                return .deferred("The originating writer changed after persistence committed.")
-            }
-            if let presentation {
-                presentation.didCommit(session, receipt, canonicalItemCount)
-            } else {
-                scope?.presentation.sessionSaveCommitted(session, receipt: receipt, canonicalItemCount: canonicalItemCount)
-            }
-            #if DEBUG
-                if let diagnosticsStartMS {
-                    perfRecorder.event(
-                        "save.session.complete",
-                        tabID: tabID,
-                        fields: [
-                            "duration": perfRecorder.formatElapsedMS(since: diagnosticsStartMS),
-                            "itemCount": String(canonicalItemCount)
-                        ]
-                    )
-                }
-            #endif
-            let durableBindingToken = receipt.binding
-            guard permits(expectation, tabID: tabID), session.currentRestorationBindingToken == durableBindingToken else {
                 if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
                     requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                 }
-                return .deferred("The session binding changed after persistence committed.")
+                return .deferred("The session or its storage location changed before persistence could commit.")
             }
-            writer.scope.store.publishIndexCommit(receipt, writer: writer, count: canonicalItemCount)
-            writer.scope.drafts.chatSaved(receipt.payload, for: session)
-            detachedFinalSaveFailures.removeValue(forKey: tabID)
-            if leavesNewerOutput {
-                saveQueue.requestFollowUp(sessionID: sessionID)
-                return .deferred("The next save writes the newest output.")
+
+            guard case let .unique(writer) = scope?.resolveWriter(
+                workspaceID: targetWorkspace.id, sessionID: sessionID
+            ), writer.session === session else {
+                // Unknown placement and conflicting identities are not transient save retries.
+                // Keep dirty state and fail required flushes honestly; do not guess a workspace,
+                // bypass writer admission, or spin a debounce loop while the conflict remains.
+                return .deferred("The session does not have a unique runtime writer for this workspace.")
             }
-            observingPhase?(.durablySaved(durableBindingToken))
-            return .durablySaved(durableBindingToken)
-        } catch {
-            #if DEBUG
-                perfRecorder.event("save.session.error", tabID: tabID, fields: ["error": String(describing: error)])
-            #endif
-            let failure = AgentSessionPersistenceFailure(
-                operation: .save,
-                tabID: tabID,
-                message: String(describing: error)
-            )
-            print("[AgentSessionPersistenceRuntime] Failed to save session: \(failure.message)")
-            if retainDetachedFinalSaveFailure != nil, !Task.isCancelled, writer.isCurrent, let scope,
-               !scope.isRetiring, !scope.presentation.hasPresenter(for: session),
-               let terminal = terminalAtSave, session.lastTerminalCommitRevision == terminal, !session.runState.isActive,
-               isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: false, creationHandle: effectiveCreationSave?.handle)
-            {
-                detachedFinalSaveFailures[tabID] = .init(writer: writer.identity, terminal: terminal, message: failure.message)
+            if case let .exact(expected) = expectation {
+                guard expected.identity == writer.identity, expected.session === writer.session,
+                      permits(expectation, tabID: tabID)
+                else {
+                    return .deferred("The originating writer changed before persistence could commit.")
+                }
             }
-            return .failed(failure)
+            let terminalAtSave = session.runState.isActive ? nil : session.lastTerminalCommitRevision
+            let preparedWrite: AgentSessionSaveRuntime.PreparedWrite
+            do {
+                preparedWrite = try AgentSessionSaveRuntime.prepare(
+                    payload: agentSession, session: session, creation: effectiveCreationSave,
+                    leavesNewerOutput: leavesNewerOutput
+                )
+            } catch {
+                return .failed(.init(operation: .save, tabID: tabID, message: error.localizedDescription))
+            }
+            do {
+                let outcome = try await AgentSessionSaveRuntime.commit(
+                    preparedWrite,
+                    workspace: targetWorkspace,
+                    canonicalItemCount: canonicalItemCount,
+                    writer: writer,
+                    token: saveToken,
+                    storageIsCurrent: { [self] in
+                        guard let current = await composition?.readWorkspace(withID: targetWorkspace.id),
+                              current.id == targetWorkspace.id, admissionFailure() == nil,
+                              isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
+                        else { return false }
+                        guard WorkspaceSessionSidecarMigration.workspaceDirectory(
+                            for: current, root: AgentSessionDataService.defaultWorkspaceRootURL()
+                        ).standardizedFileURL.path == saveToken.workspaceDirectoryPath,
+                            composition?.canonicalDisplayName == nil || displayName(in: current) == sessionName
+                        else { return false }
+                        lastValidatedWorkspace = current
+                        return true
+                    },
+                    currentName: { displayName(in: lastValidatedWorkspace) },
+                    observingPhase: observingPhase.map { observer -> AgentSessionPayloadWriter.PhaseObserver in
+                        { phase in observer(phase) }
+                    },
+                    saver: saver
+                )
+                let receipt: AgentSessionSaveRuntime.Receipt
+                switch outcome {
+                case let .deferred(message, requestFreshSave):
+                    if kind == .required, effectiveCreationSave == nil,
+                       requestFreshSave, attempt < maxContentSupersessionRetries,
+                       let refreshedWorkspace = await retryWorkspaceAfterContentSupersession(for: saveToken, writer: writer)
+                    {
+                        workspace = refreshedWorkspace
+                        continue
+                    }
+                    // A stale exact operation cannot dirty or request a retry through its successor.
+                    // Independently queued owner saves still drain through the existing queue defer.
+                    if requestFreshSave, operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
+                        requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
+                    }
+                    return .deferred(message)
+                case let .committed(committed):
+                    receipt = committed
+                }
+                guard permits(expectation, tabID: tabID) else {
+                    return .deferred("The originating writer changed after persistence committed.")
+                }
+                if let presentation {
+                    presentation.didCommit(session, receipt, canonicalItemCount)
+                } else {
+                    scope?.presentation.sessionSaveCommitted(session, receipt: receipt, canonicalItemCount: canonicalItemCount)
+                }
+                #if DEBUG
+                    if let diagnosticsStartMS {
+                        perfRecorder.event(
+                            "save.session.complete",
+                            tabID: tabID,
+                            fields: [
+                                "duration": perfRecorder.formatElapsedMS(since: diagnosticsStartMS),
+                                "itemCount": String(canonicalItemCount)
+                            ]
+                        )
+                    }
+                #endif
+                let durableBindingToken = receipt.binding
+                guard permits(expectation, tabID: tabID), session.currentRestorationBindingToken == durableBindingToken else {
+                    if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
+                        requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
+                    }
+                    return .deferred("The session binding changed after persistence committed.")
+                }
+                writer.scope.store.publishIndexCommit(receipt, writer: writer, count: canonicalItemCount)
+                writer.scope.drafts.chatSaved(receipt.payload, for: session)
+                detachedFinalSaveFailures.removeValue(forKey: tabID)
+                if leavesNewerOutput {
+                    saveQueue.requestFollowUp(sessionID: sessionID)
+                    return .deferred("The next save writes the newest output.")
+                }
+                observingPhase?(.durablySaved(durableBindingToken))
+                return .durablySaved(durableBindingToken)
+            } catch {
+                #if DEBUG
+                    perfRecorder.event("save.session.error", tabID: tabID, fields: ["error": String(describing: error)])
+                #endif
+                let failure = AgentSessionPersistenceFailure(
+                    operation: .save,
+                    tabID: tabID,
+                    message: String(describing: error)
+                )
+                print("[AgentSessionPersistenceRuntime] Failed to save session: \(failure.message)")
+                if retainDetachedFinalSaveFailure != nil, !Task.isCancelled, writer.isCurrent, let scope,
+                   !scope.isRetiring, !scope.presentation.hasPresenter(for: session),
+                   let terminal = terminalAtSave, session.lastTerminalCommitRevision == terminal, !session.runState.isActive,
+                   isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: false, creationHandle: effectiveCreationSave?.handle)
+                {
+                    detachedFinalSaveFailures[tabID] = .init(writer: writer.identity, terminal: terminal, message: failure.message)
+                }
+                return .failed(failure)
+            }
         }
+        return .deferred("The session changed repeatedly while persistence was committing.")
     }
 
     package func waitForInFlightSave(sessionID: UUID) async {

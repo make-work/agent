@@ -1636,6 +1636,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 restoreLastUsedAgentSelectionIfNeeded()
                 updateDynamicModelPolling(startCursorPolling: false)
             }
+            ui.screenUpdates.shown
+                .sink { [weak self] in self?.flushPendingUIRefresh() }
+                .store(in: &cancellables)
             syncAllActiveUIState()
             scheduleInitialSkillCatalogRefresh()
             sessionIndexStore.delegate = self

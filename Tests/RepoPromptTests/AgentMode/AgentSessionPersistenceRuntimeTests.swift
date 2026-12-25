@@ -990,6 +990,58 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
+    func testHeldRequiredSaveRetriesWhenConcurrentContentMutationArrivesOnSameSession() async throws {
+        for mutatesItems in [false, true] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let firstWrite = TestReleaseFence(name: "required save superseded by concurrent content mutation")
+            defer { firstWrite.release() }
+            var writeCount = 0
+            var writtenPayloads: [AgentSession] = []
+            f.scope.persistence.saver = { payload, workspace, count in
+                writeCount += 1
+                writtenPayloads.append(payload)
+                if writeCount == 1 {
+                    await firstWrite.enterAndWait()
+                }
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+
+            let work = Task {
+                await f.scope.persistence.flushSaveRequired(for: f.session.tabID, workspaceID: f.placement.workspace.id)
+            }
+            guard await firstWrite.waitUntilEntered() else { return }
+
+            let revisionBefore = f.session.sourceItemsRevision
+            let generationBefore = f.session.persistenceMutationGeneration
+            if mutatesItems {
+                f.session.appendItem(.user("Concurrent during save"))
+                XCTAssertNotEqual(f.session.sourceItemsRevision, revisionBefore)
+            } else {
+                f.session.selectedModelRaw = "updated-during-save"
+                f.session.isDirty = true
+                XCTAssertEqual(f.session.sourceItemsRevision, revisionBefore)
+            }
+            XCTAssertNotEqual(f.session.persistenceMutationGeneration, generationBefore)
+
+            firstWrite.release()
+            try await work.value.get()
+
+            XCTAssertEqual(writeCount, 2)
+            XCTAssertFalse(f.session.isDirty)
+            if mutatesItems {
+                try await f.assertSaved(
+                    name: "Headless persistence",
+                    messages: ["Persist me without a window", "A real saved response", "Concurrent during save"]
+                )
+            } else {
+                XCTAssertEqual(writtenPayloads.last?.agentModel, "updated-during-save")
+            }
+        }
+    }
+
     func testHostDrainRetainsRealFailedSaveUntilExplicitRecovery() async throws {
         let f = try Fixture()
         let membership = try XCTUnwrap(f.scope.membership(of: f.session)).identity
