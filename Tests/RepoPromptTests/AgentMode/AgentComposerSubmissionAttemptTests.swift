@@ -351,7 +351,13 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertTrue(composer.pendingSubmissions.isEmpty)
         XCTAssertEqual(send.destination.items.filter { $0.kind == .user }.map(\.text), [send.text])
         XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "Next message")
+
+        // The run starts in the background and holds the claim until it has begun.
+        let claimEnded = await send.claim.cancellation.awaitFinalization(timeout: 5)
+        XCTAssertTrue(claimEnded)
         XCTAssertNil(send.source.activeComposerSubmitAttempt)
+        XCTAssertEqual(send.destination.items.filter { $0.kind == .user }.map(\.text), [send.text])
+        XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "Next message")
     }
 
     func testLocalInputOnlyComposerClaimGivesRetainedQueuedRowPositiveOrigin() async throws {
