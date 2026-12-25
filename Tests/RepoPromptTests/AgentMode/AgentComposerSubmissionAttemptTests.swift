@@ -221,7 +221,10 @@ extension AgentComposerSubmissionAttemptTests {
         let first = session.beginRunAttempt(source: "codex-first-turn")
         session.runState = .running
 
-        let image = FileManager.default.temporaryDirectory.appendingPathComponent("queued-\(UUID().uuidString).png")
+        // A queued file must still be in the app's own attachment folder when its turn starts.
+        let attachments = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: attachments, withIntermediateDirectories: true)
+        let image = attachments.appendingPathComponent("queued-\(UUID().uuidString).png")
         try Data("queued image".utf8).write(to: image)
         defer { try? FileManager.default.removeItem(at: image) }
         let file = AgentFileAttachment(source: .localFile(path: image.path))

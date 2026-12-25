@@ -2065,6 +2065,13 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testQueuedSteerBeforeReplacementRegistrationCannotRestoreProviderCancellation() async throws {
+        for heldWhileQueued in [true, false] {
+            try await assertRefusedSteerReleasesOnlyItsReplacement(heldWhileQueued: heldWhileQueued)
+        }
+    }
+
+    /// C is refused by its route wait while still queued, or later at its send.
+    private func assertRefusedSteerReleasesOnlyItsReplacement(heldWhileQueued: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
         let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
@@ -2088,12 +2095,18 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertTrue(acceptedB)
         await until("B send is held before registration") { sendGate.isWaiting }
         let preparationGate = Gate()
-        h.host.test_beforeACPToolIdleWait = { await preparationGate.wait() }
+        if !heldWhileQueued { h.host.test_beforeACPToolIdleWait = { await preparationGate.wait() } }
         defer { h.host.test_beforeACPToolIdleWait = nil }
         h.host.claudeCoordinator.installHostCapabilities(.init(
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in .unavailable },
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route.
+                guard routeWait != nil else { return .unavailable }
+                guard heldWhileQueued else { return .notRequired }
+                await preparationGate.wait()
+                return .unavailable
+            },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
             acquireAgentSessionLinkPhysicalDispatch: { _, _ in true }, recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
@@ -3329,6 +3342,46 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testProcessExitReturnsAWaitingSteerOnceWithItsFiles() async throws {
+        for cooperative in [false, true] {
+            let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: cooperative)
+            let route = try SteerRoute(host: h.host, tabID: session.tabID)
+            try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+        }
+        // A turn the process began by itself ends on a path that also retires its controller.
+        let (h, session, controller, _, route) = try await unroutedSteerFixture()
+        try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+    }
+
+    private func assertProcessExitReturnsAWaitingSteer(
+        _ h: AgentSessionLinkRunnerHarness, _ session: AgentTabSession,
+        _ controller: MonitorFakeNativeController, _ route: SteerRoute
+    ) async throws {
+        let turnID = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        let sentBefore = await controller.sentCount
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        XCTAssertTrue(queueProductionClaudeSteer("waiting steer", in: session, harness: h, files: [held]))
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        session.draftText = "newer typing"
+
+        // What a dead process reports: the error, its failed turn, then the end of its events.
+        await controller.exitProcess()
+        await controller.emit(.error("Claude process exited unexpectedly."))
+        await controller.emit(.turnCompleted(turnID: turnID, status: .failed))
+        await controller.shutdown()
+        await until("the run fails") { session.runState == .failed && session.agentTask == nil }
+        await flush.task.value
+
+        XCTAssertEqual(session.draftText, "waiting steer\nnewer typing")
+        XCTAssertEqual(session.pendingFileAttachments, [held])
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "the next start has nothing left to send")
+        XCTAssertNil(session.claudeSteeringFlushTask)
+        let sentAfter = await controller.sentCount
+        XCTAssertEqual(sentAfter, sentBefore)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testSteerWhoseRouteNeverArrivesIsReturnedOnceWithItsFiles() async throws {
         let (h, session, controller, service, route) = try await unroutedSteerFixture()
         h.host.claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.3, totalSeconds: 0.3)
@@ -3383,14 +3436,17 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testDefinitivelyUnsentSteerReleasesCompletedProviderWork() async throws {
-        try await assertUnsentSteerRecovery(superseded: false)
+        try await assertUnsentSteerRecovery(superseded: false, heldWhileQueued: true)
+        try await assertUnsentSteerRecovery(superseded: false, heldWhileQueued: false)
     }
 
     func testSupersededSteerRestoresDequeuedFileAndDraftExactlyOnce() async throws {
-        try await assertUnsentSteerRecovery(superseded: true)
+        try await assertUnsentSteerRecovery(superseded: true, heldWhileQueued: true)
+        try await assertUnsentSteerRecovery(superseded: true, heldWhileQueued: false)
     }
 
-    private func assertUnsentSteerRecovery(superseded: Bool) async throws {
+    /// The answer finishes while the steer waits for its route in the queue, or later at its send.
+    private func assertUnsentSteerRecovery(superseded: Bool, heldWhileQueued: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
         let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
         let providerID = UUID()
@@ -3402,7 +3458,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         h.host.claudeCoordinator.installHostCapabilities(.init(
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in await gate.wait()
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route.
+                let isQueued = routeWait != nil
+                if isQueued == heldWhileQueued { await gate.wait() }
+                if isQueued, !heldWhileQueued { return .notRequired }
                 return superseded ? .superseded : .unavailable
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
@@ -3418,7 +3478,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
         await until("protected answer is consumed") { session.claudeExpectedTurnIDs.isEmpty }
         XCTAssertEqual(session.runState, .running)
-        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), heldWhileQueued ? ["never sent"] : [])
         session.draftText = "new typing"
         session.pendingFileAttachments = [newer]
         gate.open()
@@ -3427,6 +3487,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(count, 0)
         XCTAssertEqual(session.pendingFileAttachments, [held, newer])
         XCTAssertEqual(session.draftText, "never sent\nnew typing")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
@@ -4512,8 +4573,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         )
     }
 
+    /// Holds a steer at its route wait while still queued, or later at its send.
     private func installCooperativePreparationGate(
         _ gate: Gate,
+        heldWhileQueued: Bool,
         for session: AgentTabSession,
         harness: AgentSessionLinkRunnerHarness
     ) {
@@ -4523,9 +4586,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true },
             prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in
-                await gate.wait()
-                return .notRequired
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route, and only for a steer that is still wanted.
+                guard routeWait?.isCurrent() != false else { return .superseded }
+                if heldWhileQueued == (routeWait != nil) { await gate.wait() }
+                return routeWait?.isCurrent() == false ? .superseded : .notRequired
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in true },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
@@ -4866,11 +4931,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerRecoversDequeuedDraftOnlyForTheOwnerAfterPredecessorCompletes() async throws {
-        for ownsCleanup in [true, false] {
+        for (ownsCleanup, heldWhileQueued) in [(true, true), (true, false), (false, true), (false, false)] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
             let gate = Gate()
-            installCooperativePreparationGate(gate, for: session, harness: h)
+            installCooperativePreparationGate(gate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
             let original = AgentFileAttachment(source: .url("https://example.invalid/original.png"))
             let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
             var current = true
@@ -4878,8 +4943,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 "never sent", in: session, harness: h, files: [original],
                 inputAdmission: .init(isCurrent: { current }, ownsCleanup: { ownsCleanup })
             ))
-            await until("B leaves the queue and suspends in route preparation") { gate.isWaiting }
-            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+            await until("B suspends in route preparation") { gate.isWaiting }
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), heldWhileQueued ? ["never sent"] : [])
             await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
             await until("A completes with B still held") { !session.claudeExpectedTurnIDs.contains(hostA) }
             XCTAssertTrue(session.hasActiveClaudeCooperativeSettlementHolds())
@@ -4900,10 +4965,15 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerDefersSettlementWhenACompletesDuringSuspendedBPreparation() async throws {
+        try await assertCooperativeSteerDefersSettlement(heldWhileQueued: true)
+        try await assertCooperativeSteerDefersSettlement(heldWhileQueued: false)
+    }
+
+    private func assertCooperativeSteerDefersSettlement(heldWhileQueued: Bool) async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let prepGate = Gate()
-        installCooperativePreparationGate(prepGate, for: session, harness: h)
+        installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty, "Cooperative steering must not claim superseding protection")
@@ -4934,10 +5004,15 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerPreservesPredecessorFailureWhenBSucceeds() async throws {
+        try await assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: true)
+        try await assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: false)
+    }
+
+    private func assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: Bool) async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let prepGate = Gate()
-        installCooperativePreparationGate(prepGate, for: session, harness: h)
+        installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         // Suspended in preparation BEFORE beginInputHandoff, so A's failure is consumed immediately.
@@ -4957,15 +5032,22 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("aggregate outcome settles as failed") { session.runState == .failed && session.agentTask == nil }
 
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count { $0.contains("coop B") }, 1)
+        XCTAssertEqual(session.draftText, "", "a delivered steer is not also returned")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testCooperativeTwoHoldsWithdrawingOneKeepsRunActiveUntilSecondSettles() async throws {
-        for predecessorStatus in [NativeAgentRuntimeTurnStatus.completed, .failed] {
+        let cases: [(NativeAgentRuntimeTurnStatus, Bool)] = [
+            (.completed, true), (.completed, false), (.failed, true), (.failed, false)
+        ]
+        for (predecessorStatus, heldWhileQueued) in cases {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
             let prepGate = Gate()
-            installCooperativePreparationGate(prepGate, for: session, harness: h)
+            installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
             let b1Current = false
             var b2Current = true
