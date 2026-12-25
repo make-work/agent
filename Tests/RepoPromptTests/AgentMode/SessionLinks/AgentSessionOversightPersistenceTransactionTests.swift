@@ -429,7 +429,7 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
             generation: reference.generation
         )
 
-        XCTAssertEqual(outcome, .stopped)
+        XCTAssertEqual(outcome, .stoppedNotSaved, "The newer saved link stays, so this must not read as finished.")
         let tokenAfter = await fixture.store.token(for: fixture.pair)
         let activeGrant = await fixture.authority.activeGrant(for: reference)
         XCTAssertEqual(tokenAfter, tokenB, "The stale reference must not delete the newer durable token.")

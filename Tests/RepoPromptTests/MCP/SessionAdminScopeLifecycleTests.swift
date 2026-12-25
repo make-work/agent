@@ -9447,6 +9447,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 var currentAtDispatch = false
                 runtime.test_beforeRoutineIdleFollowUpStart = { candidate, _ in
                     XCTAssertTrue(candidate === session)
+                    // The start itself does this next, before the attempt takes its baseline.
+                    runtime.scope?.observation.catchUpDerivedTranscriptIfNeeded(for: candidate, reason: .liveMutation)
                     let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: candidate)
                     currentAtDispatch = AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: candidate, projectionProtection: protection)
                     XCTAssertEqual(candidate.transcript.turns.last?.conclusionActivityID, laterOrdinary.id)

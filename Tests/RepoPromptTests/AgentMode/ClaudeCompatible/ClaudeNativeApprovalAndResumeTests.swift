@@ -4810,6 +4810,12 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 await session.agentTask?.value
 
                 let returns = fromComposer && expected != nil && change != "answered"
+                if expected != nil {
+                    // The message goes back, or its reason is added, just after the run has ended.
+                    await until("the refusal is shown: \(label)") {
+                        returns ? h.host.draftRestorationEvent != nil : session.items.contains { $0.kind == .error }
+                    }
+                }
                 let sent = await controller.sentCount
                 XCTAssertEqual(sent, 0, label)
                 XCTAssertEqual(session.items.contains { $0.id == row.id }, !returns, label)

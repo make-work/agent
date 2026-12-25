@@ -1125,10 +1125,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.factory.controllers.allSatisfy { $0.startedTurnCount == 0 })
         XCTAssertEqual(session.pendingHandoff.payload, payload)
         if scenario == .newerDraft {
-            XCTAssertEqual(session.draftText, "Newer draft")
-            XCTAssertTrue(session.items.contains { $0.id == rejectedID })
+            XCTAssertEqual(session.draftText, text + "\nNewer draft")
+            XCTAssertFalse(session.items.contains { $0.id == rejectedID }, "a resend leaves no duplicate")
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
             return
         }
         if scenario == .saveFailure {

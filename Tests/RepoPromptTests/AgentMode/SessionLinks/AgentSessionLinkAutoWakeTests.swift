@@ -3153,7 +3153,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )
                 agent.releaseComposerSubmitClaim(claim)
                 guard result == .submitted else { return XCTFail("Expected dispatch during transcript reconciliation: \(result)") }
-                XCTAssertFalse(session.items.contains { $0.id == hidden.id })
+                try await AsyncTestWait.waitUntil("the transcript refresh drops the hidden row") {
+                    !session.items.contains { $0.id == hidden.id }
+                }
             case .remoteFollowUp:
                 let service = WindowRemoteAgentControlService(windowStatesManager: .shared)
                 remoteSubmission = Task {
