@@ -262,6 +262,39 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(stats.entries, 1)
         }
 
+        /// Starting a run reads the saved workspace for every check it makes.
+        func testSessionReadsOfOneSavedVersionShareTheWindowsDecode() throws {
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            func document(_ revision: Int, in folder: String = "first") throws -> DomainWorkspaceDocument {
+                try .decode(
+                    documentBytes: fixture.bytes(revision: revision),
+                    fileURL: URL(fileURLWithPath: "/synthetic-workspaces/\(folder)/workspace.json")
+                )
+            }
+            func misses() -> Int {
+                WorkspaceFileDecodeCache.shared.digestDecodeStatsForTesting().misses
+            }
+
+            let saved = try document(1)
+            _ = try fixture.decode(saved.documentBytes)
+            XCTAssertEqual(misses(), 1)
+            for _ in 0 ..< 3 {
+                XCTAssertEqual(try WorkspaceModel.sessionWorkspace(from: saved), fixture.model(revision: 1))
+            }
+            let copy = try document(1, in: "second")
+            XCTAssertEqual(
+                try WorkspaceModel.sessionWorkspace(from: copy).registeredDocumentURL, copy.fileURL.standardizedFileURL,
+                "A shared decode must not carry another document's location"
+            )
+            XCTAssertEqual(misses(), 1, "Reading one saved version must decode it once")
+
+            let next = try document(2)
+            for _ in 0 ..< 3 {
+                XCTAssertEqual(try WorkspaceModel.sessionWorkspace(from: next), fixture.model(revision: 2))
+            }
+            XCTAssertEqual(misses(), 2, "A new saved version needs one decode of its own")
+        }
+
         /// Cache hits must return an independent value: mutating a decoded
         /// model must not corrupt the cached copy served to other consumers.
         func testCacheHitIsIsolatedFromCallerMutation() throws {
