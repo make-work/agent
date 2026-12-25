@@ -247,24 +247,33 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         assertComposerUntouched(fixture, workflow: workflow)
     }
 
-    func testWithdrawnClaudeInterruptLeavesOneNoticeAfterTheQueueReceipt() async throws {
+    func testWithdrawnClaudeInterruptsLeaveOneNoticePerSenderAfterQueueReceipts() async throws {
         let fixture = try makeFixture()
         let workflow = stageComposerState(fixture)
         makeRunning(fixture)
         let session = fixture.session
         session.isMCPInstructionDispatchInProgress = true // Hold the flush until after acceptance.
         defer { session.isMCPInstructionDispatchInProgress = false }
-        guard case let .delivered(receipt) = await steer(fixture) else { return XCTFail("Expected queue acceptance") }
-        XCTAssertEqual(receipt.deliveryState, .queuedInterrupt)
-        let row = try XCTUnwrap(session.items.first { $0.id == receipt.targetItemID })
+        let unnamed = AgentSessionLinkSendRequest(
+            linkID: UUID(), linkGeneration: 1,
+            observerEndpoint: .init(windowID: 3, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(), persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1),
+            observerDisplayName: "  ", message: "Another instruction", workflow: nil
+        )
+        for request in [makeRequest(), makeRequest(message: "Second instruction"), unnamed] {
+            guard case let .delivered(receipt) = await steer(fixture, request: request) else { return XCTFail("Expected queue acceptance") }
+            XCTAssertEqual(receipt.deliveryState, .queuedInterrupt)
+        }
         let links = fixture.viewModel.linkExecutionRuntime
         links.withdrawQueuedWorkForManagedStop(session: session)
         links.withdrawQueuedWorkForManagedStop(session: session)
 
         XCTAssertTrue(fixture.providerLog.messages.isEmpty)
-        XCTAssertFalse(session.items.contains { $0.id == row.id })
+        XCTAssertFalse(session.items.contains { $0.kind == .user })
         let notices = session.items.filter { $0.kind == .system && $0.recoveryDiagnostic?.outcome == "notDispatched" }
-        XCTAssertEqual(notices.map(\.text), ["Message \(row.sequenceIndex + 1) from another agent was not delivered."])
+        let shortID = AgentMonitorSessionIDFormatter.short(unnamed.observerSessionID)
+        XCTAssertEqual(notices.map(\.text).sorted(), [
+            "2 messages from Overseer were not delivered.", "A message from \(shortID) was not delivered."
+        ])
         assertComposerUntouched(fixture, workflow: workflow)
     }
 

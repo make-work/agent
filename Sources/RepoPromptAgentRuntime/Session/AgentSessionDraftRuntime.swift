@@ -554,22 +554,59 @@ package final class AgentSessionDraftRuntime {
 }
 
 package extension AgentTabSession {
+    /// A queue receipt is final. Keep refused instructions out of replay, and return only the
+    /// person's own Agents Map input to the editor or its saved queue during shutdown.
+    func recoverUndeliveredMessages(_ messages: [AgentChatItem], with recovery: AgentQueuedWorkRecoveryHooks, checkoutChanged: Bool) {
+        let senders = messages.compactMap(\.crossSessionAttribution)
+        var notices = Dictionary(grouping: senders, by: \.sourceSessionID).values.compactMap { group -> String? in
+            guard let name = group.first?.sourceDisplayName else { return nil }
+            return group.count == 1 ? "A message from \(name) was not delivered." : "\(group.count) messages from \(name) were not delivered."
+        }
+        let drafts = messages.compactMap { row -> AgentQueuedDraft? in
+            guard row.crossSessionAttribution == nil, row.externalInputMetadata?.origin == .agentsMap else { return nil }
+            return AgentQueuedDraft(text: row.text, attachments: row.attachments, tags: row.taggedFileAttachments, workflow: nil, queuedID: row.id)
+        }
+        if !drafts.isEmpty {
+            let texts = recovery.takeLocalDrafts(self, drafts.map { (draft: $0, peer: nil) })
+            if !texts.isEmpty {
+                recovery.restoreDraftText(self, texts.joined(separator: "\n"), "Restored unsent input from Agents Map", .prependAlways)
+                _ = AgentSessionDraftRuntime.restoreAttachments(
+                    session: self, attachments: drafts.flatMap(\.attachments), taggedFiles: drafts.flatMap(\.tags)
+                )
+                AgentSessionDraftRuntime.preserveQueuedEditor(self)
+            }
+            let reason = checkoutChanged ? " because the checkout changed" : ""
+            notices.append(drafts.count == 1
+                ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
+                : "\(drafts.count) messages from Agents Map were not sent\(reason). They’re back in the message box.")
+        }
+        for text in notices.sorted() {
+            appendItem(.system(text, sequenceIndex: nextSequenceIndex, recoveryDiagnostic: .init(
+                reason: "agentInput", outcome: "notDispatched", text: text
+            )))
+        }
+    }
+
     /// Draft recovery owns only local rows. A provider queue can also prove nonlocal input was never written.
     @discardableResult
-    func withdrawUnsentRows(_ ids: Set<UUID>, includingNonLocal: Bool = false) -> Bool {
+    func withdrawUnsentRows(
+        _ ids: Set<UUID>, recoveringWith recovery: AgentQueuedWorkRecoveryHooks? = nil, checkoutChanged: Bool = false
+    ) -> Bool {
         guard !ids.isEmpty else { return false }
-        var rows = items.filter { ids.contains($0.id) && $0.kind == .user && (includingNonLocal || !$0.hasNonLocalProvenance) }.map(\.id)
+        var rows: [AgentChatItem] = []
         let missing = ids.subtracting(liveItemIDs)
         if !missing.isEmpty {
             // Older requests may already live only in the compacted transcript.
-            rows += transcript.turns.compactMap { turn in
+            rows = transcript.turns.compactMap { turn in
                 guard let request = turn.request, missing.contains(request.id),
-                      includingNonLocal || !request.hasNonLocalProvenance else { return nil }
-                return request.id
+                      recovery != nil || !request.hasNonLocalProvenance else { return nil }
+                return request.toItem()
             }
         }
+        rows += items.filter { ids.contains($0.id) && $0.kind == .user && (recovery != nil || !$0.hasNonLocalProvenance) }
         guard !rows.isEmpty else { return false }
-        for id in rows.reversed() {
+        for row in rows.reversed() {
+            let id = row.id
             retireRequestTurn(id)
             // Each removal can rebuild the chat at once and trim older rows, which moves the others.
             if let index = items.lastIndex(where: { $0.id == id }) {
@@ -579,8 +616,9 @@ package extension AgentTabSession {
                 finishIncrementalSourceItemsMutation(.structural)
             }
         }
-        let withdrawn = Set(rows)
+        let withdrawn = Set(rows.map(\.id))
         pendingTurnRuntimeAnchors.removeAll { withdrawn.contains($0.userItemID) }
+        if let recovery { recoverUndeliveredMessages(rows, with: recovery, checkoutChanged: checkoutChanged) }
         isDirty = true
         return true
     }

@@ -1927,7 +1927,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Original", "First"])
     }
 
-    func testCheckoutChangeLeavesQueuedDirectSendVisibleWithoutSendingIt() async throws {
+    func testCheckoutChangeReturnsQueuedDirectSendOnlyToTheComposer() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
         fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
@@ -1951,7 +1951,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         try await AsyncTestWait.waitUntil("checkout refusal settled") { !session.hasDirectFollowUps }
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
         XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == text })
-        XCTAssertEqual(session.items.count(where: { $0.kind == .system && $0.text.contains("checkout changed") && $0.text.contains(text) }), 1)
+        XCTAssertEqual(session.items.count(where: { $0.kind == .system && $0.text.contains("checkout changed") }), 1)
+        try await assertAgentsMapRecoveryAfterRestart(text, in: session)
     }
 
     func testStopWithdrawsQueuedDirectSend() async throws {

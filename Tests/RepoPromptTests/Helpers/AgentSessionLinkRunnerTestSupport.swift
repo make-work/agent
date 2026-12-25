@@ -9,6 +9,45 @@ import RepoPromptAIContracts
 import RepoPromptSettingsCore
 import XCTest
 
+/// Save and reopen through a fresh writer. The refused text belongs only to the editable draft.
+@MainActor
+func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSession) async throws {
+    XCTAssertEqual(session.draftText, text)
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MapRecovery-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let workspace = WorkspaceModel(name: "Recovered", repoPaths: [], customStoragePath: folder)
+    let snapshot = AgentSessionTranscriptRefreshRuntime.persistableTranscriptSnapshot(
+        for: session, workingItems: session.items, existingTranscript: session.transcript, importPolicy: .canonical
+    )
+    let chat = AgentSessionPayloadBuilder.makePayload(
+        session: session, sessionID: UUID(), workspaceID: workspace.id, name: workspace.name, snapshot: snapshot
+    )
+    let service = AgentSessionDataService()
+    _ = try await service.saveAgentSession(chat, for: workspace)
+    let loaded = try await service.preparePersistedHydration(.init(
+        workspace: workspace, tabID: session.tabID, sessionID: chat.id, resolvedDisplayName: chat.name,
+        hasPendingQuestionUI: false, isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+    ))
+    let payload = try XCTUnwrap(loaded)
+    let scope = AgentSessionRuntimeStore().makeScope()
+    let reopened = scope.makeSession(tabID: session.tabID)
+    reopened.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: chat.id, workspaceID: workspace.id))
+    scope.installSession(reopened)
+    let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+        reopened, in: scope, transition: reopened.persistentBindingTransitionToken()
+    ))
+    let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+        payload, attempt: attempt,
+        selection: AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil),
+        codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
+    ))
+    XCTAssertTrue(applied.commitReadiness())
+    XCTAssertEqual(reopened.draftText, text)
+    XCTAssertTrue(reopened.pendingInstructions.isEmpty)
+    XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
+    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }), 1)
+}
+
 /// Fixed-identity transport fixtures only. Authority and withdrawal tests use the issuing actor.
 extension AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent {
     var fixtureWithdrawal: DomainOverseerMessageWithdrawal {

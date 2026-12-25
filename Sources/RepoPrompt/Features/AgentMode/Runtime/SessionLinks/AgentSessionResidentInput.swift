@@ -232,9 +232,8 @@ struct AgentSessionResidentInput {
                 // A checkout switch cancels the run without replacing the writer or stopping its queue.
                 let checkout = session.worktreeBindings
                 let queued = session.enqueueDirectFollowUp { @MainActor [weak runtime = runtime, weak session] in
-                    guard await context.revalidate?() ?? true else { return }
-                    guard let runtime, let session, session.selectedAgent == provider,
-                          stop.permitsQueuedDelivery(to: session), targetIsCurrent(),
+                    let stillOpen = await context.revalidate?() ?? true
+                    guard let runtime, let session, stop.permitsQueuedDelivery(to: session),
                           writer.disposition(for: session) == .current,
                           let command = runtime.admit(endpoint: endpoint),
                           command.writer.session === session else { return }
@@ -243,21 +242,22 @@ struct AgentSessionResidentInput {
                         workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
                         originatingCommand: command, context: context, drainingDirectSend: true
                     ) { [weak session] in
-                        targetIsCurrent() && session?.worktreeBindings == checkout
+                        stillOpen && targetIsCurrent() && session?.selectedAgent == provider && session?.worktreeBindings == checkout
                     }
-                    guard session.worktreeBindings != checkout, command.isCurrent, targetIsCurrent(),
-                          stop.permitsQueuedDelivery(to: session) else { return }
-                    // The checkout can also change while saving. Never label a possible write as refused.
+                    // Only the original writer may recover a definite refusal after the queue receipt.
+                    guard command.writer.ownsPersistentClaim else { return }
+                    let recovery = command.writer.scope.drafts.makeRunHooks()
+                    let checkoutChanged = session.worktreeBindings != checkout
                     switch outcome {
                     case .active, .idle(.blocked(.persistenceIndeterminate), _): return
                     case let .idle(.delivered(delivery), _):
                         guard delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted else { return }
-                    case .refused, .idle(.blocked, _): break
+                        session.withdrawUnsentRows([delivery.targetItemID], recoveringWith: recovery, checkoutChanged: checkoutChanged)
+                    case .refused, .idle(.blocked, _):
+                        // No published row remains. Recover the original input, never its provider frame.
+                        let message = AgentChatItem.user(displayText, attachments: attachments, externalInputMetadata: externalInputMetadata)
+                        session.recoverUndeliveredMessages([message], with: recovery, checkoutChanged: checkoutChanged)
                     }
-                    session.appendItem(.system(
-                        "Queued message not delivered because the checkout changed.\n\n\(displayText)",
-                        sequenceIndex: session.nextSequenceIndex
-                    ))
                     runtime.scheduleSave(for: session)
                     runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
                 }
@@ -321,15 +321,6 @@ struct AgentSessionResidentInput {
                     ignoresProviderSwitchStalenessAfterAcceptance: true
                 )
                 return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
-            }
-            // A queued follow-up has already returned its receipt. If the tab closed during
-            // the save, nobody else will settle the row. Preserve any uncertain write.
-            if drainingDirectSend, case let .delivered(delivery) = outcome,
-               delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted,
-               originatingCommand?.writer.ownsPersistentClaim == true,
-               session.withdrawUnsentRows([delivery.targetItemID], includingNonLocal: true) {
-                runtime.scheduleSave(for: session)
-                runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
             }
             return .idle(outcome, itemID: itemID)
         }

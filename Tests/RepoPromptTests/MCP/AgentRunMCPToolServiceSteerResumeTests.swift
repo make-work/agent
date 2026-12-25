@@ -4364,7 +4364,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "\(claim)")
                 XCTAssertNil(session.claudeSteeringFlushTask, "\(claim)")
                 XCTAssertEqual(session.activeRunOwnership, ownership, "\(claim)")
-                XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
+                XCTAssertEqual(session.draftText, delivers ? "" : text)
+                if claim == .duringInterrupt { try await assertAgentsMapRecoveryAfterRestart(text, in: session) }
             }
         }
 
