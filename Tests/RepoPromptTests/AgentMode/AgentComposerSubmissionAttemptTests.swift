@@ -3045,6 +3045,31 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false, fromQueue: true)
     }
 
+    /// Queuing empties the composer, so from then on only the chat's file can bring the message back.
+    func testAQueuedMessageIsSavedAtOnceAndOnlyInItsChat() async throws {
+        let fixture = try await makeCanonicalSession()
+        let (agent, session) = (fixture.agent, fixture.session)
+        let workspace = try XCTUnwrap(agent.workspaceManager?.activeWorkspace)
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        session.selectedAgent = .claudeCode
+        session.installRunID(UUID())
+        let ownership = session.beginRunAttempt(source: "queued-save")
+        session.runState = .running
+        defer {
+            session.runState = .idle
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "queued-save")
+        }
+        agent.persistenceRuntime.debounce = { try await Task.sleep(for: .seconds(60)) }
+        agent.storeDraftText(for: session.tabID, "Do this next")
+        XCTAssertEqual(agent.enqueueComposerMessage(tabID: session.tabID), .queued)
+        try await AsyncTestWait.waitUntil("the queued message is saved without a pause", timeout: 5) { !session.isDirty }
+
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+        XCTAssertEqual(saved?.pendingComposerQueueRecovery?.map(\.text), ["Do this next"])
+        let unsent = agent.draftRuntime.unsentTextStore.claim(session.tabID, in: workspace.id, for: nil) { _ in true }
+        XCTAssertEqual(unsent.map(\.draft.text), [], "It would return twice")
+    }
+
     func testRefusedQueuedMessageReturnsItsTextAndFilesOnce() async throws {
         let path = "QueuedNote.swift"
         let fixture = try await makeCanonicalSession(repoFiles: [path: "let queuedMarker = 1"])

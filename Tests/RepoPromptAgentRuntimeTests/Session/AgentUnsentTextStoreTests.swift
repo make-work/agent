@@ -297,6 +297,26 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertNotNil(session.attachmentNotice)
     }
 
+    /// The weekly cleanup skips files named by a marker, which must go once the text is sent.
+    func testAttachedFilesAreKeptFromTheCleanupWhileTheirTextIsUnsent() async throws {
+        let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let image = AgentFileAttachment(source: .localFile(path: root.appendingPathComponent("\(UUID()).png").path))
+        let marker = AgentSessionAttachmentStore.queuedFileMarker(for: fileURL, temporaryRoot: root)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(UUID())
+        await open(window)?.value
+
+        session.pendingFileAttachments = [image]
+        await window.save()
+        let names = try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: marker))
+        XCTAssertEqual(names.count, 1)
+        session.pendingFileAttachments = []
+        await window.save()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testAnUnreadableFileIsSetAsideNotOverwritten() async throws {
         let unreadable = Data(#"{"version":2}"#.utf8)
         try unreadable.write(to: fileURL)

@@ -130,10 +130,13 @@ package actor AgentUnsentTextStore {
             let drafts = Dictionary(uniqueKeysWithValues: changed.filter { !$0.value.isEmpty }.map { tabID, entries in
                 (tabID.uuidString, entries.map(\.draft))
             })
-            if !drafts.isEmpty {
-                try JSONEncoder().encode(drafts).write(to: url, options: .atomic)
-            } else if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+            // Also keeps the attached files out of the weekly cleanup.
+            try AgentSessionAttachmentStore.commitQueuedFiles(drafts.values.joined().flatMap(\.attachments), sessionURL: url) {
+                if !drafts.isEmpty {
+                    try JSONEncoder().encode(drafts).write(to: url, options: .atomic)
+                } else if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
             }
         } catch {
             // Memory still has it. The next change or quitting tries again.
