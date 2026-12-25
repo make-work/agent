@@ -838,7 +838,7 @@ private actor SlashSuggestionRuntime: NativeAgentRuntimeControlling {
 @MainActor
 final class WorkflowAvailabilityTests: XCTestCase {
     func testUnavailableWorkflowPreservesManualSelectionAndDraft() async throws {
-        let fixture = try makeFixture()
+        let fixture = try makeFixture(presented: false)
         let vm = fixture.viewModel
         fixture.session.selectedWorkflow = AgentWorkflow.review.definition
         let network = ServerNetworkManager.shared
@@ -1020,7 +1020,8 @@ final class WorkflowAvailabilityTests: XCTestCase {
         let claim: AgentModeViewModel.AgentComposerSubmitClaim
     }
 
-    private func makeFixture() throws -> Fixture {
+    /// - Parameter presented: moves the draft into a pending send, as pressing Return does.
+    private func makeFixture(presented: Bool = true) throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let viewModel = AgentModeViewModel(
@@ -1040,7 +1041,10 @@ final class WorkflowAvailabilityTests: XCTestCase {
         viewModel.storeDraftText(for: tabID, Self.text)
         let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: tabID, session: session))
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: Self.text)
-        guard case let .claimed(claim) = viewModel.claimComposerSubmitForImmediatePresentation(attempt) else {
+        let result = presented
+            ? viewModel.claimComposerSubmitForImmediatePresentation(attempt)
+            : viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+        guard case let .claimed(claim) = result else {
             throw NSError(domain: "WorkflowAvailabilityTests", code: 1)
         }
         addTeardownBlock { @MainActor in
