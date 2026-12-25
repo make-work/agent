@@ -604,6 +604,37 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         }
     }
 
+    func testQuitDuringFollowUpStartupRecoversOnlyARefusedMessage() async throws {
+        for accepted in [false, true] {
+            let window = Window(AgentUnsentTextStore())
+            let session = window.addSession(UUID(), isBound: true)
+            session.selectedAgent = .claudeCode
+            let command = try window.scope.admit(session: session)
+            let row = AgentChatItem.user("first", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            var followUp = AgentRunPendingInstruction(providerText: "expanded", localDraftText: "first")
+            followUp.rowID = row.id
+            queue("second", in: session)
+            let hooks = window.scope.continuation.makeRunHooks {
+                .init { _, _, outcome in
+                    if accepted { outcome.recordAccepted() }
+                    window.scope.beginRetirement()
+                    if !accepted {
+                        XCTAssertNotNil(command.rejection)
+                        outcome.recordStartFailure(message: "Closing")
+                    }
+                }
+            }
+            hooks.startFollowUpRun(session, followUp)
+            await window.scope.continuation.drainPendingStarts()
+
+            let saved = try XCTUnwrap(payload(of: session).pendingComposerQueueRecovery)
+            XCTAssertEqual(saved.map(\.text), accepted ? ["second"] : ["first", "second"])
+            XCTAssertEqual(session.items.filter { $0.id == row.id }.count, accepted ? 1 : 0)
+            if !accepted { XCTAssertEqual(saved.first?.queuedID, row.id) }
+        }
+    }
+
     /// The failed turn hands its waiting messages back just after quitting began.
     func testMessagesThatAFailedTurnReturnsWhileQuittingKeepTheirOrderAndFiles() async throws {
         let window = Window(AgentUnsentTextStore())
