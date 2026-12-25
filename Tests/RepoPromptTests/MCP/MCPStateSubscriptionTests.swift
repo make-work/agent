@@ -16,6 +16,9 @@ import RepoPromptVCS
 import RepoPromptWorkspaceCore
 import XCTest
 
+/// Each product keeps its saved approvals under its own name.
+private let alwaysAllowedClientsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("mcp.alwaysAllowedClients")
+
 private actor RouteInvocationGate {
     private var entered = false
     private var released = false
@@ -1648,7 +1651,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let client = "antigravity-client"
-            defaults.set([client, "my-client"], forKey: "mcp.alwaysAllowedClients")
+            defaults.set([client, "my-client"], forKey: alwaysAllowedClientsKey)
             let controller = ServerController(installNetworkCallbacks: false, approvalDefaults: defaults)
             XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient(client), "The dashboard needs to offer Remove")
             await controller.setAlwaysAllowed(clientID: client, allowed: false)
@@ -1915,20 +1918,21 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
 
         func testBundledHelperAdmissionStillRequiresExecutableVerification() {
+            let helper = MCPFilesystemIdentity.current.cliClientNamePrefix
             let names = [
                 "claude-code", "codex-mcp-client", "gemini-cli-mcp-client",
                 "opencode", "cursor", "cursor-mcp-client", "claude-ai",
                 "Claude Code 2", "cursor-custom", "previously-approved-client",
-                "RepoPrompt CLI", "RepoPrompt CLI Debug"
+                helper, "\(helper) Debug"
             ]
             for name in names {
                 XCTAssertFalse(ServerController.canAutomaticallyApprove(clientName: name, bundledCLI: false), name)
             }
-            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: "RepoPrompt CLI", bundledCLI: true))
-            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: "RepoPrompt CLI Debug", bundledCLI: true))
+            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: helper, bundledCLI: true))
+            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: "\(helper) Debug", bundledCLI: true))
             XCTAssertFalse(ServerController.canAutomaticallyApprove(clientName: "cursor", bundledCLI: true))
-            XCTAssertFalse(ServerController.canSaveAlwaysAllowed(clientName: "RepoPrompt CLI"))
-            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient("RepoPrompt CLI Debug"))
+            XCTAssertFalse(ServerController.canSaveAlwaysAllowed(clientName: helper))
+            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient("\(helper) Debug"))
             XCTAssertTrue(ServerController.canSaveAlwaysAllowed(clientName: "external-test-client"))
             XCTAssertTrue(ServerController.isBuiltInAlwaysAllowedClient("cursor"))
         }
@@ -1937,10 +1941,10 @@ private final class ExecutionCounter: @unchecked Sendable {
             let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
-            let names = ["previously-approved-client", "RepoPrompt CLI", "cursor-custom"]
-            defaults.set(names, forKey: "mcp.alwaysAllowedClients")
+            let names = ["previously-approved-client", MCPFilesystemIdentity.current.cliClientNamePrefix, "cursor-custom"]
+            defaults.set(names, forKey: alwaysAllowedClientsKey)
             XCTAssertEqual(ServerController.loadLegacyClientNames(defaults: defaults), Set(names))
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients"), names)
+            XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey), names)
             for name in names {
                 XCTAssertFalse(ServerController.canAutomaticallyApprove(clientName: name, bundledCLI: false))
             }
@@ -1965,7 +1969,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                 let first = try XCTUnwrap(events.generations.first)
                 await controller.resolvePendingApproval(allow: true, generation: first, alwaysAllow: true)
                 await controller.resolvePendingApproval(allow: true, generation: first, alwaysAllow: true)
-                XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], strict ? [] : ["first"])
+                XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey) ?? [], strict ? [] : ["first"])
                 XCTAssertEqual(events.decisions, ["first"])
                 await controller.resolvePendingApproval(allow: false, generation: events.generations[1])
             }
@@ -1991,7 +1995,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                 let generation = try XCTUnwrap(events.generations.first)
                 process.close()
                 await controller.resolvePendingApproval(allow: true, generation: generation, alwaysAllow: true)
-                XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], [])
+                XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey) ?? [], [])
                 XCTAssertEqual(events.decisions, ["denied"])
             }
         }
@@ -2460,8 +2464,8 @@ private final class ExecutionCounter: @unchecked Sendable {
             defer { defaults.removePersistentDomain(forName: suite) }
             // Strict runs start with a saved name that default mode would honor.
             let savedNames = strict ? [clientName, "saved-custom-client"] : ["saved-custom-client"]
-            defaults.set(savedNames, forKey: "mcp.alwaysAllowedClients")
-            defaults.set(autoApproveAll, forKey: "mcpAutoApproveAllClients")
+            defaults.set(savedNames, forKey: alwaysAllowedClientsKey)
+            defaults.set(autoApproveAll, forKey: MCPFilesystemIdentity.current.authorityPreferenceKey("mcpAutoApproveAllClients"))
             let events = ApprovalEvents()
             // New owners model a RepoPrompt restart: only the same defaults survive.
             for _ in 0 ..< 2 {
@@ -2492,7 +2496,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (builtIn ? 0 : 1))
             XCTAssertEqual(events.generations.count, expectedPrompts)
             let expectedSavedNames = !strict && !builtIn && !autoApproveAll ? savedNames + [clientName] : savedNames
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients")?.sorted(), expectedSavedNames.sorted())
+            XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey)?.sorted(), expectedSavedNames.sorted())
         }
 
         func testAllowSurvivesSocketCloseBeforeClickAndAdmitsReconnectWithoutPrompt() async throws {
@@ -2593,7 +2597,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             await network.stop()
 
             let shouldPersist = allow && alwaysAllow && !strict
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], shouldPersist ? ["external-test-client"] : [])
+            XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey) ?? [], shouldPersist ? ["external-test-client"] : [])
             guard shouldPersist else { return }
 
             let restartedNetwork = ServerNetworkManager()

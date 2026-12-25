@@ -6,6 +6,7 @@ import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
@@ -67,9 +68,9 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         } else {
             runtime = nil
         }
-        let previousStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+        let previousStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         if !ephemeral {
-            UserDefaults.standard.set(root.appendingPathComponent("storage").path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(root.appendingPathComponent("storage").path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         }
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -86,9 +87,9 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             if !ephemeral {
                 await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
                 if let previousStoragePath {
-                    UserDefaults.standard.set(previousStoragePath, forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.set(previousStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 } else {
-                    UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 }
             }
             try? FileManager.default.removeItem(at: root)

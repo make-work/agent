@@ -25,7 +25,7 @@ import XCTest
             try await super.setUp()
             originalMCPAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            originalStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+            originalStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             let temporaryRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             storageRoot = temporaryRoot
                 .appendingPathComponent("WorkspaceRegistryRestartResolutionTests-\(UUID().uuidString)", isDirectory: true)
@@ -34,7 +34,7 @@ import XCTest
             storageRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: storageRoot)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: repoRoot, withIntermediateDirectories: true)
-            UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storageRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         }
 
@@ -45,9 +45,9 @@ import XCTest
             try? FileManager.default.removeItem(at: storageRoot)
             try? FileManager.default.removeItem(at: repoRoot)
             if let originalStoragePath {
-                UserDefaults.standard.set(originalStoragePath, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(originalStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             GlobalSettingsStore.shared.setMCPAutoStart(originalMCPAutoStart, commit: false)
             try await super.tearDown()

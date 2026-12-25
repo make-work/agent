@@ -3992,11 +3992,11 @@ import XCTest
 
         init(authorityRoot: URL, defaults: UserDefaults = .standard) {
             self.defaults = defaults
-            priorStoragePath = defaults.string(forKey: "GlobalCustomStorageURL")
+            priorStoragePath = defaults.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             cleanupRoot = authorityRoot.deletingLastPathComponent()
             defaults.set(
                 authorityRoot.appendingPathComponent("Workspaces", isDirectory: true).path,
-                forKey: "GlobalCustomStorageURL"
+                forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey
             )
         }
 
@@ -4004,9 +4004,9 @@ import XCTest
             guard !isRestored else { return }
             isRestored = true
             if let priorStoragePath {
-                defaults.set(priorStoragePath, forKey: "GlobalCustomStorageURL")
+                defaults.set(priorStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                defaults.removeObject(forKey: "GlobalCustomStorageURL")
+                defaults.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             try? FileManager.default.removeItem(at: cleanupRoot)
         }

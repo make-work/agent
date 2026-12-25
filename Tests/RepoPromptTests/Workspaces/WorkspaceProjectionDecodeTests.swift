@@ -5,6 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
@@ -1086,8 +1087,8 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                 durableReplacementGuard: DomainDurableReplacementGuard { try probe.protect($0) }
             ))
             try await runtime.start()
-            let previousStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
-            UserDefaults.standard.set(root.appendingPathComponent("storage").path, forKey: "GlobalCustomStorageURL")
+            let previousStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
+            UserDefaults.standard.set(root.appendingPathComponent("storage").path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let window = WindowState(domainRuntime: runtime)
@@ -1101,9 +1102,9 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                 _ = await runtime.shutdown()
                 await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
                 if let previousStoragePath {
-                    UserDefaults.standard.set(previousStoragePath, forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.set(previousStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 } else {
-                    UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 }
                 try? FileManager.default.removeItem(at: root)
             }

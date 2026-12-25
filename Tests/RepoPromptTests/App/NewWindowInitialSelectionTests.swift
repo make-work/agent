@@ -10285,10 +10285,10 @@ import XCTest
                 throw Failure.isolation("sidecar storage outside sandbox")
             }
             try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-            previousStoragePreference = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
+            previousStoragePreference = UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             previousOnboardingPreference = UserDefaults.standard.object(forKey: "agentOnboardingHasSeen")
             changedDefaults = true
-            UserDefaults.standard.set(storage.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storage.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             // Keep route evaluation off the process-wide onboarding presentation slot.
             UserDefaults.standard.set(true, forKey: "agentOnboardingHasSeen")
             networkWasRunning = await ServerNetworkManager.shared.isRunning()
@@ -10997,7 +10997,7 @@ import XCTest
             }
             await WorkspaceDiskWriterComposition.processWriter.flush(url: indexURL)
             if changedDefaults {
-                restore(previousStoragePreference, forKey: "GlobalCustomStorageURL")
+                restore(previousStoragePreference, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 restore(previousOnboardingPreference, forKey: "agentOnboardingHasSeen")
             }
             guard canRemoveStorage else { return }

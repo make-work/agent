@@ -12,6 +12,8 @@ import RepoPromptSettingsCore
 import XCTest
 
 final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
+    private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
     func testCLIUsageConfigurationDoesNotDisableItsOwnStatusLine() throws {
         let data = try ClaudeCLIUsageSource.collectionSettings(collector: "/fixture/collector --private-output")
         let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -1061,14 +1063,14 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
     func testRepoPromptPermissionAutoApprovalAndAllowPayloadPreserveToolUseID() throws {
         let repoPromptPayload: [String: Any] = [
-            "tool_name": "mcp__RepoPromptCE__read_file",
+            "tool_name": "mcp__\(ownServer)__read_file",
             "tool_use_id": "toolu_read_1",
             "input": ["path": "Sources/App.swift"],
-            "permission_suggestions": [["type": "tool", "name": "mcp__RepoPromptCE__read_file"]]
+            "permission_suggestions": [["type": "tool", "name": "mcp__\(ownServer)__read_file"]]
         ]
 
         let match = try XCTUnwrap(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
-            toolName: "mcp__RepoPromptCE__read_file",
+            toolName: "mcp__\(ownServer)__read_file",
             requestPayload: repoPromptPayload
         ))
         XCTAssertEqual(match.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue)
@@ -1084,7 +1086,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
             toolName: "Bash",
             requestPayload: [
-                "permission_suggestions": [["rules": [["toolName": "mcp__RepoPromptCE__read_file"]]]]
+                "permission_suggestions": [["rules": [["toolName": "mcp__\(ownServer)__read_file"]]]]
             ]
         ))
 
@@ -1094,7 +1096,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             ("manage_worktree", "list")
         ] {
             let toolUseID = "toolu_\(tool)"
-            let qualifiedTool = "mcp__RepoPromptCE__\(tool)"
+            let qualifiedTool = "mcp__\(ownServer)__\(tool)"
             let payload: [String: Any] = [
                 "tool_name": qualifiedTool,
                 "tool_use_id": toolUseID,
@@ -1120,10 +1122,10 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
         let metadataMatch = ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
             toolName: "",
-            requestPayload: ["server_name": "RepoPromptCE"]
+            requestPayload: ["server_name": ownServer]
         )
         XCTAssertEqual(metadataMatch?.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.serverIdentifier.rawValue)
-        XCTAssertEqual(metadataMatch?.serverIdentifier, "RepoPromptCE")
+        XCTAssertEqual(metadataMatch?.serverIdentifier, ownServer)
         XCTAssertNil(metadataMatch?.normalizedToolName)
 
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
@@ -1146,7 +1148,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
                 ["serverName": "OtherServer", "request": ["_meta": ["tool_title": tool]]],
                 ["server_name": "OtherServer", "name": tool],
                 ["request": ["_meta": ["connector_name": "OtherServer", "tool_title": tool]]],
-                ["serverName": "OtherServer", "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__\(tool)"]]],
+                ["serverName": "OtherServer", "request": ["_meta": ["tool_title": "mcp__\(ownServer)__\(tool)"]]],
                 ["serverName": "OtherServer", "tool_name": tool]
             ]
             for payload in foreignPayloads {
@@ -1168,37 +1170,37 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             // Free-text descriptions are not tool-name candidates.
             XCTAssertNil(MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["tool_description": "mcp__RepoPromptCE__\(tool)"]]]
+                requestPayload: ["request": ["_meta": ["tool_description": "mcp__\(ownServer)__\(tool)"]]]
             ), tool)
 
             // Positive controls: RepoPrompt server identifier or a server-prefixed name.
             let serverMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["serverName": "RepoPromptCE", "request": ["_meta": ["tool_title": tool]]]
+                requestPayload: ["serverName": ownServer, "request": ["_meta": ["tool_title": tool]]]
             )
             XCTAssertEqual(serverMatch?.source, .nestedToolName, tool)
             XCTAssertEqual(serverMatch?.normalizedToolName, tool, tool)
 
             let connectorMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["connector_name": "RepoPromptCE", "tool_title": tool]]]
+                requestPayload: ["request": ["_meta": ["connector_name": ownServer, "tool_title": tool]]]
             )
             XCTAssertEqual(connectorMatch?.normalizedToolName, tool, tool)
 
             let prefixedMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["tool_title": "mcp__RepoPromptCE__\(tool)"]]]
+                requestPayload: ["request": ["_meta": ["tool_title": "mcp__\(ownServer)__\(tool)"]]]
             )
             XCTAssertEqual(prefixedMatch?.source, .nestedToolName, tool)
 
             let grokMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["serverName": "RepoPromptCEGrokRuntime", "name": tool]
+                requestPayload: ["serverName": RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName, "name": tool]
             )
             XCTAssertNotNil(grokMatch, tool)
 
             // Look-alike server names that merely contain the RepoPrompt server name are foreign.
-            for lookAlike in ["NotRepoPromptCE", "RepoPromptCE-evil", "evil.repopromptce", "RepoPromptCEX"] {
+            for lookAlike in ["Not\(ownServer)", "\(ownServer)-evil", "evil.\(ownServer.lowercased())", "\(ownServer)X"] {
                 XCTAssertNil(MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                     requestToolName: nil,
                     requestPayload: ["serverName": lookAlike, "request": ["_meta": ["tool_title": tool]]]
@@ -1206,10 +1208,10 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             }
         }
 
-        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(" repopromptce "))
-        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier("RepoPromptCEGrokRuntime"))
-        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("NotRepoPromptCE"))
-        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("RepoPromptCE MCP Server"))
+        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(" \(ownServer.lowercased()) "))
+        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName))
+        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("Not\(ownServer)"))
+        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("\(ownServer) MCP Server"))
     }
 
     /// Issue #1243 review follow-ups: display labels, permission suggestions, foreign qualified
@@ -1221,38 +1223,38 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
         // Unanchored / look-alike labels.
         for title in [
-            "RepoPromptCE-evil: git",
-            "RepoPromptCE anything: manage_worktree",
-            "Other RepoPromptCE MCP Server: git",
-            "Unrelated operation (RepoPromptCE MCP Server)",
-            "printf '(RepoPromptCE MCP Server)'"
+            "\(ownServer)-evil: git",
+            "\(ownServer) anything: manage_worktree",
+            "Other \(ownServer) MCP Server: git",
+            "Unrelated operation (\(ownServer) MCP Server)",
+            "printf '(\(ownServer) MCP Server)'"
         ] {
             XCTAssertNil(match(title, ["toolCall": ["title": title, "kind": "execute"], "title": title]), title)
         }
 
         // Anchored labels naming a catalog tool still match.
-        XCTAssertEqual(match("read_file (RepoPromptCE MCP Server)", [:])?.normalizedToolName, "read_file")
-        XCTAssertEqual(match("RepoPromptCE: git", [:])?.normalizedToolName, "git")
-        XCTAssertEqual(match("RepoPromptCE MCP Server: git", [:])?.normalizedToolName, "git")
+        XCTAssertEqual(match("read_file (\(ownServer) MCP Server)", [:])?.normalizedToolName, "read_file")
+        XCTAssertEqual(match("\(ownServer): git", [:])?.normalizedToolName, "git")
+        XCTAssertEqual(match("\(ownServer) MCP Server: git", [:])?.normalizedToolName, "git")
 
         // Foreign qualified actual tool cannot borrow a RepoPrompt suggestion or nested name.
         XCTAssertNil(match("mcp__OtherServer__delete_files", [
             "tool_name": "mcp__OtherServer__delete_files",
-            "permission_suggestions": [["rules": [["toolName": "mcp__RepoPromptCE__git"]]]]
+            "permission_suggestions": [["rules": [["toolName": "mcp__\(ownServer)__git"]]]]
         ]))
         XCTAssertNil(match("mcp__OtherServer__delete_files", [
-            "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]
+            "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]
         ]))
         XCTAssertNil(match(nil, [
             "name": "mcp__OtherServer__git",
-            "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]
+            "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]
         ]))
 
         // Server-field aliases recognized by the Codex parser also veto.
         for key in ["mcpServerName", "mcp_server_name"] {
-            XCTAssertNil(match(nil, [key: "OtherServer", "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]]), key)
-            XCTAssertNil(match(nil, ["request": [key: "OtherServer", "_meta": ["tool_title": "mcp__RepoPromptCE__git"]]]), key)
-            XCTAssertNotNil(match(nil, [key: "RepoPromptCE", "request": ["_meta": ["tool_title": "git"]]]), key)
+            XCTAssertNil(match(nil, [key: "OtherServer", "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]]), key)
+            XCTAssertNil(match(nil, ["request": [key: "OtherServer", "_meta": ["tool_title": "mcp__\(ownServer)__git"]]]), key)
+            XCTAssertNotNil(match(nil, [key: ownServer, "request": ["_meta": ["tool_title": "git"]]]), key)
         }
     }
 
@@ -1272,11 +1274,11 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         ]))
         // Genuine RepoPrompt elicitation still auto-accepts.
         XCTAssertTrue(CodexNativeSessionController.isRepoPromptMCPElicitationRequest(params: [
-            "serverName": "RepoPromptCE",
+            "serverName": ownServer,
             "request": ["_meta": ["tool_title": "manage_worktree"]]
         ]))
         XCTAssertTrue(CodexNativeSessionController.isRepoPromptMCPElicitationRequest(params: [
-            "serverName": "RepoPromptCE",
+            "serverName": ownServer,
             "message": "Approve?"
         ]))
     }
