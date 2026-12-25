@@ -508,7 +508,7 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
 
     @MainActor
     func testWindowDiscoveryFollowsOnlyTheCurrentAttemptAcrossProviderRetry() async throws {
-        let route = MCPHostRouteResources(identity: .legacyWindow(MCPRouteIdentityAllocator.allocateWindowID()), coordinator: nil)
+        let route = MCPHostRouteResources(identity: .independent(MCPRouteIdentityAllocator.allocateWindowID()), coordinator: nil)
         let runID = UUID()
         let lease = MCPBootstrapLease(
             spec: MCPBootstrapLeaseSpec(

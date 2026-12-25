@@ -1,7 +1,9 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -159,6 +161,7 @@ extension MCPTabClientResources {
     }
 
     /// Window-backed outside-app resources using cached `keepsAvailableFolders: true` leases.
+    @MainActor
     static func window(
         store: DomainWorkspaceStore,
         contexts: DomainContextStore,
@@ -166,7 +169,8 @@ extension MCPTabClientResources {
         chats: AgentSessionRuntimeStore = .shared,
         apiSettings: APISettingsViewModel,
         workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?,
-        fallbackFileStore: WorkspaceFileContextStore
+        fallbackFileStore: WorkspaceFileContextStore,
+        contextBuilderProviderFactory: ContextBuilderAgentViewModel.ProviderFactory? = nil
     ) -> (resources: MCPTabClientResources, releaseLeases: @Sendable () async -> Void) {
         let cache = MCPTabClientLeaseCache(
             store: store,
@@ -175,12 +179,25 @@ extension MCPTabClientResources {
             workspaceRuntimeRegistry: workspaceRuntimeRegistry,
             fallbackFileStore: fallbackFileStore
         )
+        let makeDiscovery: ((
+            ContextBuilderResolvedRunAuthority, MCPRunRoutingCleanupReceipt,
+            @escaping @MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt
+        ) -> HeadlessAgentProvider)? = contextBuilderProviderFactory.map { factory in
+            { authority, _, _ in
+                factory(
+                    authority.agentKind,
+                    authority.modelRaw == AgentModel.defaultModel.rawValue ? nil : authority.modelRaw,
+                    authority.configuration.providerWorkspacePath,
+                    authority.modelParameterSelections
+                )
+            }
+        }
         let resources = MCPTabClientResources(
             store: store,
             settings: settings,
             chats: chats,
             lease: { context in try await cache.lease(for: context) },
-            providers: { try await MCPTabProviders(settings: apiSettings) }
+            providers: { try await MCPTabProviders(settings: apiSettings, makeDiscovery: makeDiscovery) }
         )
         return (resources, { await cache.releaseAll() })
     }
@@ -258,6 +275,45 @@ extension MCPHostRouteResources {
             to: tabSnapshot(tab, workspaceID: workspaceID, checkout: source.worktreeBindingState)
         )
         return false
+    }
+
+    /// Runs Context Builder for an in-process local caller (such as remote control) in a fresh tab
+    /// on the independent host route without requiring an MCP socket connection.
+    nonisolated func executeUnboundContextBuilder(
+        args: [String: Value],
+        workspaceID: UUID,
+        invocation: ToolInvocationContext,
+        resources: MCPTabClientResources
+    ) async throws -> Value {
+        _ = try MCPContextBuilderRequest(args)
+        if let refusal = resources.settings.optionalFeatures().refusal(for: .contextBuilder) {
+            throw MCPError.invalidRequest(refusal)
+        }
+        guard try await resources.lease(.init(workspaceID: workspaceID, contextID: UUID())).hasEveryFolder else {
+            throw MCPFileToolAuthorityFailure.mismatchedProjection
+        }
+        let callID = invocation.metadata.invocationID ?? invocation.invocationID
+        let tab = try await addBlankTab(
+            to: workspaceID,
+            connectionID: callID,
+            store: resources.store,
+            isCurrent: { !self.isClosing }
+        )
+        let localInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.contextBuilder,
+            metadata: MCPRequestMetadata(
+                connectionID: callID,
+                clientName: invocation.metadata.clientName ?? "local-context-builder",
+                windowID: identity.routeID,
+                invocationID: callID
+            )
+        )
+        bindCall(callID, workspaceID: workspaceID, tab: tab, checkout: .notApplicable)
+        defer { releaseTab(of: localInvocation) }
+        let connection = try fileReadConnection(metadata: localInvocation.metadata)
+        let handle = try await fileReadHandle(for: connection)
+        let boundTab = MCPBoundTab(route: self, invocation: localInvocation, connection: connection, handle: handle)
+        return try await boundTab.executeContextBuilder(args, resources: resources)
     }
 
     /// Adds a blank tab to the saved workspace. Open windows show it too, but stay on the tab they have.

@@ -18,9 +18,7 @@ import RepoPromptWorkspaceCore
     private func tabContextLog(_ message: @autoclosure () -> String) {}
 #endif
 
-@MainActor
 extension MCPServerViewModel {
-    @MainActor
     func resolveFileToolLookupRootScope(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata
@@ -28,7 +26,6 @@ extension MCPServerViewModel {
         await resolveFileToolLookupContext(route: routeResources, from: metadata).rootScope
     }
 
-    @MainActor
     func resolveFileToolLookupContext(
         route routeResources: MCPHostRouteResources,
         tabID: UUID,
@@ -41,7 +38,6 @@ extension MCPServerViewModel {
         ).lookupContext
     }
 
-    @MainActor
     func resolveFileToolAuthority(
         route routeResources: MCPHostRouteResources,
         tabID: UUID,
@@ -59,7 +55,6 @@ extension MCPServerViewModel {
         ))
     }
 
-    @MainActor
     func prospectiveFileToolLookupSourceIsCurrent(
         route routeResources: MCPHostRouteResources,
         tabID: UUID,
@@ -89,13 +84,12 @@ extension MCPServerViewModel {
             && source.authorityIdentity == expectedSourceIdentity
     }
 
-    @MainActor
     func performIfFileToolAuthorityIsCurrent(
         route routeResources: MCPHostRouteResources,
         _ authority: MCPFrozenFileToolAuthority,
         tabID: UUID,
         workspaceID: UUID,
-        operation: @MainActor () throws -> Void
+        operation: MainActorThrowingOperation
     ) async throws -> Bool {
         guard prospectiveFileToolLookupSourceIsCurrent(
             route: routeResources,
@@ -138,7 +132,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func resolveFileToolLookupContext(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata
@@ -147,7 +140,6 @@ extension MCPServerViewModel {
             ?? AgentWorkspaceLookupContextResolver.failClosedLookupContext
     }
 
-    @MainActor
     func requiredFileToolLookupContext(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata,
@@ -384,7 +376,6 @@ extension MCPServerViewModel {
         return AgentWorkspaceLookupContextResolver.failClosedLookupContext
     }
 
-    @MainActor
     func resolveFileToolLookupContext(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata,
@@ -596,7 +587,7 @@ extension MCPServerViewModel {
                 let beforeResolution = debugBeforeFileToolLookupContextResolutionForTesting
             #endif
             let resolutionID = UUID()
-            let resolutionTask: Task<FileToolLookupResolution, Never> = Task { @MainActor in
+            let resolutionTask: Task<FileToolLookupResolution, Never> = Task {
                 do {
                     #if DEBUG
                         if let beforeResolution {
@@ -745,7 +736,6 @@ extension MCPServerViewModel {
         return adjustedLookupContext
     }
 
-    @MainActor
     private func checkFileToolLookupCallerCancellation(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -763,7 +753,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func releaseCancelledFileToolLookupResolutionWaiter(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -776,7 +765,7 @@ extension MCPServerViewModel {
         pendingFileToolLookupContextResolutionByConnectionID[routeResources.connectionKey(connectionID)] = pending
         guard pending.waiterCount == 0 else { return }
 
-        Task { @MainActor [weak self, task = pending.task, resolutionID = pending.id] in
+        Task { [weak self, task = pending.task, resolutionID = pending.id] in
             _ = await task.value
             guard let self,
                   let completed = pendingFileToolLookupContextResolutionByConnectionID[routeResources.connectionKey(connectionID)],
@@ -789,14 +778,12 @@ extension MCPServerViewModel {
 
     /// Routing replacement is not caller cancellation. Mark the flight before stopping its work so
     /// every existing waiter receives a retryable superseded result, including across ABA changes.
-    @MainActor
     func supersedePendingFileToolLookupContextResolution(route routeResources: MCPHostRouteResources, connectionID: UUID) {
         let pending = pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
         pending?.supersession.markSuperseded()
         pending?.task.cancel()
     }
 
-    @MainActor
     func replaceFileToolBindingSource(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -822,7 +809,6 @@ extension MCPServerViewModel {
         supersedePendingFileToolLookupContextResolution(route: routeResources, connectionID: connectionID)
     }
 
-    @MainActor
     private func hydrateFileToolLookupSnapshotIfNeeded(
         route routeResources: MCPHostRouteResources,
         _ snapshot: inout MCPTabContextSnapshot,
@@ -865,7 +851,6 @@ extension MCPServerViewModel {
     /// persisted Agent tab can hydrate its worktree binding before the mutation
     /// gate evaluates it. Re-resolving the snapshot after hydration keeps stale or
     /// superseded routes fail-closed instead of falling back to the visible checkout.
-    @MainActor
     func resolveMutationFileToolContext(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata,
@@ -892,7 +877,6 @@ extension MCPServerViewModel {
         return (resolvedContext, lookupContext)
     }
 
-    @MainActor
     private func fileToolVisibleRootFingerprint(
         rootCatalogSnapshot: WorkspaceRootCatalogSnapshot? = nil
     ) async -> String {
@@ -907,7 +891,6 @@ extension MCPServerViewModel {
             .joined(separator: "\u{1E}")
     }
 
-    @MainActor
     private func authoritativeFileToolLookupContext(
         source: AgentWorkspaceLookupContextSource,
         rootCatalogSnapshot: WorkspaceRootCatalogSnapshot?
@@ -925,7 +908,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func fileToolRootCatalogSnapshotIsCurrent(
         _ snapshot: WorkspaceRootCatalogSnapshot?
     ) -> Bool {
@@ -933,7 +915,6 @@ extension MCPServerViewModel {
         return fileToolRootCatalogTicketIsCurrent(snapshot.ticket)
     }
 
-    @MainActor
     private func fileToolRootCatalogTicketIsCurrent(
         _ ticket: WorkspaceSearchReadinessTicket
     ) -> Bool {
@@ -948,7 +929,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     func fileToolLookupSnapshotIsCurrent(
         route routeResources: MCPHostRouteResources,
         _ snapshot: MCPTabContextSnapshot,
@@ -971,7 +951,6 @@ extension MCPServerViewModel {
             || current.bindingGeneration == expectedBindingGeneration
     }
 
-    @MainActor
     func fileToolAuthorityConnectionID(
         metadata: MCPRequestMetadata,
         routed: MCPResolvedTabContextSnapshot
@@ -984,7 +963,6 @@ extension MCPServerViewModel {
         return metadata.connectionID
     }
 
-    @MainActor
     private func fileToolLookupRouteMatches(
         _ lhs: MCPTabContextSnapshot,
         _ rhs: MCPTabContextSnapshot
@@ -996,7 +974,6 @@ extension MCPServerViewModel {
             && lhs.bindingGeneration == rhs.bindingGeneration
     }
 
-    @MainActor
     func fileToolLookupSnapshotMatches(
         _ lhs: MCPTabContextSnapshot,
         _ rhs: MCPTabContextSnapshot
@@ -1005,7 +982,6 @@ extension MCPServerViewModel {
             && lhs.activeAgentSessionID == rhs.activeAgentSessionID
     }
 
-    @MainActor
     func fileToolBindingSourceIsCurrent(
         _ source: AgentWorkspaceLookupContextSource,
         for snapshot: MCPTabContextSnapshot
@@ -1049,17 +1025,6 @@ extension MCPServerViewModel {
         return lookupContext
     }
 
-    @MainActor
-    func materializeWorkspaceBindingProjection(
-        sessionID: UUID,
-        bindings: [AgentSessionWorktreeBinding]
-    ) async -> WorkspaceRootBindingProjection? {
-        await WorkspaceRootBindingProjectionMaterializer(store: promptVM.workspaceFileContextStore).materialize(
-            sessionID: sessionID,
-            bindings: bindings
-        )
-    }
-
     static func resolveFileToolLookupRootScope(
         purpose: MCPRunPurpose,
         resolvedContext: MCPResolvedTabContextSnapshot?
@@ -1084,25 +1049,6 @@ extension MCPServerViewModel {
             return nil
         }
         return resolvedContext.snapshot.tabID
-    }
-
-    /// Whether this request presents exact run-scoped tab context, independent of connection purpose.
-    ///
-    /// This is the marker that separates an Agent Mode run's *own* connection from an external client
-    /// that merely started a run: a supervisor connection also carries a connection→run mapping, but
-    /// only a run-installed, handed-over, or pending-run-scoped context is server-installed routing
-    /// for the run itself. It is therefore usable as fail-closed Agent-origin evidence when every
-    /// captured/live/cached run purpose has been lost.
-    @MainActor
-    func hasExactRunScopedTabContext(route routeResources: MCPHostRouteResources, metadata: MCPRequestMetadata) -> Bool {
-        guard let resolvedContext = try? resolveTabContextSnapshot(
-            route: routeResources,
-            from: metadata,
-            toolName: "agent_session_run_scope"
-        ) else {
-            return false
-        }
-        return Self.isExactRunScopedTabContext(resolvedContext)
     }
 
     static func isExactRunScopedTabContext(
@@ -1132,7 +1078,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func resolveSpawnParentSourceTabIDForAgentSessionCreation(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata
@@ -1162,7 +1107,6 @@ extension MCPServerViewModel {
 
     /// Compatibility wrapper for Agent Explore/Manage call sites. Agent Run uses the explicit
     /// parent-only resolver plus a separate immutable Oracle launch-source resolver.
-    @MainActor
     func resolveSpawnSourceTabIDForAgentSessionCreation(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata
@@ -1170,7 +1114,6 @@ extension MCPServerViewModel {
         await resolveSpawnParentSourceTabIDForAgentSessionCreation(route: routeResources, metadata: metadata)
     }
 
-    @MainActor
     private func reconciledAgentRunLaunchPurpose(
         metadata: MCPRequestMetadata
     ) async throws -> MCPRunPurpose {
@@ -1202,7 +1145,6 @@ extension MCPServerViewModel {
         return scopedPurposes.first ?? .unknown
     }
 
-    @MainActor
     func resolveImplicitContextBuilderGitTarget(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata
@@ -1224,7 +1166,6 @@ extension MCPServerViewModel {
             ?? .unavailable(.missingFrozenTarget)
     }
 
-    @MainActor
     func validateContextBuilderGitArtifactSelection(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata,
@@ -1267,7 +1208,6 @@ extension MCPServerViewModel {
     /// delegated to a child Agent run. This is intentionally separate from conversation-parent
     /// resolution: a top-level explicit-window launch has no Agent parent but still has a packaging
     /// source.
-    @MainActor
     func resolveAgentRunOracleReviewLaunchSnapshot(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata,
@@ -1387,7 +1327,6 @@ extension MCPServerViewModel {
             || cachedRunPolicyPurpose == .agentModeRun || cachedRunPolicyPurpose == .discoverRun
     }
 
-    @MainActor
     func validateAgentRunStartRouting(
         metadata: MCPRequestMetadata,
         resolvedSourceTabID: UUID?
@@ -1414,7 +1353,6 @@ extension MCPServerViewModel {
         throw MCPError.invalidParams("agent_run.start was invoked from an Agent Mode run, but RepoPrompt could not resolve its run-scoped tab context. Refusing to create an unparented top-level run; reconnect the agent MCP client or retry after the run is routed.")
     }
 
-    @MainActor
     func resolveSpawnParentSessionID(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata,
@@ -1436,7 +1374,6 @@ extension MCPServerViewModel {
     /// identity: the same UUID can be live in two windows at once. The routed source tab is what the
     /// server actually knows, so the endpoint is built from it and cross-checked against the session
     /// the spawn-parent resolver reports, and any disagreement fails closed.
-    @MainActor
     func resolveAgentSessionLinkObserverEndpoint(
         route routeResources: MCPHostRouteResources,
         metadata: MCPRequestMetadata,

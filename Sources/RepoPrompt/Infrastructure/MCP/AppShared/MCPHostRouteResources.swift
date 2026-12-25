@@ -411,7 +411,7 @@ final class MCPHostRouteResources {
         initialState.ownerLifetime = lifetime
         routeState = OSAllocatedUnfairLock(uncheckedState: initialState)
         runRouteBindings = MCPRunRouteBindings(ownerLifetime: lifetime)
-        let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = identity.kind == .legacyWindow
+        let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = !isLeaseManaged
             ? { notify in
                 if Thread.isMainThread {
                     notify()

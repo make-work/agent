@@ -25,7 +25,6 @@ import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-@MainActor
 extension MCPServerViewModel {
     /// Root-aware path helpers (useful for multi-root disambiguation)
     func prefixedRelativePath(
@@ -223,7 +222,6 @@ extension MCPServerViewModel {
     }
 
     /// Supplies the shared edit and file action tools for a call on this window's route.
-    @MainActor
     func tabFiles(
         route routeResources: MCPHostRouteResources, metadata: MCPRequestMetadata, toolName: String
     ) async throws -> MCPTabFiles {
@@ -256,7 +254,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func displayedSelectedPaths() -> Set<String> {
         let selection = selectionCoordinator?.activeSelectionSnapshot(flushPendingUI: true).selection
         return Set(StoredSelectionPathNormalization.standardizedPaths(selection?.selectedPaths ?? []))
@@ -317,7 +314,7 @@ extension MCPServerViewModel {
         guard ["selected", "full", "folders", "auto"].contains(mode.lowercased()) else {
             throw MCPError.invalidParams("invalid mode: \(mode)")
         }
-        let display = await MainActor.run { promptVM.filePathDisplayOption }
+        let display = promptVM.filePathDisplayOption
         let selection = try await storedSelectionForCurrentTabContext(route: routeResources)
         return try await MCPFileReadResources.build(
             store: promptVM.workspaceFileContextStore, selection: selection,
@@ -327,7 +324,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func storedSelectionForCurrentTabContext(route routeResources: MCPHostRouteResources) async throws -> StoredSelection {
         let metadata = await captureRequestMetadata()
         let resolved = try resolveTabContextSnapshot(
@@ -419,7 +415,6 @@ extension MCPServerViewModel {
         return nil
     }
 
-    @MainActor
     func workspaceContextMessage(forOperation op: String? = nil, path: String? = nil) async -> String {
         await MCPFileReadResources.workspaceMessage(
             store: promptVM.workspaceFileContextStore, rootScope: .visibleWorkspace, path: path
@@ -428,7 +423,6 @@ extension MCPServerViewModel {
 
     // MARK: - Tab workspace helpers
 
-    @MainActor
     func tabWorkspaceContextMessage(forOperation op: String? = nil, path: String? = nil) async -> String {
         await workspaceContextMessage(forOperation: op, path: path)
     }
@@ -447,8 +441,8 @@ extension MCPServerViewModel {
     }
 }
 
+@MainActor
 extension MCPFrozenFileToolAuthority {
-    @MainActor
     static func capture(
         lookupContext: WorkspaceLookupContext,
         rootCatalogSnapshot: WorkspaceRootCatalogSnapshot,
@@ -487,7 +481,6 @@ extension MCPFrozenFileToolAuthority {
         )
     }
 
-    @MainActor
     func validate(
         workspaceManager: WorkspaceManagerViewModel,
         store: WorkspaceFileContextStore
@@ -516,10 +509,9 @@ extension MCPFrozenFileToolAuthority {
         }
     }
 
-    @MainActor
     func performIfCurrent(
         workspaceManager: WorkspaceManagerViewModel,
-        operation: @MainActor () throws -> Void
+        operation: MCPServerViewModel.MainActorThrowingOperation
     ) throws -> Bool {
         if let projection = lookupContext.bindingProjection {
             guard Set(projection.visibleLogicalRootRefs) == Set(rootCatalogSnapshot.primaryRoots) else {
@@ -557,7 +549,6 @@ extension MCPFrozenFileToolAuthority {
 extension MCPServerViewModel {
     /// set_model alone must not use the generic resolver's rehydration, tab binding, mirroring,
     /// or persistence. Only an already-installed exact run route may identify its caller.
-    @MainActor
     func resolveAgentSessionLinkModelObserverEndpoint(
         route routeResources: MCPHostRouteResources,
         metadata: RequestMetadata,
@@ -576,7 +567,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func cachedModelObserverEndpoint(
         resources routeResources: MCPHostRouteResources,
         connectionID: UUID,

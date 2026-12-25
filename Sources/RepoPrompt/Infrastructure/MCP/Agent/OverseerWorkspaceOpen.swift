@@ -3,36 +3,6 @@ import MCP
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
-extension MCPServerViewModel {
-    /// Builds the `session_admin` service for one call.
-    ///
-    /// The caller endpoint resolver is the same exact run-routing resolver `agent_session_link` and
-    /// `self_compact` use: it can never be supplied, hinted, or explicitly bound by the caller.
-    func sessionAdminToolService(
-        route routeResources: MCPHostRouteResources,
-        requireTargetWindow: @escaping @MainActor () throws -> WindowState
-    ) -> SessionAdminMCPToolService {
-        let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
-        return SessionAdminMCPToolService(
-            captureRequestMetadata: { [self] in await captureRequestMetadata() },
-            requireTargetWindow: requireTargetWindow,
-            resolveObserverEndpoint: { [self] metadata, targetWindow in
-                await resolveAgentSessionLinkObserverEndpoint(route: routeResources, metadata: metadata, targetWindow: targetWindow)
-            },
-            scopes: { scopes },
-            administration: { AgentSessionLinkRuntimeBridge.shared.sessionAdministrationFrontDoor },
-            openWorkspace: { selector, endpoint, window, metadata in
-                guard let window else { return OverseerWorkspaceOpen.ineligible }
-                return try await OverseerWorkspaceOpen(
-                    route: routeResources, window: window, client: window.workspaceManager.domainWorkspaceAuthorityClient,
-                    callerIsCurrent: { endpoint in endpoint.windowID == window.windowID && !window.isClosing && window.nsWindow != nil },
-                    presentationIsCurrent: { true }
-                ).execute(selector: selector, endpoint: endpoint, metadata: metadata)
-            }
-        )
-    }
-}
-
 /// The registered route authenticates the caller. Only a one-time approval needs a physical presenter.
 @MainActor
 struct OverseerWorkspaceOpen {

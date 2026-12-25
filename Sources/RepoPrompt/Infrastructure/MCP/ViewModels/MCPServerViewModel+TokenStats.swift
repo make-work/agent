@@ -35,7 +35,6 @@ extension MCPServerViewModel {
         "git"
     ]
 
-    @MainActor
     func prepareMCPTokenAccounting(
         context: MCPTabContextSnapshot,
         effectiveSelection: StoredSelection,
@@ -202,7 +201,6 @@ extension MCPServerViewModel {
     /// Overlays the window token counter's latest published per-file values, which describe the
     /// active tab. For any other tab, only values that tab can share are borrowed: never slice
     /// display counts, and full counts only when the active publication measured them.
-    @MainActor
     private func publishedEntryResultsOverlay(
         collections: SelectionReplyAssembler.SelectionCollections,
         base: [UUID: PromptEntriesEvaluation.EntryResult],
@@ -277,7 +275,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func cachedPromptEntriesEvaluation(
         collections: SelectionReplyAssembler.SelectionCollections
     ) async -> PromptEntriesEvaluation {
@@ -289,7 +286,6 @@ extension MCPServerViewModel {
         return await TokenCalculationService().evaluatePromptEntries(snapshots)
     }
 
-    @MainActor
     private func virtualTokenSignature(
         context: MCPTabContextSnapshot,
         selection: StoredSelection,
@@ -311,7 +307,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func enqueueVirtualTokenRefresh(
         signature: MCPVirtualTokenSignature,
         context: MCPTabContextSnapshot,
@@ -328,7 +323,7 @@ extension MCPServerViewModel {
         #if DEBUG
             mcpVirtualTokenRefreshStartCount += 1
         #endif
-        mcpVirtualTokenRefreshTasksByTabID[context.tabID, default: [:]][signature] = Task { @MainActor [weak self] in
+        mcpVirtualTokenRefreshTasksByTabID[context.tabID, default: [:]][signature] = Task { [weak self] in
             guard let self else { return }
             #if DEBUG
                 await debugBeforeVirtualTokenRefreshForTesting?()

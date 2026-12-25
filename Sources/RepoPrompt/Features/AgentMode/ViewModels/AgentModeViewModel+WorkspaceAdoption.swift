@@ -1264,7 +1264,6 @@ extension AgentModeViewModel {
             cancelPersistedLoad(for: session)
             session.cancelEphemeralRuntimeState()
             let approvalCleanup = interactionRuntime.beginApprovalSyncTeardown(for: session, cleanupScope: true)
-            let runID = session.runID
             let retire = retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride)
             removeRuntimeSession(tabID: tabID)
             transcriptRestoration.removeTab(tabID)
@@ -1275,9 +1274,6 @@ extension AgentModeViewModel {
                 await approvalCleanup.value
                 _ = await settleControl?()
                 await retire()
-                if let runID, retiringHost.route.identity.kind == .legacyWindow {
-                    await retiringHost.cleanupRunRouting(.legacyWindow(runID: runID), reason: "compose_tab_stash")
-                }
                 if let boundID, let workspaceFileContextStore {
                     #if DEBUG
                         await test_beforeExactStashWorktreeRelease?(boundID)

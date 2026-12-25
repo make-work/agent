@@ -1599,19 +1599,12 @@ extension AgentModeViewModel {
     }
 
     func cleanupLegacyMCPRunRoutingIfPresent(
-        boundSessionID: UUID?,
-        liveSession: TabSession?,
-        explicitRunID: UUID? = nil,
-        reason: String
+        boundSessionID _: UUID?,
+        liveSession _: TabSession?,
+        explicitRunID _: UUID? = nil,
+        reason _: String
     ) async {
-        _ = boundSessionID
-        let host = runtimeHost
-        // Originating controllers or bootstrap rollback consume independent registrations. A late
-        // presenter discard carries only a run ID and cannot clean an independent host or successor.
-        guard canonicalWorkspaceHostPreparation == nil,
-              host.route.identity.kind == .legacyWindow,
-              let runID = explicitRunID ?? liveSession?.runID else { return }
-        await host.cleanupRunRouting(.legacyWindow(runID: runID), reason: reason)
+        // All routes are independent; originating controllers and bootstrap rollback own cleanup receipts.
     }
 
     func removeSessionIndex(sessionID: UUID) {

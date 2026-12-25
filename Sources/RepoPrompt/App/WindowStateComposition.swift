@@ -341,7 +341,8 @@ enum WindowStateCompositionFactory {
             settings: settingsStore,
             apiSettings: apiSettingsViewModel,
             workspaceRuntimeRegistry: workspaceRuntimeRegistry,
-            fallbackFileStore: workspaceFileContextStore
+            fallbackFileStore: workspaceFileContextStore,
+            contextBuilderProviderFactory: contextBuilderProviderFactory
         )
         let mcpServer = MCPServerViewModel(
             service: sharedMCPService,

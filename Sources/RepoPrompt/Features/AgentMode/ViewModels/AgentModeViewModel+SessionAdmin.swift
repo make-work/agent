@@ -258,11 +258,7 @@ extension AgentModeViewModel {
             guard isCurrent() else { failures.insert(id)
                 continue
             }
-            let runID = session.runID
             retireProviders.append(retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride))
-            if let runID, retiringHost.route.identity.kind == .legacyWindow {
-                await retiringHost.cleanupRunRouting(.legacyWindow(runID: runID), reason: "agent_manage.cleanup_subagents")
-            }
             guard isCurrent() else { failures.insert(id)
                 continue
             }

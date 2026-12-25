@@ -68,23 +68,12 @@ extension MCPHostRouteResources {
 
     private func overseerSender(
         _ tab: MCPTabContextSnapshot, metadata: MCPRequestMetadata,
-        windowRuntime: AgentSessionLinkExecutionRuntime?
+        windowRuntime _: AgentSessionLinkExecutionRuntime?
     ) -> ModelEndpoint? {
-        switch identity.kind {
-        case .independent:
-            guard let origin = canonicalHostInvocation(metadata),
-                  let endpoint = origin.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tab.tabID)
-            else { return nil }
-            return .init(endpoint: endpoint, writer: origin.command.identity)
-        case .legacyWindow:
-            guard let windowRuntime,
-                  let endpoint = windowRuntime.agentSessionLinkObserverEndpoint(tabID: tab.tabID),
-                  let command = windowRuntime.admit(endpoint: endpoint),
-                  command.writer.session.runID == tab.runID,
-                  tab.runAttemptIDAtBinding.map({ $0 == command.writer.session.activeRunAttemptID }) ?? true
-            else { return nil }
-            return .init(endpoint: endpoint, writer: command.identity)
-        }
+        guard let origin = canonicalHostInvocation(metadata),
+              let endpoint = origin.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tab.tabID)
+        else { return nil }
+        return .init(endpoint: endpoint, writer: origin.command.identity)
     }
 
     private func canonicalHostConnection(_ metadata: MCPRequestMetadata) -> (AgentSessionRuntimeHost, FileReadConnection)? {

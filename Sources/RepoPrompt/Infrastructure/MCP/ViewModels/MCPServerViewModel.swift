@@ -257,8 +257,19 @@ final class MCPServerViewModel: ObservableObject {
     let selectionCoordinator: WorkspaceSelectionCoordinator?
     let validateInvocation: MCPToolInvocationValidator
     let gitArtifactAdvertisementRegistry = MCPGitArtifactAdvertisementRegistry()
-    var agentWorktreeBindingStateProvider: (@MainActor (UUID, UUID?) -> AgentSessionWorktreeBindingState)?
-    var agentWorktreeBindingStateResolver: (@MainActor (UUID, UUID?) async -> AgentSessionWorktreeBindingState)?
+    typealias WorktreeBindingStateProvider = @MainActor (UUID, UUID?) -> AgentSessionWorktreeBindingState
+    typealias WorktreeBindingStateResolver = @MainActor (UUID, UUID?) async -> AgentSessionWorktreeBindingState
+    typealias MainActorThrowingOperation = @MainActor () throws -> Void
+    typealias MainActorCurrentCheck = @MainActor () -> Bool
+    #if DEBUG
+        typealias MainActorAsyncTestHook = @MainActor @Sendable () async -> Void
+        typealias DomainReadContextResolutionTestHook = @MainActor @Sendable (ToolInvocationContext) async -> Void
+        typealias AgentRunWaiterWakeTestHook = @MainActor @Sendable (UUID, UUID) async -> Void
+        typealias PreserveAgentRunSourceBindingTestHook = @MainActor (UUID, RequestMetadata) async -> Bool
+    #endif
+
+    var agentWorktreeBindingStateProvider: WorktreeBindingStateProvider?
+    var agentWorktreeBindingStateResolver: WorktreeBindingStateResolver?
     var fileToolLookupContextCacheByConnectionID: [MCPHostRouteResources.ConnectionKey: FileToolLookupContextCacheEntry] = [:]
     var pendingFileToolLookupContextResolutionByConnectionID: [MCPHostRouteResources.ConnectionKey: PendingFileToolLookupContextResolution] = [:]
 
@@ -267,23 +278,23 @@ final class MCPServerViewModel: ObservableObject {
         var fileToolLookupContextCacheMissCount = 0
         var fileToolLookupContextCoalescedWaitCount = 0
         var fileToolLookupContextStaleCompletionCount = 0
-        var debugBeforeFileToolLookupContextResolutionForTesting: (@MainActor @Sendable () async -> Void)?
-        var debugAfterFileToolLookupContextRootValidationForTesting: (@MainActor @Sendable () async -> Void)?
-        var debugFileToolLookupContextDidCoalesceForTesting: (@MainActor @Sendable () async -> Void)?
+        var debugBeforeFileToolLookupContextResolutionForTesting: MainActorAsyncTestHook?
+        var debugAfterFileToolLookupContextRootValidationForTesting: MainActorAsyncTestHook?
+        var debugFileToolLookupContextDidCoalesceForTesting: MainActorAsyncTestHook?
         func setBeforeFileToolLookupContextResolutionForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
+            _ handler: MainActorAsyncTestHook?
         ) {
             debugBeforeFileToolLookupContextResolutionForTesting = handler
         }
 
         func setAfterFileToolLookupContextRootValidationForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
+            _ handler: MainActorAsyncTestHook?
         ) {
             debugAfterFileToolLookupContextRootValidationForTesting = handler
         }
 
         func setFileToolLookupContextDidCoalesceForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
+            _ handler: MainActorAsyncTestHook?
         ) {
             debugFileToolLookupContextDidCoalesceForTesting = handler
         }
@@ -305,7 +316,7 @@ final class MCPServerViewModel: ObservableObject {
         }
     #endif
 
-    func registerAgentWorktreeBindingsProvider(_ provider: @escaping @MainActor (UUID, UUID?) -> AgentSessionWorktreeBindingState) {
+    func registerAgentWorktreeBindingsProvider(_ provider: @escaping WorktreeBindingStateProvider) {
         pendingFileToolLookupContextResolutionByConnectionID.values.forEach { $0.task.cancel() }
         pendingFileToolLookupContextResolutionByConnectionID.removeAll()
         fileToolLookupContextCacheByConnectionID.removeAll()
@@ -316,7 +327,7 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     func registerAgentWorktreeBindingsResolver(
-        _ resolver: @escaping @MainActor (UUID, UUID?) async -> AgentSessionWorktreeBindingState
+        _ resolver: @escaping WorktreeBindingStateResolver
     ) {
         pendingFileToolLookupContextResolutionByConnectionID.values.forEach { $0.task.cancel() }
         pendingFileToolLookupContextResolutionByConnectionID.removeAll()
@@ -356,7 +367,7 @@ final class MCPServerViewModel: ObservableObject {
 
     #if DEBUG
         var mcpVirtualTokenRefreshStartCount = 0
-        var debugBeforeVirtualTokenRefreshForTesting: (@MainActor @Sendable () async -> Void)?
+        var debugBeforeVirtualTokenRefreshForTesting: MainActorAsyncTestHook?
         func virtualTokenRefreshStartCountForTesting() -> Int {
             mcpVirtualTokenRefreshStartCount
         }
@@ -366,7 +377,7 @@ final class MCPServerViewModel: ObservableObject {
         }
 
         func setBeforeVirtualTokenRefreshForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
+            _ handler: MainActorAsyncTestHook?
         ) {
             debugBeforeVirtualTokenRefreshForTesting = handler
         }
@@ -383,7 +394,6 @@ final class MCPServerViewModel: ObservableObject {
     let logger = Logger(label: "com.repoprompt.mcp")
 
     #if DEBUG
-        var oracleChatSendOverrideForTesting: MCPPhysicalOracleToolService.SendChat?
         var requestMetadataOverrideForTesting: RequestMetadata?
         var agentRunDispatchOverrideForTesting: AgentExternalMCPRunStarter.DispatchInstruction?
         var contextBuilderFollowUpOverrideForTesting: MCPAppPhysicalCapabilityAdapters.RunMCPPlanOrQuestion?
@@ -396,8 +406,7 @@ final class MCPServerViewModel: ObservableObject {
             WorkspaceLookupContext?,
             ToolResultDTOs.SelectionReply
         ) -> Void)?
-        var debugBeforeDomainReadContextResolutionForTesting:
-            (@MainActor @Sendable (ToolInvocationContext) async -> Void)?
+        var debugBeforeDomainReadContextResolutionForTesting: DomainReadContextResolutionTestHook?
     #endif
 
     @Published private(set) var isRunning = false // overall status
@@ -430,12 +439,9 @@ final class MCPServerViewModel: ObservableObject {
     var dashboardWindowToolName: String?
     @Published private(set) var closeSafetyState: WindowMCPCloseSafetyState = .inactive
     /// Task that listens for dashboard updates
-    @MainActor
     var dashboardTask: Task<Void, Never>?
-    @MainActor
     var dashboardTaskID: UUID?
     /// Subscription ID for dashboard updates (for cleanup)
-    @MainActor
     var dashboardSubscriptionID: UUID?
     /// Task that iterates this window's own MCP state stream. Cancelled in
     /// `stopServiceObservation()` during window teardown and in `deinit` so a
@@ -454,7 +460,6 @@ final class MCPServerViewModel: ObservableObject {
         case statusView
     }
 
-    @MainActor
     var dashboardConsumers: Set<DashboardConsumer> = []
     /// Returns the external client event only if it's recent (within 5 minutes)
     var recentExternalClientEvent: MCPExternalClientEvent? {
@@ -511,23 +516,19 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     /// Returns the newest active tool name for this exact window.
-    @MainActor
     var windowActiveToolName: String? {
         dashboardWindowToolName ?? activeToolName
     }
 
     /// True when any tool is actively running for this window.
-    @MainActor
     var windowHasActiveTool: Bool {
         windowActiveToolName != nil
     }
 
     /// Internal tracking token to prevent race conditions when overlapping tool calls occur
-    @MainActor
     var activeToolToken: UUID? = nil
     /// Connection that owns the legacy single active-tool slot.
     /// This keeps disconnect cleanup from cancelling a newer same-name tool owned by another connection.
-    @MainActor
     var activeToolConnectionID: UUID? = nil
     /// Whether this window's tools are registered and available for routing.
     /// The value becomes true only after domain registration succeeds.
@@ -592,15 +593,13 @@ final class MCPServerViewModel: ObservableObject {
     var windowToolTransitionTail: Task<Bool, Never>?
 
     #if DEBUG
-        var afterWindowToolRegistrationBeforeRetentionForTesting: (@MainActor @Sendable () async -> Void)?
+        var afterWindowToolRegistrationBeforeRetentionForTesting: MainActorAsyncTestHook?
         var windowToolRegistrationFailureForTesting: (any Error)?
     #endif
 
     /// Controls whether the approval overlay is visible
     @Published var isApprovalOverlayVisible: Bool = false
-    @MainActor
     private lazy var windowToolRuntime = makeWindowToolRuntime(route: routeResources)
-    @MainActor
     func makeWindowToolRuntime(route routeResources: MCPHostRouteResources, independentFileReads: Set<String> = []) -> MCPAppToolBinder {
         let allowsWindowFallback = routeResources === self.routeResources && independentFileReads.isEmpty
         return routeResources.makeToolBinder(
@@ -629,24 +628,17 @@ final class MCPServerViewModel: ObservableObject {
         }
     }
 
-    @MainActor
     private lazy var windowToolExecutionCapabilities = makeWindowToolExecutionCapabilities(route: routeResources)
-    @MainActor
     lazy var windowToolContextCapabilities = makeWindowToolContextCapabilities(route: routeResources)
-    @MainActor
     lazy var windowToolSelectionCapabilities = makeWindowToolSelectionCapabilities(route: routeResources)
-    @MainActor
     lazy var windowToolFileCapabilities = makeWindowToolFileCapabilities(route: routeResources)
-    @MainActor
     private lazy var windowToolPromptCapabilities = makeWindowToolPromptCapabilities(route: routeResources)
-    @MainActor
     lazy var fileToolProvider = MCPFileToolProvider(
         runtime: windowToolRuntime,
         context: windowToolContextCapabilities,
         selection: windowToolSelectionCapabilities,
         files: windowToolFileCapabilities
     )
-    @MainActor
     lazy var promptContextToolProvider = MCPPromptContextToolProvider(
         runtime: windowToolRuntime,
         execution: windowToolExecutionCapabilities,
@@ -655,12 +647,10 @@ final class MCPServerViewModel: ObservableObject {
         files: windowToolFileCapabilities,
         prompt: windowToolPromptCapabilities
     )
-    @MainActor
     lazy var oracleToolProvider = MCPOracleToolProvider(
         runtime: windowToolRuntime,
         execution: windowToolExecutionCapabilities
     )
-    @MainActor
     lazy var gitToolProvider = MCPGitToolProvider(
         runtime: windowToolRuntime,
         context: windowToolContextCapabilities,
@@ -671,7 +661,6 @@ final class MCPServerViewModel: ObservableObject {
         var historyScannerFactoryForTesting: (@Sendable () -> any HistorySessionScanning)?
     #endif
 
-    @MainActor
     lazy var historyToolProvider: MCPHistoryToolProvider = {
         #if DEBUG
             let scannerFactory = historyScannerFactoryForTesting
@@ -684,16 +673,13 @@ final class MCPServerViewModel: ObservableObject {
         )
     }()
 
-    @MainActor
     lazy var windowToolCatalogService = makeToolCatalog(route: routeResources)
     private var cancellables: Set<AnyCancellable> = []
 
     /// The presentation delegates resource ownership to the same window-free route owner.
-    @MainActor
     let routeResources: MCPHostRouteResources
     let tabClientResources: MCPTabClientResources?
     let releaseTabClientLeases: (@Sendable () async -> Void)?
-    @MainActor
     let contextBuilderTeardownPublicationCoordinator = ContextBuilderTeardownPublicationCoordinator()
 
     let domainRoutingCoordinator: DomainRoutingCoordinator?
@@ -701,17 +687,14 @@ final class MCPServerViewModel: ObservableObject {
     let domainReadSideEffectCoordinator: DomainReadSideEffectCoordinator
     let domainReadFallbackRuntimeIdentity: DomainRuntimeIdentity?
     var domainReadAppExecutionContexts: [UUID: DomainReadAppExecutionContext] = [:]
-    @MainActor
     var tabContextCancellablesByConnectionID: [MCPHostRouteResources.ConnectionKey: Set<AnyCancellable>] = [:]
 
     #if DEBUG
-        @MainActor
         func debugSetDashboardForTesting(_ snapshot: MCPService.DashboardSnapshot?) {
             dashboard = snapshot
         }
     #endif
 
-    @MainActor
     private func recomputeCloseSafetyState() {
         guard windowToolsEnabled else {
             closeSafetyState = .inactive
@@ -735,7 +718,6 @@ final class MCPServerViewModel: ObservableObject {
         )
     }
 
-    @MainActor
     var cancelCurrentTool: (() -> Void)?
     // ---------------------------------------------------------------------
 
@@ -900,9 +882,7 @@ final class MCPServerViewModel: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// Updates published properties and sets the overlay visibility.
-    /// Must run on the main actor because the view-model is `@MainActor`.
-    @MainActor
+    /// Updates published properties and sets the overlay visibility on the main actor.
     func apply(_ snap: MCPService.Snapshot) async {
         isRunning = snap.isRunning
         pendingClientID = snap.pendingClientID
@@ -923,7 +903,6 @@ final class MCPServerViewModel: ObservableObject {
         }
     }
 
-    @MainActor
     private func humanReadableError(from issue: MCPServerIssue) -> String? {
         switch issue {
         case .none:
@@ -950,9 +929,24 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     #if DEBUG
-        var test_shouldPreserveAgentRunSourceBinding: (@MainActor (UUID, RequestMetadata) async -> Bool)?
+        var test_shouldPreserveAgentRunSourceBinding: PreserveAgentRunSourceBindingTestHook?
         var stageProgressSinkForTesting: MCPAppPhysicalCapabilityAdapters.SendStageProgress?
     #endif
+
+    func windowServerForDomainRead(windowID: Int) -> MCPServerViewModel? {
+        WindowStatesManager.shared.window(withID: windowID)?.mcpServer
+    }
+
+    var selectionFileContextStore: WorkspaceFileContextStore {
+        promptVM.workspaceFileContextStore
+    }
+
+    func latestActiveTabPublishedTokenSnapshot() -> TokenCountingViewModel.PublishedTokenSnapshot? {
+        promptVM.tokenCountingViewModel.latestPublishedTokenSnapshot(
+            for: nil,
+            scheduleRefreshIfNeeded: false
+        )
+    }
 
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
 
@@ -980,7 +974,6 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     #if DEBUG
-        @MainActor
         func setServiceForTesting(_ service: MCPService) {
             self.service = service
         }

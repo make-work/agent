@@ -43,7 +43,6 @@ final class ClaudeAgentModeCoordinator {
         typealias SessionUIRefresh = @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
         typealias SessionAction = @MainActor (_ session: AgentTabSession) -> Void
         typealias ProviderRunCleanup = @MainActor (AgentSessionRuntimeHost.RunRoutingCleanup) async -> Void
-        typealias LegacyRunRoutingCleanup = @MainActor (UUID) -> AgentSessionRuntimeHost.RunRoutingCleanup?
         typealias AdoptedRunRoutePreparer = @MainActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation
         typealias AsyncSessionQuery = @MainActor (_ session: AgentTabSession) async -> Bool
         typealias HandoffPrepender = @MainActor (_ text: String, _ session: AgentTabSession) -> String
@@ -77,11 +76,7 @@ final class ClaudeAgentModeCoordinator {
         let requestUIRefresh: SessionUIRefresh
         let scheduleSave: SessionAction
         var cleanupProviderRun: ProviderRunCleanup = { _ in }
-        var legacyRunRoutingCleanup: LegacyRunRoutingCleanup = { .legacyWindow(runID: $0) }
-        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { _, runID, _, cleanup in
-            guard case let .legacyWindow(ownerRunID) = cleanup, ownerRunID == runID else { return .refused }
-            return .unchanged
-        }
+        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { _, _, _, _ in .refused }
 
         var reusedProcessLostRoute: AsyncSessionQuery = { _ in false }
 
@@ -408,7 +403,6 @@ final class ClaudeAgentModeCoordinator {
                 && session.runID == runID && session.bindingTransitionGeneration == bindingGeneration
                 && !session.bindingTransitionInProgress
         }
-        listener.routingCleanup = runID.flatMap(hostCapabilities.legacyRunRoutingCleanup)
         controllerListeners[session.tabID] = listener
         listener.onBusyChanged = { [weak self, weak session, weak listener] in
             guard let self, let session, let listener else { return }
