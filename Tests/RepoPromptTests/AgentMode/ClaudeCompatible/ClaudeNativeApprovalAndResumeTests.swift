@@ -4795,39 +4795,61 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         return confirmation
     }
 
+    /// A composer message comes back with its files and one reason. A start that has no composer message,
+    /// or whose message can't be withdrawn because something follows it, keeps its row and shows an error.
     func testClaudeStartRefusedBeforeItsFirstTurnSaysWhyUnlessStopped() async throws {
         let cases: [(change: String, expected: AgentRunStartEndReason?)] = [
+            ("early", .hostResourcesChanged), ("answered", .hostResourcesChanged),
             ("workspace", .workspaceChanged), ("resources", .hostResourcesChanged),
             ("withdrawn", .sendWithdrawn), ("stop", nil)
         ]
         for (change, expected) in cases {
-            let (h, session, controller, _) = try await spyFixture(mcp: true)
-            // Everything is current until the last check before the send.
-            var reachedFinalCheck = false
-            let launch = try AgentProviderLaunchInput(
-                origin: h.startCommand(for: session), workspace: h.workspace, bindings: [],
-                resourcesAreCurrent: { !(reachedFinalCheck && change == "resources") },
-                validateResources: {
-                    reachedFinalCheck = true
-                    if change == "stop" { session.stopState.invalidateScheduledStarts() }
-                    return change != "workspace"
+            for fromComposer in [true, false] {
+                let label = "\(change), composer: \(fromComposer)"
+                let (h, session, controller, _) = try await spyFixture(mcp: true)
+                // Everything is current until the last check before the send, except in the early case.
+                var reachedFinalCheck = false
+                var endedEarly = false
+                let launch = try AgentProviderLaunchInput(
+                    origin: h.startCommand(for: session), workspace: h.workspace, bindings: [],
+                    resourcesAreCurrent: { !endedEarly && !(reachedFinalCheck && change == "resources") },
+                    validateResources: {
+                        reachedFinalCheck = true
+                        if change == "stop" { session.stopState.invalidateScheduledStarts() }
+                        return change != "workspace"
+                    }
+                ).retainingDispatchAuthority(AgentDispatchFence { !(reachedFinalCheck && change == "withdrawn") }, observation: nil)
+                let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+                let row = AgentChatItem.user("host A", attachments: [file], sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+                service.testAtClaudeStartupBoundary = {
+                    guard ["early", "answered"].contains(change), $0 == .toolTrackingCompleted, !endedEarly else { return }
+                    endedEarly = true
+                    if change == "answered" { session.appendItem(.assistant("Late note", sequenceIndex: session.nextSequenceIndex)) }
                 }
-            ).retainingDispatchAuthority(AgentDispatchFence { !(reachedFinalCheck && change == "withdrawn") }, observation: nil)
-            let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
-            session.appendItem(row)
-            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
-            try await h.host.test_composeRunService(service).startRun(
-                tabID: session.tabID, session: session, origin: h.startCommand(for: session), providerLaunchInput: launch,
-                initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [], initialUserItemID: row.id
-            )
-            await until("the refused start ends: \(change)") { session.runState == .cancelled && session.activeRunOwnership == nil }
+                try await h.host.test_composeRunService(service).startRun(
+                    tabID: session.tabID, session: session, origin: h.startCommand(for: session), providerLaunchInput: launch,
+                    initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [file],
+                    initialUserItemID: fromComposer ? row.id : nil
+                )
+                await until("the refused start ends: \(label)") { session.runState == .cancelled && session.activeRunOwnership == nil }
+                await session.agentTask?.value
 
-            let sent = await controller.sentCount
-            XCTAssertEqual(sent, 0, change)
-            XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), expected.map { [$0.message] } ?? [], change)
-            let result = h.host.mcpRuntime.mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
-            XCTAssertEqual(result?.statusText, expected?.message ?? "Run cancelled.", change)
-            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+                let returns = fromComposer && expected != nil && change != "answered"
+                let sent = await controller.sentCount
+                XCTAssertEqual(sent, 0, label)
+                XCTAssertEqual(session.items.contains { $0.id == row.id }, !returns, label)
+                XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), returns ? "host A" : "", label)
+                XCTAssertEqual(session.pendingFileAttachments, returns ? [file] : [], label)
+                XCTAssertEqual(h.host.draftRestorationEvent?.message, returns ? expected?.message : nil, label)
+                XCTAssertEqual(
+                    session.items.filter { $0.kind == .error }.map(\.text), returns ? [] : expected.map { [$0.message] } ?? [], label
+                )
+                let result = h.host.mcpRuntime.mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
+                XCTAssertEqual(result?.statusText, returns ? "Run cancelled." : expected?.message ?? "Run cancelled.", label)
+                await h.host.claudeCoordinator.shutdownClaudeSession(session)
+            }
         }
     }
 

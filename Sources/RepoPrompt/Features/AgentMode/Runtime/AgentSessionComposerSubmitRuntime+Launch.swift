@@ -295,12 +295,8 @@ extension AgentSessionComposerSubmitRuntime {
               claim.attempt.id == receipt.attemptID,
               owner.membership(of: session)?.identity == receipt.membership.identity,
               turn.userItemID == receipt.item.id else { return false }
-        let draftIsCurrent = session.draftMutationGeneration == receipt.draftGeneration
-            || (
-                session === claim.sourceSession && session.draftText.isEmpty
-                    && session.draftMutationGeneration == claim.cancellation.ownedDraftClearGeneration
-            )
-        let canRemoveRow = draftIsCurrent && session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
+        // The text goes above any newer draft, so typing meanwhile does not keep the row.
+        let canRemoveRow = session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
             && session.sourceItemsRevision == receipt.expectedSourceRevision && session.items.contains(receipt.item)
         // Streaming may invalidate row removal after the composer released the files.
         // Restore unsent input only to its exact writer, retaining the diagnostic and newer edits.

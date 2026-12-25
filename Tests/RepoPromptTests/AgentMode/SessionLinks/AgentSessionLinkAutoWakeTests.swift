@@ -1027,16 +1027,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 submissions.release(claim)
                 return XCTFail("A publication observer revoked admission: \(change)")
             }
-            let originalClaimOnly = change == "claim" || change == "claim-existing-draft"
-            XCTAssertEqual(recovered, originalClaimOnly, change)
-            XCTAssertEqual(f.session.items.contains { $0.id == item.id }, !originalClaimOnly, change)
+            let returns = ["claim", "claim-existing-draft", "draft"].contains(change)
+            XCTAssertEqual(recovered, returns, change)
+            XCTAssertEqual(f.session.items.contains { $0.id == item.id }, !returns, change)
             XCTAssertTrue(provider.promptedMessages.isEmpty, change)
             XCTAssertFalse(f.session.runState.isActive, change)
-            if originalClaimOnly {
-                XCTAssertEqual(f.session.draftText, "Owed draft")
-            }
-            if change == "draft" {
-                XCTAssertEqual(f.session.draftText, "Newer draft")
+            if returns {
+                XCTAssertEqual(f.session.draftText, change == "draft" ? "Owed draft\nNewer draft" : "Owed draft", change)
             }
             if change == "workflow" {
                 XCTAssertEqual(f.session.selectedWorkflow, .init(builtIn: .review))
@@ -1128,9 +1125,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
     /// One refusal, one message: a composer send comes back with its reason, a direct run keeps the row.
     func testUnsentStartReportsItsReasonOnce() async throws {
-        for (agent, reason) in [(AgentProviderKind.openCode, AgentRunStartEndReason.hostResourcesChanged), (.codexExec, .workspaceChanged)] {
+        let cases: [(agent: AgentProviderKind, isNew: Bool, reason: AgentRunStartEndReason)] = [
+            (.openCode, false, .hostResourcesChanged), (.openCode, true, .hostResourcesChanged), (.codexExec, false, .workspaceChanged)
+        ]
+        for (agent, isNew, reason) in cases {
             for fromComposer in [true, false] {
-                let label = "\(agent), composer: \(fromComposer)"
+                let label = "\(agent), new agent: \(isNew), composer: \(fromComposer)"
                 let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
                 let (host, f, _, provider, _, editOwnPrompt, _) = try await hostStartupFixture(
                     canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true,
@@ -1140,9 +1140,22 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 session.selectedAgent = agent
                 let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
                 var refused = false
+                func changeWorktree() {
+                    session.worktreeBindings = [.init(
+                        id: "primary", repositoryID: "repo", repoKey: "repo", logicalRootPath: "/tmp/host-logical",
+                        logicalRootName: "Project", worktreeID: "replacement", worktreeRootPath: "/tmp/host-replacement", source: "test"
+                    )]
+                }
                 if agent == .codexExec {
                     // The attempt has begun, and the last check before the send is still ahead.
                     codex.setStartOrResumeHook { try? await editOwnPrompt() }
+                } else if isNew {
+                    let service = try XCTUnwrap(host.scope.execution)
+                    service.testAtACPStartupBoundary = { boundary in
+                        guard boundary == .leaseAcquired, !refused else { return }
+                        refused = true
+                        changeWorktree()
+                    }
                 } else {
                     let controller = try ACPAgentSessionController(
                         provider: provider,
@@ -1158,10 +1171,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     service.testAfterACPExistingControllerProbe = { _ in
                         guard !refused else { return }
                         refused = true
-                        session.worktreeBindings = [.init(
-                            id: "primary", repositoryID: "repo", repoKey: "repo", logicalRootPath: "/tmp/host-logical",
-                            logicalRootName: "Project", worktreeID: "replacement", worktreeRootPath: "/tmp/host-replacement", source: "test"
-                        )]
+                        changeWorktree()
                     }
                 }
                 let message = "Never sent"
@@ -1196,8 +1206,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     XCTAssertTrue(session.pendingFileAttachments.isEmpty, label)
                     submissions.release(claim)
                     await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+                    await session.agentTask?.value
 
-                    XCTAssertEqual(returnedReasons, [reason.message], label)
+                    // A new agent's run has already taken the message, so the run returns it, not the send.
+                    XCTAssertEqual(returnedReasons, isNew ? [] : [reason.message], label)
                     XCTAssertEqual(session.draftText, message, label)
                     XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id], label)
                     XCTAssertFalse(host.scope.attachments.hasPendingRetention, "A returned file must stay where it is: \(label)")
@@ -1208,6 +1220,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     _ = await host.startCanonicalRequest(
                         command: command, message: message, options: .default, outcome: AgentRunStartOutcomeRecorder()
                     )
+                    await session.agentTask?.value
                     XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), [reason.message], label)
                 }
                 XCTAssertEqual(session.runState, .cancelled, label)
@@ -1389,9 +1402,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         if stopDuringMismatch {
             controller.steerHandler = { @MainActor _, expected in
                 attemptedTurns.append(expected)
-                // A newer edit prevents automatic rollback. The diagnostic must still distinguish
-                // a refused steer from an unconfirmed write.
+                // A newer workflow choice prevents automatic rollback. The diagnostic must still
+                // distinguish a refused steer from an unconfirmed write.
                 session.draftText = "Later unsent draft typing"
+                session.userWorkflowSelectionMutationGeneration &+= 1
                 session.stopState.invalidateScheduledStarts()
                 throw CodexTurnSteerError.expectedTurnMismatch(
                     expectedTurnID: expected, actualTurnID: "turn-2",
@@ -1509,9 +1523,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     XCTAssertEqual(f.session.draftText, "Successor draft", change)
                     XCTAssertTrue(f.session.items.contains { $0.id == item.id }, "Old cleanup must not mutate a reacquired membership")
                 } else if change == "codex-new-draft" {
-                    XCTAssertEqual(f.session.draftText, "Newer draft after owned clear")
-                    XCTAssertTrue(f.session.items.contains { $0.id == item.id })
-                    XCTAssertTrue(f.session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+                    XCTAssertEqual(f.session.draftText, "Original local draft\nNewer draft after owned clear")
+                    XCTAssertFalse(f.session.items.contains { $0.id == item.id }, "A returned message must not also look sent")
+                    XCTAssertFalse(f.session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
                 } else if codex {
                     XCTAssertEqual(f.session.draftText, "Original local draft")
                     XCTAssertFalse(f.session.items.contains { $0.id == item.id })
