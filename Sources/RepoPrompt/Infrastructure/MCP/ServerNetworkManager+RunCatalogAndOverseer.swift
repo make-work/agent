@@ -32,6 +32,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     private var valid = true
     private var armed = false
     private var independentRegistration: MCPRunRoutingCleanupReceipt?
+    /// Window-presented link execution runtime captured once on MainActor during preparation so
+    /// `hasCurrentEndpoint` can verify the endpoint incarnation on `@AgentSessionActor` without
+    /// touching `WindowStatesManager.shared`.
+    private weak var observedLinkRuntime: AgentSessionLinkExecutionRuntime?
     /// Installed synchronously on MainActor before network qualification starts. Sinks only revoke.
     private var familyObservers: [AnyCancellable] = []
 
@@ -72,6 +76,12 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
             invocationID: invocation.invocationID, routeToken: token,
             authorization: authorization, windowIdentity: windowIdentity
         )
+        if let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
+           ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
+           ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity
+        {
+            proof.observedLinkRuntime = window.agentModeViewModel.linkExecutionRuntime
+        }
         proof.observeFamilyAvailability()
         return proof
     }
@@ -131,6 +141,9 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
 
     /// Single use. `commit` must only recheck session-local incarnation/eligibility and perform its
     /// synchronous activation CAS. It must not call back into network authority or mutate policy.
+    /// Tool family disablement/suppression is observed synchronously via `familyObservers` (which
+    /// immediately sets `valid = false` on initial subscription and before every subsequent change).
+    /// Flips to `@AgentSessionActor` at W4 alongside `AgentSessionLinkRuntimeBridge.becomeOverseer`.
     @MainActor
     func commitIfCurrent(
         invocation: ToolInvocationContext,
@@ -156,8 +169,6 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
               authorization.windowIdentity?.windowStateIdentity == windowIdentity.windowStateIdentity,
               authorization.windowIdentity?.serverViewModelIdentity == windowIdentity.serverViewModelIdentity,
               authorization.windowIdentity?.catalogRegistrationHandle == windowIdentity.catalogRegistrationHandle,
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.becomeOverseer),
               hasCurrentEndpoint(endpoint)
         else {
             valid = false
@@ -167,8 +178,9 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
         return commit()
     }
 
-    /// Called under the proof lock on MainActor. Validate the owner captured by admission,
+    /// Called under the proof lock. Validate the owner captured by admission,
     /// never a replacement host or the window that happened to present the original session.
+    /// Flips to `@AgentSessionActor` at W4.
     @MainActor
     private func hasCurrentEndpoint(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if let registration = independentRegistration {
@@ -181,13 +193,17 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
                 workspaceID: endpoint.workspaceID, tabID: endpoint.tabID
             ) == endpoint
         }
-        guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
-              ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
-              ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity,
-              window.mcpServer.runRouteBindings.hasCurrentMapping(
+        let inventory = MCPRoutingInventory.shared.snapshot
+        guard !inventory.isTerminating,
+              let window = inventory.window(withID: endpoint.windowID),
+              window.windowIdentity == windowIdentity.windowStateIdentity,
+              window.serverIdentity == windowIdentity.serverViewModelIdentity,
+              window.route.runRouteBindings.hasCurrentMapping(
                   runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
-              ) else { return false }
-        return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              ),
+              let linkRuntime = observedLinkRuntime
+        else { return false }
+        return linkRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
     }
 }
 

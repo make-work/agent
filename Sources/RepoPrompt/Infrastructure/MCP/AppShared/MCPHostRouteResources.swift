@@ -58,6 +58,7 @@ final class MCPHostRouteResources {
 
     /// The catalog's actual context owner supplies these operations. No window lookup is part of
     /// registration or teardown; the original route and token are passed to every operation.
+    /// Closures stay `@MainActor` at W4 because they bridge `MCPServerViewModel` UI routing.
     struct RunRouting {
         let install: @MainActor (MCPHostRouteResources, MCPRunRoutingCleanupReceipt, UUID, String?, UUID?) -> PolicyContextInstallation?
         let rollback: @MainActor (MCPHostRouteResources, MCPRunRouteBindings.PendingPolicyToken, String?, UUID?) -> MCPRunRouteBindings.PendingPolicyRollbackResult?
@@ -212,6 +213,10 @@ final class MCPHostRouteResources {
     private(set) var providerContextSource: ProviderContextSource? {
         get { routeState.withLockUnchecked { $0.providerContextSource } }
         set { routeState.withLockUnchecked { $0.providerContextSource = newValue } }
+    }
+
+    private nonisolated var hasProviderContextSource: Bool {
+        routeState.withLockUnchecked { $0.providerContextSource != nil }
     }
 
     nonisolated var readSideEffectCoordinator: DomainReadSideEffectCoordinator {
@@ -493,6 +498,88 @@ final class MCPHostRouteResources {
             recordModelWriterForBinding(cleanupReceipt, connectionID: connectionID, published: context)
         }
         enqueueBindingPublication(connectionID: connectionID, context: context, ownership: ownership)
+    }
+
+    /// Off-main publication path for `@MainActor` window-side tab context bindings.
+    /// Window routes never install an independent-host `modelEndpointForTab` resolver; when a
+    /// cleanup receipt is present without one, mark `modelWriterAtBinding = .unavailable`
+    /// synchronously under `runRouteBindings` and enqueue domain publication without crossing actors.
+    nonisolated func publishWindowBinding(
+        connectionID: UUID,
+        context: MCPTabContextSnapshot,
+        cleanupReceipt: MCPRunRoutingCleanupReceipt? = nil
+    ) {
+        let ownership = cleanupReceipt?.mappingOwnership ?? runRouteBindings.cleanupOwnership(for: connectionID)
+        guard !isClosing, ownership?.isConsumed != true else { return }
+        if let cleanupReceipt {
+            let hasResolver = routeState.withLockUnchecked { $0.modelEndpointForTab != nil }
+            if hasResolver {
+                Task { await self.recordModelWriterForBinding(cleanupReceipt, connectionID: connectionID, published: context) }
+            } else if cleanupReceipt.routeOwner === self, !cleanupReceipt.isConsumed, cleanupReceipt.routeID == identity.routeID {
+                runRouteBindings.withStableMappings {
+                    guard runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == cleanupReceipt.policyID,
+                          var current = runRouteBindings.tabContextByConnectionID[connectionID],
+                          current.runID == cleanupReceipt.runID, case .unrecorded = current.modelWriterAtBinding,
+                          current.routeOwnerIdentity == ObjectIdentifier(self), current.windowID == identity.routeID,
+                          current.tabID == context.tabID, current.workspaceID == context.workspaceID,
+                          current.bindingGeneration == context.bindingGeneration
+                    else { return }
+                    current.modelWriterAtBinding = .unavailable
+                    runRouteBindings.tabContextByConnectionID[connectionID] = current
+                }
+            }
+        }
+        enqueueBindingPublication(connectionID: connectionID, context: context, ownership: ownership)
+    }
+
+    /// Async session-actor bridge helpers for nonisolated / `ServerNetworkManager` callers.
+    func validatedDiscoveryLookup(for connection: FileReadConnection) async throws -> WorkspaceLookupContext? {
+        guard let discovery = discoveryRun(connection) else { return nil }
+        return try await discovery.validatedLookup()
+    }
+
+    func captureDeferredTransportBinding(
+        registration: MCPRunRoutingCleanupReceipt,
+        connectionID: UUID,
+        expectedEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) async -> ServerNetworkManager.DeferredTransport.Binding? {
+        guard registeredModelObserverEndpoint(
+            registration: registration,
+            connectionID: connectionID,
+            workspaceID: expectedEndpoint.workspaceID,
+            tabID: expectedEndpoint.tabID
+        ) == expectedEndpoint else { return nil }
+        return ServerNetworkManager.DeferredTransport.Binding(runRouteBindings.tabContextByConnectionID[connectionID])
+    }
+
+    func didCommitDiscoveryRun(
+        runID: UUID,
+        connectionID: UUID,
+        receipt: MCPRunRoutingCleanupReceipt
+    ) async {
+        contextBuilderRuns[runID]?.didCommit(connectionID: connectionID, receipt: receipt)
+    }
+
+    func detachDiscoveryRun(
+        runID: UUID,
+        connectionID: UUID,
+        close: MCPConnectionCloseContext,
+        delivery: MCPResponseDeliverySnapshot?
+    ) async -> Bool? {
+        contextBuilderRuns[runID]?.detach(connectionID: connectionID, close: close, delivery: delivery)
+    }
+
+    func canonicalHostWorkflowIsParented(
+        connectionID: UUID,
+        runID: UUID,
+        policyID: UUID
+    ) async -> Bool? {
+        let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: nil, windowID: identity.routeID)
+        guard runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == policyID,
+              runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID),
+              let origin = canonicalHostInvocation(metadata)
+        else { return nil }
+        return origin.command.writer.session.workflowSessionPolicy.isParented
     }
 
     /// Off-main publication path for binding updates whose writer record is already captured or absent.
@@ -785,10 +872,12 @@ final class MCPHostRouteResources {
         return await installLegacyPendingPolicy(receipt, connectionID: connectionID, clientName: clientName, tabID: tabID)
     }
 
+    // Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting.
+    @MainActor
     private func installLegacyPendingPolicy(
         _ receipt: MCPRunRoutingCleanupReceipt, connectionID: UUID, clientName: String?, tabID: UUID?
     ) -> PolicyContextInstallation? {
-        guard providerContextSource == nil else { return nil }
+        guard !hasProviderContextSource else { return nil }
         return routeState.withLockUnchecked { $0.runRouting }?.install(self, receipt, connectionID, clientName, tabID)
     }
 
@@ -844,6 +933,8 @@ final class MCPHostRouteResources {
         return handle.bindingKind == expectedBinding
     }
 
+    // Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting and nonisolated rollbackProviderContext.
+    @MainActor
     func rollbackPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken, clientName: String?) -> MCPRunRouteBindings.PendingPolicyRollbackResult? {
         guard receipt.routeOwner === self else { return nil }
         if receipt.providerContextResolver != nil {
@@ -874,6 +965,8 @@ final class MCPHostRouteResources {
         releaseContextOwnerIfUnregisteredAndDrained()
     }
 
+    // Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting.
+    @MainActor
     private func consumeLegacyCleanup(_ receipt: MCPRunRoutingCleanupReceipt) {
         let routing = routeState.withLockUnchecked { $0.runRouting }
         runRouteBindings.consumeCleanup(receipt) { connectionID in
@@ -911,10 +1004,11 @@ final class MCPHostRouteResources {
             await AppDomainRuntimeComposition.shared.unregister(registration.handle, in: domainRuntime)
             throw RegistrationFailure.closing
         }
+        let ownsHostInteractions = await MainActor.run { catalog.ownsHostInteractions }
         let installed = InstalledCatalog(
             registration: catalog,
             routeToolSupport: catalog.routeToolSupport,
-            ownsHostInteractions: catalog.ownsHostInteractions,
+            ownsHostInteractions: ownsHostInteractions,
             hostTransport: catalog.hostTransport
         )
         routeState.withLockUnchecked { state in

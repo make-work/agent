@@ -872,7 +872,7 @@ extension MCPServerViewModel {
         var inherited = displacedContext
         stampBinding(route: routeResources, &inherited)
         routeResources.runRouteBindings.tabContextByConnectionID[token.connectionID] = inherited
-        routeResources.publishBinding(connectionID: token.connectionID, context: inherited)
+        routeResources.publishWindowBinding(connectionID: token.connectionID, context: inherited)
         if let clientName { recordLastContext(route: routeResources, clientName: clientName, context: inherited) }
         beginMirroringForConnection(route: routeResources, token.connectionID, context: inherited)
         tabContextLog("registerPendingPolicyRunIDMapping inherited run context runID=\(token.runID) \(displacedConnectionID) -> \(token.connectionID)")

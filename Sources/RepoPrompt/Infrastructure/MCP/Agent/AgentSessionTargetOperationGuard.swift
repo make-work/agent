@@ -39,11 +39,11 @@ enum AgentSessionTargetOperationGuard {
     /// Nil unless the exact observer endpoint holds a live Manage grant over the target.
     typealias ManageGrantResolver = (DomainAgentSessionLinkEndpointIdentity, UUID) async -> WorktreeBindingAuthority?
 
-    static func denialError(reference: String) -> MCPError {
+    nonisolated static func denialError(reference: String) -> MCPError {
         MCPError.invalidParams("Session '\(reference)' is not available to this caller's scope. For a directly linked lane, use agent_session_link poll/wait/read, or steer/respond/stop with its Manage capability. For scope administration, call session_admin scope_status to inspect grants and operation requirements; request_scope asks the user for missing capabilities. If oversight tools are absent, call become_overseer and retry next turn from the original requesting session.")
     }
 
-    static func denialError(sessionID: UUID) -> MCPError {
+    nonisolated static func denialError(sessionID: UUID) -> MCPError {
         denialError(reference: sessionID.uuidString)
     }
 
@@ -130,7 +130,8 @@ enum AgentSessionTargetOperationGuard {
         if await hasAuthoritativeAgentRunPurpose(metadata: metadata) { return true }
         // No authoritative purpose survived; fall back to server-installed run routing.
         guard let targetWindow else { return false }
-        return targetWindow.mcpServer.routeResources.runRouteBindings.hasExactRunScopedBinding(metadata: metadata)
+        let bindings = await MainActor.run { targetWindow.mcpServer.routeResources.runRouteBindings }
+        return bindings.hasExactRunScopedBinding(metadata: metadata)
     }
 
     /// The captured/live/cached run-purpose triple, reconciled with a rehydration attempt.
@@ -159,7 +160,7 @@ enum AgentSessionTargetOperationGuard {
     }
 
     /// Immutable spawn provenance for an already-loaded session.
-    static func provenance(
+    nonisolated static func provenance(
         for sessionID: UUID,
         loadedParentSessionID: UUID?
     ) -> DomainAgentSessionTargetProvenance {
@@ -175,23 +176,39 @@ enum AgentSessionTargetOperationGuard {
         agentModeVM: AgentModeViewModel,
         workspace: WorkspaceModel?
     ) async -> DomainAgentSessionTargetProvenance {
-        switch AgentMCPCanonicalSessionResolver.resolveLiveTarget(sessionID: sessionID, agentModeVM: agentModeVM) {
-        case let .local(writer), let .detachedCanonical(writer, _):
-            if writer.session.hasLoadedPersistedState {
-                return .known(targetSessionID: sessionID, parentSessionID: writer.session.parentSessionID)
+        let localSnapshot = await MainActor.run { () -> (
+            localScope: AgentSessionRuntimeStore.Scope,
+            liveSession: AgentTabSession?,
+            indexParentID: UUID?,
+            hasIndexEntry: Bool
+        ) in
+            let indexEntry = agentModeVM.sessionIndex[sessionID]
+            return (
+                agentModeVM.runtimeSessionStore,
+                try? agentModeVM.authoritativeLiveSession(for: sessionID),
+                indexEntry?.parentSessionID,
+                indexEntry != nil
+            )
+        }
+        switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
+        case let .unique(writer):
+            if writer.scope === localSnapshot.localScope || writer.hasDetachedCanonicalHost {
+                if writer.session.hasLoadedPersistedState {
+                    return .known(targetSessionID: sessionID, parentSessionID: writer.session.parentSessionID)
+                }
             }
         case .conflicting:
             return .unknown(targetSessionID: sessionID)
-        case .otherWindowPresented, .unavailable:
+        case .unavailable:
             break
         }
-        if let liveSession = try? agentModeVM.authoritativeLiveSession(for: sessionID),
+        if let liveSession = localSnapshot.liveSession,
            liveSession.hasLoadedPersistedState
         {
             return .known(targetSessionID: sessionID, parentSessionID: liveSession.parentSessionID)
         }
-        if let entry = agentModeVM.sessionIndex[sessionID] {
-            return .known(targetSessionID: sessionID, parentSessionID: entry.parentSessionID)
+        if localSnapshot.hasIndexEntry {
+            return .known(targetSessionID: sessionID, parentSessionID: localSnapshot.indexParentID)
         }
         if let workspace,
            let meta = try? await AgentSessionDataService.shared

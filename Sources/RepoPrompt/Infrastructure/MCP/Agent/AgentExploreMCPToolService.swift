@@ -103,39 +103,44 @@ struct AgentExploreMCPToolService {
             let expiry = defaultExpiry
         #endif
         let progress = StartProgress()
-        let setup = try await AgentRunStartBudget.run(expiry: expiry) {
+        let raceOutcome = try await AgentRunStartBudget.run(expiry: expiry) {
             let metadata = await captureRequestMetadata()
             let context = try await resolveStartContext(metadata: metadata)
             let started = try await startExploreRuns(
                 messages: messages, context: context, worktreeRequest: worktreeStartRequest,
                 expiry: expiry, progress: progress
             )
-            return ExploreSetup(started: started, expiryValue: nil)
+            return ExploreSetup(started: started, expiredIDs: nil, expiredActivatedSessionID: nil)
         } onExpiry: {
             var ids = progress.sessionIDs
-            if let pending = expiry.activatedSessionID, !ids.contains(pending) {
+            let activated = expiry.activatedSessionID
+            if let pending = activated, !ids.contains(pending) {
                 ids.append(pending)
             }
             guard !ids.isEmpty else { throw expiry.timeoutError }
+            return ExploreSetup(started: [], expiredIDs: ids, expiredActivatedSessionID: activated)
+        }
+        if let ids = raceOutcome.expiredIDs {
             if messages.count == 1, let sessionID = ids.first {
-                return ExploreSetup(started: [], expiryValue: AgentRunMCPToolService.startExpiryValue(sessionID: sessionID, agentModeVM: agentModeVM))
+                return await AgentRunMCPToolService.startExpiryValueAsync(sessionID: sessionID, agentModeVM: agentModeVM)
             }
-            let snapshots = ids.map { id in
-                id == expiry.activatedSessionID
-                    ? AgentRunMCPToolService.startExpirySnapshot(sessionID: id, agentModeVM: agentModeVM)
-                    : agentModeVM.mcpSnapshot(sessionID: id) ?? .expired(sessionID: id)
+            var snapshots: [AgentRunMCPSnapshot] = []
+            snapshots.reserveCapacity(ids.count)
+            for id in ids {
+                if id == raceOutcome.expiredActivatedSessionID {
+                    await snapshots.append(AgentRunMCPToolService.startExpirySnapshotAsync(sessionID: id, agentModeVM: agentModeVM))
+                } else {
+                    snapshots.append(agentModeVM.mcpSnapshot(sessionID: id) ?? .expired(sessionID: id))
+                }
             }
             var object = batchStartValue(sessionIDs: ids, result: "poll", snapshots: snapshots).objectValue ?? [:]
             object["_meta"] = .object(["wait_result": .string(snapshots.contains(where: \.isStartupPendingForMCPWait) ? "startup_pending" : "timed_out")])
             if ids.count < messages.count {
                 object["unstarted_message_indices"] = .array((ids.count ..< messages.count).map { .int($0) })
             }
-            return ExploreSetup(started: [], expiryValue: .object(object))
+            return .object(object)
         }
-        if let value = setup.expiryValue {
-            return value
-        }
-        let started = setup.started
+        let started = raceOutcome.started
 
         guard startMessages.isBatch, started.count > 1 else {
             let run = started[0]
@@ -179,7 +184,7 @@ struct AgentExploreMCPToolService {
         let agentModeVM = targetWindow.agentModeViewModel
         let caller = try await resolveExploreCaller(metadata: metadata, agentModeVM: agentModeVM)
         let sessionIDs = try await resolveReferencedSessionIDs(args: args, op: op, targetWindow: targetWindow, agentModeVM: agentModeVM)
-        try validateExploreChildSessions(sessionIDs: sessionIDs, callerSessionID: caller.sourceSessionID, agentModeVM: agentModeVM)
+        try await validateExploreChildSessions(sessionIDs: sessionIDs, callerSessionID: caller.sourceSessionID, agentModeVM: agentModeVM)
 
         return try await agentRunControlService.execute(args: args)
     }
@@ -328,7 +333,8 @@ struct AgentExploreMCPToolService {
 
     @MainActor private struct ExploreSetup {
         let started: [StartedExploreRun]
-        let expiryValue: Value?
+        let expiredIDs: [UUID]?
+        let expiredActivatedSessionID: UUID?
     }
 
     private func startExploreRuns(
@@ -467,7 +473,7 @@ struct AgentExploreMCPToolService {
     ) async throws -> (sourceTabID: UUID, sourceSessionID: UUID) {
         guard let sourceTabID = await resolveSpawnSourceTabID(metadata),
               let sourceSession = agentModeVM.session(for: sourceTabID, createIfNeeded: false),
-              let controlContext = sourceSession.mcpControlContext
+              let controlContext = await AgentSessionMCPBridge.exploreCallerControlContext(session: sourceSession)
         else {
             throw MCPError.invalidParams("agent_explore is only available from MCP-started Agent Mode sessions with a non-explore role.")
         }
@@ -543,25 +549,19 @@ struct AgentExploreMCPToolService {
         sessionIDs: [UUID],
         callerSessionID: UUID,
         agentModeVM: AgentModeViewModel
-    ) throws {
+    ) async throws {
+        var localSessionsByID: [UUID: AgentTabSession] = [:]
         for sessionID in sessionIDs {
-            let liveSession: AgentModeViewModel.TabSession? =
-                if let local = try agentModeVM.authoritativeLiveSession(for: sessionID) {
-                    local
-                } else {
-                    AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
-                        sessionID: sessionID, agentModeVM: agentModeVM
-                    )?.writer.session
-                }
-            guard let liveSession else {
-                throw MCPError.invalidParams("Session '\(sessionID.uuidString)' is not a live explore child of the current agent session.")
-            }
-            guard liveSession.parentSessionID == callerSessionID,
-                  liveSession.mcpControlContext?.taskLabelKind == .explore
-            else {
-                throw MCPError.invalidParams("Session '\(sessionID.uuidString)' is not an explore child of the current agent session.")
+            if let local = try agentModeVM.authoritativeLiveSession(for: sessionID) {
+                localSessionsByID[sessionID] = local
             }
         }
+        try await AgentSessionMCPBridge.validateExploreChildSessions(
+            sessionIDs: sessionIDs,
+            callerSessionID: callerSessionID,
+            localSessionsByID: localSessionsByID,
+            localScope: agentModeVM.runtimeSessionStore
+        )
     }
 
     private func decoratedStartValue(
@@ -607,23 +607,10 @@ struct AgentExploreMCPToolService {
         sessionIDs: [UUID],
         agentModeVM: AgentModeViewModel
     ) async -> [AgentRunMCPSnapshot] {
-        var snapshots: [AgentRunMCPSnapshot] = []
-        snapshots.reserveCapacity(sessionIDs.count)
-        for sessionID in sessionIDs {
-            let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
-            if let registration = runtime.registration(sessionID: sessionID),
-               let liveSnapshot = runtime.mcpSnapshot(registration: registration)
-            {
-                snapshots.append(liveSnapshot)
-            } else if let registration = runtime.registration(sessionID: sessionID),
-                      let storedSnapshot = await AgentRunSessionStore.snapshot(for: registration)
-            {
-                snapshots.append(storedSnapshot)
-            } else {
-                snapshots.append(.expired(sessionID: sessionID))
-            }
-        }
-        return snapshots
+        await AgentSessionMCPBridge.refreshedExploreSnapshots(
+            sessionIDs: sessionIDs,
+            localScope: agentModeVM.runtimeSessionStore
+        )
     }
 
     private func validateAllowedKeys(_ args: [String: Value], op: String, allowed: Set<String>) throws {

@@ -733,8 +733,15 @@ extension ServerNetworkManager {
         responseDeliverySnapshot: MCPResponseDeliverySnapshot?
     ) async -> Bool {
         if let independentOwner {
-            if let runID = detachContextBuilderRunID, let run = independentOwner.contextBuilderRuns[runID] {
-                return run.detach(connectionID: connectionID, close: closeContext, delivery: responseDeliverySnapshot)
+            if let runID = detachContextBuilderRunID,
+               let detached = await independentOwner.detachDiscoveryRun(
+                   runID: runID,
+                   connectionID: connectionID,
+                   close: closeContext,
+                   delivery: responseDeliverySnapshot
+               )
+            {
+                return detached
             }
             if !WindowStatesManager.shared.allWindows.contains(where: { $0.mcpServer.routeResources === independentOwner }) {
                 return false

@@ -903,10 +903,12 @@ extension MCPServerViewModel {
         // Later routing awaits must not borrow a rebound endpoint's generation.
         let waitCallOrigin: DomainAgentSessionLinkWaitInput? = if name == MCPWindowToolName.agentSessionLink,
                                                                   let context = resolvedContext?.snapshot,
-                                                                  let window = try? requireTargetWindow(),
-                                                                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: context.tabID)
+                                                                  let window = try? requireTargetWindow()
         {
-            AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
+            await AgentSessionMCPBridge.captureWaitInput(
+                runtime: window.agentModeViewModel.linkExecutionRuntime,
+                tabID: context.tabID
+            )
         } else {
             nil
         }
@@ -915,13 +917,15 @@ extension MCPServerViewModel {
         let wakeOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake,
                                                      let context = resolvedContext?.snapshot, let runID = context.runID,
                                                      let sessionID = context.activeAgentSessionID,
-                                                     let window = Self.wakeRoutingWindow(withID: windowID, route: routeResources),
-                                                     let session = window.agentModeViewModel.sessions[context.tabID], session.runID == runID,
-                                                     let ownership = session.activeRunOwnership,
-                                                     let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: context.tabID),
-                                                     endpoint.sessionID == sessionID, endpoint.workspaceID == context.workspaceID
+                                                     let window = Self.wakeRoutingWindow(withID: windowID, route: routeResources)
         {
-            .init(endpoint: endpoint, runID: runID, runAttemptID: ownership.attemptID)
+            await AgentSessionMCPBridge.captureSelfCallOrigin(
+                runtime: window.agentModeViewModel.linkExecutionRuntime,
+                tabID: context.tabID,
+                runID: runID,
+                expectedSessionID: sessionID,
+                expectedWorkspaceID: context.workspaceID
+            )
         } else { nil }
         let shouldTrackActiveTool = await shouldTrackActiveTool(for: metadata)
         let executionRunID = modelOnly ? modelRoute?.runID
@@ -940,13 +944,15 @@ extension MCPServerViewModel {
             let context = resolvedContext?.snapshot,
             let runID = context.runID,
             indexedRunID == runID,
-            let window = try? requireTargetWindow(),
-            let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: context.tabID),
-            let session = window.agentModeViewModel.sessions[context.tabID],
-            session.runID == runID,
-            let ownership = session.activeRunOwnership
+            let window = try? requireTargetWindow()
         {
-            .init(endpoint: endpoint, runID: runID, runAttemptID: ownership.attemptID)
+            await AgentSessionMCPBridge.captureSelfCallOrigin(
+                runtime: window.agentModeViewModel.linkExecutionRuntime,
+                tabID: context.tabID,
+                runID: runID,
+                expectedSessionID: nil,
+                expectedWorkspaceID: nil
+            )
         } else {
             nil
         }
