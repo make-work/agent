@@ -2687,6 +2687,25 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
     }
 
+    func testFailedRunTakesTheRowsOfTheMessagesItReturns() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let ownership = try XCTUnwrap(session.activeRunOwnership)
+        session.appendItem(.user("Already sent", sequenceIndex: session.nextSequenceIndex))
+        let rows = session.items.map(\.id)
+        let rolledOver = localSteeringInstruction(fixture, draft: "rolled over")
+        session.pendingInstructions = [.init(
+            providerText: rolledOver.providerText, localDraftText: rolledOver.draftText,
+            stopFence: AgentRunStartStopFence(session: session), acpManagedContext: .init(segments: [rolledOver])
+        )]
+        session.pendingACPSteeringInstructions = [localSteeringInstruction(fixture, draft: "pending")]
+        fixture.viewModel.runService.settleACPSteeringForTerminal(
+            session: session, ownership: ownership, controller: fixture.controller, terminalState: .failed
+        )
+        XCTAssertEqual(session.draftText.split(separator: "\n").sorted(), ["pending", "rolled over"])
+        XCTAssertEqual(session.items.map(\.id), rows)
+    }
+
     // MARK: - Files sent into a running turn
 
     private func managedFile(_ fixture: RealFixture, _ kind: AttachmentKind) throws -> (file: AgentFileAttachment, data: Data) {
@@ -3799,6 +3818,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let fixture = try await makeFixture()
             let session = fixture.session
             let scope = fixture.viewModel.runtimeSessionStore
+            session.appendItem(.user("Already sent", sequenceIndex: session.nextSequenceIndex))
+            let rows = session.items.map(\.id)
             var expired = localSteeringInstruction(fixture, draft: "expired")
             expired.runtimeInputAdmission = .init(isCurrent: { false }, ownsCleanup: { true })
             let healthy = localSteeringInstruction(fixture, draft: "still live")
@@ -3816,9 +3837,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                     outcome.recordStartFailure(message: "refused")
                 }
             )
+            let next = AgentChatItem.user("next", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(next)
+            var followUp = AgentRunPendingInstruction(providerText: "next", localDraftText: "next")
+            followUp.rowID = next.id
+            scope.continuation.scheduleTypedACPFollowUp(session: session, instruction: followUp, launch: nil)
             await scope.continuation.drainPendingStarts(for: session)
             XCTAssertEqual(launches, 1)
-            XCTAssertEqual(session.draftText.split(separator: "\n").sorted(), ["expired", "still live"])
+            XCTAssertEqual(session.draftText.split(separator: "\n").sorted(), ["expired", "next", "still live"])
+            XCTAssertEqual(session.items.map(\.id), rows, "Returned messages leave no rows")
             XCTAssertNil(session.scheduledACPFollowUp)
         }
 

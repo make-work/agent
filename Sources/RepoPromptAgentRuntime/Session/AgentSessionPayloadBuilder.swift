@@ -26,6 +26,16 @@ package enum AgentSessionPayloadBuilder {
         return entries.isEmpty ? nil : entries
     }
 
+    /// A message on its way out stays in the saved queue until the saved transcript has its row.
+    private static func savedQueue(_ session: AgentTabSession, beside transcript: AgentTranscript?) -> [AgentQueuedDraft]? {
+        let sending = session.composerState.dispatching.filter { instruction in
+            instruction.stopFence?.binding == session.persistentSessionBindingIdentity
+                && instruction.queuedTurn.map { transcript?.hasRequest($0.id) == true } != true
+        }
+        let entries = sending.compactMap(AgentQueuedDraft.init) + (queuedDrafts(session) ?? [])
+        return entries.isEmpty ? nil : entries
+    }
+
     package static func makePayload(
         session: AgentTabSession, sessionID: UUID, workspaceID: UUID,
         name: String, snapshot: AgentPersistableTranscriptSnapshot
@@ -85,7 +95,7 @@ package enum AgentSessionPayloadBuilder {
             worktreeBindings: session.worktreeBindings,
             worktreeMergeOperations: session.worktreeMergeOperations
         )
-        agentSession.pendingComposerQueueRecovery = queuedDrafts(session)
+        agentSession.pendingComposerQueueRecovery = savedQueue(session, beside: snapshot.transcript)
         applyCodexPersistence(from: session, to: &agentSession)
         return agentSession
     }
@@ -145,7 +155,7 @@ package enum AgentSessionPayloadBuilder {
         payload.organizationalParentID = session.organizationalParentID
         payload.delegationScopeID = session.delegationScopeID
         payload.isMCPOriginated = session.isMCPOriginated
-        payload.pendingComposerQueueRecovery = queuedDrafts(session)
+        payload.pendingComposerQueueRecovery = savedQueue(session, beside: payload.transcript)
         payload.originWorkflowID = session.originWorkflowID
         payload.originWorkflowDisplayName = session.originWorkflowDisplayName
         payload.lastRunStartedAt = session.lastRunStartedAt

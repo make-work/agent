@@ -686,7 +686,7 @@ final class AgentComposerQueueTests: XCTestCase {
                 }
                 session.runState = .running
                 XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id), .submitted)
-                XCTAssertEqual(session.composerState.dispatchingFiles, [id: [file]], "The files are held while the message is prepared")
+                XCTAssertEqual(session.composerState.dispatchingFiles, [file], "The files are held while the message is prepared")
                 try await AsyncTestWait.waitUntil("the hold is released") { session.composerState.dispatchingFiles.isEmpty }
                 XCTAssertEqual(session.draftText, rebinds ? "" : "read this")
                 XCTAssertEqual(session.pendingFileAttachments, rebinds ? [] : [file])

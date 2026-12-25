@@ -478,7 +478,9 @@ extension AgentModeRunService {
         } else {
             if !allUnwritten.isEmpty {
                 withdrawManagedACPSteering(allUnwritten, session: session, stopFence: stopFence)
-                restoreLocalACPSteeringDrafts(allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence)
+                restoreLocalACPSteeringDrafts(
+                    allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true
+                )
             }
             // These entries already passed through steering. Once their successor fails,
             // no managed envelope may be returned by a later wait or sent on a new run.
@@ -488,7 +490,7 @@ extension AgentModeRunService {
                 withdrawManagedACPSteering(entry.acpManagedContext?.segments ?? [], session: session, stopFence: entry.stopFence)
             }
             let local = rollovers.filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
-            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence)
+            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true)
         }
     }
 
@@ -880,16 +882,7 @@ extension AgentModeRunService {
         }
         let local = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
         let held = !local.isEmpty && session.holdWaitingMessages()
-        var removed = false
-        if removeUnsentRows {
-            let unsent = Set(local.compactMap(\.optimisticUserItemID))
-            for index in session.items.indices.reversed() {
-                let row = session.items[index]
-                guard unsent.contains(row.id), row.kind == .user, row.crossSessionAttribution == nil else { continue }
-                _ = session.removeItem(at: index)
-                removed = true
-            }
-        }
+        let removed = removeUnsentRows && session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID)))
         if AgentSessionDraftRuntime.restoreAttachments(
             session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
         ) || removed || held {

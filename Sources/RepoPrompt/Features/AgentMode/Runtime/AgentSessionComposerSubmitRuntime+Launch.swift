@@ -64,7 +64,7 @@ extension AgentSessionComposerSubmitRuntime {
                 row.sequenceIndex = session.nextSequenceIndex
                 let handover = request.providerSwitchPreparation?.accepting(row.id, session: session)
                 guard let accepted = publishCanonicalInput(
-                    row, claim: claim, host: host, command: command,
+                    row, typedText: request.restorationDraftText, claim: claim, host: host, command: command,
                     registersLocalComposerOrigin: request.registersLocalComposerOrigin
                 ) else { return nil }
                 return PreparedTurn(
@@ -122,6 +122,7 @@ extension AgentSessionComposerSubmitRuntime {
                         stopFence: stop, skipsSlashExpansion: request.skipsSlashExpansion
                     )
                     followUp.peerOrigin = session.peerOrigin(ofRow: row.id)
+                    followUp.rowID = row.id
                     session.pendingInstructions.append(followUp)
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
                     receipt.settle(.accepted)
@@ -217,14 +218,14 @@ extension AgentSessionComposerSubmitRuntime {
     /// Publish through the already admitted writer. Presentation supplies text and attachments;
     /// the originating session records its own row, anchor and local-input occurrence.
     private func publishCanonicalInput(
-        _ item: AgentChatItem, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
+        _ item: AgentChatItem, typedText: String, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
         command: AgentSessionRuntimeStore.Command, registersLocalComposerOrigin: Bool
     ) -> PublishedInput? {
         guard let session = claim.cancellation.runTarget,
               let publication = captureCanonicalPublication(claim: claim, host: host, command: command, item: item) else { return nil }
         let anchorRollback = claim.scope.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: item)
         session.appendItem(item)
-        claim.cancellation.recordOptimisticInput(item.id, on: session)
+        claim.cancellation.recordOptimisticInput(item.id, typedText: typedText, on: session)
         let localComposerCandidate: UUID? = if registersLocalComposerOrigin, publication.membership.isCurrent,
                                                let index = publication.acceptedInputIndex
         {

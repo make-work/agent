@@ -4759,6 +4759,42 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
     }
 
+    func testStopDuringAStartReturnsOnlyAMessageClaudeNeverGot() async throws {
+        for isSent in [false, true] {
+            let (h, session, controller, _) = try await spyFixture(mcp: true)
+            let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+            let row = AgentChatItem.user("host A", attachments: [file], sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+            var stop: Task<Void, Never>?
+            func pressStop() {
+                stop = Task { await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted) }
+            }
+            service.testAtClaudeStartupBoundary = { if !isSent, $0 == .toolTrackingCompleted { pressStop() } }
+            try await h.host.test_composeRunService(service).startRun(
+                tabID: session.tabID, session: session, origin: h.startCommand(for: session), initialUserMessage: row.text,
+                initialMessageForRun: row.text, attachments: [file], initialUserItemID: row.id
+            )
+            if isSent {
+                await until("Claude has the message") { !session.claudeExpectedTurnIDs.isEmpty }
+                pressStop()
+            }
+            await until("the run is stopped") { session.runState == .cancelled && session.activeRunOwnership == nil }
+            await stop?.value
+            await session.agentTask?.value
+            if !isSent {
+                await until("the message is back") { !session.items.contains { $0.id == row.id } }
+            }
+
+            let sent = await controller.sentCount
+            XCTAssertEqual(sent, isSent ? 1 : 0)
+            XCTAssertEqual(session.items.contains { $0.id == row.id }, isSent)
+            XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), isSent ? "" : "host A")
+            XCTAssertEqual(session.pendingFileAttachments, isSent ? [] : [file])
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
     func testStopReturnsMessagesHeldForAPermissionChange() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
