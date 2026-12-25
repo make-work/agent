@@ -260,7 +260,7 @@ extension AgentModeViewModel {
                     report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: nil, message: "The workspace or selection changed before removal."))
                 }
                 var ordinaryIDs = targets.activeDeleteTabIDs
-                var missingSessions: [TabSession] = []
+                var missingSessions: [(tabID: UUID, session: TabSession)] = []
                 var protectedIDs = Set<UUID>()
                 let originalCarriers = Dictionary(
                     workspace.composeTabs.filter { targets.activeDeleteTabIDs.contains($0.id) }.map { ($0.id, $0) },
@@ -284,7 +284,7 @@ extension AgentModeViewModel {
                     case let .missing(session):
                         ordinaryIDs.remove(tabID)
                         protectedIDs.insert(tabID)
-                        missingSessions.append(session)
+                        missingSessions.append((tabID: tabID, session: session))
                     case let .refused(message):
                         ordinaryIDs.remove(tabID)
                         protectedIDs.insert(tabID)
@@ -296,8 +296,9 @@ extension AgentModeViewModel {
                 var chatProof: ChatDataService.SavedChatAbsenceProof?
                 var attemptedChatScan = false
                 @MainActor
-                func removeMissing(_ session: TabSession) async {
-                    let tabID = session.tabID
+                func removeMissing(_ missing: (tabID: UUID, session: TabSession)) async {
+                    let tabID = missing.tabID
+                    let session = missing.session
                     guard foregroundIsCurrent() else {
                         rejectChangedContext()
                         return
@@ -336,12 +337,12 @@ extension AgentModeViewModel {
                         report.cleanupIssues.append(.init(tabID: tabID, reason: .close, message: "Workspace persistence could not be confirmed."))
                     }
                 }
-                for session in missingSessions where session.tabID != foregroundID {
+                for missing in missingSessions where missing.tabID != foregroundID {
                     guard foregroundIsCurrent() else {
                         rejectChangedContext()
                         return report
                     }
-                    await removeMissing(session)
+                    await removeMissing(missing)
                 }
                 guard foregroundIsCurrent() else {
                     rejectChangedContext()
@@ -372,18 +373,17 @@ extension AgentModeViewModel {
         // Pin/unpin/stash share one mutation path with `session_admin` (design §3.4); delete stays
         // human-only and keeps its own path above.
         case .stash:
-            let report = await OpenWindowsAgentSessionOrganizer.stashTabs(
-                targets.stashTabIDs,
-                promptManager: promptManager,
+            let report = await promptManager.stashComposeTabs(
+                withIDs: targets.stashTabIDs,
                 isMutationContextCurrent: contextIsCurrent,
+                expandCascade: true,
                 onProjectionRemovalCommitted: onProjectionRemovalCommitted
             )
             notice = sidebarBulkActionNotice(for: report, action: action, origin: origin)
         case .pin:
-            let report = OpenWindowsAgentSessionOrganizer.setTabsPinned(
+            let report = promptManager.setComposeTabsPinned(
                 true,
-                tabIDs: targets.pinTabIDs,
-                promptManager: promptManager,
+                for: targets.pinTabIDs,
                 isMutationContextCurrent: contextIsCurrent
             )
             if report.contextRejected {
@@ -396,10 +396,9 @@ extension AgentModeViewModel {
                 )
             }
         case .unpin:
-            let report = OpenWindowsAgentSessionOrganizer.setTabsPinned(
+            let report = promptManager.setComposeTabsPinned(
                 false,
-                tabIDs: targets.unpinTabIDs,
-                promptManager: promptManager,
+                for: targets.unpinTabIDs,
                 isMutationContextCurrent: contextIsCurrent
             )
             if report.contextRejected {
@@ -586,7 +585,22 @@ extension AgentModeViewModel {
     //    so we don't keep stale entries for tabs that no longer exist.
 
     func observeSidebarRunStateTransition(for session: TabSession) {
-        observeSidebarRunStateTransition(tabID: session.tabID, runState: session.runState)
+        if let tabID = sessions.first(where: { $0.value === session })?.key {
+            _ = sessionDirectory.flushPendingBatch()
+            if let entry = w25DirectoryEntriesByTabIDForCurrentScope()[tabID] {
+                observeSidebarRunStateTransition(tabID: tabID, runState: entry.runState)
+                return
+            }
+            if let cached = ui.statusPills.cachedSessionSnapshot(for: tabID) {
+                observeSidebarRunStateTransition(tabID: tabID, runState: cached.runState)
+                return
+            }
+        }
+        let host = runtimeHost
+        Task { [weak self] in
+            let (tabID, runState) = await host.w25TabIDAndRunState(for: session)
+            self?.observeSidebarRunStateTransition(tabID: tabID, runState: runState)
+        }
     }
 
     func observeSidebarRunStateTransition(tabID: UUID, runState newState: AgentSessionRunState) {
@@ -618,8 +632,14 @@ extension AgentModeViewModel {
     func sidebarForeignWriter(tabID: UUID, sessionID: UUID) -> AgentSessionRuntimeStore.WriterRunState? {
         guard sessions[tabID] == nil, let workspaceID = sidebarRuntimeWorkspaceID, let workspaceManager,
               workspaceManager.activeWorkspaceID == workspaceID,
-              let writer = runtimeSessionStore.store.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID),
               !isSidebarOwnerPending else { return nil }
+        _ = sessionDirectory.flushPendingBatch()
+        guard let writer = sessionDirectory.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID) else {
+            return nil
+        }
+        if let localScopeID = w25EnsureScopeIDCached(), writer.identity.scopeID == localScopeID {
+            return nil
+        }
         let carriers = workspaceManager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID]).filter { $0.workspaceID == workspaceID }
         guard carriers.count == 1, let carrier = carriers.first,
               carrier.tab.id == tabID, carrier.tab.activeAgentSessionID == sessionID else { return nil }
@@ -712,9 +732,24 @@ extension AgentModeViewModel {
             foreignParentSessionID: tab.activeAgentSessionID.flatMap { sessionID -> UUID? in
                 guard sessions[tab.id] == nil, let owner = sessionIndexOwner, let workspaceID = owner.workspaceID,
                       sessionIndexStore.isOwnerCurrent(owner) else { return nil }
-                return runtimeSessionStore.store.foreignParent(
-                    workspaceID: workspaceID, tabID: tab.id, sessionID: sessionID, excluding: runtimeSessionStore.id
-                )
+                _ = sessionDirectory.flushPendingBatch()
+                if let localScopeID = w25EnsureScopeIDCached() {
+                    return sessionDirectory.foreignParent(
+                        workspaceID: workspaceID,
+                        tabID: tab.id,
+                        sessionID: sessionID,
+                        excluding: localScopeID
+                    )
+                }
+                guard let entry = sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
+                      entry.tabID == tab.id,
+                      (entry.bindingTabID ?? entry.tabID) == tab.id,
+                      entry.isRetainedChild,
+                      !entry.isLaneArchiving,
+                      let parent = entry.parentSessionID,
+                      parent != sessionID
+                else { return nil }
+                return parent
             },
             isPinned: tab.isPinned,
             pinnedOrder: tab.pinnedOrder,
