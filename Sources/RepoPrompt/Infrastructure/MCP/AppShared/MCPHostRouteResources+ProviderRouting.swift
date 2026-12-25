@@ -24,7 +24,7 @@ extension MCPHostRouteResources {
         return .init(token: token, workspaceID: context.workspaceID, tabID: context.tabID)
     }
 
-    func rollbackProviderContext(
+    nonisolated func rollbackProviderContext(
         _ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken
     ) -> MCPRunRouteBindings.PendingPolicyRollbackResult {
         let ownsContext = runRouteBindings.cleanupOwnership(for: token.connectionID)?.policyID == receipt.policyID
@@ -43,10 +43,12 @@ extension MCPHostRouteResources {
         return currentConnection == token.connectionID ? .supersededBySameConnection : .supersededByOtherConnection
     }
 
-    func removeProviderContext(connectionID: UUID, runID: UUID) {
-        guard let context = runRouteBindings.tabContextByConnectionID[connectionID],
-              context.runID == runID, context.routeOwnerIdentity == ObjectIdentifier(self)
-        else { return }
-        runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
+    nonisolated func removeProviderContext(connectionID: UUID, runID: UUID) {
+        runRouteBindings.withStableMappings {
+            guard let context = runRouteBindings.tabContextByConnectionID[connectionID],
+                  context.runID == runID, context.routeOwnerIdentity == ObjectIdentifier(self)
+            else { return }
+            runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
+        }
     }
 }

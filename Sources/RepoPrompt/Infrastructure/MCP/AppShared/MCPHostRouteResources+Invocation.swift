@@ -5,16 +5,19 @@ import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
 extension MCPHostRouteResources {
+    typealias IndependentOriginCapture = @MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?
+    typealias IndependentWaitInputCapture = @MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput
+
     /// The existing catalog consumes this binder for both route kinds. Only explicitly migrated
     /// capabilities may execute independently; unmigrated tools remain physical-window only.
-    func makeToolBinder(
+    nonisolated func makeToolBinder(
         service: MCPService,
         validateInvocation: @escaping MCPToolInvocationValidator,
         independentFileReads: Set<String> = [],
         independentHostTools: Set<String> = [],
         admitTabClient: @escaping @Sendable (ToolInvocationContext, [String: Value]) async throws -> Bool = { _, _ in false },
-        captureIndependentOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)? = nil,
-        captureIndependentWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)? = nil,
+        captureIndependentOrigin: IndependentOriginCapture? = nil,
+        captureIndependentWaitInput: IndependentWaitInputCapture? = nil,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool
     ) -> MCPAppToolBinder {
         MCPAppToolBinder(windowID: identity.routeID) { [self] name, freshness, arguments, implementation in
@@ -33,8 +36,8 @@ extension MCPHostRouteResources {
         arguments: [String: Value], validateInvocation: @escaping MCPToolInvocationValidator,
         independentFileReads: Set<String>, independentHostTools: Set<String>,
         admitTabClient: @Sendable (ToolInvocationContext, [String: Value]) async throws -> Bool,
-        captureIndependentOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)?,
-        captureIndependentWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)?,
+        captureIndependentOrigin: IndependentOriginCapture?,
+        captureIndependentWaitInput: IndependentWaitInputCapture?,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool,
         implementation: @escaping MCPAppToolBinder.ProviderImplementation
     ) async throws -> Value {
@@ -98,12 +101,14 @@ extension MCPHostRouteResources {
 
     private func runInvocationOrigin(
         _ context: ToolInvocationContext, isServed: Bool, requiresBoundFileContext: Bool,
-        captureOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)?,
-        captureWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)?
+        captureOrigin: IndependentOriginCapture?,
+        captureWaitInput: IndependentWaitInputCapture?
     ) throws -> InvocationOrigin {
         let name = context.toolName
         let discovery = discoveryRun(context.metadata)
-        if let discovery, !discovery.toolSupport.supports(toolName: name) { throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery") }
+        if let discovery, !discovery.toolSupport.supports(toolName: name) {
+            throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery")
+        }
         guard discovery != nil || isServed else {
             throw MCPError.invalidRequest("Tool \(name) is not supported by the independent Agent session route")
         }
