@@ -755,7 +755,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         presence.clear()
     }
 
-    func testWindowListsFollowPresenceWithoutTheMainThread() throws {
+    func testWindowListsFollowPresenceWithoutTheMainThread() async throws {
         var now = ContinuousClock.now
         let session = UUID()
         let index = try makeIndex(sharing: session, now: { now })
@@ -789,7 +789,11 @@ final class WindowOperatorPresenceTests: XCTestCase {
         second.install(windowID: 2, pane: shown)
         XCTAssertNil(listed(), "Two windows showing one chat are ambiguous")
         second.clear()
-        XCTAssertEqual(listed(), "here")
+        XCTAssertNil(listed(), "The second window may only be replacing its registration")
+        second.install(windowID: 2, pane: shown)
+        XCTAssertNil(listed())
+        second.clear()
+        try await AsyncTestWait.waitUntil("the only window left is listed") { @MainActor in listed() == "here" }
         presence.miniaturizationChanged(NSWindow.didMiniaturizeNotification) {}
         XCTAssertNil(listed())
         presence.install(windowID: 1, pane: shown)
@@ -800,6 +804,47 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertEqual(listed(), "away")
         index.stop()
         XCTAssertNil(listed(), "Switching Presence off empties the list")
+    }
+
+    /// A chat in window 1 that shares Here only through its one live link.
+    private func hereThroughALink() async throws -> (
+        index: OperatorPresenceCoordinator, presence: WindowOperatorPresence, observer: UUID,
+        authority: DomainAgentSessionLinkAuthority, link: DomainAgentSessionLinkReference
+    ) {
+        let saved = AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
+        addTeardownBlock { @MainActor in AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved }
+        let observer = UUID(), peer = UUID(), authority = makeAuthority()
+        let index = try makeIndex(authority: authority), presence = WindowOperatorPresence(index: index)
+        presence.install(windowID: 1, pane: pane(observer))
+        _ = pane(peer)
+        let reference = try await link(observer, to: peer, scope: nil, revision: 1, in: authority, index: index)
+        try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in presence.participates }
+        presence.setHere(true)
+        XCTAssertEqual(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "here")
+        return (index, presence, observer, authority, reference)
+    }
+
+    func testAStoredChoiceAppliesToWindowListsBeforeItsNotification() async throws {
+        let shared = try await hereThroughALink()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        for (key, value) in [
+            (OperatorPresencePreferences.scopeKey, "optedInOnly"), (OperatorPresencePreferences.inactivityKey, 5),
+            (OperatorPresencePreferences.sessionModesKey, [shared.observer.uuidString: "off"])
+        ] as [(String, Any)] {
+            let old = defaults.object(forKey: key)
+            defaults.set(value, forKey: key)
+            XCTAssertNil(shared.index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), key)
+            defaults.set(old, forKey: key)
+            XCTAssertEqual(shared.index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "here", key)
+        }
+        shared.presence.clear()
+    }
+
+    func testARevokedLinkLeavesWindowListsBeforeItsReplacementArrives() async throws {
+        let shared = try await hereThroughALink()
+        _ = await shared.authority.revoke(linkID: shared.link.linkID, generation: shared.link.generation, reason: .userRequested)
+        XCTAssertNil(shared.index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID))
+        shared.presence.clear()
     }
 
     func testActivityKeepsOneSleeperAndDisablingCancelsIt() async throws {

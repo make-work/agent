@@ -4,6 +4,7 @@ import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptMCPServer
+import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -386,10 +387,11 @@ extension WindowRoutingService {
                     }
                     let focusedWindowID = windowStates.routingInventory.snapshot.windows.first(where: \.isFocused)?.windowID
                     let currentWindowID = binding.windowID ?? selectedWindowID ?? focusedWindowID
-                    let presence = windowStates.operatorPresenceIndex
+                    let sharesPresence = GlobalSettingsStore.sharedOptionalFeatures().isOn(.operatorPresence)
+                    let presence = sharesPresence ? windowStates.operatorPresenceIndex : nil
                     let windows = try listBindContextWindows(
                         filterWindowID: request.windowID, currentWindowID: currentWindowID, bindingSummary: binding,
-                        presenceState: { presence.listedState(windowID: $0, workspaceID: $1, tabID: $2) }
+                        presenceState: { presence?.listedState(windowID: $0, workspaceID: $1, tabID: $2) }
                     )
                     return BindContextResponse(windows: windows, binding: binding)
 
