@@ -18,17 +18,17 @@ extension AgentModeRunService {
         /// Promotes an immutable launch review snapshot to the exact process run before its MCP
         /// bootstrap lease can expose nested tools.
         let bindPendingOracleReviewContext: (_ tabID: UUID, _ runID: UUID) -> Void
-        let cancelMCPToolsForRun: (_ runID: UUID, _ reason: String) -> Void
+        let cancelMCPToolsForRun: @MainActor (_ runID: UUID, _ reason: String) -> Void
         /// Waits until the given runID has zero active MCP tool executions.
         /// Throws `CancellationError` if the calling Task is cancelled.
-        let awaitNoActiveMCPTools: (_ runID: UUID) async throws -> Void
+        let awaitNoActiveMCPTools: @MainActor (_ runID: UUID) async throws -> Void
         /// Returns whether the parent run is currently blocked in child `agent_run.wait` scopes.
-        let activeAgentRunWaitQuery: (_ runID: UUID) -> Bool
+        let activeAgentRunWaitQuery: @MainActor (_ runID: UUID) -> Bool
         /// Bounded wait for child `agent_run.wait` scopes to drain before Claude native interrupt.
         let childAgentRunWaitDrainTimeoutSeconds: TimeInterval
         /// Pinned by executable-host composition, never resolved from the selected window.
         var routingOwner: MCPHostRouteResources?
-        var originatingContextSource: (() -> MCPHostRouteResources.ProviderContextSource?)?
+        var originatingContextSource: (@MainActor () -> MCPHostRouteResources.ProviderContextSource?)?
     }
 
     /// Neutral command/cancellation contracts shared with the direct/headless
@@ -81,9 +81,9 @@ extension AgentModeRunService {
     ///
     /// Authority: provider capability inputs.
     struct ProviderInputAssemblyHooks {
-        let buildHeadlessAgentMessage: (AgentTabSession, String, UUID, [AgentFileAttachment]) -> AgentMessage
+        let buildHeadlessAgentMessage: @MainActor (AgentTabSession, String, UUID, [AgentFileAttachment]) -> AgentMessage
         /// Augment queued steering text with skill context, tagged files, and attachment rendering before submit.
-        let augmentUserMessageForProviderSend: (
+        let augmentUserMessageForProviderSend: @MainActor (
             _ text: String,
             _ attachments: [AgentFileAttachment],
             _ taggedFileAttachments: [AgentTaggedFileAttachment],
@@ -91,37 +91,37 @@ extension AgentModeRunService {
             _ skipsSlashExpansion: Bool,
             _ isCurrent: @escaping @MainActor () -> Bool
         ) async -> AgentSessionProviderInputRuntime.ProviderMessage
-        var recordTaggedFileFailures: ([AgentSessionProviderInputRuntime.ExplicitFileFailure], AgentTabSession) -> Void = { _, _ in }
+        var recordTaggedFileFailures: @MainActor ([AgentSessionProviderInputRuntime.ExplicitFileFailure], AgentTabSession) -> Void = { _, _ in }
         /// False refuses a fresh-session fallback whose recovery context was superseded or unavailable.
-        let stageResumeRecoveryHandoffIfNeeded: (_ session: AgentTabSession) async -> Bool
+        let stageResumeRecoveryHandoffIfNeeded: @MainActor (_ session: AgentTabSession) async -> Bool
         /// Prepends a staged handoff payload to provider-facing text.
-        let prependPendingHandoffIfNeeded: (_ text: String, _ session: AgentTabSession) -> String
+        let prependPendingHandoffIfNeeded: @MainActor (_ text: String, _ session: AgentTabSession) -> String
         /// Records whether a staged handoff payload was accepted by the provider send attempt.
-        let recordPendingHandoffSendOutcome: (_ session: AgentTabSession, _ didSend: Bool) -> Void
+        let recordPendingHandoffSendOutcome: @MainActor (_ session: AgentTabSession, _ didSend: Bool) -> Void
         /// Reserves the cross-window oversight supplement owed to one logical outbound dispatch.
-        let claimAgentSessionLinkPrompt: (
+        let claimAgentSessionLinkPrompt: @MainActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> AgentSessionLinkPromptClaimOutcome
         /// Acquires the physical provider boundary. Returns false when a prepared auto-wake lost
         /// ownership before the transport call; ordinary dispatches always pass through.
-        let acquireAgentSessionLinkPhysicalDispatch: (
+        let acquireAgentSessionLinkPhysicalDispatch: @MainActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> Bool
         /// Settles a prepared auto-wake after a definite final exit before the transport call.
-        let recordAgentSessionLinkPhysicalDispatchNotAttempted: (
+        let recordAgentSessionLinkPhysicalDispatchNotAttempted: @MainActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> Void
         /// Records a transport failure after the physical boundary but before acceptance.
-        let recordAgentSessionLinkPhysicalDispatchFailure: (
+        let recordAgentSessionLinkPhysicalDispatchFailure: @MainActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> Void
         /// Acknowledges whichever opaque membership/passive components the provider accepted; their
         /// respective owners settle them behind this one runner-neutral call.
-        let acceptAgentSessionLinkPrompt: (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
+        let acceptAgentSessionLinkPrompt: @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
 
         var recoverUnwrittenProviderSwitch: @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID) async -> Void = { _, _ in }
 
@@ -167,10 +167,10 @@ extension AgentModeRunService {
         let continuation: RunContinuationHooks
         /// Host-owned synchronous deferred-work cleanup, before the terminal shortcut.
         /// Returns the exact withdrawn provider cleanup for teardown-completed cancellation.
-        var prepareForCancellation: (
+        var prepareForCancellation: @MainActor (
             AgentTabSession, DomainAgentRunCancellationIntent, AgentModeRunService.CancellationOrigin
         ) -> (@MainActor () async -> Void)? = { _, _, _ in nil }
-        var oracleCancellationDrain: (AgentTabSession) -> Task<Void, Never>? = { _ in nil }
+        var oracleCancellationDrain: @MainActor (AgentTabSession) -> Task<Void, Never>? = { _ in nil }
 
         var core: AgentRunCoreHooks {
             AgentRunCoreHooks(
@@ -221,7 +221,7 @@ extension AgentModeRunService.Hooks {
         barrier: AgentRunTerminalCommitBarrier,
         opening: AgentRunOpeningInput?,
         returnWaiting: @MainActor () -> Void = {},
-        prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
+        prepareProviderState: @escaping @MainActor () -> (@MainActor () async -> Void)? = { nil }
     ) async {
         await core.commitAcquireFailure(
             session: session,

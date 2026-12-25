@@ -24,7 +24,7 @@ final class AgentSessionUsageRuntime {
         return TokenCalculationService.estimateTokens(for: trimmed)
     }
 
-    func makeRunHooks(scheduleSave: @escaping (AgentTabSession) -> Void) -> AgentModeRunService.UsageAccountingHooks {
+    func makeRunHooks(scheduleSave: @escaping @MainActor (AgentTabSession) -> Void) -> AgentModeRunService.UsageAccountingHooks {
         .init(
             estimateRuntimeTokens: { Self.estimateRuntimeTokens(for: $0) },
             addUserInputTokensToActiveNonCodexTurn: { [self] tokens, session in

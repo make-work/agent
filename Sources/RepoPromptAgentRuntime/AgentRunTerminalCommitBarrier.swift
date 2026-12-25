@@ -47,7 +47,7 @@ package final class AgentRunTerminalCommitBarrier {
     package struct ProviderSuccessor {
         package let id: UUID
         let transitionKind: AgentRunEpochTransitionKind
-        let consumeAfterPublication: (
+        let consumeAfterPublication: @MainActor (
             AgentRunTerminalCommitRevision,
             AgentRunTerminalPublicationResult
         ) -> Bool
@@ -55,7 +55,7 @@ package final class AgentRunTerminalCommitBarrier {
         package init(
             id: UUID,
             transitionKind: AgentRunEpochTransitionKind,
-            consumeAfterPublication: @escaping (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool
+            consumeAfterPublication: @escaping @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool
         ) {
             self.id = id
             self.transitionKind = transitionKind
@@ -90,9 +90,9 @@ package final class AgentRunTerminalCommitBarrier {
         let classifiesQuietCheckIn: Bool
         let terminalAnchor: TerminalAnchor
         let providerDrainGeneration: UInt64
-        let providerBuffersAreDrained: () -> Bool
-        let prepareProviderState: () -> (@MainActor () async -> Void)?
-        let postCommit: (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void
+        let providerBuffersAreDrained: @MainActor () -> Bool
+        let prepareProviderState: @MainActor () -> (@MainActor () async -> Void)?
+        let postCommit: @MainActor (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void
 
         package init(
             binding: AgentRunTerminalSessionBinding,
@@ -112,9 +112,9 @@ package final class AgentRunTerminalCommitBarrier {
             classifiesQuietCheckIn: Bool = false,
             terminalAnchor: TerminalAnchor = .automatic,
             providerDrainGeneration: UInt64 = 0,
-            providerBuffersAreDrained: @escaping () -> Bool = { true },
-            prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil },
-            postCommit: @escaping (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void = { _, _ in }
+            providerBuffersAreDrained: @escaping @MainActor () -> Bool = { true },
+            prepareProviderState: @escaping @MainActor () -> (@MainActor () async -> Void)? = { nil },
+            postCommit: @escaping @MainActor (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void = { _, _ in }
         ) {
             self.binding = binding
             self.ownership = ownership

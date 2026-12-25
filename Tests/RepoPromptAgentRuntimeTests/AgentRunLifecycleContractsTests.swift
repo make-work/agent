@@ -73,6 +73,87 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
     }
 
     @MainActor
+    func testTerminalCommitPreservesEndOfTurnOrderingAndPublicationBeforeSuccessor() async throws {
+        for usesProviderSuccessor in [false, true] {
+            var trace: [String] = []
+            let tabID = UUID()
+            let lifecycle = AgentRunAttemptLifecycle()
+            let ownership = lifecycle.beginAttempt(context: .init(tabID: tabID, persistentSessionID: nil))
+            var queued: AgentRunPendingInstruction? = usesProviderSuccessor ? nil : "queued follow-up"
+            let publication: AgentRunTerminalPublicationResult = .accepted(successorEpoch: nil)
+            let hooks = AgentRunTerminalSessionBinding.Hooks(
+                sealQuietCheckIn: { _, _, _, _ in trace.append("sealQuietCheckIn") },
+                flushPendingAssistantDelta: { trace.append("flushPendingAssistantDelta") },
+                finalizeStreamingItems: { trace.append("finalizeStreamingItems") },
+                finalizePendingToolCalls: { _ in trace.append("finalizePendingToolCalls") },
+                finalizeNonCodexTurnUsage: { trace.append("finalizeNonCodexTurnUsage") },
+                cancelPendingInteractions: { _ in trace.append("cancelPendingInteractions") },
+                finalizeAttachments: { _, _ in trace.append("finalizeAttachments") },
+                setAgentRunInactive: { trace.append("setAgentRunInactive") },
+                prepareTerminalPublication: { trace.append("prepareTerminalPublication") },
+                makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
+                updateBindings: { trace.append("updateBindings") },
+                notifyAgentTurnComplete: { trace.append("notifyAgentTurnComplete") },
+                scheduleSave: { trace.append("scheduleSave") },
+                publishTerminalCommit: { _, _ in
+                    trace.append("publishTerminalCommit")
+                    return publication
+                },
+                startFollowUpRun: { _ in trace.append("startFollowUpRun") },
+                onSelfCompactTerminalSettled: { _, _, _ in trace.append("onSelfCompactTerminalSettled") }
+            )
+            let binding = AgentRunTerminalSessionBinding(
+                tabID: tabID, lifecycle: lifecycle, hooks: hooks,
+                validatesOwnership: { candidate, runID in lifecycle.isCurrentAttempt(candidate, expectedRunID: runID) },
+                providerDrainGeneration: { 0 }, terminalTurnID: { nil },
+                queuedFollowUp: { queued }, setFollowUpPending: { _ in },
+                removeFirstQueuedFollowUp: {
+                    let next = queued
+                    queued = nil
+                    return next
+                },
+                appendError: { _ in },
+                finishActiveState: { candidate, _, _ in
+                    trace.append("finishActiveState")
+                    _ = lifecycle.endAttempt(ifCurrent: candidate)
+                },
+                retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { 0 },
+                assistantDeltaFlushGeneration: { 0 }, latestFailureText: { nil }
+            )
+            let successor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = usesProviderSuccessor ? .init(
+                id: UUID(), transitionKind: .relatedFollowUp,
+                consumeAfterPublication: { _, result in
+                    XCTAssertEqual(result, publication)
+                    trace.append("providerSuccessor")
+                    return true
+                }
+            ) : nil
+            let barrier = AgentRunTerminalCommitBarrier()
+            let revision = await barrier.commit(.init(
+                binding: binding, ownership: ownership, expectedRunID: nil, terminalState: .completed,
+                source: "test.terminalOrdering", attachmentDisposition: .deleteFiles,
+                finalizeNonCodexUsage: true, supportsFollowUp: !usesProviderSuccessor,
+                providerSuccessor: successor, notifyTurnComplete: true,
+                prepareProviderState: {
+                    trace.append("prepareProviderState")
+                    return nil
+                },
+                postCommit: { _, _ in trace.append("postCommit") }
+            ))
+            _ = try XCTUnwrap(revision)
+            let common = [
+                "flushPendingAssistantDelta", "finalizeStreamingItems", "finalizePendingToolCalls",
+                "finalizeNonCodexTurnUsage", "cancelPendingInteractions", "finalizeAttachments",
+                "sealQuietCheckIn", "prepareProviderState", "finishActiveState", "setAgentRunInactive",
+                "prepareTerminalPublication", "updateBindings", "notifyAgentTurnComplete", "scheduleSave",
+                "publishTerminalCommit"
+            ]
+            let successorOrder = usesProviderSuccessor ? ["providerSuccessor", "postCommit"] : ["postCommit", "startFollowUpRun"]
+            XCTAssertEqual(trace, common + successorOrder + ["onSelfCompactTerminalSettled"])
+        }
+    }
+
+    @MainActor
     private func exerciseTerminalCommit(preservingStaleInput preserve: Bool?, enqueue: Bool = false) async throws {
         let expected: AgentRunTerminalPublicationResult = preserve == nil ? .accepted(successorEpoch: nil) : .stale
         var starts = 0

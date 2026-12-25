@@ -446,6 +446,154 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertTrue(f.session.items.isEmpty)
     }
 
+    func testCrossChatStreamReroutingRoutesThroughNamedCommandAndRejectsStaleTarget() async throws {
+        let f = Fixture()
+        let origin = f.session
+        let target = AgentTabSession(tabID: UUID())
+        let workspaceID = try XCTUnwrap(origin.persistentSessionBindingIdentity?.workspaceID)
+        let targetRunID = UUID()
+        target.installPersistentSessionBinding(.init(tabID: target.tabID, sessionID: UUID(), workspaceID: workspaceID))
+        target.recordRestorationAuthoritative(.persistedPayloadApplied)
+        target.selectedAgent = .codexExec
+        target.installRunID(targetRunID)
+        target.runState = .running
+        let targetOwner = target.beginRunAttempt(source: "stream reroute target")
+        f.scope.replaceSessions([origin.tabID: origin, target.tabID: target])
+        let binding = try XCTUnwrap(target.persistentSessionBindingIdentity)
+        let command = AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: target.tabID, binding: binding, runID: targetRunID, runAttemptID: targetOwner.attemptID
+        )
+
+        await f.scope.stream.handleStreamResult(
+            .init(type: "final_content", text: "rerouted"),
+            session: origin, runID: targetRunID, runAttemptID: targetOwner.attemptID
+        )
+        XCTAssertTrue(origin.items.isEmpty)
+        XCTAssertEqual(target.items.map(\.text), ["rerouted"])
+
+        let accepted = await f.scope.stream.applyReroutedStreamResult(.init(type: "system", text: "direct"), to: command)
+        XCTAssertTrue(accepted)
+        let acceptedText = ["rerouted", "direct"]
+        XCTAssertEqual(target.items.map(\.text), acceptedText)
+
+        target.installPersistentSessionBinding(.init(tabID: target.tabID, sessionID: binding.sessionID, workspaceID: workspaceID))
+        let reboundOwner = target.beginRunAttempt(source: "rebound reroute target", attemptID: targetOwner.attemptID)
+        XCTAssertTrue(target.isCurrentRunAttemptForCurrentBinding(reboundOwner))
+        let staleResult = AIStreamResult(type: "system", text: "must not be appended")
+        let acceptedAfterRebind = await f.scope.stream.applyReroutedStreamResult(staleResult, to: command)
+        XCTAssertFalse(acceptedAfterRebind)
+        XCTAssertEqual(target.items.map(\.text), acceptedText)
+        let reboundCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: target.tabID, binding: try XCTUnwrap(target.persistentSessionBindingIdentity),
+            runID: targetRunID, runAttemptID: reboundOwner.attemptID
+        )
+
+        let recycled = AgentTabSession(tabID: target.tabID)
+        recycled.installPersistentSessionBinding(.init(tabID: recycled.tabID, sessionID: binding.sessionID, workspaceID: workspaceID))
+        recycled.recordRestorationAuthoritative(.persistedPayloadApplied)
+        recycled.selectedAgent = .codexExec
+        recycled.installRunID(targetRunID)
+        recycled.runState = .running
+        let recycledOwner = recycled.beginRunAttempt(source: "recycled reroute target", attemptID: targetOwner.attemptID)
+        f.scope.replaceSessions([origin.tabID: origin, recycled.tabID: recycled])
+        XCTAssertTrue(recycled.isCurrentRunAttemptForCurrentBinding(recycledOwner))
+        let acceptedAfterReplacement = await f.scope.stream.applyReroutedStreamResult(staleResult, to: reboundCommand)
+        XCTAssertFalse(acceptedAfterReplacement)
+        XCTAssertTrue(recycled.items.isEmpty)
+        XCTAssertEqual(target.items.map(\.text), acceptedText)
+
+        let recycledCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: recycled.tabID, binding: try XCTUnwrap(recycled.persistentSessionBindingIdentity),
+            runID: targetRunID, runAttemptID: recycledOwner.attemptID
+        )
+        let acceptedBeforeRelease = await f.scope.stream.applyReroutedStreamResult(.init(type: "final_content", text: "before release"), to: recycledCommand)
+        XCTAssertTrue(acceptedBeforeRelease)
+        f.scope.beginRetirement()
+        f.scope.replaceSessions([:])
+        XCTAssertTrue(f.scope.releaseWriterClaimsAfterDrain())
+        let acceptedAfterRelease = await f.scope.stream.applyReroutedStreamResult(staleResult, to: recycledCommand)
+        XCTAssertFalse(acceptedAfterRelease)
+        XCTAssertEqual(recycled.items.map(\.text), ["before release"])
+        XCTAssertTrue(origin.items.isEmpty)
+    }
+
+    nonisolated func testStreamToolMailboxAndTerminalCommitProceedWhileMainThreadIsBlocked() async throws {
+        let sessionRunsOnMainActor = true
+        try XCTSkipIf(sessionRunsOnMainActor, "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor.")
+
+        let mainBlocked = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+        DispatchQueue.main.async {
+            mainBlocked.signal()
+            releaseMain.wait()
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                mainBlocked.wait()
+                continuation.resume()
+            }
+        }
+        try await runOffMainStreamToolMailboxAndBarrierScenario()
+    }
+
+    @MainActor
+    private func runOffMainStreamToolMailboxAndBarrierScenario() async throws {
+        let f = Fixture()
+        let session = f.session
+        let runID = try XCTUnwrap(session.runID)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        await f.scope.stream.handleStreamResult(
+            .init(type: "final_content", text: "off-main stream"),
+            session: session, runID: runID, runAttemptID: owner.attemptID
+        )
+        XCTAssertEqual(session.items.map(\.text), ["off-main stream"])
+
+        @MainActor final class ToolTrace {
+            var events: [String] = []
+        }
+        let trace = ToolTrace()
+        let mailbox = AgentToolEventDeliveryMailbox()
+        let called: @MainActor @Sendable () -> Void = { trace.events.append("called") }
+        let completed: @MainActor @Sendable () -> Void = { trace.events.append("completed") }
+        mailbox.enqueue { await called() }
+        mailbox.enqueue { await completed() }
+        await mailbox.waitUntilIdle()
+        XCTAssertEqual(trace.events, ["called", "completed"])
+
+        let hooks = AgentRunTerminalSessionBinding.Hooks(
+            flushPendingAssistantDelta: { f.scope.stream.flushPendingAssistantDelta(session) },
+            finalizeStreamingItems: { f.scope.stream.finalizeStreamingItems(in: session) },
+            finalizePendingToolCalls: { _ in }, finalizeNonCodexTurnUsage: {},
+            cancelPendingInteractions: { _ in }, finalizeAttachments: { _, _ in },
+            setAgentRunInactive: {}, prepareTerminalPublication: {},
+            makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
+            updateBindings: {}, notifyAgentTurnComplete: {}, scheduleSave: {},
+            publishTerminalCommit: { _, _ in .accepted(successorEpoch: nil) },
+            startFollowUpRun: { _ in }
+        )
+        let binding = AgentRunTerminalSessionBinding(
+            tabID: session.tabID, lifecycle: session.runLifecycle, hooks: hooks,
+            validatesOwnership: { owner, runID in session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) },
+            providerDrainGeneration: { 0 }, terminalTurnID: { nil },
+            queuedFollowUp: { nil }, setFollowUpPending: { _ in }, removeFirstQueuedFollowUp: { nil },
+            appendError: { _ in },
+            finishActiveState: { owner, state, source in
+                _ = session.endRunAttempt(ifCurrent: owner, source: source)
+                session.runState = state
+            },
+            retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { session.sourceItemsRevision },
+            assistantDeltaFlushGeneration: { session.assistantDeltaFlushGeneration }, latestFailureText: { nil }
+        )
+        let revision = await AgentRunTerminalCommitBarrier().commit(.init(
+            binding: binding, ownership: owner, expectedRunID: runID, terminalState: .completed,
+            source: "test.blockedMain", attachmentDisposition: .deleteFiles,
+            finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: false
+        ))
+        XCTAssertNotNil(revision)
+        XCTAssertEqual(session.runState, .completed)
+    }
+
     func testBufferedDeltaRetainsScopeWithoutPresenterButNotAcrossRebind() async throws {
         for rebind in [false, true] {
             var fixture: Fixture? = Fixture()
