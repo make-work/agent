@@ -103,14 +103,15 @@ extension WindowRoutingService {
                         windowID: target.windowID,
                         frozenFileToolAuthority: expectedFileAuthority
                     )
-                    for window in windowStates.allWindows where window.windowID != target.windowID {
-                        _ = window.mcpServer.clearNonRunScopedBinding(route: window.mcpServer.routeResources, forConnection: connectionID)
+                    for window in windowStates.routingInventory.snapshot.windows where window.windowID != target.windowID {
+                        _ = window.route.clearNonRunScopedBinding(forConnection: connectionID)
                     }
                     bindingChanged.withLock { $0 = true }
                 }
                 guard didBind else {
                     throw staleBindTargetError()
                 }
+                await targetWindow.mcpServer.routeResources.settleRoutingPublications()
             } else {
                 guard bindTargetIsCurrent(target, currentness: currentness) else {
                     throw staleBindTargetError()
@@ -130,8 +131,9 @@ extension WindowRoutingService {
                     workspaceID: target.workspaceID,
                     windowID: target.windowID
                 )
-                for window in await windowStates.allWindows where window.windowID != target.windowID {
-                    _ = await window.mcpServer.clearNonRunScopedBinding(route: window.mcpServer.routeResources, forConnection: connectionID)
+                await targetWindow.mcpServer.routeResources.settleRoutingPublications()
+                for window in windowStates.routingInventory.snapshot.windows where window.windowID != target.windowID {
+                    _ = window.route.clearNonRunScopedBinding(forConnection: connectionID)
                 }
                 bindingChanged.withLock { $0 = true }
             }
@@ -1155,6 +1157,7 @@ extension WindowRoutingService {
                             workspaceID: workspaceID,
                             windowID: targetWindowID
                         )
+                        await targetWindow.mcpServer.routeResources.settleRoutingPublications()
                         return true
                     }
 
@@ -1234,6 +1237,7 @@ extension WindowRoutingService {
                                 workspaceID: workspaceID,
                                 windowID: targetWindowID
                             )
+                            await targetWindow.mcpServer.routeResources.settleRoutingPublications()
                             return true
                         }
                     } else {

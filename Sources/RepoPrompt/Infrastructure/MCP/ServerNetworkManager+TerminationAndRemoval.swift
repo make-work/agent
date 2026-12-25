@@ -464,7 +464,7 @@ extension ServerNetworkManager {
     /// Drain only the exact registration's discovery sockets. A successor may
     /// already be using the same provider session, so never block that session.
     func drainWindowDiscoveryChildren(ownedBy receipt: MCPRunRoutingCleanupReceipt) async {
-        guard receipt.managerIdentity == ObjectIdentifier(self), receipt.routeOwner?.identity.kind == .legacyWindow else { return }
+        guard receipt.managerIdentity == ObjectIdentifier(self), receipt.routeOwner != nil else { return }
         let children = runCleanupOwnershipByConnectionID.compactMap { id, owner in
             owner.policyID == receipt.policyID ? runCatalogSocketIncarnation(for: id) : nil
         }
@@ -732,9 +732,13 @@ extension ServerNetworkManager {
         closeContext: MCPConnectionCloseContext,
         responseDeliverySnapshot: MCPResponseDeliverySnapshot?
     ) async -> Bool {
-        if let independentOwner, independentOwner.identity.kind == .independent {
-            guard let runID = detachContextBuilderRunID, let run = independentOwner.contextBuilderRuns[runID] else { return false }
-            return run.detach(connectionID: connectionID, close: closeContext, delivery: responseDeliverySnapshot)
+        if let independentOwner {
+            if let runID = detachContextBuilderRunID, let run = independentOwner.contextBuilderRuns[runID] {
+                return run.detach(connectionID: connectionID, close: closeContext, delivery: responseDeliverySnapshot)
+            }
+            if !WindowStatesManager.shared.allWindows.contains(where: { $0.mcpServer.routeResources === independentOwner }) {
+                return false
+            }
         }
         let windows = WindowStatesManager.shared.allWindows
         let targets: [WindowState]

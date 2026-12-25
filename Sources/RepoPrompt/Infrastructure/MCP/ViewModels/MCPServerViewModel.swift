@@ -602,7 +602,13 @@ final class MCPServerViewModel: ObservableObject {
     private lazy var windowToolRuntime = makeWindowToolRuntime(route: routeResources)
     @MainActor
     func makeWindowToolRuntime(route routeResources: MCPHostRouteResources, independentFileReads: Set<String> = []) -> MCPAppToolBinder {
-        routeResources.makeToolBinder(service: service, validateInvocation: validateInvocation, independentFileReads: independentFileReads) { [weak self, windowID = routeResources.identity.routeID] name, freshnessPolicy, args, implementation in
+        let allowsWindowFallback = routeResources === self.routeResources && independentFileReads.isEmpty
+        return routeResources.makeToolBinder(
+            service: service,
+            validateInvocation: validateInvocation,
+            independentFileReads: independentFileReads,
+            allowsWindowFallback: allowsWindowFallback
+        ) { [weak self, windowID = routeResources.identity.routeID] name, freshnessPolicy, args, implementation in
             // Unmigrated preparation still requires its real physical/presentation owner.
             guard let self else {
                 throw MCPError.internalError("Window deallocated while executing \(name)")
@@ -682,9 +688,11 @@ final class MCPServerViewModel: ObservableObject {
     lazy var windowToolCatalogService = makeToolCatalog(route: routeResources)
     private var cancellables: Set<AnyCancellable> = []
 
-    /// The legacy presentation delegates resource ownership to the same window-free route owner.
+    /// The presentation delegates resource ownership to the same window-free route owner.
     @MainActor
     let routeResources: MCPHostRouteResources
+    let tabClientResources: MCPTabClientResources?
+    let releaseTabClientLeases: (@Sendable () async -> Void)?
     @MainActor
     let contextBuilderTeardownPublicationCoordinator = ContextBuilderTeardownPublicationCoordinator()
 
@@ -755,6 +763,8 @@ final class MCPServerViewModel: ObservableObject {
         domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient? = nil,
         domainReadSideEffectCoordinator: DomainReadSideEffectCoordinator? = nil,
         domainReadRuntimeIdentity: DomainRuntimeIdentity? = nil,
+        tabClientResources: MCPTabClientResources? = nil,
+        releaseTabClientLeases: (@Sendable () async -> Void)? = nil,
         validateInvocation: @escaping MCPToolInvocationValidator = { context, windowID, serverIdentity in
             await ServerNetworkManager.shared.validateToolInvocationContext(
                 context,
@@ -774,8 +784,11 @@ final class MCPServerViewModel: ObservableObject {
         self.ensureGitDataRootLoaded = ensureGitDataRootLoaded
         self.domainRoutingCoordinator = domainRoutingCoordinator
         self.routeResources = routeResources ?? MCPHostRouteResources(
-            identity: .legacyWindow(windowID), coordinator: domainRoutingCoordinator
+            identity: MCPHostRouteIdentity(id: UUID(), routeID: windowID, kind: .independent),
+            coordinator: domainRoutingCoordinator
         )
+        self.tabClientResources = tabClientResources
+        self.releaseTabClientLeases = releaseTabClientLeases
         precondition(self.routeResources.identity.routeID == windowID)
         precondition(self.routeResources.coordinator === domainRoutingCoordinator)
         self.domainWorkspaceAuthorityClient = domainWorkspaceAuthorityClient

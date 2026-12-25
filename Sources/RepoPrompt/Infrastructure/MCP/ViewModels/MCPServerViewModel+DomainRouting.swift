@@ -458,6 +458,7 @@ extension MCPServerViewModel {
     func unregisterDomainRoutingWindow() async {
         routeResources.closeDomainAdmission()
         domainReadAppExecutionContexts.removeAll()
+        await releaseTabClientLeases?()
         await routeResources.closeDomainRoute()
     }
 }

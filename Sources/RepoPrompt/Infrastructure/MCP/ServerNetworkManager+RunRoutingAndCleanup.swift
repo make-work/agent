@@ -930,9 +930,7 @@ extension ServerNetworkManager {
             pendingPoliciesByClient[key]?.removeAll { $0.id == receipt.policyID }
             if pendingPoliciesByClient[key]?.isEmpty == true { pendingPoliciesByClient.removeValue(forKey: key) }
         }
-        if routeOwner.identity.kind == .legacyWindow {
-            await drainWindowDiscoveryChildren(ownedBy: receipt)
-        }
+        await drainWindowDiscoveryChildren(ownedBy: receipt)
         let connections = runCleanupOwnershipByConnectionID.compactMap { $0.value.policyID == receipt.policyID ? $0.key : nil }
         for connectionID in connections {
             guard runIDByConnectionID[connectionID] == runID else { continue }

@@ -1434,8 +1434,9 @@ extension MCPServerViewModel {
         }
         return MCPAppToolCatalogRegistration(
             windowID: routeResources.identity.routeID,
-            routeToolSupport: routeResources.identity.kind == .independent
-                ? .restricted(supportedToolNames: (fileReads?.boundToolNames ?? []).union([MCPWindowToolName.history])) : .unrestricted,
+            routeToolSupport: fileReads.map {
+                .restricted(supportedToolNames: $0.boundToolNames.union([MCPWindowToolName.history]))
+            } ?? .unrestricted,
             runtime: runtime,
             context: context,
             selection: selection,

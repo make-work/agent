@@ -11,6 +11,8 @@ import RepoPromptWorkspaceCore
 
 /// What a route needs to serve an outside app, which brings no Agent session of its own.
 struct MCPTabClientResources {
+    typealias ProvidersFactory = @MainActor () async throws -> MCPTabProviders
+
     let store: DomainWorkspaceStore
     let settings: GlobalSettingsStore
     /// The workspace's loaded folders. Whoever supplies the lease keeps and releases it.
@@ -19,7 +21,7 @@ struct MCPTabClientResources {
     let checkout: @Sendable (_ sessionID: UUID, DomainContextIdentity) -> (state: AgentSessionWorktreeBindingState, generation: UInt64)
     /// Finds the checkout of a chat that isn't loaded, so that `checkout` knows it.
     var loadCheckout: @Sendable (_ sessionID: UUID, DomainContextIdentity) async -> Void = { _, _ in }
-    let providers: @MainActor () async throws -> MCPTabProviders
+    let providers: ProvidersFactory
     /// The Git diff files that a client's own `git` calls offered it for selection.
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
     let tokenCounts = MCPTabTokenCounts()
@@ -42,12 +44,108 @@ struct MCPTabClientResources {
     }
 }
 
+/// Caches `keepsAvailableFolders: true` workspace leases for outside-app calls on a window route,
+/// renewing a lease when its roots change or a missing folder returns.
+private actor MCPTabClientLeaseCache {
+    private struct Entry {
+        let lease: AgentHostWorkspaceResources.Lease
+        let attachment: AgentHostWorkspaceResources.RuntimeAttachment?
+        let paths: [String]
+    }
+
+    private let store: DomainWorkspaceStore
+    private let contexts: DomainContextStore
+    private let settings: GlobalSettingsStore
+    private let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
+    private let fallbackFileStore: WorkspaceFileContextStore
+    private var entries: [UUID: Entry] = [:]
+
+    init(
+        store: DomainWorkspaceStore,
+        contexts: DomainContextStore,
+        settings: GlobalSettingsStore,
+        workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?,
+        fallbackFileStore: WorkspaceFileContextStore
+    ) {
+        self.store = store
+        self.contexts = contexts
+        self.settings = settings
+        self.workspaceRuntimeRegistry = workspaceRuntimeRegistry
+        self.fallbackFileStore = fallbackFileStore
+    }
+
+    func lease(for context: DomainContextIdentity) async throws -> AgentHostWorkspaceResources.Lease {
+        let workspaceID = context.workspaceID
+        let snapshot: DomainWorkspaceSnapshot? = if let canonical = await store.canonicalWorkspaceSnapshot(workspaceID) {
+            canonical
+        } else {
+            await store.workspaceSnapshot(workspaceID)
+        }
+        guard let snapshot, snapshot.health != .removed else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        let paths = snapshot.document.metadata.canonicalLoadableRepoPaths
+        if let cached = entries[workspaceID], cached.lease.rootsAreCurrent, cached.paths == paths {
+            if cached.lease.hasEveryFolder {
+                return cached.lease
+            }
+            let loaded = Set(cached.lease.roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
+            let missing = paths.filter { !loaded.contains($0) }
+            let probe = WorkspaceRootDirectoryProbe()
+            var anyReturned = false
+            for path in missing {
+                if (try? await probe.run(paths: [path], attemptID: UUID(), checkpoint: nil)) == nil {
+                    anyReturned = true
+                    break
+                }
+            }
+            if !anyReturned {
+                return cached.lease
+            }
+        }
+        let resources: AgentHostWorkspaceResources = if let workspaceRuntimeRegistry {
+            await AgentHostWorkspaceResources.attach(
+                workspaceID: workspaceID, rootPaths: paths, registry: workspaceRuntimeRegistry, contexts: contexts
+            )
+        } else {
+            await AgentHostWorkspaceResources(files: fallbackFileStore, contexts: contexts)
+        }
+        let fileSystemSettings = settings.fileSystemSettingsSnapshot()
+        do {
+            let lease = try await resources.prepareVisibleWorkspace(
+                snapshot, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: true, isCurrent: { true }
+            )
+            let previous = entries.updateValue(
+                Entry(lease: lease, attachment: await resources.runtimeAttachment, paths: paths),
+                forKey: workspaceID
+            )
+            if let previous {
+                await previous.lease.release()
+                await previous.attachment?.release()
+            }
+            return lease
+        } catch {
+            await resources.releaseRuntimeAttachment()
+            throw error
+        }
+    }
+
+    func releaseAll() async {
+        let drained = entries
+        entries.removeAll()
+        for entry in drained.values {
+            await entry.lease.release()
+            await entry.attachment?.release()
+        }
+    }
+}
+
 extension MCPTabClientResources {
     /// Serves the checkouts the app's own chats work in.
     init(
         store: DomainWorkspaceStore, settings: GlobalSettingsStore, chats: AgentSessionRuntimeStore,
         lease: @escaping @Sendable (DomainContextIdentity) async throws -> AgentHostWorkspaceResources.Lease,
-        providers: @escaping @MainActor () async throws -> MCPTabProviders
+        providers: @escaping ProvidersFactory
     ) {
         self.init(store: store, settings: settings, lease: lease, checkout: { sessionID, context in
             let checkout = chats.checkout(of: sessionID, in: context.workspaceID)
@@ -59,6 +157,33 @@ extension MCPTabClientResources {
             }
         }, providers: providers)
     }
+
+    /// Window-backed outside-app resources using cached `keepsAvailableFolders: true` leases.
+    static func window(
+        store: DomainWorkspaceStore,
+        contexts: DomainContextStore,
+        settings: GlobalSettingsStore,
+        chats: AgentSessionRuntimeStore = .shared,
+        apiSettings: APISettingsViewModel,
+        workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?,
+        fallbackFileStore: WorkspaceFileContextStore
+    ) -> (resources: MCPTabClientResources, releaseLeases: @Sendable () async -> Void) {
+        let cache = MCPTabClientLeaseCache(
+            store: store,
+            contexts: contexts,
+            settings: settings,
+            workspaceRuntimeRegistry: workspaceRuntimeRegistry,
+            fallbackFileStore: fallbackFileStore
+        )
+        let resources = MCPTabClientResources(
+            store: store,
+            settings: settings,
+            chats: chats,
+            lease: { context in try await cache.lease(for: context) },
+            providers: { try await MCPTabProviders(settings: apiSettings) }
+        )
+        return (resources, { await cache.releaseAll() })
+    }
 }
 
 extension MCPHostRouteResources {
@@ -67,7 +192,7 @@ extension MCPHostRouteResources {
     /// tool without a tab. `context_builder` also binds the app to that tab, and works in a new one
     /// when none is named. Returns true when admitted as a tabless outside-app call.
     nonisolated func admitTabClient(
-        _ invocation: ToolInvocationContext, args: [String: Value], workspaceID: UUID, resources: MCPTabClientResources
+        _ invocation: ToolInvocationContext, args: [String: Value], workspaceID: UUID?, resources: MCPTabClientResources
     ) async throws -> Bool {
         let metadata = invocation.metadata, name = invocation.toolName
         guard let connectionID = metadata.connectionID,
@@ -82,10 +207,13 @@ extension MCPHostRouteResources {
             if bound.runID == nil, let hint = metadata.tabContextHint,
                hint.tabID != bound.tabID || hint.workspaceID.map({ $0 != bound.workspaceID }) == true
             {
-                throw MCPError.invalidParams(MCPServerViewModel.tabContextConflictMessage(toolName: name, hint: hint, bound: bound))
+                throw MCPError.invalidParams(MCPToolOrigin.tabContextConflictMessage(toolName: name, hint: hint, bound: bound))
             }
             await followChat(invocation, resources: resources)
             return false
+        }
+        guard let workspaceID else {
+            throw MCPError.invalidParams(MCPBoundTab.unboundRefusalMessage(tool: tool, name: name))
         }
         let buildsContext = tool == .contextBuilder
         let isCurrent: @Sendable () async -> Bool = { [self] in
@@ -198,7 +326,7 @@ extension MCPBoundTab {
         if tool == .agentRun {
             return "agent_run.start requires an explicit tab context, an exact run-scoped tab, or an explicit request-scoped window route."
         }
-        return MCPServerViewModel.tabContextRoutingErrorMessage(toolName: name)
+        return MCPToolOrigin.tabContextRoutingErrorMessage(toolName: name)
     }
 
     func execute(name: String, args: [String: Value], resources: MCPTabClientResources) async throws -> Value {
@@ -485,7 +613,7 @@ extension MCPBoundTab {
             ensureGitDataRoot: { try await gitDataRoot(of: workspace, source: source, resources: resources) },
             commitArtifacts: { candidates in
                 guard hasTab else {
-                    throw MCPError.invalidParams(MCPServerViewModel.tabContextRoutingErrorMessage(toolName: MCPWindowToolName.git))
+                    throw MCPError.invalidParams(MCPToolOrigin.tabContextRoutingErrorMessage(toolName: MCPWindowToolName.git))
                 }
                 let merge: MCPTabFiles.SelectionChange = {
                     WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: $0, candidates: candidates).selection

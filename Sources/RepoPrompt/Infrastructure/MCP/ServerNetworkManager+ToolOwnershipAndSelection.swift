@@ -565,22 +565,14 @@ extension ServerNetworkManager {
         #endif
 
         var cancelledCount = 0
+        var seenOwners: Set<ObjectIdentifier> = []
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        for owner in independent {
+        let windowRoutes = MCPRoutingInventory.shared.snapshot.windows.map(\.route)
+        for owner in independent + windowRoutes where seenOwners.insert(ObjectIdentifier(owner)).inserted {
             let runtime = owner.toolExecutionRuntime
-            let executionIDs = await runtime.executionIDs(connectionID: connectionID)
-            for id in executionIDs where await runtime.cancelToolExecution(executionID: id, reason: reason) {
+            let executionIDs = runtime.executionIDs(connectionID: connectionID)
+            for id in executionIDs where runtime.cancelToolExecution(executionID: id, reason: reason) {
                 cancelledCount += 1
-            }
-        }
-        if !MCPRoutingInventory.shared.snapshot.windows.isEmpty {
-            // Per-call route overrides may differ from the connection's assigned window.
-            let windows = await WindowStatesManager.shared.allWindows
-            for window in windows {
-                cancelledCount += await window.mcpServer.cancelActiveToolsForConnection(
-                    connectionID: connectionID,
-                    reason: reason
-                )
             }
         }
 

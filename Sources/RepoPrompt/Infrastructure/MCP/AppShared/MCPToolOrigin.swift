@@ -15,6 +15,45 @@ enum MCPToolOrigin {
     case discoveryRun(any MCPDiscoveryRegistration)
     /// An outside app bound to a tab, or calling a workspace-level tool without one.
     case boundTab(MCPBoundTab)
+
+    static func tabContextRoutingErrorMessage(
+        toolName: String,
+        runPurpose: MCPRunPurpose? = nil
+    ) -> String {
+        switch runPurpose {
+        case .agentModeRun:
+            return "RepoPrompt could not route \(toolName) to the active Agent Mode run. " +
+                "Retry the tool call once. If it fails again, tell the user the RepoPrompt connection failed and ask them to restart this Agent Mode run."
+        case .discoverRun:
+            // Discovery connections cannot call bind_context; never suggest it.
+            return "No tab context is bound for \(toolName) in this Context Builder discovery run. " +
+                "Retry the tool call once. If it fails again, stop and report that the RepoPrompt connection lost its Context Builder routing."
+        case .unknown, nil:
+            break
+        }
+        return "No tab context is bound for \(toolName). To resolve:\n" +
+            "• Call 'bind_context' with op='list' to see available windows and context_id values\n" +
+            "• Call 'bind_context' with op='bind' and a context_id to bind this connection to a tab context\n" +
+            "• Or pass a matching explicit tab context hint for this tool call"
+    }
+
+    static func tabContextConflictMessage(
+        toolName: String, hint: MCPTabContextHint, bound: MCPTabContextSnapshot
+    ) -> String {
+        var conflicts: [String] = []
+        if hint.tabID != bound.tabID {
+            conflicts.append("context_id hint=\(hint.tabID), bound=\(bound.tabID)")
+        }
+        if let workspaceID = hint.workspaceID, workspaceID != bound.workspaceID {
+            conflicts.append("workspace_id hint=\(workspaceID), bound=\(bound.workspaceID?.uuidString ?? "none")")
+        }
+        if let windowID = hint.windowID, windowID != bound.windowID {
+            conflicts.append("window_id hint=\(windowID), bound=\(bound.windowID)")
+        }
+        return "Explicit tab context hint for \(toolName) conflicts with this connection's authoritative " +
+            "tab-context binding: \(conflicts.joined(separator: "; ")); clear or intentionally rebind " +
+            "the connection before targeting a different tab context."
+    }
 }
 
 /// The tab an outside app was bound to when its call arrived, or its workspace alone when a

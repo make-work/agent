@@ -154,7 +154,8 @@ actor MCPToolCatalogReadiness {
             case let .available(owner):
                 let active = await owner.hasActiveCatalog()
                 guard !owner.isClosing else { return nil }
-                return WindowRegistrationState(toolsEnabled: active, toolsRequested: true)
+                let requested = MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.toolsRequested ?? true
+                return WindowRegistrationState(toolsEnabled: active, toolsRequested: requested)
             case .unregistered:
                 return MCPRoutingInventory.shared.snapshot.window(withID: windowID).map {
                     WindowRegistrationState(toolsEnabled: $0.toolsEnabled, toolsRequested: $0.toolsRequested)

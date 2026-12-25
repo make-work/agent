@@ -25,17 +25,29 @@ extension AgentSessionRuntimeHost {
 
 extension MCPHostRouteResources {
     /// `tabClients` serves outside apps. Without it, the route accepts only calls from runs.
+    @discardableResult
     func registerHostCapabilities(
         service: MCPService, workspaceID: UUID, tabClients: MCPTabClientResources? = nil
-    ) async throws {
+    ) async throws -> MCPDomainToolRegistrationHandle {
+        try await registerHostCapabilities(service: service, workspaceID: { workspaceID }, tabClients: tabClients)
+    }
+
+    /// Registers the independent host catalog with a dynamic workspace resolver for window routes.
+    @discardableResult
+    func registerHostCapabilities(
+        service: MCPService,
+        workspaceID: @escaping @Sendable () -> UUID?,
+        tabClients: MCPTabClientResources? = nil,
+        runRouting: RunRouting? = nil
+    ) async throws -> MCPDomainToolRegistrationHandle {
         guard identity.kind == .independent,
-              await ensureRegistered(workspaceID: workspaceID, contextID: nil, revision: 0) != nil
+              await ensureRegistered(workspaceID: workspaceID(), contextID: nil, revision: 0) != nil
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        if usesHostCapabilities, await hasActiveCatalog() {
+        if usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog() {
             guard hasHostTransport(service) else { throw RegistrationFailure.differentCatalog }
-            return
+            return existing
         }
         let fileTools = MCPIndependentHostCapabilities.fileTools
         let binder = makeToolBinder(
@@ -50,7 +62,7 @@ extension MCPHostRouteResources {
                 : MCPIndependentHostCapabilities.hostTools.union(MCPIndependentHostCapabilities.TabClientTool.allCases.map(\.rawValue)),
             admitTabClient: { [weak self] invocation, args in
                 guard let self, let tabClients else { return false }
-                return try await admitTabClient(invocation, args: args, workspaceID: workspaceID, resources: tabClients)
+                return try await admitTabClient(invocation, args: args, workspaceID: workspaceID(), resources: tabClients)
             },
             captureIndependentOrigin: { [weak self] invocation in
                 guard let origin = self?.canonicalHostInvocation(invocation.metadata) else { return nil }
@@ -83,7 +95,7 @@ extension MCPHostRouteResources {
                 }
                 guard let self else { return try await refuseSupersededOrigin() }
                 let invocation = try MCPInvocationContextBridge.require(toolName: name, expectedWindowID: identity.routeID)
-                let origin = await toolOrigin(invocation, unboundWorkspaceID: tabClients == nil ? nil : workspaceID)
+                let origin = await toolOrigin(invocation, unboundWorkspaceID: tabClients == nil ? nil : workspaceID())
                 if case let .discoveryRun(discovery) = origin {
                     return try await discovery.execute(name: name, args: args, invocation: invocation)
                 }
@@ -159,17 +171,21 @@ extension MCPHostRouteResources {
                 await MCPAskUserPresentationCoordinator.shared.cancel(requestID: requestID)
             }
         )
+        let routeToolSupport: MCPRouteToolSupport = tabClients == nil
+            ? MCPIndependentHostCapabilities.independentRouteToolSupport
+            : .unrestricted
         do {
-            _ = try await registerCatalog(MCPAppToolCatalogRegistration(
-                windowID: identity.routeID, routeToolSupport: MCPIndependentHostCapabilities.independentRouteToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
-                hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
+            return try await registerCatalog(MCPAppToolCatalogRegistration(
+                windowID: identity.routeID, routeToolSupport: routeToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
+                runRouting: runRouting, hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
                     self?.canonicalHostCatalogObserver(metadata)
                 }
             ))
         } catch RegistrationFailure.differentCatalog {
-            guard usesHostCapabilities, await hasActiveCatalog(), hasHostTransport(service) else {
+            guard usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog(), hasHostTransport(service) else {
                 throw RegistrationFailure.differentCatalog
             }
+            return existing
         }
     }
 

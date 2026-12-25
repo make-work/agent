@@ -526,6 +526,7 @@ extension MCPServerViewModel {
             if let handle = routeResources.catalogHandle {
                 await unregisterWindowToolRegistration(handle)
             }
+            await releaseTabClientLeases?()
             await service.leave(windowID: windowID)
             await service.refreshState()
             return intentGeneration == toolRegistrationIntentGeneration && !windowToolsRequested
@@ -567,7 +568,18 @@ extension MCPServerViewModel {
                     throw windowToolRegistrationFailureForTesting
                 }
             #endif
-            let handle = try await routeResources.registerCatalog(windowToolCatalogService)
+            let handle: MCPDomainToolRegistrationHandle
+            if let tabClientResources {
+                let targetWindowID = windowID
+                handle = try await routeResources.registerHostCapabilities(
+                    service: service,
+                    workspaceID: { MCPRoutingInventory.shared.snapshot.window(withID: targetWindowID)?.workspaceID },
+                    tabClients: tabClientResources,
+                    runRouting: makeRunRouting(route: routeResources)
+                )
+            } else {
+                handle = try await routeResources.registerCatalog(windowToolCatalogService)
+            }
             #if DEBUG
                 await afterWindowToolRegistrationBeforeRetentionForTesting?()
             #endif

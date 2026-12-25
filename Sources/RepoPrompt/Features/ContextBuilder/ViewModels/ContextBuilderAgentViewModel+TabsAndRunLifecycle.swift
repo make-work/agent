@@ -9,6 +9,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptInstrumentation
+import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -950,6 +951,19 @@ extension ContextBuilderAgentViewModel {
             }
 
             activeAgentRuns.insert(runID)
+            if let tabClientResources = mcpServer.tabClientResources {
+                let policyID = await lease.originatingRoutingCleanupReceipts()?.last?.policyID
+                mcpServer.routeResources.contextBuilderRuns[runID] = WindowContextBuilderDiscoveryRegistration(
+                    runID: runID,
+                    tabID: record.tabID,
+                    policyID: policyID,
+                    allowQuestions: runBehavior.allowClarifyingQuestions,
+                    questionTimeoutSeconds: runBehavior.questionTimeoutSeconds,
+                    viewModel: self,
+                    route: mcpServer.routeResources,
+                    resources: tabClientResources
+                )
+            }
             if let workspaceContext = record.workspaceContext {
                 guard let clientName = record.agentKind.mcpClientNameHint else {
                     return .failed("Failed to identify the nested Context Builder MCP client.")
@@ -1091,5 +1105,113 @@ extension ContextBuilderAgentViewModel {
             #endif
             return terminalOutcome
         }
+    }
+}
+
+/// Bridges a UI-launched Context Builder discovery child onto the independent host route.
+@MainActor
+private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegistration {
+    let runID: UUID
+    let tabID: UUID
+    private(set) var policyID: UUID?
+    let allowQuestions: Bool
+    let questionTimeoutSeconds: TimeInterval
+    weak var viewModel: ContextBuilderAgentViewModel?
+    let route: MCPHostRouteResources
+    let resources: MCPTabClientResources
+
+    init(
+        runID: UUID,
+        tabID: UUID,
+        policyID: UUID?,
+        allowQuestions: Bool,
+        questionTimeoutSeconds: TimeInterval,
+        viewModel: ContextBuilderAgentViewModel,
+        route: MCPHostRouteResources,
+        resources: MCPTabClientResources
+    ) {
+        self.runID = runID
+        self.tabID = tabID
+        self.policyID = policyID
+        self.allowQuestions = allowQuestions
+        self.questionTimeoutSeconds = questionTimeoutSeconds
+        self.viewModel = viewModel
+        self.route = route
+        self.resources = resources
+    }
+
+    var toolSupport: MCPRouteToolSupport {
+        guard viewModel?.activeAgentRuns.contains(runID) == true else { return .none }
+        var names = MCPIndependentHostCapabilities.fileTools.union([
+            MCPWindowToolName.manageSelection, MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext, MCPWindowToolName.git
+        ])
+        if allowQuestions { names.insert(MCPWindowToolName.askUser) }
+        return .restricted(supportedToolNames: names.subtracting(DiscoverMCPToolPolicy.restrictedTools), projections: [
+            MCPWindowToolName.prompt: .init(operations: ["get", "set", "append", "clear"], allowedParameters: ["op", "text"]),
+            MCPWindowToolName.workspaceContext: .init(operations: ["snapshot"], allowedParameters: ["op", "include", "path_display"])
+        ])
+    }
+
+    func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool {
+        connection.runID == runID && viewModel?.activeAgentRuns.contains(runID) == true
+    }
+
+    func blocksSettlement(of _: ObjectIdentifier) -> Bool {
+        false
+    }
+
+    func validatedLookup() async throws -> WorkspaceLookupContext {
+        .visibleWorkspace
+    }
+
+    func execute(name: String, args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
+        guard let viewModel, viewModel.activeAgentRuns.contains(runID) else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        if name == MCPWindowToolName.askUser {
+            let parsed = try MCPAskUserToolProvider.parseAskUserInteraction(
+                args: args,
+                defaultTimeout: DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds ?? questionTimeoutSeconds
+            )
+            let result = try await MCPAskUserToolProvider.withAgentQuestionPresentation(
+                requestID: DomainInteractionPresentationContext.requestID
+            ) {
+                try await viewModel.askUserInteraction(tabID: tabID, interaction: parsed.interaction, runID: runID)
+            }
+            return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
+        }
+        let connection = try route.fileReadConnection(metadata: invocation.metadata)
+        let handle = try await route.fileReadHandle(for: connection)
+        return try await MCPBoundTab(
+            route: route, invocation: invocation, connection: connection, handle: handle
+        ).execute(name: name, args: args, resources: resources)
+    }
+
+    func didCommit(connectionID _: UUID, receipt: MCPRunRoutingCleanupReceipt) {
+        guard receipt.routeOwner === route, receipt.runID == runID else { return }
+        policyID = receipt.policyID
+    }
+
+    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool {
+        guard let viewModel else { return false }
+        let didDetach = viewModel.mcpServer.detachContextBuilderTabContextForDiscoveryTeardown(
+            route: route, connectionID: connectionID, runID: runID
+        )
+        let isOrderlyPeerEOF = close.reason == MCPTransportTerminalCause.peerEOF.rawValue && close.initiator == .peer
+        let outcome: ContextBuilderTeardownPublicationOutcome = if didDetach {
+            if isOrderlyPeerEOF {
+                .peerEOFDetached
+            } else if delivery?.acceptedRequestsFullyResponded == true {
+                .detachedAfterResponseDeliveryDrained(reason: close.reason)
+            } else {
+                .detachedWithoutOrderlyPeerEOF(reason: close.reason)
+            }
+        } else {
+            .resolvedWithoutPeerEOFDetachment(reason: close.reason)
+        }
+        viewModel.mcpServer.contextBuilderTeardownPublicationCoordinator.publish(
+            outcome, runID: runID, connectionID: connectionID
+        )
+        return didDetach
     }
 }
