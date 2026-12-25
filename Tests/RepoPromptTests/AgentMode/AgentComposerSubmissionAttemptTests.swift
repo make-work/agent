@@ -1922,7 +1922,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             let drafts = agent.draftRuntime
             drafts.unsentTextStore = AgentUnsentTextStore()
             await drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
-            agent.persistenceRuntime.debounce = { try await Task.sleep(for: .seconds(60)) }
+            // Keep the normal debounce so a newer save can supersede the immediate queue write.
             session.selectedAgent = .claudeCode
             session.installRunID(UUID())
             let ownership = session.beginRunAttempt(source: "queued-send")
@@ -1932,10 +1932,12 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                 _ = session.endRunAttempt(ifCurrent: ownership, source: "queued-send")
             }
 
-            /// Saves the chat, then reads both files as a restarted app would.
-            func restart() async throws -> (unsent: [AgentQueuedDraft], rows: Int) {
-                session.isDirty = true
-                await agent.persistenceRuntime.flushSave(for: session.tabID)
+            /// Read both files as a restarted app would, optionally taking a save at the current dispatch step.
+            func restart(save: Bool = true) async throws -> (unsent: [AgentQueuedDraft], rows: Int) {
+                if save {
+                    session.isDirty = true
+                    await agent.persistenceRuntime.flushSave(for: session.tabID)
+                }
                 await drafts.unsentTextStore.flushAll()
                 let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
                 let chat = try XCTUnwrap(saved)
@@ -1957,6 +1959,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
             try await AsyncTestWait.waitUntil("the queued message is saved", timeout: 5) { !session.isDirty }
             await agent.persistenceRuntime.waitForInFlightSave(sessionID: sessionID)
+            let queued = try await restart(save: false)
+            XCTAssertEqual(queued.unsent.map(\.text), ["read this"])
+            XCTAssertEqual(queued.unsent.flatMap(\.tags), tags)
+            XCTAssertEqual(queued.rows, 0)
 
             var whileWaiting: Result<(unsent: [AgentQueuedDraft], rows: Int), Error>?
             agent.test_afterExplicitTaggedFilePreparation = { session in

@@ -176,8 +176,13 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             XCTAssertEqual(cleared.count, launch)
             let descriptors = endpoints.withLock { $0 }
             XCTAssertEqual(descriptors.count, 2)
+            // DispatchIO closes the adopted handles in its asynchronous cleanup callbacks.
+            let deadline = ContinuousClock.now + .seconds(10)
             for (fd, inode) in descriptors {
                 var info = Darwin.stat()
+                while fstat(fd, &info) == 0, info.st_ino == inode, ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
                 XCTAssertFalse(fstat(fd, &info) == 0 && info.st_ino == inode)
             }
         }
