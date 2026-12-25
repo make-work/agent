@@ -2727,6 +2727,39 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
 
 @MainActor
 final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
+    #if DEBUG
+        func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            session.setItemsSilently((0 ..< 50).map { index in
+                .toolResult(name: "bash", invocationID: UUID(), resultJSON: BashToolResultParser.resultJSON(
+                    statusWord: "completed", command: "run", processID: "finished-\(index)", output: "\(UUID())", exitCode: 0
+                ), sequenceIndex: index)
+            }, reason: .testOverride)
+            session.nextSequenceIndex = 50
+            scope.replaceSessions([session.tabID: session])
+            func update(_ output: String) {
+                coordinator.reconcileCodexCommandExecutionRunningUpdate(
+                    toolName: "bash", argsJSON: nil, resultJSON: BashToolResultParser.resultJSON(
+                        statusWord: "running", command: "run", processID: "live", output: output, exitCode: nil
+                    ), isError: false, session: session
+                )
+            }
+
+            update("started \(UUID())")
+            XCTAssertTrue(session.bashLiveExecutionByKey.values.contains { $0.processID == "live" })
+            let parses = BashToolResultParser.metadataParseCountForTesting
+            for _ in 0 ..< 10 {
+                update("line \(UUID())")
+            }
+            let added = BashToolResultParser.metadataParseCountForTesting - parses
+            XCTAssertGreaterThanOrEqual(added, 10, "Each update's own text is new")
+            XCTAssertLessThanOrEqual(added, 30, "An update must parse its own text, not the 50 finished commands")
+        }
+    #endif
+
     func testNativeUsageAndActivityContinueWithoutViewModelOrPresentation() async throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let coordinator = makeCoordinator(scope: scope)

@@ -80,6 +80,19 @@ final class ProviderContentTests: XCTestCase {
         XCTAssertEqual(AICompletionResult(text: "complete").completionOutcome, .completed)
     }
 
+    func testStreamResultStoresToolOutputAsNativeText() {
+        let output = "Résultat : terminé"
+        let units = Array(output.utf16)
+        let foundation = NSString(characters: units, length: units.count) as String
+        XCTAssertFalse(foundation.isContiguousUTF8, "Sanity: the provider's text must start as a Foundation string")
+
+        let result = AIStreamResult(type: "tool_result", text: nil, toolOutput: foundation, toolResultJSON: foundation)
+        for stored in [result.toolOutput, result.toolResultJSON] {
+            XCTAssertEqual(stored, output)
+            XCTAssertEqual(stored?.isContiguousUTF8, true)
+        }
+    }
+
     func testLocalImageReadsExactWhitespaceFilenameInsteadOfViableTrimmedDecoy() throws {
         let directory = try makeLocalImageFixture()
         defer { try? FileManager.default.removeItem(at: directory) }
