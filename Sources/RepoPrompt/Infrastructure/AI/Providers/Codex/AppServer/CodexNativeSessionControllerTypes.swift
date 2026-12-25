@@ -683,30 +683,113 @@ extension CodexNativeSessionController {
         /// Does NOT apply to turn/start, which can block for extended model reasoning.
         var requestTimeout: TimeInterval?
         var exactResponseUsageEnabled = false
-        var configOverridesProvider: () async -> [String: Any]
-        var approvalPolicyProvider: () -> CodexAgentToolPreferences.ApprovalPolicy
-        var sandboxModeProvider: () -> CodexAgentToolPreferences.SandboxMode
-        var approvalReviewerProvider: () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() }
+        var configOverridesProvider: @Sendable () async -> [String: Any]
+        var approvalPolicyProvider: @Sendable () -> CodexAgentToolPreferences.ApprovalPolicy
+        var sandboxModeProvider: @Sendable () -> CodexAgentToolPreferences.SandboxMode
+        var approvalReviewerProvider: @Sendable () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() }
         var userConfiguredPermissionReader: CodexAgentToolPreferences.SecurePermissionReader?
         var authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler?
         /// Process-level reasoning summary override for app-server launch.
         /// Nil preserves Codex process defaults; non-nil values are explicit process overrides.
         /// Agent Mode omits this so thread start/resume config is authoritative.
         var processModelReasoningSummary: CodexOverrides.ReasoningSummary?
-        var capabilitiesProvider: @MainActor () -> CodexCapabilitySettings = { .disabled }
-        var goalSupportEnabledProvider: @MainActor () -> Bool = { false }
-        var reasoningSummariesEnabledProvider: @MainActor () -> Bool = { false }
-        var memoriesEnabledProvider: (@MainActor () -> Bool)?
-        var computerUseEnabledProvider: @MainActor () -> Bool = { false }
-        var computerUseClientPathProvider: () -> String? = { CodexNativeSessionController.computerUseClientPath() }
-        var mcpServerEntriesProvider: () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() }
-        var skillExtraRootsProvider: () -> [URL] = { [] }
+        var capabilities: CodexCapabilitySettings = .disabled
+        var goalSupportEnabled = false
+        var reasoningSummariesEnabled = false
+        var memoriesEnabled: Bool?
+        var computerUseEnabled = false
+        var computerUseClientPathProvider: @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() }
+        var mcpServerEntriesProvider: @Sendable () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() }
+        var skillExtraRootsProvider: @Sendable () -> [URL] = { [] }
 
         /// Fail-closed RepoPrompt MCP provisioning validator, applied by `startOrResume` only for a
         /// child that expects RepoPrompt MCP tools; throwing aborts the start before any process
         /// launch or thread request. The runtime is resolved once from the app-server launch
         /// environment and passed through unchanged. Inject in tests; production uses the default below.
-        var repoPromptMCPProvisioner: (CodexRuntimeAuthority.Runtime) async throws -> Void = Options.ensureDefaultRepoPromptMCPProvisioning
+        var repoPromptMCPProvisioner: @Sendable (CodexRuntimeAuthority.Runtime) async throws -> Void = Options.ensureDefaultRepoPromptMCPProvisioning
+
+        init(
+            requestTimeout: TimeInterval? = nil,
+            exactResponseUsageEnabled: Bool = false,
+            configOverridesProvider: @escaping @Sendable () async -> [String: Any],
+            approvalPolicyProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalPolicy,
+            sandboxModeProvider: @escaping @Sendable () -> CodexAgentToolPreferences.SandboxMode,
+            approvalReviewerProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
+            userConfiguredPermissionReader: CodexAgentToolPreferences.SecurePermissionReader? = nil,
+            authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler? = nil,
+            processModelReasoningSummary: CodexOverrides.ReasoningSummary? = nil,
+            capabilities: CodexCapabilitySettings = .disabled,
+            goalSupportEnabled: Bool = false,
+            reasoningSummariesEnabled: Bool = false,
+            memoriesEnabled: Bool? = nil,
+            computerUseEnabled: Bool = false,
+            computerUseClientPathProvider: @escaping @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+            mcpServerEntriesProvider: @escaping @Sendable () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+            skillExtraRootsProvider: @escaping @Sendable () -> [URL] = { [] },
+            repoPromptMCPProvisioner: @escaping @Sendable (CodexRuntimeAuthority.Runtime) async throws -> Void = Options.ensureDefaultRepoPromptMCPProvisioning
+        ) {
+            self.requestTimeout = requestTimeout
+            self.exactResponseUsageEnabled = exactResponseUsageEnabled
+            self.configOverridesProvider = configOverridesProvider
+            self.approvalPolicyProvider = approvalPolicyProvider
+            self.sandboxModeProvider = sandboxModeProvider
+            self.approvalReviewerProvider = approvalReviewerProvider
+            self.userConfiguredPermissionReader = userConfiguredPermissionReader
+            self.authTokensRefreshHandler = authTokensRefreshHandler
+            self.processModelReasoningSummary = processModelReasoningSummary
+            self.capabilities = capabilities
+            self.goalSupportEnabled = goalSupportEnabled
+            self.reasoningSummariesEnabled = reasoningSummariesEnabled
+            self.memoriesEnabled = memoriesEnabled
+            self.computerUseEnabled = computerUseEnabled
+            self.computerUseClientPathProvider = computerUseClientPathProvider
+            self.mcpServerEntriesProvider = mcpServerEntriesProvider
+            self.skillExtraRootsProvider = skillExtraRootsProvider
+            self.repoPromptMCPProvisioner = repoPromptMCPProvisioner
+        }
+
+        /// Compatibility initializer evaluating legacy feature closures synchronously into values.
+        init(
+            requestTimeout: TimeInterval? = nil,
+            exactResponseUsageEnabled: Bool = false,
+            configOverridesProvider: @escaping @Sendable () async -> [String: Any],
+            approvalPolicyProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalPolicy,
+            sandboxModeProvider: @escaping @Sendable () -> CodexAgentToolPreferences.SandboxMode,
+            approvalReviewerProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
+            userConfiguredPermissionReader: CodexAgentToolPreferences.SecurePermissionReader? = nil,
+            authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler? = nil,
+            processModelReasoningSummary: CodexOverrides.ReasoningSummary? = nil,
+            capabilitiesProvider: () -> CodexCapabilitySettings = { .disabled },
+            goalSupportEnabledProvider: () -> Bool,
+            reasoningSummariesEnabledProvider: () -> Bool,
+            memoriesEnabledProvider: () -> Bool,
+            computerUseEnabledProvider: () -> Bool,
+            computerUseClientPathProvider: @escaping @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+            mcpServerEntriesProvider: @escaping @Sendable () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+            skillExtraRootsProvider: @escaping @Sendable () -> [URL] = { [] },
+            repoPromptMCPProvisioner: @escaping @Sendable (CodexRuntimeAuthority.Runtime) async throws -> Void = Options.ensureDefaultRepoPromptMCPProvisioning
+        ) {
+            self.init(
+                requestTimeout: requestTimeout,
+                exactResponseUsageEnabled: exactResponseUsageEnabled,
+                configOverridesProvider: configOverridesProvider,
+                approvalPolicyProvider: approvalPolicyProvider,
+                sandboxModeProvider: sandboxModeProvider,
+                approvalReviewerProvider: approvalReviewerProvider,
+                userConfiguredPermissionReader: userConfiguredPermissionReader,
+                authTokensRefreshHandler: authTokensRefreshHandler,
+                processModelReasoningSummary: processModelReasoningSummary,
+                capabilities: capabilitiesProvider(),
+                goalSupportEnabled: goalSupportEnabledProvider(),
+                reasoningSummariesEnabled: reasoningSummariesEnabledProvider(),
+                memoriesEnabled: memoriesEnabledProvider(),
+                computerUseEnabled: computerUseEnabledProvider(),
+                computerUseClientPathProvider: computerUseClientPathProvider,
+                mcpServerEntriesProvider: mcpServerEntriesProvider,
+                skillExtraRootsProvider: skillExtraRootsProvider,
+                repoPromptMCPProvisioner: repoPromptMCPProvisioner
+            )
+        }
 
         /// Fails closed only on a real `ensureServerForDiscovery(runtime:)` directory-create/config-write
         /// failure — an existing entry needing no change reports success, so a healthy no-op is not misread.
@@ -722,47 +805,49 @@ extension CodexNativeSessionController {
         }
 
         static func agentModeDefault(
-            approvalPolicyProvider: @escaping () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
-            sandboxModeProvider: @escaping () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
-            approvalReviewerProvider: @escaping () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
+            approvalPolicyProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
+            sandboxModeProvider: @escaping @Sendable () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
+            approvalReviewerProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
             shellToolEnabled: Bool? = nil,
             suppressThirdPartyMCPServers: Bool = false,
-            capabilitiesProvider: @escaping @MainActor () -> CodexCapabilitySettings = { .disabled },
-            goalSupportEnabledProvider: @escaping @MainActor () -> Bool = { CodexGoalSupport.isEnabled },
-            reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            memoriesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
-            mcpServerEntriesProvider: @escaping () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+            capabilities: CodexCapabilitySettings = .disabled,
+            goalSupportEnabled: Bool = false,
+            reasoningSummariesEnabled: Bool = false,
+            memoriesEnabled: Bool = false,
+            computerUseEnabled: Bool = false,
+            computerUseClientPathProvider: @escaping @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+            mcpServerEntriesProvider: @escaping @Sendable () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
             contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault,
             permissionReader: CodexAgentToolPreferences.SecurePermissionReader = .init(),
             readsUserConfiguredRequestPermissions: Bool = false
         ) -> Options {
-            Options(
+            let appsEnabled = capabilities.appsEnabled
+            let pluginsEnabled = capabilities.pluginsEnabled
+            let mcpElicitationEnabled = capabilities.mcpElicitationEnabled
+            let toolSuggestionsEnabled = capabilities.toolSuggestionsEnabled
+            let contextWindowRaw = contextWindowSelection.rawValue
+            return Options(
                 requestTimeout: 120,
                 configOverridesProvider: {
-                    let featurePolicy = await MainActor.run {
-                        (
-                            capabilities: capabilitiesProvider(),
-                            goalSupportEnabled: goalSupportEnabledProvider(),
-                            reasoningSummariesEnabled: reasoningSummariesEnabledProvider(),
-                            memoriesEnabled: memoriesEnabledProvider(),
-                            computerUseEnabled: computerUseEnabledProvider()
-                        )
-                    }
                     let entries = mcpServerEntriesProvider()
                     let permissions = await permissionReader.snapshot(for: entries)
+                    let resolvedCapabilities = CodexCapabilitySettings(
+                        appsEnabled: appsEnabled,
+                        pluginsEnabled: pluginsEnabled,
+                        mcpElicitationEnabled: mcpElicitationEnabled,
+                        toolSuggestionsEnabled: toolSuggestionsEnabled
+                    )
                     return CodexNativeSessionController.defaultAppServerConfigOverrides(
                         shellToolEnabled: shellToolEnabled,
                         suppressThirdPartyMCPServers: suppressThirdPartyMCPServers,
-                        capabilities: featurePolicy.capabilities,
-                        goalSupportEnabled: featurePolicy.goalSupportEnabled,
-                        reasoningSummariesEnabled: featurePolicy.reasoningSummariesEnabled,
-                        memoriesEnabled: featurePolicy.memoriesEnabled,
-                        computerUseEnabled: featurePolicy.computerUseEnabled,
+                        capabilities: resolvedCapabilities,
+                        goalSupportEnabled: goalSupportEnabled,
+                        reasoningSummariesEnabled: reasoningSummariesEnabled,
+                        memoriesEnabled: memoriesEnabled,
+                        computerUseEnabled: computerUseEnabled,
                         computerUseClientPath: computerUseClientPathProvider(),
                         serverEntries: entries,
-                        contextWindowSelection: contextWindowSelection,
+                        contextWindowSelection: CodexContextWindowPreferences.selection(raw: contextWindowRaw),
                         permissionSnapshot: permissions
                     )
                 },
@@ -772,16 +857,55 @@ extension CodexNativeSessionController {
                 userConfiguredPermissionReader: readsUserConfiguredRequestPermissions ? permissionReader : nil,
                 authTokensRefreshHandler: nil,
                 processModelReasoningSummary: nil,
-                capabilitiesProvider: capabilitiesProvider,
-                goalSupportEnabledProvider: goalSupportEnabledProvider,
-                reasoningSummariesEnabledProvider: reasoningSummariesEnabledProvider,
-                memoriesEnabledProvider: memoriesEnabledProvider,
-                computerUseEnabledProvider: computerUseEnabledProvider,
+                capabilities: capabilities,
+                goalSupportEnabled: goalSupportEnabled,
+                reasoningSummariesEnabled: reasoningSummariesEnabled,
+                memoriesEnabled: memoriesEnabled,
+                computerUseEnabled: computerUseEnabled,
                 computerUseClientPathProvider: computerUseClientPathProvider,
                 mcpServerEntriesProvider: mcpServerEntriesProvider,
                 skillExtraRootsProvider: {
                     [AgentSupportDirectoryCatalog.globalRootURLs().agentsSkills]
                 }
+            )
+        }
+
+        /// Compatibility factory for callers that still supply actor-isolated feature closures;
+        /// evaluates them once up front into values so controller work never hops back to main.
+        @MainActor
+        static func agentModeDefault(
+            approvalPolicyProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
+            sandboxModeProvider: @escaping @Sendable () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
+            approvalReviewerProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
+            shellToolEnabled: Bool? = nil,
+            suppressThirdPartyMCPServers: Bool = false,
+            capabilitiesProvider: @MainActor () -> CodexCapabilitySettings,
+            goalSupportEnabledProvider: @MainActor () -> Bool,
+            reasoningSummariesEnabledProvider: @MainActor () -> Bool,
+            memoriesEnabledProvider: @MainActor () -> Bool,
+            computerUseEnabledProvider: @MainActor () -> Bool,
+            computerUseClientPathProvider: @escaping @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+            mcpServerEntriesProvider: @escaping @Sendable () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+            contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault,
+            permissionReader: CodexAgentToolPreferences.SecurePermissionReader = .init(),
+            readsUserConfiguredRequestPermissions: Bool = false
+        ) -> Options {
+            agentModeDefault(
+                approvalPolicyProvider: approvalPolicyProvider,
+                sandboxModeProvider: sandboxModeProvider,
+                approvalReviewerProvider: approvalReviewerProvider,
+                shellToolEnabled: shellToolEnabled,
+                suppressThirdPartyMCPServers: suppressThirdPartyMCPServers,
+                capabilities: capabilitiesProvider(),
+                goalSupportEnabled: goalSupportEnabledProvider(),
+                reasoningSummariesEnabled: reasoningSummariesEnabledProvider(),
+                memoriesEnabled: memoriesEnabledProvider(),
+                computerUseEnabled: computerUseEnabledProvider(),
+                computerUseClientPathProvider: computerUseClientPathProvider,
+                mcpServerEntriesProvider: mcpServerEntriesProvider,
+                contextWindowSelection: contextWindowSelection,
+                permissionReader: permissionReader,
+                readsUserConfiguredRequestPermissions: readsUserConfiguredRequestPermissions
             )
         }
     }

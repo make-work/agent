@@ -15,15 +15,18 @@ import RepoPromptShared
 
 @MainActor
 extension CodexAgentModeCoordinator {
+    typealias HandoverCurrentCheck = @MainActor () -> Bool
+    typealias HandoverRejectHandler = @MainActor (String) async -> Void
+
     /// One local handover can span a transport restart. A successor's active thread cannot
     /// serve as evidence that this request completed startup.
     @MainActor
     final class HandoverStartup {
-        let isCurrent: () -> Bool
-        let reject: (String) async -> Void
+        let isCurrent: HandoverCurrentCheck
+        let reject: HandoverRejectHandler
         var failed = false
 
-        init(isCurrent: @escaping () -> Bool, reject: @escaping (String) async -> Void) {
+        init(isCurrent: @escaping HandoverCurrentCheck, reject: @escaping HandoverRejectHandler) {
             self.isCurrent = isCurrent
             self.reject = reject
         }
@@ -103,11 +106,11 @@ extension CodexAgentModeCoordinator {
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
         returnsUnsentMessage: Bool = false,
-        inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
+        inputResourcesAreCurrent callerResourcesAreCurrent: @escaping HandoverCurrentCheck = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
     ) async -> NativeSendOutcome {
-        let inputResourcesAreCurrent: @MainActor () -> Bool = {
+        let inputResourcesAreCurrent: HandoverCurrentCheck = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
                 && fallbackContext?.externalInputFence?.isCurrent() != false
         }

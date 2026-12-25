@@ -623,10 +623,7 @@ final class CodexNativeSessionController {
         }
 
         if binding.existing != nil {
-            let desiredMemoryMode: ThreadMemoryMode? = await MainActor.run {
-                guard let memoriesEnabledProvider = options.memoriesEnabledProvider else { return nil }
-                return memoriesEnabledProvider() ? .enabled : .disabled
-            }
+            let desiredMemoryMode: ThreadMemoryMode? = options.memoriesEnabled.map { $0 ? .enabled : .disabled }
             if let desiredMemoryMode {
                 try await setThreadMemoryMode(
                     desiredMemoryMode,
