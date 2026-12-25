@@ -1,6 +1,8 @@
 import Foundation
+import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
 
@@ -394,6 +396,119 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         let readBack = store.globalAgentModelsProfile()
         XCTAssertEqual(readBack.mcpAgentRoleModelParameters?["engineer"], [pin])
         XCTAssertEqual(readBack.contextBuilderModelParametersByAgent?["openCode"], [cbPin])
+    }
+
+    func testAnyThreadSessionSettingsSnapshotTracksMutationsReloadAndBlockedMainReads() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileURL = root.appendingPathComponent("Settings/globalSettings.json")
+        let suiteName = "GlobalSettingsPersistenceSafetyTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: fileURL)
+        )
+        let workspaceID = UUID()
+        let pin = ACPModelParameterSelection(
+            providerID: .openCode,
+            baseModelRaw: "ollama-cloud/kimi-k3",
+            kind: .thinking,
+            configID: "effort",
+            valueRaw: "high"
+        )
+
+        store.setShowBuiltInWorkflowCleanupGuidance(false)
+        store.setCodexGoalSupportEnabled(false)
+        store.setCodexComputerUseEnabled(true)
+        store.setCodexReasoningSummariesEnabled(true)
+        store.setCodexMemoriesEnabled(true)
+        store.setCodexAppsEnabled(true)
+        store.setCodexPluginsEnabled(true)
+        store.setCodexMCPElicitationEnabled(true)
+        store.setCodexToolSuggestionsEnabled(true)
+        store.setGlobalCodexHookApprovalStrictModeEnabled(false)
+        store.setCodexHookApprovalStrictModeOverride(true, for: workspaceID)
+        store.setClaudeWakeCompactionThresholdPercent(75)
+        store.setAutomaticWakesPaused(true)
+        store.setAutomaticLinkTurnLimit(11)
+        store.setAllowsSelfWakeConfiguration(false)
+        XCTAssertTrue(store.setProviderEnvironmentWithheldNames(["SECRET_A", "SECRET_B"]))
+        XCTAssertTrue(store.setProviderEnvironmentPassthroughNames(["SECRET_B"], for: "codexExec"))
+        XCTAssertTrue(store.setSubagentDefaultWaitSeconds(300))
+        XCTAssertTrue(store.setAgentSessionHandoffInstructions("Carry decisions forward"))
+        store.setProviderConversationCleanupAction(.delete)
+        store.setSuppressOversightLinkConfirmation(true)
+        store.setFeatures([.spotlight: false])
+        _ = try store.ensureWorktreeVisualIdentity(
+            repositoryID: "repo-1",
+            worktreeID: "wt-1",
+            label: "Lane W1-A",
+            colorHex: "#2563EB"
+        )
+        store.setWorkspaceAgentModelsProfile(
+            workspaceID: workspaceID,
+            profile: AgentModelsSettingsProfile(
+                mcpAgentRoleOverrides: ["engineer": "openCode:ollama-cloud/kimi-k3"],
+                restrictMCPAgentDiscoveryToRoleLabels: true,
+                mcpAgentRoleModelParameters: ["engineer": [pin]]
+            )
+        )
+
+        // Read off-main while the main thread is genuinely blocked.
+        let mainBlocked = DispatchSemaphore(value: 0)
+        let workerDone = DispatchSemaphore(value: 0)
+        let captured = OSAllocatedUnfairLock(initialState: AgentSessionSettingsSnapshot?.none)
+        DispatchQueue.global(qos: .userInitiated).async {
+            mainBlocked.wait()
+            XCTAssertFalse(Thread.isMainThread)
+            captured.withLock { $0 = store.sessionSettings() }
+            workerDone.signal()
+        }
+        mainBlocked.signal()
+        XCTAssertEqual(workerDone.wait(timeout: .now() + 5), .success)
+
+        let snapshot = try XCTUnwrap(captured.withLock { $0 })
+        XCTAssertEqual(snapshot.codexGoalSupportEnabledStored, false)
+        XCTAssertEqual(snapshot.codexComputerUseEnabledStored, true)
+        XCTAssertEqual(snapshot.codexReasoningSummariesEnabledStored, true)
+        XCTAssertEqual(snapshot.codexMemoriesEnabledStored, true)
+        XCTAssertEqual(snapshot.codexAppsEnabledStored, true)
+        XCTAssertEqual(snapshot.codexPluginsEnabledStored, true)
+        XCTAssertEqual(snapshot.codexMCPElicitationEnabledStored, true)
+        XCTAssertEqual(snapshot.codexToolSuggestionsEnabledStored, true)
+        XCTAssertFalse(snapshot.showBuiltInWorkflowCleanupGuidance)
+        XCTAssertFalse(snapshot.codexHookApprovalStrictModeEnabled(workspaceID: nil))
+        XCTAssertTrue(snapshot.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID))
+        XCTAssertTrue(store.codexHookApprovalStrictModeEnabledSnapshot(workspaceID: workspaceID))
+        XCTAssertEqual(snapshot.claudeWakeCompactionThresholdPercent, 75)
+        XCTAssertTrue(snapshot.automaticWakesPaused)
+        XCTAssertEqual(snapshot.automaticLinkTurnLimit, 11)
+        XCTAssertFalse(snapshot.allowsSelfWakeConfiguration())
+        XCTAssertEqual(snapshot.providerEnvironmentRemovedNames(for: "codexExec"), ["SECRET_A"])
+        XCTAssertEqual(snapshot.subagentDefaultWaitSeconds, 300)
+        XCTAssertEqual(snapshot.agentSessionHandoffInstructions, "Carry decisions forward")
+        XCTAssertEqual(snapshot.providerConversationCleanupActionRaw, ProviderConversationCleanupAction.delete.rawValue)
+        XCTAssertTrue(snapshot.suppressOversightLinkConfirmation)
+        XCTAssertFalse(snapshot.optionalFeatures.isOn(.spotlight))
+        XCTAssertEqual(snapshot.worktreeVisualIdentity(repositoryID: "repo-1", worktreeID: "wt-1")?.label, "Lane W1-A")
+        XCTAssertFalse(snapshot.restrictMCPAgentDiscoveryToRoleLabels(workspaceID: nil))
+        XCTAssertTrue(snapshot.restrictMCPAgentDiscoveryToRoleLabels(workspaceID: workspaceID))
+        XCTAssertEqual(snapshot.mcpAgentRoleOverrides(workspaceID: workspaceID), ["engineer": "openCode:ollama-cloud/kimi-k3"])
+        XCTAssertEqual(snapshot.mcpAgentRoleModelParameters(workspaceID: workspaceID)?["engineer"], [pin])
+
+        // Reloading an updated file from disk refreshes the lock-backed snapshot.
+        let writer = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: fileURL)
+        )
+        writer.setAutomaticLinkTurnLimit(23)
+        writer.setShowBuiltInWorkflowCleanupGuidance(true)
+        XCTAssertTrue(store.reloadFromDisk())
+        let reloadedSnapshot = store.sessionSettings()
+        XCTAssertEqual(reloadedSnapshot.automaticLinkTurnLimit, 23)
+        XCTAssertTrue(reloadedSnapshot.showBuiltInWorkflowCleanupGuidance)
     }
 
     private func makeTemporaryRoot() throws -> URL {

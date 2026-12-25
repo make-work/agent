@@ -142,8 +142,8 @@ final class AgentModeProviderBindingService {
         sessions: [AgentTabSession],
         currentTabID: UUID?,
         codexCoordinator: CodexAgentModeCoordinator,
-        scheduleSave: @escaping (UUID) -> Void,
-        updateActiveBindings: @escaping (AgentTabSession) -> Void
+        scheduleSave: @escaping @MainActor (UUID) -> Void,
+        updateActiveBindings: @escaping @MainActor @Sendable (AgentTabSession) -> Void
     ) {
         var shouldRefreshActiveBindings = false
 
@@ -179,7 +179,7 @@ final class AgentModeProviderBindingService {
 
     private func applyLiveACPPermissionPreferences(
         to session: AgentTabSession, currentTabID: UUID?,
-        updateActiveBindings: @escaping (AgentTabSession) -> Void
+        updateActiveBindings: @escaping @MainActor @Sendable (AgentTabSession) -> Void
     ) {
         guard session.runState.isActive, let controller = session.acpController else { return }
         let agent = session.selectedAgent
@@ -214,10 +214,16 @@ final class AgentModeProviderBindingService {
                     for request in session.pendingApprovals {
                         guard isCurrent() else { return }
                         guard case .acp = request.requestID else { continue }
+                        let approvalID = request.id
+                        let requestDisplayValue = request.requestID.displayValue
+                        let canRespond: @MainActor @Sendable () -> Bool = {
+                            isCurrent()
+                                && session.pendingApproval(matching: approvalID)?.requestID.displayValue == requestDisplayValue
+                        }
                         let replied = await controller.respondToPendingPermissionAfterModeChange(
-                            id: request.requestID.displayValue, expectedID: request.id
+                            id: requestDisplayValue, expectedID: approvalID
                         ) {
-                            await MainActor.run { isCurrent() && session.pendingApprovals.contains(request) }
+                            await canRespond()
                         }
                         guard ownsRun() else { return }
                         if replied, session.pendingApprovals.contains(request), session.removePendingApproval(id: request.id) != nil {

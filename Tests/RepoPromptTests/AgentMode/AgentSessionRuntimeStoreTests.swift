@@ -442,6 +442,43 @@ final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
         XCTAssertNil(replacement.activeAgentRunStartedAt)
     }
 
+    func testCodexBooleanPreferencesAndReasoningSummariesReadFromAnyThreadSnapshot() async {
+        let originalSummaries = GlobalSettingsStore.shared.codexReasoningSummariesEnabled()
+        let originalApps = GlobalSettingsStore.shared.codexAppsEnabled()
+        defer {
+            GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(originalSummaries)
+            GlobalSettingsStore.shared.setCodexAppsEnabled(originalApps)
+        }
+
+        GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(true)
+        GlobalSettingsStore.shared.setCodexAppsEnabled(true)
+
+        let offMain = await Task.detached { () -> (Bool, Bool, Bool) in
+            (
+                !Thread.isMainThread,
+                CodexReasoningSummaries.isEnabled,
+                CodexAgentModeBooleanPreference.apps.isEnabled(defaults: .standard)
+            )
+        }.value
+
+        XCTAssertTrue(offMain.0)
+        XCTAssertTrue(offMain.1)
+        XCTAssertTrue(offMain.2)
+
+        GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(false)
+        GlobalSettingsStore.shared.setCodexAppsEnabled(false)
+
+        let offMainAfterReset = await Task.detached { () -> (Bool, Bool) in
+            (
+                CodexReasoningSummaries.isEnabled,
+                CodexAgentModeBooleanPreference.apps.isEnabled(defaults: .standard)
+            )
+        }.value
+
+        XCTAssertFalse(offMainAfterReset.0)
+        XCTAssertFalse(offMainAfterReset.1)
+    }
+
     private func makeAntigravityController() throws -> ACPAgentSessionController {
         // Construct the launch configuration for the test and never start its process.
         let names = ACPToolNameResolution(
