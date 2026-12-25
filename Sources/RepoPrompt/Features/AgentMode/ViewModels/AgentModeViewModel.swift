@@ -1610,7 +1610,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     tools?.cancelActiveToolsForRun(runID: runID, reason: reason) ?? 0
                 },
                 activeAgentRunWaitDrain: testCodexActiveAgentRunWaitDrain,
-                usesInjectedTestRouting: testMCPServer == nil
+                usesInjectedTestRouting: true
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption

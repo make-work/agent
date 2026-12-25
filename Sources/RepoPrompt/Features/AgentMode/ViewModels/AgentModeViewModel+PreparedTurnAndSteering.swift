@@ -132,13 +132,12 @@ extension AgentModeViewModel {
                 id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
             )
             guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else { return .retry }
-            let isCurrent: @MainActor () -> Bool = {
+            let sessionIsCurrent: @MainActor () -> Bool = {
                 !WindowStatesManager.shared.isTerminating
                     && WindowStatesManager.shared.allWindows.contains { $0.windowID == self.windowID && !$0.isClosing && $0.agentModeViewModel === self }
                     && self.runtimeHost.routeID == endpoint.windowID && !self.runtimeHost.route.isClosing
                     && self.sessions[tabID] === session && stopFence.permitsStart(of: session)
                     && self.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) == endpoint
-                    && self.composerSubmitRuntime.isCurrent(claim)
                     && !deletion.isPermanentlyDeleted(sessionID: expectedSessionID)
                     && !deletion.isDeletionInProgress(sessionID: expectedSessionID)
                     && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
@@ -150,17 +149,20 @@ extension AgentModeViewModel {
                 await linkExecutionRuntime.startPersistedNoncomposerTurn(
                     session: session, tabID: tabID, claim: claim, savedItemID: persisted.targetItemID,
                     acceptedAt: persisted.acceptedAt, providerMessage: text, stopFence: stopFence,
-                    dispatchIsCurrent: isCurrent
+                    dispatchIsCurrent: { sessionIsCurrent() && self.composerSubmitRuntime.isCurrent(claim) }
                 )
             } else {
                 await linkExecutionRuntime.persistAndStartNoncomposerTurn(
                     session: session, tabID: tabID, workspaceID: endpoint.workspaceID,
                     claim: claim, displayText: text, providerMessage: text, workflow: nil,
-                    attribution: nil, delegationDecisionBatch: batch, stopFence: stopFence, dispatchIsCurrent: isCurrent
+                    attribution: nil, delegationDecisionBatch: batch, stopFence: stopFence,
+                    dispatchIsCurrent: { sessionIsCurrent() && self.composerSubmitRuntime.isCurrent(claim) }
                 )
             }
             let result = Self.delegationDecisionOutcome(outcome)
-            if case .indeterminate = result, !Task.isCancelled, isCurrent() {
+            // `persistAndStartNoncomposerTurn` releases `claim` before returning `.persistenceIndeterminate`,
+            // so check session/window currency without requiring the already-released submit claim.
+            if case .indeterminate = result, !Task.isCancelled, sessionIsCurrent() {
                 AgentSessionComposerSubmitRuntime.recordIndeterminateApprovalSave(for: session)
             }
             return result

@@ -11227,7 +11227,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let network = ServerNetworkManager.shared
             var connections: [UUID: PersistentMCPTestEndpoint] = [:]
             var targetRoutingConnections: [UUID: UUID] = [:]
-            var registrations: [MCPDomainToolRegistrationHandle] = []
+            var registrations: [(MCPHostRouteResources, MCPDomainToolRegistrationHandle)] = []
             var registeredWindows: Set<Int> = []
             var connectionTasks: [Task<Void, Never>] = []
             var connectionErrors: [String] = []
@@ -11235,8 +11235,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             catalogChanged?.assertForOverFulfill = false
             @MainActor func registerCatalog(_ server: MCPServerViewModel, windowID: Int) async throws {
                 if registeredWindows.insert(windowID).inserted {
-                    let registration = try await AppDomainRuntimeComposition.shared.register(server.windowMCPToolCatalogService)
-                    registrations.append(registration.handle)
+                    let handle = try await server.routeResources.registerCatalog(server.windowMCPToolCatalogService)
+                    server.updateWindowToolsEnabled(true)
+                    registrations.append((server.routeResources, handle))
                 }
             }
             if realCatalog { try await AppGlobalMCPServiceComposition.shared.ensureRegistered() }
@@ -11269,8 +11270,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 for connectionID in targetRoutingConnections.values {
                     await network.debugRemoveConnection(connectionID)
                 }
-                for handle in registrations {
-                    await AppDomainRuntimeComposition.shared.unregister(handle)
+                for (route, handle) in registrations {
+                    await route.unregisterCatalog(handle)
                 }
             }
             @MainActor func providerFactory(_ controller: MonitorFakeNativeController, catalogPeer: Bool = false, onStart: @escaping @MainActor () -> Void) -> WindowStateCompositionFactory.AgentModeViewModelFactory {
@@ -11335,7 +11336,16 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 }
             }
             let appRuntime = AppDomainRuntimeComposition.shared.runtime
-            let observerFixture = try await LoadedWindowFixture.make(activeID: requesterID, parentID: nil, agentFactory: providerFactory(observerController, catalogPeer: true, onStart: {}), processRuntime: appRuntime)
+            let previousObserverAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            if realCatalog { GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false) }
+            let observerFixture: LoadedWindowFixture
+            do {
+                observerFixture = try await LoadedWindowFixture.make(activeID: requesterID, parentID: nil, agentFactory: providerFactory(observerController, catalogPeer: true, onStart: {}), processRuntime: appRuntime)
+            } catch {
+                if realCatalog { GlobalSettingsStore.shared.setMCPAutoStart(previousObserverAutoStart, commit: false) }
+                throw error
+            }
+            if realCatalog { GlobalSettingsStore.shared.setMCPAutoStart(previousObserverAutoStart, commit: false) }
             let targetFixture = try await LoadedWindowFixture.make(activeID: targetID, parentID: nil, processRuntime: appRuntime)
             addTeardownBlock { @MainActor in
                 await targetFixture.cleanup()
