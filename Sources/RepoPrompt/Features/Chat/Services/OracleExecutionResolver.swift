@@ -77,43 +77,13 @@ enum OracleStartChoice: Equatable {
     case contextBuilderPreset(String)
 }
 
-enum OracleSelectionOrigin: Equatable {
-    case mcp
-    case contextBuilderUI
-}
-
 struct OracleSelectionSnapshot {
-    let origin: OracleSelectionOrigin
     let agentModelsProfile: AgentModelsSettingsProfile
     let modelPresets: [ModelPreset]
     let modelPresetsExposed: Bool
     let modelPresetsTemporarilyDisabled: Bool
     let chatPresets: [ChatPreset]
     let defaultChatPresets: [ChatPresetMode: ChatPreset]
-    let contextBuilderUIModelStrings: [String]?
-    let contextBuilderUIChatPreset: ChatPreset?
-
-    init(
-        origin: OracleSelectionOrigin,
-        agentModelsProfile: AgentModelsSettingsProfile,
-        modelPresets: [ModelPreset],
-        modelPresetsExposed: Bool,
-        modelPresetsTemporarilyDisabled: Bool,
-        chatPresets: [ChatPreset],
-        defaultChatPresets: [ChatPresetMode: ChatPreset],
-        contextBuilderUIModelStrings: [String]? = nil,
-        contextBuilderUIChatPreset: ChatPreset? = nil
-    ) {
-        self.origin = origin
-        self.agentModelsProfile = agentModelsProfile
-        self.modelPresets = modelPresets
-        self.modelPresetsExposed = modelPresetsExposed
-        self.modelPresetsTemporarilyDisabled = modelPresetsTemporarilyDisabled
-        self.chatPresets = chatPresets
-        self.defaultChatPresets = defaultChatPresets
-        self.contextBuilderUIModelStrings = contextBuilderUIModelStrings
-        self.contextBuilderUIChatPreset = contextBuilderUIChatPreset
-    }
 }
 
 extension OracleSelectionSnapshot {
@@ -121,7 +91,6 @@ extension OracleSelectionSnapshot {
     static func mcp(profile: AgentModelsSettingsProfile) -> Self {
         let chatPresetManager = ChatPresetManager.shared
         return Self(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: ModelPresetsManager.shared.allPresets(),
             modelPresetsExposed: GlobalSettingsStore.shared.mcpShowModelPresets(),
@@ -142,7 +111,6 @@ enum OracleExecutionSelection: Equatable {
     case agentModels
     case rawPrimaryOverride(String)
     case conversation
-    case contextBuilderUI
 }
 
 struct ResolvedOracleExecution {
@@ -178,7 +146,7 @@ struct ResolvedOracleExecution {
         switch selection {
         case let .explicitPreset(_, name), let .automaticPreset(_, name):
             name
-        case .agentModels, .rawPrimaryOverride, .conversation, .contextBuilderUI:
+        case .agentModels, .rawPrimaryOverride, .conversation:
             nil
         }
     }
@@ -207,7 +175,6 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
     case missingConversationChatPreset(UUID)
     case missingDefaultChatPreset(String)
     case noUsablePreset(mode: String, details: String)
-    case missingContextBuilderUISelection
 
     var errorDescription: String? {
         switch self {
@@ -238,8 +205,6 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
             "No default Chat Preset is available for \(mode.capitalized) mode."
         case let .noUsablePreset(mode, details):
             "No usable Model Preset supports \(mode.capitalized) mode. \(details)"
-        case .missingContextBuilderUISelection:
-            "Context Builder UI selection is incomplete."
         }
     }
 
@@ -292,10 +257,6 @@ struct OracleExecutionResolver {
         additionalOracles: [String]? = nil
     ) throws -> ResolvedOracleExecution {
         let mode = try normalizedMode(rawMode)
-        if snapshot.origin == .contextBuilderUI {
-            return try resolveContextBuilderUI(mode: mode, snapshot: snapshot, additionalOracles: additionalOracles)
-        }
-
         let presetsExposed = snapshot.modelPresetsExposed && !snapshot.modelPresetsTemporarilyDisabled
         switch choice {
         case .automatic:
@@ -466,27 +427,6 @@ struct OracleExecutionResolver {
             chatPreset: defaultChatPreset(mode: mode, snapshot: snapshot),
             mode: mode,
             selection: .agentModels,
-            profile: snapshot.agentModelsProfile,
-            additionalOracles: additionalOracles
-        )
-    }
-
-    private func resolveContextBuilderUI(
-        mode: OracleMode,
-        snapshot: OracleSelectionSnapshot,
-        additionalOracles: [String]?
-    ) throws -> ResolvedOracleExecution {
-        guard let modelStrings = snapshot.contextBuilderUIModelStrings,
-              let chatPreset = snapshot.contextBuilderUIChatPreset
-        else {
-            throw OracleExecutionResolutionError.missingContextBuilderUISelection
-        }
-        return try makeExecution(
-            modelStrings: modelStrings,
-            presetName: nil,
-            chatPreset: chatPreset,
-            mode: mode,
-            selection: .contextBuilderUI,
             profile: snapshot.agentModelsProfile,
             additionalOracles: additionalOracles
         )

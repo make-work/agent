@@ -23,6 +23,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             beginWorkspacePublication(newValue)
         }
         didSet {
+            onRoutingFactsChange?()
             finishWorkspacePublication(previous: oldValue)
         }
     }
@@ -135,8 +136,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// A new menu activation starts only on an ID change. Refreshing the same workspace
     /// invalidates root reconciliation, but must leave its displayed colour actions usable.
     private(set) var workspaceColorMenuGeneration: UInt64 = 0
+    /// Called synchronously after `workspaces` or `activeWorkspaceID` changes.
+    var onRoutingFactsChange: (() -> Void)?
     @Published private(set) var activeWorkspaceID: UUID? = nil {
         didSet {
+            if oldValue != activeWorkspaceID { onRoutingFactsChange?() }
             // Latched before the unchanged-ID return so a previously dangling ID that now
             // resolves still establishes history. Clearing never resets it.
             latchEstablishedWorkspaceSelectionIfValid()

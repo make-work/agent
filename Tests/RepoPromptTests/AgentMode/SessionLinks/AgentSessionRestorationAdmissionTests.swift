@@ -1352,7 +1352,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let record = ContextBuilderRunRecord(
             runID: UUID(), tabID: tabID, session: builderSession,
             ownership: builderSession.beginRunAttempt(source: "unavailable-tab-removal-test"),
-            origin: .ui, agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue
+            controlToken: UUID(), agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue
         )
         defer { builder.cancelRunForTesting(record) }
         var didRegister = false

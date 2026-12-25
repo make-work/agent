@@ -4,16 +4,6 @@ import RepoPromptAIContracts
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
-enum ContextBuilderRunOrigin: Equatable {
-    case ui
-    case mcp(controlToken: UUID)
-
-    var isMCP: Bool {
-        if case .mcp = self { return true }
-        return false
-    }
-}
-
 enum ContextBuilderRunTerminalOutcome: Equatable {
     case completed
     case cancelled
@@ -71,7 +61,7 @@ final class ContextBuilderRunRecord {
     let tabID: UUID
     let session: ContextBuilderAgentViewModel.TabSession
     let ownership: AgentRunOwnership
-    let origin: ContextBuilderRunOrigin
+    let controlToken: UUID
     let agentKind: AgentProviderKind
     let modelRaw: String
     let modelParameterSelections: [ACPModelParameterSelection]
@@ -116,7 +106,7 @@ final class ContextBuilderRunRecord {
         tabID: UUID,
         session: ContextBuilderAgentViewModel.TabSession,
         ownership: AgentRunOwnership,
-        origin: ContextBuilderRunOrigin,
+        controlToken: UUID,
         agentKind: AgentProviderKind,
         modelRaw: String,
         modelParameterSelections: [ACPModelParameterSelection] = [],
@@ -132,7 +122,7 @@ final class ContextBuilderRunRecord {
         self.tabID = tabID
         self.session = session
         self.ownership = ownership
-        self.origin = origin
+        self.controlToken = controlToken
         self.agentKind = agentKind
         self.modelRaw = modelRaw
         self.modelParameterSelections = modelParameterSelections

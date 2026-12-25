@@ -799,7 +799,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         for record in records where !record.isTerminal {
             cancelRun(
                 record,
-                waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
+                waiterResolution: .cancellationError,
                 deferredWaiterResolution: .snapshot,
                 saveHistory: true
             )

@@ -48,7 +48,6 @@ final class OracleMCPFollowUpModelSelectionTests: XCTestCase {
         presets: [ModelPreset]
     ) -> OracleSelectionSnapshot {
         OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: presets,
             modelPresetsExposed: true,

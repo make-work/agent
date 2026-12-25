@@ -1005,7 +1005,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             for state in owner.allWindows {
                 _ = await state.mcpServer.windowToolTransitionTail?.value
                 XCTAssertFalse(state.mcpServer.windowToolsAreRequested)
-                XCTAssertNil(owner.mcpEnabledWindow(withID: state.windowID))
+                XCTAssertNotEqual(owner.routingInventory.snapshot.window(withID: state.windowID)?.toolsEnabled, true)
             }
             await tearDown(owner, windows: windows)
         }

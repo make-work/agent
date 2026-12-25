@@ -450,18 +450,12 @@ enum ContextBuilderPlanStatus: Equatable {
 // MARK: - Context Builder Generation Errors
 
 enum ContextBuilderGenerationError: LocalizedError {
-    case emptyPrompt
-    case missingTab
     case missingWorkspace
-    case oracleModelUnavailable(String)
     case askUserAlreadyPending
 
     var errorDescription: String? {
         switch self {
-        case .emptyPrompt: "Context Builder has no prompt to generate from."
-        case .missingTab: "Unable to locate the Context Builder tab."
         case .missingWorkspace: "Unable to locate the Context Builder workspace."
-        case let .oracleModelUnavailable(message): message
         case .askUserAlreadyPending: "ask_user is already waiting for a response in this Context Builder session."
         }
     }
