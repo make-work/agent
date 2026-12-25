@@ -16,7 +16,8 @@ final class AgentSessionStreamRuntime {
     }
 
     weak var codexCoordinator: CodexAgentModeCoordinator?
-    var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 25_000_000) }
+    /// Each flush rebuilds the open chat, so flushing much more often than it is drawn is wasted work.
+    var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 75_000_000) }
     var backgroundAssistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
 
     init(scope: AgentSessionRuntimeStore.Scope) {
