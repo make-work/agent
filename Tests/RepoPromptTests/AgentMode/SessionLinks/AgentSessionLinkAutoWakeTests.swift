@@ -14694,6 +14694,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         fixture.session.oversight.pendingAutoWake?.periodicComposerAttemptID = submission.id
         let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(fixture.session.activeAgentSessionID)))
         return Task { @MainActor in
+            // The app does this before it starts a check-in, and this helper starts the runner directly.
+            fixture.viewModel.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: fixture.session, reason: .liveMutation)
             _ = await harness.composition.startRun(
                 tabID: fixture.tabID, session: fixture.session, origin: origin,
                 initialUserMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage,
