@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -633,6 +634,74 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
             XCTAssertEqual(secureStrings.plainGetAccessModes, [.nonInteractive(reason: .permissionDecision)])
         }
     #endif
+
+    @MainActor
+    func testDirectPermissionSummaryMatchesAgentPermissionsAndAvoidsMCPConfigDiskRead() throws {
+        let suiteName = "AgentPermissionSecureStoreTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.removePersistentDomain(forName: suiteName)
+
+        let mcpConfigReads = OSAllocatedUnfairLock(initialState: 0)
+        let secureStrings = FakeSecurePlainStringStore()
+        let secureStore = makeStore(secureStrings: secureStrings)
+        let snapshots = AgentProviderPreferenceSnapshotStore(
+            defaults: defaults,
+            securePermissions: secureStore,
+            codexMCPServerEntries: {
+                mcpConfigReads.withLock { $0 += 1 }
+                return []
+            }
+        )
+        let vm = AgentProviderPermissionsSettingsViewModel(
+            defaults: defaults,
+            bindingService: AgentModeProviderBindingService(preferences: snapshots),
+            securePermissions: secureStore
+        )
+
+        // Reading one-line CLI Providers summaries must not hit Codex MCP config on disk.
+        for providerID in AgentProviderBindingID.allCases {
+            let summary = vm.directPermissionSummary(for: providerID)
+            let expectedLabel = (providerID == .codex || providerID == .claude)
+                ? "Permissions & Runtime"
+                : "Permissions"
+            XCTAssertEqual(summary.label, expectedLabel)
+        }
+        XCTAssertEqual(mcpConfigReads.withLock { $0 }, 0)
+
+        // Parity with Agent Permissions controlsBinding across all 7 providers.
+        for providerID in AgentProviderBindingID.allCases {
+            let summary = vm.directPermissionSummary(for: providerID)
+            let binding = try XCTUnwrap(vm.controlsBinding(for: providerID))
+            XCTAssertEqual(summary.levelTitle, binding.permission.displayName)
+            XCTAssertEqual(summary.isWarning, binding.permission.isWarning)
+            XCTAssertEqual(summary.text, "\(summary.label): \(binding.permission.displayName)")
+        }
+
+        // Mutations update summary level, warning state, and work even without a bindingService.
+        vm.setPermissionLevel(.codex(.fullAccess))
+        vm.setPermissionLevel(.claude(.fullAccess))
+        vm.setPermissionLevel(.devin(.fullApproval))
+
+        let fallbackVM = AgentProviderPermissionsSettingsViewModel(
+            defaults: defaults,
+            bindingService: nil,
+            securePermissions: secureStore
+        )
+        for target in [vm, fallbackVM] {
+            let codex = target.directPermissionSummary(for: .codex)
+            XCTAssertEqual(codex.text, "Permissions & Runtime: \(CodexAgentToolPreferences.PermissionLevel.fullAccess.displayName)")
+            XCTAssertTrue(codex.isWarning)
+
+            let claude = target.directPermissionSummary(for: .claude)
+            XCTAssertEqual(claude.text, "Permissions & Runtime: \(ClaudeAgentToolPreferences.PermissionLevel.fullAccess.displayName)")
+            XCTAssertTrue(claude.isWarning)
+
+            let devin = target.directPermissionSummary(for: .devin)
+            XCTAssertEqual(devin.text, "Permissions: \(DevinAgentToolPreferences.PermissionLevel.fullApproval.displayName)")
+            XCTAssertTrue(devin.isWarning)
+        }
+    }
 
     private func makeStore(
         secureStrings: FakeSecurePlainStringStore,
