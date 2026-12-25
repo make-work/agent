@@ -77,10 +77,18 @@ extension AgentModeChatDetailView {
                 .lineLimit(1)
                 .truncationMode(.tail)
             if let runStartedAt = runInteractionSnapshot.activeAgentRunStartedAt {
-                AgentRunningElapsedText(startedAt: runStartedAt, isLive: agentWindowIsFocused)
+                AgentLiveSecondsView { runningElapsedText(startedAt: runStartedAt, now: $0) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func runningElapsedText(startedAt: Date, now: Date) -> some View {
+        let elapsedSeconds = max(0, Int(now.timeIntervalSince(startedAt)))
+        return Text("· \(AgentRuntimeDurationFormatter.string(totalSeconds: elapsedSeconds))")
+            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+            .foregroundColor(.secondary.opacity(0.75))
+            .monospacedDigit()
     }
 
     @ViewBuilder
@@ -1689,36 +1697,5 @@ extension AgentModeChatDetailView {
         #if DEBUG
             assertScrollStateInvariants()
         #endif
-    }
-}
-
-private struct AgentRunningElapsedText: View {
-    @Environment(\.agentModePerfRecorder) private var perfRecorder
-    let startedAt: Date
-    let isLive: Bool
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    var body: some View {
-        if isLive {
-            TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                #if DEBUG
-                    let _ = perfRecorder.increment("timeline.runningIndicator.tick")
-                #endif
-                elapsedText(now: timeline.date)
-            }
-        } else {
-            elapsedText(now: Date())
-        }
-    }
-
-    private func elapsedText(now: Date) -> some View {
-        let elapsedSeconds = max(0, Int(now.timeIntervalSince(startedAt)))
-        return Text("· \(AgentRuntimeDurationFormatter.string(totalSeconds: elapsedSeconds))")
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-            .foregroundColor(.secondary.opacity(0.75))
-            .monospacedDigit()
     }
 }
