@@ -443,6 +443,7 @@ package final class AgentSessionComposerSubmitRuntime {
                 guard isCurrent(cancellation, on: session), session.bindingTransitionGeneration == generation,
                       session.items.indices.contains(index), session.items[index].id == itemID else { return }
             }
+            session.retireRequestTurn(itemID)
             _ = session.removeItem(at: index)
         }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }

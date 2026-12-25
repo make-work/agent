@@ -637,6 +637,7 @@ extension AgentModeRunService {
             if mayMutateOriginalBinding, instruction.runtimeInputAdmission?.ownsCleanup() != false,
                let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID })
             {
+                session.retireRequestTurn(managed.attributedItemID)
                 _ = session.removeItem(at: index)
                 removedRow = true
             }

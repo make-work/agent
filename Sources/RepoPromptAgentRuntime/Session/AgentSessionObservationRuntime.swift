@@ -450,9 +450,15 @@ package final class AgentSessionObservationRuntime {
         guard Refresh.canApplyRebuild(from: input, newerOutput: changes, isRetry: isRetry, to: session),
               !trimsBesideNewerRows || trimmedItems != nil
         else {
-            // Drop the result. A structural change makes the next rebuild a full one. Steady output
-            // cannot drop that one too: only single events such as a stop or another agent can.
+            // Drop the result. A structural change makes the next rebuild a full one. Only single
+            // events such as a stop or another agent can drop that one too, with one exception below.
             session.pendingSourceItemsMutationSummary = .adding(.structural, to: session.pendingSourceItemsMutationSummary)
+            if isRetry, trimsBesideNewerRows, trimmedItems == nil {
+                // Steady output of an older turn can refuse every late trim, so trim that turn directly.
+                Refresh.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+                owner.presentation.derivedTranscriptChanged(session)
+                return
+            }
             startRefreshTask(for: session, owner: owner, delayed: false, isRetry: true)
             return
         }

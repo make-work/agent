@@ -1250,6 +1250,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                        && $0.crossSessionAttribution == managed.attribution
                })
             {
+                retireRequestTurn(managed.attributedItemID)
                 _ = removeItem(at: index)
             }
             managed.sink.resolve(.notAccepted(

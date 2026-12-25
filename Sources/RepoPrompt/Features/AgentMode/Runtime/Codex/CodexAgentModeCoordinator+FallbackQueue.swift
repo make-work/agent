@@ -811,8 +811,6 @@ extension CodexAgentModeCoordinator {
               })
         else { return }
 
-        // Retire the exact request before removal can trigger a refresh. Otherwise the
-        // positional merge can fill its slot with the next request and retain that request twice.
         let turns = session.transcript.turns
         if let slot = turns.firstIndex(where: { $0.request?.id == id }) {
             // The composer's mark reaches the saved request only with the next refresh.
@@ -820,24 +818,9 @@ extension CodexAgentModeCoordinator {
             request?.userInputOrigin = item.userInputOrigin
             guard turns[slot].retentionTier == .full, request == AgentTranscriptRequestAnchor(from: item),
                   !turns.dropFirst(slot + 1).contains(where: { $0.request?.id == id }) else { return }
-            if slot == turns.firstIndex(where: { $0.retentionTier == .full }),
-               let reply = leadingResponse(in: session, excluding: id)
-            {
-                // Exposing a reply creates a requestless turn before the next request.
-                session.transcript.turns[slot] = .init(id: reply.id, startedAt: reply.timestamp)
-            } else {
-                session.transcript.turns.remove(at: slot)
-            }
         }
+        session.retireRequestTurn(id)
         _ = session.removeItem(at: index)
-    }
-
-    private func leadingResponse(in session: AgentTabSession, excluding id: UUID) -> AgentChatItem? {
-        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: session.hasPendingQuestionUI)
-        let first = session.items.lazy.filter {
-            $0.id != id && AgentTranscriptIO.shouldIncludeLegacyItem($0, policy: policy)
-        }.min { ($0.sequenceIndex, $0.timestamp) < ($1.sequenceIndex, $1.timestamp) }
-        return first?.kind == .user ? nil : first
     }
 
     func abandonCodexFallbackQueue(

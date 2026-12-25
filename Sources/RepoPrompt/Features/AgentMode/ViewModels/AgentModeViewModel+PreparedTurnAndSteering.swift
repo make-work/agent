@@ -64,6 +64,7 @@ extension AgentModeViewModel {
         anchorRollback: AgentTurnUserAnchorRollbackState
     ) {
         if let index = session.items.firstIndex(where: { $0.id == userItemID }) {
+            session.retireRequestTurn(userItemID)
             _ = session.removeItem(at: index)
         }
         rollbackAgentTurnUserAnchor(anchorRollback, session: session)
@@ -676,6 +677,7 @@ extension AgentModeViewModel {
                   preparedTurnIsCurrent()
             else { return }
             if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
+                session.retireRequestTurn(userItem.id)
                 _ = session.removeItem(at: index)
             }
             guard preparedTurnIsCurrent() else { return }
@@ -760,10 +762,10 @@ extension AgentModeViewModel {
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
-            @MainActor func removeOptimisticCodexRow(reason: String) {
+            @MainActor func removeOptimisticCodexRow(reason: String, mayHaveBeenSent: Bool = false) {
                 guard preparedTurnIsCurrent() else { return }
                 removeUnconfirmedOptimisticCodexUserItem(
-                    session: session, itemID: userItem.id, reason: reason, scope: originalScope
+                    session: session, itemID: userItem.id, reason: reason, mayHaveBeenSent: mayHaveBeenSent, scope: originalScope
                 )
             }
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
@@ -862,9 +864,6 @@ extension AgentModeViewModel {
                         message: "Codex did not send because the tab session changed before provider dispatch."
                     )
                 }
-                if sendOutcome?.didSend != true, codexAttemptID != nil {
-                    removeOptimisticCodexRow(reason: "send outcome was not accepted or durably queued")
-                }
                 let rejectedManualSubmissionMessage: String? = switch sendOutcome {
                 case let .preDispatchRejected(message)?:
                     message
@@ -872,6 +871,13 @@ extension AgentModeViewModel {
                     "Codex send was cancelled before provider dispatch."
                 default:
                     nil
+                }
+                if sendOutcome?.didSend != true, codexAttemptID != nil {
+                    // A failed or stale send can have reached Codex, and only its confirmation was lost.
+                    removeOptimisticCodexRow(
+                        reason: "send outcome was not accepted or durably queued",
+                        mayHaveBeenSent: sendOutcome != nil && rejectedManualSubmissionMessage == nil
+                    )
                 }
                 if let rejectedManualSubmissionMessage,
                    codexAttemptID == nil

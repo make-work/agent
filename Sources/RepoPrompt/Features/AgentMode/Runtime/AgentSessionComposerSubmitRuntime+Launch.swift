@@ -299,13 +299,8 @@ extension AgentSessionComposerSubmitRuntime {
                   proof.dispatchID == nil, proof.runID == nil, proof.stopFence.permitsStart(of: session),
                   session.pendingHandoffRevision == handoffRevision, receipt.command.isCurrent,
                   receipt.item.kind == .user, session.items.last == receipt.item,
-                  let tail = session.transcript.turns.last, tail.retentionTier == .full,
-                  tail.conclusionActivityID == nil, tail.quietLocal == nil,
-                  tail.request == AgentTranscriptRequestAnchor(from: receipt.item) else { return false }
-            // Import creates one empty span with the request, before any provider activity.
-            guard let span = tail.responseSpans.first else { return true }
-            return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
-                && span.quietLocal == nil && span.collapsedSummary == nil
+                  let tail = session.transcript.turns.last else { return false }
+            return tail.hasOnlyItsRequest && tail.request == AgentTranscriptRequestAnchor(from: receipt.item)
         }
         guard !savedHandover || ownsUnsentTail() else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.
@@ -333,12 +328,8 @@ extension AgentSessionComposerSubmitRuntime {
         guard owner.membership(of: session)?.identity == receipt.membership.identity,
               session.sourceItemsRevision == receipt.expectedSourceRevision,
               session.items.indices.contains(index), session.items[index] == receipt.item else { return false }
-        // The sending save already captured this optimistic request. Drop its full-detail
-        // seed before source removal triggers a rebuild that would restore it on reload.
-        if savedHandover {
-            guard ownsUnsentTail() else { return false }
-            session.transcript.turns.removeLast()
-        }
+        guard !savedHandover || ownsUnsentTail() else { return false }
+        session.retireRequestTurn(receipt.item.id)
         guard session.removeItem(at: index) != nil else { return false }
         guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
         owner.presentation.requestUIRefresh(for: session, urgent: true)

@@ -370,6 +370,7 @@ package final class AgentSessionRunContinuationRuntime {
                })
             {
                 session.isDirty = true
+                session.retireRequestTurn(managed.attributedItemID)
                 _ = session.removeItem(at: index)
                 removedRow = true
             }
@@ -524,6 +525,7 @@ package final class AgentSessionRunContinuationRuntime {
             guard !sent else { return }
             if let index = session.items.firstIndex(where: { $0.id == row.id }) {
                 let newerTurn = session.items.dropFirst(index + 1).contains { $0.kind == .user }
+                session.retireRequestTurn(row.id)
                 _ = session.removeItem(at: index)
                 if newerTurn {
                     session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == row.id }
