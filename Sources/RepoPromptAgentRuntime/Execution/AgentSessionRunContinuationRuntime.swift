@@ -430,6 +430,7 @@ package final class AgentSessionRunContinuationRuntime {
         {
             session.mcpFollowUpRunPending = false
             owner.appHooks.onObservedMCPStateChange(session)
+            if owner.isRetiring { return restore([instruction], session: session, owner: owner, reason: "closing") }
         }
         if !outcome.outcome.didStart,
            owner.sessions[session.tabID] === session, fence.permitsStart(of: session),

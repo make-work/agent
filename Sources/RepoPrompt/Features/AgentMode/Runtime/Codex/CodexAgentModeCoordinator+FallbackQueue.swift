@@ -747,7 +747,7 @@ extension CodexAgentModeCoordinator {
             })
             if case .manual = entry.origin,
                !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               draftRecovery?.takeLocalDrafts(session, [(draft: entry.draftText, peer: entry.peerOrigin)]).isEmpty == false
+               draftRecovery?.takeLocalDrafts(session, [entry.returnedInput]).isEmpty == false
             {
                 draftRecovery?.restoreDraftText(
                     session,
@@ -862,7 +862,7 @@ extension CodexAgentModeCoordinator {
         }
         let queued = session.codexFallbackQueue
         session.codexFallbackQueue.removeAll()
-        var unsent: [(draft: String, peer: AgentPeerInputOrigin?)] = []
+        var unsent: [AgentReturnedInput] = []
         for entry in queued {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
@@ -880,7 +880,7 @@ extension CodexAgentModeCoordinator {
                 if case .manual = entry.origin,
                    !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    unsent.append((draft: entry.draftText, peer: entry.peerOrigin))
+                    unsent.append(entry.returnedInput)
                 }
             }
         }

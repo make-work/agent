@@ -170,7 +170,11 @@ final class AgentWindowSessionProjection: Identifiable {
         }
         let input = PeerInput(reader: self, text: text, turn: AgentSharedTurnTarget(writer.session))
         let result = await actions.submit(text, peerInput: input)
-        if result == .submitted { input.accepted() }
+        if result == .submitted {
+            input.accepted()
+        } else {
+            writer.scope.drafts.returnToPeer(input, for: writer.session)
+        }
         return result
     }
 
@@ -178,6 +182,7 @@ final class AgentWindowSessionProjection: Identifiable {
     /// window and exact saved session even if it has been backgrounded in the meantime.
     @MainActor
     private final class PeerInput: AgentPeerComposerInput {
+        let id = UUID()
         private weak var reader: AgentWindowSessionProjection?
         private weak var store: AgentWindowSessionStore?
         private let workspaceID: UUID

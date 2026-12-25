@@ -66,7 +66,7 @@ package actor AgentUnsentTextStore {
     }
 
     /// Replaces what `owner` had in this tab, and nothing else; `nil` removes it. Only the file write waits.
-    /// A queued message's copy is added instead. It stays until `drop`, or until it `isReturned` and cleared.
+    /// A queued or sent message's copy is added instead. It stays until `drop`, or until it `isReturned` and cleared.
     package nonisolated func record(
         _ draft: AgentQueuedDraft?, for tabID: UUID, in workspaceID: UUID, by owner: AgentSessionDraftRuntime,
         replacing isReturned: (UUID) -> Bool = { _ in false }

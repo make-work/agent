@@ -315,7 +315,10 @@ extension AgentSessionComposerSubmitRuntime {
             ? "" : (claim.cancellation.takeOwedDraftForRecovery() ?? turn.draftText)
         if let peer = claim.cancellation.peerInput {
             owner.drafts.returnToPeer(peer, for: session)
-        } else {
+        } else if !owner.drafts.park(
+            .init(text: draft, attachments: turn.attachments, tags: turn.taggedFiles, workflow: turn.workflow, queuedID: turn.userItemID),
+            for: session
+        ) {
             guard owner.drafts.restoreRejectedSubmission(
                 session: session, draftText: draft,
                 attachments: turn.attachments, taggedFiles: turn.taggedFiles,
