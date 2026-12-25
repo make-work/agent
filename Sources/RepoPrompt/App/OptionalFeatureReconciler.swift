@@ -40,11 +40,11 @@ final class OptionalFeatureReconciler {
     func start() {
         guard observations.isEmpty, !isFrozen else { return }
         settings.optionalFeatureChanges
-            .sink { [weak self] _ in MainActor.assumeIsolated { self?.switchesChanged() } }
+            .sink { [weak self] _ in self?.switchesChanged() }
             .store(in: &observations)
         // A turn that was running at the switch keeps its process until the turn ends.
         manager?.agentRuntimeStore.writerRunStateChanges
-            .sink { [weak self] ids in MainActor.assumeIsolated { self?.runStatesChanged(ids) } }
+            .sink { [weak self] ids in self?.runStatesChanged(ids) }
             .store(in: &observations)
         reconcileWorkers()
     }

@@ -64,7 +64,7 @@ extension CursorACPModelPollingService {
             registry: .app,
             isSuspended: !GlobalSettingsStore.sharedOptionalFeatures().isOn(.cursor)
         )
-        Task { @MainActor in
+        Task {
             await followProviderSwitch(
                 .cursor, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
             )
@@ -85,7 +85,7 @@ extension GrokBuildACPModelPollingService {
             },
             isSuspended: !GlobalSettingsStore.sharedOptionalFeatures().isOn(.grokBuild)
         )
-        Task { @MainActor in
+        Task {
             await followProviderSwitch(
                 .grokBuild, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
             )
@@ -111,7 +111,7 @@ extension OpenCodeACPModelPollingService {
             registry: .app,
             isSuspended: !GlobalSettingsStore.sharedOptionalFeatures().isOn(.openCode)
         )
-        Task { @MainActor in
+        Task {
             await followProviderSwitch(
                 .openCode, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
             )
