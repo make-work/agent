@@ -46,7 +46,6 @@ diagnostics	Sources/RepoPromptFileSystem/IgnoreDebugMetricsRecorder.swift	1	priv
 display	Sources/RepoPrompt/App/MinibrainImportPanels.swift	1	explicit product	repoPromptCE(
 display	Sources/RepoPrompt/App/Notifications/AppNotificationResponseHandler.swift	2	postFeedback(	RepoPrompt
 display	Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexComputerUseWorkflow.swift	1	return	non-RepoPrompt
-display	Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel+StoredPromptsAndPresets.swift	4	return	@pvncher
 display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLIProviders.swift	1	collector.writeMarkdownToDownloads(baseFilename:	RepoPrompt-ClaudeCodeTrace
 display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLIProviders.swift	1	collector.writeMarkdownToDownloads(baseFilename:	RepoPrompt-CodexTrace
 display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLIProviders.swift	1	collector.writeMarkdownToDownloads(baseFilename:	RepoPrompt-CursorTrace

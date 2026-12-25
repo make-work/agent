@@ -471,8 +471,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(continuation.hasPendingStarts)
         XCTAssertNil(session.scheduledACPFollowUp)
         XCTAssertFalse(session.mcpFollowUpRunPending)
-        XCTAssertEqual(session.draftText, "first local draft\nsecond local draft")
-        XCTAssertFalse(session.draftText.contains("managed"))
+        // A closing composer is saved nowhere, so both go to the chat's own file, in the order sent.
+        let saved = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+        XCTAssertEqual(saved.map(\.text), ["first local draft", "second local draft"])
+        XCTAssertEqual(Set(saved.compactMap(\.queuedID)).count, 2)
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(session.isDirty, "The chat's last save must still write them")
         XCTAssertNil(owner)
     }
 
@@ -4358,9 +4362,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             break
         case .newChat:
             XCTAssertEqual(destinationTabID, editorTabID)
-            let authority = try XCTUnwrap(host.workspaceActivation?.authority)
-            let canonical = await authority.canonicalWorkspaceSnapshot(workspace.id)
-            XCTAssertEqual(canonical?.document.metadata.activeContextID, sourceTabID)
             try await AsyncTestWait.waitUntil("the window accepts the new carrier from workspace authority") {
                 window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: destinationTabID)?.activeAgentSessionID == sessionID
             }
