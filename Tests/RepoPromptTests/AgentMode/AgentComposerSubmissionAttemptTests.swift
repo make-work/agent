@@ -1165,21 +1165,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertEqual(Set(vm.sessions.keys), before)
     }
 
-    func testUnhostedDraftUsesSameProjectionWithLiveLocalOptionsAndNoSubmitTarget() {
-        let draft = AgentComposerDraftState(text: "message", agent: .codexExec, model: AgentModelCatalog.defaultModelRaw(for: .codexExec), effort: "low")
-        let props = AgentComposerProjection.props(vm: nil, subject: .draft(draft.id), draft: draft)
-        XCTAssertEqual(props.currentTabID, draft.id)
-        XCTAssertEqual(props.draftText, "message")
-        XCTAssertEqual(props.selectedModelRaw, draft.model)
-        XCTAssertEqual(props.selectedReasoningEffortRaw, "low")
-        XCTAssertNil(props.submitTarget, "Typing must never allocate a session/writer")
-        XCTAssertNil(props.submitDisabledReason)
-        XCTAssertFalse(props.areModelControlsDisabled)
-        XCTAssertNotNil(props.providerControls)
-        XCTAssertFalse(props.availableAgents.isEmpty)
-        XCTAssertEqual(props.autoEditEnabled, draft.effectiveAutoEdit)
-    }
-
     func testWorkspaceActivationAdoptingAndRefusedGateSubmitTargetWithoutThrowawaySessions() async {
         struct StubPreparationFailure: Error {}
 
@@ -1235,12 +1220,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         )
         XCTAssertNil(adoptingPropsFirst.submitTarget)
         XCTAssertEqual(adoptingPropsFirst.submitDisabledReason, "Wait for this workspace to finish loading.")
-
-        // Unbound drafts borrowing this VM as a catalog donor must not inherit its adoption gate.
-        let donorDraft = AgentComposerDraftState(text: "draft")
-        XCTAssertNil(
-            AgentComposerProjection.props(vm: vm, subject: .draft(donorDraft.id), draft: donorDraft).submitDisabledReason
-        )
 
         // 2. Refused activation (#1866): nil submitTarget, distinct failure reason published to UI store.
         releasePreparation?.resume()

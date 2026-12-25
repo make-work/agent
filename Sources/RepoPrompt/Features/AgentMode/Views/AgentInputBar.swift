@@ -26,11 +26,6 @@ struct AgentComposerActions {
         case rejected(AgentSessionComposerSubmitClaimRejection)
     }
 
-    /// Only unbound human drafts use this. Existing sessions send through their writer.
-    var submitDraft: ((String) async -> AgentModeViewModel.UserTurnSubmissionResult)?
-    var sendTitle: String?
-    /// Retained closures must refresh when an unbound draft changes destination without changing ID.
-    var presentationIdentity: AnyHashable?
     var queueMessage: (AgentComposerSubmitTarget, String, AgentQueuedComposerTurn.Delivery) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
@@ -170,16 +165,15 @@ struct AgentInputBar: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.inputBar")
         #endif
-        let bannerViewModel = subject.isDraft ? nil : agentModeVM
         let geometry = AgentProviderSwitchComposerGeometry(
-            bannerHeight: bannerViewModel == nil ? 0 : providerSwitchBannerHeight,
+            bannerHeight: agentModeVM == nil ? 0 : providerSwitchBannerHeight,
             rawOverflow: composerBubbleTopOverflow,
             composerOnlyInset: composerOnlyBottomInset,
             composerOnlyClearance: composerOnlyBottomClearance,
             statusPillHeight: statusPillHeight
         )
         AgentProviderSwitchPresentation(
-            viewModel: bannerViewModel,
+            viewModel: agentModeVM,
             tabID: currentTabID,
             content: composer,
             bannerGap: geometry.bannerGap,
@@ -209,7 +203,7 @@ struct AgentInputBar: View {
             selectionCoordinator: selectionCoordinator,
             windowID: windowID,
             currentTabID: currentTabID,
-            viewModel: subject.isDraft ? nil : agentModeVM,
+            viewModel: agentModeVM,
             subject: subject,
             pendingSubmissionStore: composerUI,
             resetTextFieldTrigger: $resetTextFieldTrigger,
@@ -242,7 +236,6 @@ struct AgentInputBar: View {
             runtimeVM: runtimeVM,
             windowID: windowID,
             subject: subject, projectChip: projectChip,
-            setAutoEdit: composerActions.setAutoEditEnabled,
             selectWorkflow: { workflow in
                 if let selectWorkflowOverride { selectWorkflowOverride(workflow) }
                 else if subject.isCurrent { agentModeVM?.selectWorkflow(workflow) }

@@ -8,7 +8,6 @@ import RepoPromptSettingsCore
 enum AgentComposerSubject: Equatable {
     case currentTab
     case tab(UUID)
-    case draft(UUID)
     var isCurrent: Bool {
         self == .currentTab
     }
@@ -17,34 +16,12 @@ enum AgentComposerSubject: Equatable {
     func ownsEditor(tabID: UUID, ownerCurrentTabID: UUID?) -> Bool {
         switch self {
         case .currentTab: tabID == ownerCurrentTabID
-        case let .tab(id), let .draft(id): tabID == id
+        case let .tab(id): tabID == id
         }
     }
-
-    var isDraft: Bool {
-        if case .draft = self { true } else { false }
-    }
 }
 
-struct AgentComposerDraftState {
-    var id = UUID()
-    var text = ""
-    var agent: AgentProviderKind = .claudeCode
-    var model = AgentModel.defaultModel.rawValue
-    var effort: String?
-    var parameters: [ACPModelParameterSelection] = []
-    var attachments: [AgentFileAttachment] = []
-    /// Nil until the user chooses in this draft. Only a choice may become the global default.
-    var autoEdit: Bool?
-    var workflow: AgentWorkflowDefinition?
-
-    var effectiveAutoEdit: Bool {
-        autoEdit ?? ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
-    }
-}
-
-/// One projection for the workspace, exact inactive sessions and unbound human drafts. Catalog
-/// donors supply global options only; they never become a draft's destination or runtime owner.
+/// One projection for the workspace and exact inactive sessions.
 @MainActor
 enum AgentComposerProjection {
     static let providerBindings = AgentModeProviderBindingService()
@@ -61,36 +38,32 @@ enum AgentComposerProjection {
     static func props(
         vm: AgentModeViewModel?,
         subject: AgentComposerSubject,
-        tabID explicitID: UUID? = nil,
-        draft: AgentComposerDraftState? = nil,
-        allowsWorkspaceScopedDiscovery: Bool = true
+        tabID explicitID: UUID? = nil
     ) -> AgentComposerProps {
         let current = subject.isCurrent
         let tabID: UUID? = switch subject {
         case .currentTab: explicitID ?? vm?.currentTabID
-        case let .tab(id), let .draft(id): id
+        case let .tab(id): id
         }
-        let session: AgentTabSession? = if case .draft = subject { nil } else { tabID.flatMap { vm?.sessions[$0] } }
-        let agent = current ? (vm?.selectedAgent ?? .claudeCode) : (session?.selectedAgent ?? draft?.agent ?? .claudeCode)
-        let model = current ? (vm?.selectedModelRaw ?? AgentModel.defaultModel.rawValue) : (session?.selectedModelRaw ?? draft?.model ?? AgentModel.defaultModel.rawValue)
-        let effort = current ? vm?.selectedReasoningEffortRaw : (session != nil ? session?.selectedReasoningEffortRaw : draft?.effort)
+        let session: AgentTabSession? = tabID.flatMap { vm?.sessions[$0] }
+        let agent = current ? (vm?.selectedAgent ?? .claudeCode) : (session?.selectedAgent ?? .claudeCode)
+        let model = current ? (vm?.selectedModelRaw ?? AgentModel.defaultModel.rawValue) : (session?.selectedModelRaw ?? AgentModel.defaultModel.rawValue)
+        let effort = current ? vm?.selectedReasoningEffortRaw : session?.selectedReasoningEffortRaw
         let state = current ? (vm?.runState ?? .idle) : (session?.runState ?? .idle)
         let controlled = session.map { $0.isMCPOriginated || $0.mcpControlContext != nil } ?? false
         let availability = vm?.agentAvailabilityContext ?? .current
         let available = AgentModelCatalog.isAgentAvailable(agent, availability: availability)
         let controls = vm?.providerBindingService ?? providerBindings
-        // OpenCode observations are keyed to a workspace. A catalog donor from another
-        // project may supply global models, never that project's discovered parameters.
-        let acp = agent == .openCode && !allowsWorkspaceScopedDiscovery ? [] : (vm?.acpModelParameterControls(session: session, agent: agent, model: model, parameterSelections: draft?.parameters) ?? [])
+        let acp = vm?.acpModelParameterControls(session: session, agent: agent, model: model) ?? []
         return AgentComposerProps(
             computerUse: session.flatMap { vm?.computerUseComposerProps(session: $0) } ?? .hidden,
             imageAttachmentNotice: session?.imageAttachmentNotice,
-            submitDisabledReason: subject.isDraft ? nil : vm?.composerSubmitDisabledReason(tabID: tabID, session: session),
+            submitDisabledReason: vm?.composerSubmitDisabledReason(tabID: tabID, session: session),
             currentTabID: tabID,
             submitTarget: current ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session) : session.flatMap { vm?.makeComposerSubmitTarget(tabID: tabID, session: $0) },
             attachments: .init(
                 scopeTabID: tabID,
-                attachments: current ? (vm?.pendingFileAttachments ?? []) : (session?.pendingFileAttachments ?? draft?.attachments ?? []),
+                attachments: current ? (vm?.pendingFileAttachments ?? []) : (session?.pendingFileAttachments ?? []),
                 taggedFileAttachments: current ? (vm?.pendingTaggedFileAttachments ?? []) : (session?.pendingTaggedFileAttachments ?? [])
             ),
             runState: state,
@@ -103,7 +76,7 @@ enum AgentComposerProjection {
             areModelControlsDisabled: (current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled) || (session?.runState.isActive == true && (agent == .cursor || !acp.isEmpty)) || (!current && state.isActive),
             providerControls: current ? vm?.activeProviderControlsBinding : controls.controlsBinding(
                 selectedAgent: agent, selectedModelRaw: model,
-                claudeEffortLevel: session.flatMap { vm?.claudeCoordinator.currentClaudeEffortLevel(for: $0) } ?? ClaudeCodeEffortLevel.parse(draft?.effort),
+                claudeEffortLevel: session.flatMap { vm?.claudeCoordinator.currentClaudeEffortLevel(for: $0) },
                 permissionProfile: session?.permissionProfile ?? .userConfigured, isSubagent: session?.parentSessionID != nil,
                 externallyManagedReason: controlled ? "This session's permissions are managed." : nil
             ),
@@ -119,7 +92,7 @@ enum AgentComposerProjection {
             availableAgents: vm?.availableAgents ?? AgentProviderKind.allCases.filter { AgentModelCatalog.isAgentAvailable($0, availability: availability) },
             isProviderPickerLockedForCurrentTab: vm?.isProviderPickerLocked(tabID: tabID) ?? false,
             lockedAgentSelectionMessage: !current && state.isActive ? "Wait for this run to settle before changing model settings." : vm?.lockedAgentSelectionMessage(tabID: tabID),
-            autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (session?.autoEditEnabled ?? draft?.effectiveAutoEdit ?? false),
+            autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (session?.autoEditEnabled ?? false),
             stagedSlashCommand: vm?.stagedSlashCommandProps(tabID: tabID),
             draftRestorationEvent: vm?.draftRestorationEvent.flatMap { event in
                 current || event.tabID == tabID ? AgentDraftRestorationProps(event) : nil
@@ -127,7 +100,7 @@ enum AgentComposerProjection {
             fileTagLookupContextIdentity: vm?.agentWorkspaceLookupContextIdentity(tabID: tabID, session: session) ?? AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
             // Exact-session editors also observe canonical text. A single window-wide
             // restoration event can be overwritten by another tab before CC's throttled refresh.
-            draftText: draft?.text ?? (current ? nil : session?.draftText),
+            draftText: current ? nil : session?.draftText,
             draftReplacementSequence: session.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
             canQueueWhileRunning: session.map { vm?.canQueueComposerMessage(for: $0) == true } ?? false,
             hasSelectedWorkflow: (current ? vm?.selectedWorkflow : session?.selectedWorkflow) != nil,

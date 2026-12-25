@@ -71,7 +71,7 @@ extension AgentModeViewModel {
         )
     }
 
-    func acpModelParameterControls(session: TabSession?, agent: AgentProviderKind? = nil, model: String? = nil, parameterSelections: [ACPModelParameterSelection]? = nil) -> [AgentComposerModelParameterControlProps] {
+    func acpModelParameterControls(session: TabSession?, agent: AgentProviderKind? = nil, model: String? = nil) -> [AgentComposerModelParameterControlProps] {
         let selectedAgent = agent ?? selectedAgent
         let selectedModelRaw = model ?? selectedModelRaw
         guard let providerID = selectedAgent.acpProviderID else { return [] }
@@ -99,7 +99,7 @@ extension AgentModeViewModel {
         let resolved = ACPModelParameterResolver.resolve(
             providerID: providerID,
             selectedModelRaw: selectedModelRaw,
-            persistedSelections: session?.acpModelParameterSelections ?? parameterSelections ?? [],
+            persistedSelections: session?.acpModelParameterSelections ?? [],
             workspacePath: workspacePath,
             openCodeParameters: providerID == .openCode ? openCodeModelParameterObservation : nil
         )
@@ -111,7 +111,7 @@ extension AgentModeViewModel {
                 configID: parameter.definition.configID,
                 displayName: parameter.definition.displayName,
                 selectedValueRaw: parameter.selectedChoice.rawValue,
-                savedValueRaw: ACPModelParameterResolver.effectiveSelections(providerID: providerID, selectedModelRaw: selectedModelRaw, persistedSelections: session?.acpModelParameterSelections ?? parameterSelections ?? []).last {
+                savedValueRaw: ACPModelParameterResolver.effectiveSelections(providerID: providerID, selectedModelRaw: selectedModelRaw, persistedSelections: session?.acpModelParameterSelections ?? []).last {
                     $0.identity == ACPModelParameterIdentity(providerID: providerID, baseModelRaw: parameter.baseModelRaw, kind: parameter.definition.kind)
                 }?.valueRaw,
                 selectedDisplayName: parameter.selectedChoice.displayName,

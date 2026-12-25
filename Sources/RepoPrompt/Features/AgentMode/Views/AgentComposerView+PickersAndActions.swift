@@ -166,16 +166,13 @@ extension AgentComposerView {
     }
 
     func inputBarModelMenuItems(for agent: AgentProviderKind) -> [StableMenuItem] {
-        if actions.submitDraft != nil, props.canUseLinkedAgentSession, agent != props.selectedAgent {
-            return [.message("Change provider in workspace")]
-        }
         let options = inputBarModelOptions(for: agent)
         if options.isEmpty {
             return [.action("Use \(agent.displayName)", isEnabled: true, imageSystemName: agent.iconName) {
                 actions.selectAgentModel(agent, "")
             }]
         }
-        if agent == .cursor, actions.submitDraft == nil {
+        if agent == .cursor {
             return AgentModelStableMenuItems.cursorModelItems(
                 options: options,
                 selectedModelRaw: props.selectedAgent == .cursor ? ((try? CursorAIModelCatalog.ModelSpecifier(raw: props.selectedModelRaw).baseModelRaw) ?? props.selectedModelRaw) : "",
@@ -834,29 +831,6 @@ extension AgentComposerView {
         }
         let trimmed = rawDraftSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || hasPendingAttachments else { return }
-        if let submitDraft = actions.submitDraft, let tabID = currentTabID {
-            draftSubmissionPending = true
-            setLocalInputText(rawDraftSnapshot)
-            draftSubmittedText = rawDraftSnapshot
-            draftSubmittedRevision = submissionLatch.inputRevision
-            actions.storeDraft(tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-            Task { @MainActor in
-                let result = await submitDraft(rawDraftSnapshot)
-                draftSubmissionPending = false
-                guard currentTabID == tabID else { return }
-                switch result {
-                case .submitted:
-                    // Never clear typing that happened while admission or provider dispatch awaited.
-                    if localInputText == rawDraftSnapshot {
-                        // The independent model owns clearing/restoration and allocation-time
-                        // transfer. Its published canonical draft may already contain newer typing.
-                        loadDraftFromSession(for: tabID)
-                    }
-                case let .blocked(message): showSteeringUnsupportedNotice(message)
-                }
-            }
-            return
-        }
         guard let submitTarget = renderedSubmitTarget else {
             logViewSubmitRejection(reason: "view_nil_target", target: props.submitTarget)
             showSteeringUnsupportedNotice(props.submitDisabledReason ?? Self.staleSubmitTargetMessage)

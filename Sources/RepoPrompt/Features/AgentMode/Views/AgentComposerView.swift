@@ -145,9 +145,6 @@ struct AgentComposerView: View, Equatable {
     }
 
     @State var localInputText: String = ""
-    @State var draftSubmissionPending = false
-    @State var draftSubmittedText: String?
-    @State var draftSubmittedRevision: UInt64 = 0
     @State var nativeComposerEditor = TextFieldNativeEditor()
     @State var externalTextUpdateTick: Int = 0
     @State var submissionLatch = AgentComposerSubmissionLatch()
@@ -195,14 +192,8 @@ struct AgentComposerView: View, Equatable {
             lhsCurrentTabID == rhsCurrentTabID
     }
 
-    static func hasEquivalentActionIdentity(_ lhs: AgentComposerActions, _ rhs: AgentComposerActions) -> Bool {
-        lhs.presentationIdentity == rhs.presentationIdentity && lhs.sendTitle == rhs.sendTitle
-            && (lhs.submitDraft == nil) == (rhs.submitDraft == nil)
-    }
-
     static func == (lhs: AgentComposerView, rhs: AgentComposerView) -> Bool {
         lhs.subject == rhs.subject
-            && hasEquivalentActionIdentity(lhs.actions, rhs.actions)
             && hasEquivalentRenderIdentity(
                 lhsProps: lhs.props,
                 lhsPlaceholderText: lhs.placeholderText,
@@ -250,7 +241,6 @@ struct AgentComposerView: View, Equatable {
     }
 
     var isSubmissionPending: Bool {
-        if draftSubmissionPending { return true }
         if let viewModel, let tabID = currentTabID {
             // Cancel releases admission immediately, even if the old backend call is settling.
             return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
@@ -269,7 +259,7 @@ struct AgentComposerView: View, Equatable {
 
     var canSubmitToRenderedTarget: Bool {
         props.canSendWithCurrentProvider
-            && (actions.submitDraft != nil || renderedSubmitTarget != nil)
+            && renderedSubmitTarget != nil
             && !isSubmissionPending
     }
 
@@ -476,8 +466,6 @@ struct AgentComposerView: View, Equatable {
         .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
-            if draftSubmissionPending, newValue == draftSubmittedText,
-               submissionLatch.inputRevision == draftSubmittedRevision { return }
             guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
             actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
         }
@@ -716,13 +704,12 @@ struct AgentComposerView: View, Equatable {
                     }
                     .accessibilityLabel("Stop background Oracle requests")
                 } else {
-                    if actions.sendTitle == "Open & Send" { Text("Open & Send").font(.caption).foregroundStyle(.secondary) }
                     SendOrResendButton(
                         inputText: localInputText,
                         hasMessages: false, // Disable resend in agent mode - just show greyed send button
                         sendWhenEmpty: hasPendingAttachments,
                         isDisabled: !canSubmitToRenderedTarget,
-                        sendTooltip: actions.sendTitle ?? "Send Message (Return)",
+                        sendTooltip: "Send Message (Return)",
                         disabledTooltip: disabledSendTooltip,
                         foregroundColor: .accentColor,
                         sendAction: sendMessage,
@@ -740,8 +727,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     var editorFeatures: ResizableTextFieldFeatures {
-        guard let promptManager, let workspaceSearchService, let selectionCoordinator,
-              actions.submitDraft == nil else { return .plain }
+        guard let promptManager, let workspaceSearchService, let selectionCoordinator else { return .plain }
         return .agentInputBar(
             fileTagStore: promptManager.fileManager.workspaceFileContextStore,
             fileTagSearchService: workspaceSearchService,

@@ -21,7 +21,6 @@ struct AgentStatusPillsRow: View {
     let windowID: Int
     var subject = AgentComposerSubject.currentTab
     var projectChip: AnyView?
-    var setAutoEdit: ((Bool) -> Void)?
     var selectWorkflow: ((AgentWorkflowDefinition?) -> Void)?
 
     private var snapshot: AgentStatusPillsSnapshot {
@@ -29,7 +28,7 @@ struct AgentStatusPillsRow: View {
     }
 
     private var contextSummary: String {
-        guard !subject.isDraft, let tabID = snapshot.currentTabID, let selectionCoordinator else { return "Context" }
+        guard let tabID = snapshot.currentTabID, let selectionCoordinator else { return "Context" }
         let selection = selectionCoordinator.selectionSnapshot(for: tabID, flushPendingUIIfActive: false)
         guard let selection else { return "Context" }
         return AgentContextFileCodemapCountSummary.selectionDisplayText(from: AgentContextExportResolver.selectionSummary(for: selection.selection)).compact
@@ -95,9 +94,7 @@ struct AgentStatusPillsRow: View {
             )
 
             AgentMonitorPill(statusPillsUI: statusPillsUI)
-            if !subject.isDraft {
-                AgentKeepAlivePill(props: snapshot.keepAlive)
-            }
+            AgentKeepAlivePill(props: snapshot.keepAlive)
             if subject.isCurrent, let tabID = snapshot.currentTabID,
                let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID)
             {
@@ -115,11 +112,6 @@ struct AgentStatusPillsRow: View {
                         }
                     }
                 )
-            }
-
-            if agentModeVM == nil || subject.isDraft {
-                AgentIconTogglePill(systemImage: "wand.and.stars", isOn: snapshot.autoEditEnabled, isBusy: false, onToggle: { setAutoEdit?(!snapshot.autoEditEnabled) })
-                    .hoverTooltip("Auto Edit for this draft", .top)
             }
 
             if let target = computerUseTarget, target.route == .existingAgentSession,
