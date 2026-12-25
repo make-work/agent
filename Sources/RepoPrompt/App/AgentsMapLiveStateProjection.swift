@@ -158,7 +158,7 @@ actor AgentsMapLiveStateProjection {
         var generation: UInt64 = 0
     }
 
-    let appEpoch: UUID
+    nonisolated let appEpoch: UUID
     let fileURL: URL
     private let appEpochString: String
     private let pid: Int32
