@@ -557,6 +557,40 @@ import RepoPromptSettingsCore
             XCTAssertEqual(selected, window.windowID)
         }
 
+        /// Runs the real tools, so the answers must match what the window shows.
+        @MainActor
+        func testBindingAndTabsAreListedWhileMainThreadIsBlocked() async throws {
+            let window = try await makeSoleRoutableWindow()
+            let connection = try await makeProductionMCPConnection(
+                networkManager: .shared, clientName: "BlockedMainList", sessionToken: UUID().uuidString
+            )
+            addTeardownBlock { await connection.cleanup() }
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let tabID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+            try window.mcpServer.bindTabForConnection(
+                route: window.mcpServer.routeResources, connectionID: connection.connectionID, clientName: "BlockedMainList",
+                tabID: tabID, workspaceID: workspace.id, windowID: window.windowID
+            )
+            let client = connection.client
+
+            let answer = try answerWhileMainThreadIsBlocked {
+                try await (
+                    client.callTool(name: "bind_context", arguments: ["op": .string("list"), "_rawJSON": .bool(true)]),
+                    client.callTool(name: "manage_workspaces", arguments: ["action": .string("list_tabs"), "_rawJSON": .bool(true)])
+                )
+            }
+
+            let (listed, tabs) = try XCTUnwrap(answer)
+            XCTAssertNotEqual(listed.isError, true, toolText(listed))
+            let response = try JSONDecoder().decode(BindContextResponse.self, from: Data(toolText(listed).utf8))
+            XCTAssertEqual(response.binding.contextID, tabID)
+            XCTAssertTrue(response.binding.explicit)
+            XCTAssertEqual(response.windows?.map(\.windowID), [window.windowID])
+            XCTAssertEqual(response.windows?.first?.tabs.filter(\.isBound).map(\.contextID), [tabID])
+            XCTAssertNotEqual(tabs.isError, true, toolText(tabs))
+            XCTAssertTrue(toolText(tabs).contains(tabID.uuidString), toolText(tabs))
+        }
+
         @MainActor
         func testClosingAWindowEndsOnlyItsOwnCalls() async throws {
             let closing = try await makeSoleRoutableWindow()
@@ -627,6 +661,8 @@ import RepoPromptSettingsCore
             XCTAssertEqual(published()?.toolsEnabled, false)
             window.mcpServer.updateWindowToolsEnabled(true)
             XCTAssertEqual(published()?.toolsEnabled, true)
+            window.isCurrentlyFocused.toggle()
+            XCTAssertEqual(published()?.isFocused, window.isCurrentlyFocused)
 
             let entry = WindowSessionEntry(
                 windowKind: .standard, workspaceID: UUID(), workspaceName: "Saved",

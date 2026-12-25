@@ -24,6 +24,7 @@ final class MCPRoutingInventory: Sendable {
         /// The switch as the user set it. `toolsEnabled` follows once registration succeeds.
         let toolsRequested: Bool
         let isClosing: Bool
+        let isFocused: Bool
         /// Holds the window's run and connection mappings.
         let route: MCPHostRouteResources
 
@@ -42,6 +43,19 @@ final class MCPRoutingInventory: Sendable {
                 }
             }
             return owner?.id == workspaceID ? owner : nil
+        }
+
+        /// The tab this window has bound the connection to.
+        func boundTab(for connectionID: UUID) -> MCPConnectionBindingSnapshot? {
+            guard let context = route.runRouteBindings.tabContextByConnectionID[connectionID],
+                  context.windowID == windowID else { return nil }
+            let workspace = workspaces.first { $0.id == context.workspaceID }
+            let tab = workspaces.lazy.flatMap(\.composeTabs).first { $0.id == context.tabID }
+            return MCPConnectionBindingSnapshot(
+                windowID: context.windowID, tabID: context.tabID, workspaceID: context.workspaceID,
+                workspaceName: workspace?.name, tabName: tab?.name ?? context.tabName, repoPaths: workspace?.repoPaths ?? [],
+                explicitlyBound: context.explicitlyBound, runID: context.runID
+            )
         }
     }
 

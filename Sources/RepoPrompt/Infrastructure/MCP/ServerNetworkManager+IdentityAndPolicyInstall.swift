@@ -82,17 +82,7 @@ extension ServerNetworkManager {
     /// Every route that has bound this connection to a tab.
     static func bindingSnapshots(for connectionID: UUID) async -> [BindingCandidate] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        let windows = MCPRoutingInventory.shared.snapshot.windows.compactMap { window -> MCPConnectionBindingSnapshot? in
-            guard let context = window.route.runRouteBindings.tabContextByConnectionID[connectionID],
-                  context.windowID == window.windowID else { return nil }
-            let workspace = window.workspaces.first { $0.id == context.workspaceID }
-            let tab = window.workspaces.lazy.flatMap(\.composeTabs).first { $0.id == context.tabID }
-            return MCPConnectionBindingSnapshot(
-                windowID: context.windowID, tabID: context.tabID, workspaceID: context.workspaceID,
-                workspaceName: workspace?.name, tabName: tab?.name ?? context.tabName, repoPaths: workspace?.repoPaths ?? [],
-                explicitlyBound: context.explicitlyBound, runID: context.runID
-            )
-        }
+        let windows = MCPRoutingInventory.shared.snapshot.windows.compactMap { $0.boundTab(for: connectionID) }
         return windows.map { ($0, nil) } + independent.compactMap { owner in
             guard let context = currentIndependentBindingContext(for: connectionID, owner: owner) else { return nil }
             return (MCPConnectionBindingSnapshot(

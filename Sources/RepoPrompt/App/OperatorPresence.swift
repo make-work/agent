@@ -851,7 +851,7 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
         let presentationGeneration: UInt64
     }
 
-    static var enabled: Bool {
+    nonisolated static var enabled: Bool {
         UserDefaults.standard.bool(forKey: SettingKeys.agentModeOperatorPresenceEnabled)
     }
 

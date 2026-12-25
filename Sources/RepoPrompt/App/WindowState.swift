@@ -69,7 +69,12 @@ class WindowState: ObservableObject {
 
     // MARK: - Focus Tracking
 
-    @Published var isCurrentlyFocused: Bool = false
+    @Published var isCurrentlyFocused: Bool = false {
+        didSet {
+            guard oldValue != isCurrentlyFocused else { return }
+            windowStatesManager?.publishRoutingInventory()
+        }
+    }
 
     /// Ignore older queued tab hints after this window was presented ahead of the queue.
     var lastFastWorkspaceReveal: (workspaceID: UUID, receipt: DispatchTime)?

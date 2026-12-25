@@ -120,18 +120,17 @@ extension ServerNetworkManager {
         let peer = approvedPeer.identity
         let origin = agentsMapOrigin(connectionID)
         guard origin.runID == nil, !origin.hasRunEvidence else { return false }
-        let originAllowsExternal = await MainActor.run {
+        let originAllowsExternal: Bool = {
             guard let windowID = origin.windowID else { return true }
             // Never substitute the requested target or the current frontmost window for the origin.
-            guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: windowID) else { return false }
-            let resources = window.mcpServer.routeResources
+            guard let resources = MCPRoutingInventory.shared.snapshot.agentWindow(withID: windowID)?.route else { return false }
             guard !resources.isClosing else { return false }
             let contexts = resources.runRouteBindings
             // The ordinary tab resolver can release, hand over or install a binding. For this
             // gate, either an installed run context or an exact pending run mapping is evidence.
             return contexts.tabContextByConnectionID[connectionID]?.runID == nil
                 && contexts.connectionIDToRunID[connectionID] == nil
-        }
+        }()
         return originAllowsExternal && isRunningState
             && isCurrentConnection(connectionID, lifecycleGeneration: generation)
             && agentsMapOrigin(connectionID) == origin

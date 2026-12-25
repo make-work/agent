@@ -1457,7 +1457,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// What tool calls route by. Every change to one of these facts must republish before its
-    /// main-actor turn ends: scenes, closing, restore progress, workspaces and the tools switch.
+    /// main-actor turn ends: scenes, closing, focus, restore progress, workspaces and the tools switch.
     func publishRoutingInventory() {
         routingInventory.publish(.init(
             windows: materializedWindows.map { window in
@@ -1472,6 +1472,7 @@ class WindowStatesManager: ObservableObject {
                     toolsEnabled: window.mcpServer.windowToolsEnabled,
                     toolsRequested: window.mcpServer.windowToolsRequested,
                     isClosing: window.isClosing,
+                    isFocused: window.isCurrentlyFocused,
                     route: window.mcpServer.routeResources
                 )
             },
