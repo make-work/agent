@@ -320,9 +320,11 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     /// The chat can finish loading after the file was read, but before the task that asked for it goes on.
-    func testTextReadJustBeforeTheChatLoadsReturnsOnce() async throws {
+    private func takeBeforeOpenResumes(
+        files: [AgentFileAttachment] = []
+    ) async throws -> (Window, AgentTabSession, Task<Void, Never>?) {
         let tabID = UUID()
-        try write([tabID: "Unsent"])
+        try write([tabID: AgentQueuedDraft(text: "Unsent", attachments: files, tags: [], workflow: nil)])
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(tabID, isBound: true, isLoaded: false)
         window.drafts.unsentTextStore.open(workspaceID) { @MainActor [weak self] in self?.location }
@@ -333,6 +335,11 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         session.composerState.recoveredQueue = [.init(text: "Queued", tags: [], workflow: nil)]
         window.finishLoading(session)
         XCTAssertEqual(session.draftText, "Queued\nUnsent")
+        return (window, session, load)
+    }
+
+    func testTextReadJustBeforeTheChatLoadsReturnsOnce() async throws {
+        let (window, session, load) = try await takeBeforeOpenResumes()
         await load?.value
         XCTAssertEqual(session.draftText, "Queued\nUnsent")
         XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Queued\nUnsent"])
@@ -340,6 +347,45 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.drafts.chatSaved(payload(of: session), for: session)
         await window.save()
         XCTAssertEqual(try saved(), [:])
+    }
+
+    func testEditingBetweenTakesDoesNotBringBackTheOriginalText() async throws {
+        let (window, session, load) = try await takeBeforeOpenResumes()
+        let shown = window.drafts.loadSnapshot(tabID: session.tabID)
+        window.drafts.store(tabID: session.tabID, text: "Edited", acknowledgingThrough: shown.restorationSequence)
+        await load?.value
+        XCTAssertEqual(session.draftText, "Edited")
+        XCTAssertEqual(payload(of: session).pendingComposerQueueRecovery?.map(\.text), ["Edited"])
+        await window.save()
+        XCTAssertTrue(try saved()[session.tabID]?.contains("Unsent") == true, "Until the chat saves, the original remains recoverable")
+        window.drafts.chatSaved(payload(of: session), for: session)
+        await window.save()
+        XCTAssertEqual(try saved(), [:])
+    }
+
+    func testRemovingAFileBetweenTakesKeepsItRemoved() async throws {
+        let file = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        let (window, session, load) = try await takeBeforeOpenResumes(files: [file])
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+        session.pendingFileAttachments = []
+        await load?.value
+        XCTAssertEqual(session.pendingFileAttachments, [])
+        XCTAssertEqual(session.draftText, "Queued\nUnsent")
+        XCTAssertEqual(payload(of: session).pendingComposerQueueRecovery?.first?.attachments, [])
+        await window.save()
+    }
+
+    func testSecondTakeStillPicksUpEqualTextFromAnotherWindow() async throws {
+        let (window, session, load) = try await takeBeforeOpenResumes()
+        let other = Window(window.drafts.unsentTextStore)
+        other.drafts.unsentTextStore.record(
+            .init(text: session.draftText, tags: [], workflow: nil), for: session.tabID, in: workspaceID, by: other.drafts
+        )
+        await load?.value
+        XCTAssertEqual(session.draftText, "Queued\nUnsent\nQueued\nUnsent")
+        window.drafts.takeUnsentText(for: session)
+        XCTAssertEqual(session.draftText, "Queued\nUnsent\nQueued\nUnsent")
+        await window.save()
     }
 
     func testTextTypedWhileTheChatLoadsJoinsTheSavedText() async throws {

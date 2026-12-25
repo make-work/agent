@@ -62,7 +62,9 @@ package final class AgentSessionDraftRuntime {
         guard draft.map({ chatKeeps($0, of: session) }) != true else { return }
         // Files return before their text, so only a cleared composer ends a returned message's copy.
         let isCleared = draft == nil && !isReturning
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self) { isCleared && !Self.isInChat($0, session) }
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self, shownIn: session) {
+            isCleared && !Self.isInChat($0, session)
+        }
     }
 
     /// Shows a tab's saved text once its chat has loaded, except what another window still shows.
@@ -76,7 +78,7 @@ package final class AgentSessionDraftRuntime {
         let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
         guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
         unsentTextStore.drop(session.tabID, in: workspaceID) { $0.draft.queuedID.map(returned.contains) == true }
-        let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self) {
+        let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self, showingIn: session) {
             $0.draft.queuedID.map { Self.isInChat($0, session) } != true && ($0.owner === self || $0.owner?.shows(session.tabID) != true)
         }
         guard !entries.isEmpty else { return }
@@ -107,8 +109,6 @@ package final class AgentSessionDraftRuntime {
         scope.presentation.bindingChanged(session)
         if !session.composerState.recoveredQueue.isEmpty {
             Self.preserveQueuedEditor(session)
-            // This can run again before the save. The parts taken above would then look like more unsent text.
-            unsentTextStore.record(session.composerState.unsentDraft, for: session.tabID, in: workspaceID, by: self)
             scope.persistence.scheduleSave(for: session)
         }
     }

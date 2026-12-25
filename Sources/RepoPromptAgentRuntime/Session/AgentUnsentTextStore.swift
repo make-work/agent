@@ -16,6 +16,8 @@ package actor AgentUnsentTextStore {
         /// Attached files whose copies are gone. They are no longer part of `draft`.
         package var missingFiles = 0
         package weak var owner: AgentSessionDraftRuntime?
+        /// The same owner can reopen a tab with a fresh composer before the chat is saved.
+        fileprivate weak var shownIn: AgentTabSession?
     }
 
     private struct Workspace {
@@ -47,16 +49,19 @@ package actor AgentUnsentTextStore {
 
     /// Gives `owner` the tab's input that is free to take. The result still names the previous owners.
     package nonisolated func claim(
-        _ tabID: UUID, in workspaceID: UUID, for owner: AgentSessionDraftRuntime?, where isFree: (Entry) -> Bool
+        _ tabID: UUID, in workspaceID: UUID, for owner: AgentSessionDraftRuntime?,
+        showingIn session: AgentTabSession? = nil, where isFree: (Entry) -> Bool
     ) -> [Entry] {
         workspaces.withLockUnchecked { workspaces in
             var claimed: [Entry] = []
             guard let entries = workspaces[workspaceID]?.tabs[tabID] else { return [] }
             workspaces[workspaceID]?.tabs[tabID] = entries.map { entry in
+                if let session, entry.shownIn === session { return entry }
                 guard isFree(entry) else { return entry }
                 claimed.append(entry)
                 var entry = entry
                 entry.owner = owner
+                entry.shownIn = session
                 // A composer that takes a queued message's copy owns it as ordinary text.
                 if owner != nil { entry.draft.queuedID = nil }
                 return entry
@@ -69,7 +74,7 @@ package actor AgentUnsentTextStore {
     /// A queued or sent message's copy is added instead. It stays until `drop`, or until it `isReturned` and cleared.
     package nonisolated func record(
         _ draft: AgentQueuedDraft?, for tabID: UUID, in workspaceID: UUID, by owner: AgentSessionDraftRuntime,
-        replacing isReturned: (UUID) -> Bool = { _ in false }
+        shownIn session: AgentTabSession? = nil, replacing isReturned: (UUID) -> Bool = { _ in false }
     ) {
         let delay = workspaces.withLockUnchecked { workspaces -> Duration? in
             guard var workspace = workspaces[workspaceID] else { return nil }
@@ -78,7 +83,7 @@ package actor AgentUnsentTextStore {
                 entry.owner !== owner || draft?.queuedID != nil || entry.draft.queuedID.map { !isReturned($0) } == true
             }
             if let draft {
-                kept.append(Entry(draft: draft, owner: owner))
+                kept.append(Entry(draft: draft, owner: owner, shownIn: session))
             } else if kept.count == entries.count {
                 return nil
             }
