@@ -6338,29 +6338,43 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         XCTAssertTrue(fixture.session.items.isEmpty)
     }
 
-    /// Once the wait has returned, the tab can get another chat. The text must be back in its own by then.
+    /// Once the wait has returned, the tab can get another chat. The text must be back in its own by then,
+    /// also when the tab is already changing chats or has the next one.
     func testStoppedInstructionIsBackInItsChatWhenTheWaitReturns() async throws {
-        let fixture = try await makeFixture(agent: .openCode)
-        let runtime = fixture.viewModel.test_linkExecution, host = fixture.viewModel.test_runtimeHost
-        let scope = try XCTUnwrap(runtime.instructionCommand(for: fixture.session)).writer.scope
-        fixture.session.pendingInstructions = [.init(providerText: "queued ordinary input", localDraftText: "original draft")]
-        host.w25DrainPendingDraftOps()
-        runtime.commands.input.test_afterProviderInputAugmentation = {
-            // The wait is refused, a Stop keeps the message out of the queue, and draft operations have to wait.
-            scope.replaceSessions([:])
-            scope.replaceSessions([fixture.session.tabID: fixture.session])
-            fixture.session.stopState.invalidateScheduledStarts()
+        for (stops, changes, hasNextChat) in [(true, false, false), (true, true, false), (false, true, false), (true, true, true)] {
+            let label = "stops \(stops), changes \(changes), next chat \(hasNextChat)"
+            let fixture = try await makeFixture(agent: .openCode)
+            let session = fixture.session
+            let runtime = fixture.viewModel.test_linkExecution, host = fixture.viewModel.test_runtimeHost
+            let scope = try XCTUnwrap(runtime.instructionCommand(for: session)).writer.scope
+            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+            let workspaceID = try XCTUnwrap(binding.workspaceID)
+            scope.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: { nil })
+            session.pendingInstructions = [.init(providerText: "queued ordinary input", localDraftText: "original draft")]
             host.w25DrainPendingDraftOps()
-            host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
-        }
-        defer { runtime.commands.input.test_afterProviderInputAugmentation = nil }
+            runtime.commands.input.test_afterProviderInputAugmentation = {
+                // The wait is refused, a Stop keeps the message out of the queue, and draft operations have to wait.
+                scope.replaceSessions([:])
+                scope.replaceSessions([session.tabID: session])
+                if stops { session.stopState.invalidateScheduledStarts() }
+                if changes { _ = session.beginPersistentBindingTransition() }
+                if hasNextChat {
+                    session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: workspaceID))
+                }
+                host.w25DrainPendingDraftOps()
+                host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
+            }
+            defer { runtime.commands.input.test_afterProviderInputAugmentation = nil }
 
-        do {
-            _ = try await fixture.viewModel.waitForNextUserInstruction(tabID: fixture.tabID)
-            XCTFail("A refused wait must not return the queued input")
-        } catch { XCTAssertTrue(error is MCPError) }
-        XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
-        XCTAssertEqual(fixture.session.draftText, "original draft")
+            do {
+                _ = try await fixture.viewModel.waitForNextUserInstruction(tabID: fixture.tabID)
+                XCTFail("A refused wait must not return the queued input: \(label)")
+            } catch { XCTAssertTrue(error is MCPError, label) }
+            XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+            XCTAssertEqual(session.draftText, changes ? "" : "original draft", label)
+            let kept = scope.drafts.unsentTextStore.takeKept(ofChat: binding.sessionID, in: workspaceID)
+            XCTAssertEqual(kept, changes ? ["original draft"] : [], label)
+        }
     }
 
     func testLocalInputDequeuedInstructionDuringReadProofRecoversQueueOrStoppedDraftExactlyOnce() async throws {

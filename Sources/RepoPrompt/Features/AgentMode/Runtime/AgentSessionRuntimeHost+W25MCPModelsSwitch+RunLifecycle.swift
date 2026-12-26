@@ -705,16 +705,13 @@ extension AgentSessionRuntimeHost {
             let inputFence = AgentRunStartStopFence(session: session)
             func rollbackDequeuedInstruction() {
                 w25DrainPendingDraftOps()
-                guard scope.sessions[tabID] === session,
-                      inputFence.binding == session.persistentSessionBindingIdentity
-                else { return }
-                if inputFence.permitsStart(of: session) {
+                if scope.sessions[tabID] === session, !session.bindingTransitionInProgress, inputFence.permitsStart(of: session) {
                     AgentSessionRunStartRuntime.requeueWaitingInstruction(queuedText, for: session)
                 } else if let draft = scope.drafts.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
-                    // In this step, while the tab still holds this chat. The message has no other copy.
-                    scope.drafts.restore(
-                        tabID: tabID, text: draft,
-                        message: "Restored local queued instruction after refused preparation", strategy: .prependAlways
+                    // The message has no other copy. If the tab gets or has another chat, it waits for its own.
+                    w25ReturnComposerText(
+                        draft, tabID: tabID, chatID: inputFence.binding?.sessionID,
+                        message: "Restored local queued instruction after refused preparation", ownsFiles: false
                     )
                 }
             }
