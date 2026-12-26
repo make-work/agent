@@ -747,16 +747,26 @@ extension OracleViewModel {
 
     /// Forks the current chat session from the specified message ID.
     @MainActor
-    @discardableResult
-    func forkChatSession(from messageId: UUID, in sessionID: UUID) async -> UUID? {
-        let generation = sessionSwitchGeneration
-        let admission = OracleHistoryAdmission.shared
-        guard !Task.isCancelled, sessionSwitchInProgressID == nil,
-              let originalSession = currentSession, originalSession.id == sessionID,
-              let workspace = workspaceManager.activeWorkspace, originalSession.workspaceID == workspace.id,
-              let ticket = try? admission.capture(workspaceID: workspace.id), admission.isCurrent(ticket, sessionID: sessionID),
-              let liveMessages = messageStore[sessionID],
-              let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else { return nil }
+    func forkChatSession(from messageId: UUID) async {
+        guard let originalSession = currentSession else {
+            print("Error: No current session to fork from.")
+            return
+        }
+
+        // Find the index of the message to fork from
+        let liveMessages = messageStore[originalSession.id] ?? messages
+        guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
+            print("Error: Could not find the message to fork from in the current session.")
+            return
+        }
+
+        // Ensure the original session is saved before forking
+        do {
+            try await autosaveSession(originalSession)
+        } catch {
+            print("Warning: Failed to save original session before forking: \(error)")
+            // Continue anyway, but log the warning
+        }
 
         // Create the list of messages for the new session (up to and including the fork point)
         let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
@@ -809,7 +819,7 @@ extension OracleViewModel {
         let newName = nextForkCount == 1 ? "\(baseName) (Forked)" : "\(baseName) (Forked \(nextForkCount))"
 
         // Create the new forked session
-        var newSession = ChatSession(
+        let newSession = ChatSession(
             id: UUID(), // New unique ID
             workspaceID: originalSession.workspaceID,
             composeTabID: originalSession.composeTabID,
@@ -824,24 +834,12 @@ extension OracleViewModel {
             oracleExecutionAuthority: originalSession.oracleExecutionAuthority
         )
 
-        // Persist the new transcript before switching. An unchanged in-memory
-        // copy can otherwise pass autosave's no-change check without a first write.
-        do {
-            newSession.fileURL = try await autosaveSession(newSession)
-        } catch {
-            if currentSessionID == sessionID, sessionSwitchGeneration == generation, isActiveChatWorkspace(workspace) {
-                setSessionOperationError(error.asFriendlyString())
-            }
-            return nil
-        }
-        guard !Task.isCancelled, currentSessionID == sessionID, sessionSwitchGeneration == generation,
-              isActiveChatWorkspace(workspace), admission.isCurrent(ticket, sessionID: sessionID) else { return nil }
-        setSessionOperationError(nil)
+        // Add the new session to the list and switch to it
         sessions.append(newSession)
         await switchToSession(newSession.id)
-        guard !Task.isCancelled, currentSessionID == newSession.id, sessionSwitchGeneration == generation + 1,
-              sessionSwitchInProgressID == nil, isActiveChatWorkspace(workspace) else { return nil }
-        return newSession.id
+
+        // Trigger an autosave for the newly created session
+        autosaveChatHistory() // This will save the *new* current session
     }
 
     @MainActor

@@ -294,7 +294,6 @@ struct ChatMessagesView: View {
                 ForEach(messages) { message in
                     MessageBubble(
                         message: message,
-                        sessionID: renderedSessionID,
                         viewModel: viewModel,
                         isLatestMessage: message.id == latestMessageID,
                         actionPolicy: actionPolicy,
