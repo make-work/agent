@@ -37,7 +37,7 @@ jobs:
       - name: Find the setting that logs a violation and goes on
         id: probe
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir probe && cd probe
           cat > probe.swift <<'SWIFT'
           import Dispatch
@@ -83,11 +83,12 @@ jobs:
           SWIFT
           sw_vers -productVersion; xcrun swiftc --version
           xcrun swiftc -parse-as-library -swift-version 5 -Xfrontend -enable-actor-data-race-checks probe.swift -o probe || exit 1
-          for mode in none nocrash; do
+          for mode in none nocrash legacy isIsolatingCurrentContext; do
             [ $mode = none ] || export SWIFT_IS_CURRENT_EXECUTOR_LEGACY_MODE_OVERRIDE=$mode
-            ./probe > $mode.txt 2>&1; code=$?
-            cat $mode.txt; echo "== mode $mode: exit status $code, $(grep -c 'data race detected' $mode.txt) violations, 3 expected"
-            if [ $code = 0 ] && [ "$(grep -c 'data race detected' $mode.txt)" = 3 ]; then
+            code=0; ./probe > $mode.txt 2>&1 || code=$?
+            cat $mode.txt; found=$(grep -c 'data race detected' $mode.txt || true)
+            echo "== mode $mode: exit status $code, $found violations, 3 expected"
+            if [ $code = 0 ] && [ "$found" = 3 ]; then
               echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
               exit 0
             fi
