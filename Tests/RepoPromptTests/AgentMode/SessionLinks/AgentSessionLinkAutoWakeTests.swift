@@ -12465,7 +12465,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let retainedRevision = fixture.viewModel.test_linkExecution
             .agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID]?.queueRevision
 
-        await clock.advance(seconds: 600)
+        clock.advance(seconds: 600)
         try await AsyncTestWait.waitUntil("the deadline to re-drive the retained snapshot") {
             fixture.session.oversight.pendingAutoWake != nil
         }
@@ -12532,7 +12532,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             )
         }
 
-        await clock.advance(seconds: 600)
+        clock.advance(seconds: 600)
         try await AsyncTestWait.waitUntil("both deadlines to re-drive the accumulated snapshot") {
             fixture.session.oversight.pendingAutoWake != nil
         }
@@ -12583,7 +12583,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             laneIndices: [0]
         )
 
-        await clock.advance(seconds: 600)
+        clock.advance(seconds: 600)
         try await AsyncTestWait.waitUntil("the deadline task to settle") {
             fixture.session.oversight.autoWakeSnoozes.isEmpty
         }
@@ -12610,7 +12610,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
 
         // The clock passes the deadline, but the deadline task is never allowed to run.
-        await clock.advanceWithoutFiring(seconds: 600)
+        clock.advanceWithoutFiring(seconds: 600)
         XCTAssertEqual(
             fixture.session.oversight.autoWakeSnoozes.count,
             1,
@@ -12710,7 +12710,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let agent = try requireSnoozeSuccess(mutateSnooze(fixture, endpoint: endpoint, command: .set(durationSeconds: 18000), origin: .agent))
         XCTAssertEqual(agent.projection?.remainingSeconds, 18000)
         XCTAssertFalse(AgentSessionLinkAutoWakeSnooze.uiDurationSeconds.contains(18000))
-        await clock.advanceWithoutFiring(seconds: 600)
+        clock.advanceWithoutFiring(seconds: 600)
         let remaining = try requireSnoozeSuccess(fixture.viewModel.test_linkExecution.agentSessionLinkAutoWakeSnoozeProjection(endpoint: endpoint, targetSessionID: Self.targetID(0), expectedReference: Self.laneReference(0)))
         XCTAssertEqual(remaining?.remainingSeconds, 17400)
         let user = try requireSnoozeSuccess(mutateSnooze(fixture, endpoint: endpoint, command: .set(durationSeconds: 86400), origin: .user))
@@ -12719,7 +12719,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(shorter.change, .alreadySnoozed)
         XCTAssertEqual(shorter.projection?.remainingSeconds, 86400)
         XCTAssertEqual(shorter.projection?.origin, .user)
-        await clock.advanceWithoutFiring(seconds: 86400)
+        clock.advanceWithoutFiring(seconds: 86400)
         XCTAssertNil(try requireSnoozeSuccess(fixture.viewModel.test_linkExecution.agentSessionLinkAutoWakeSnoozeProjection(endpoint: endpoint, targetSessionID: Self.targetID(0), expectedReference: Self.laneReference(0))))
     }
 
@@ -12765,7 +12765,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(shorter.projection?.remainingSeconds, 600)
         XCTAssertEqual(shorter.projection?.origin, .user)
 
-        await clock.advanceWithoutFiring(seconds: 300)
+        clock.advanceWithoutFiring(seconds: 300)
         let extended = try requireSnoozeSuccess(mutateSnooze(
             fixture,
             endpoint: endpoint,
@@ -12776,7 +12776,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(extended.projection?.remainingSeconds, 86400)
         XCTAssertEqual(extended.projection?.origin, .agent, "moving the deadline takes over the origin")
 
-        await clock.advanceWithoutFiring(seconds: 300)
+        clock.advanceWithoutFiring(seconds: 300)
         let againExtended = try requireSnoozeSuccess(mutateSnooze(
             fixture,
             endpoint: endpoint,
@@ -12799,7 +12799,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             command: .set(durationSeconds: 5)
         ))
         XCTAssertEqual(clampedLow.projection?.remainingSeconds, 60)
-        await clock.advanceWithoutFiring(seconds: 60)
+        clock.advanceWithoutFiring(seconds: 60)
         let clampedHigh = try requireSnoozeSuccess(mutateSnooze(
             fixture,
             endpoint: endpoint,
@@ -13389,7 +13389,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
         let replacementToken = try XCTUnwrap(fixture.session.oversight.snoozeTaskToken)
         XCTAssertNotEqual(replacementToken, firstToken)
-        await clock.advance(seconds: 600)
+        clock.advance(seconds: 600)
         let resumedAfterExtension = await clock.resumedSleepCount
         XCTAssertEqual(resumedAfterExtension, resumedBeforeExtension + 1, "the superseded sleeper actually resumed")
         await firstTask.value
@@ -13408,7 +13408,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             "the cancelled 600s arming cannot expire the records its replacement owns"
         )
 
-        await clock.advance(seconds: 600)
+        clock.advance(seconds: 600)
         try await AsyncTestWait.waitUntil("the surviving deadline to expire only the due record") {
             let pending = await clock.pendingDeadlines
             return fixture.session.oversight.autoWakeSnoozes.count == 1
@@ -13453,7 +13453,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             "deferral is admission-only: the queue still holds the update"
         )
 
-        await clock.advance(seconds: 300)
+        clock.advance(seconds: 300)
         try await AsyncTestWait.waitUntil("the interval deadline to re-drive the retained snapshot") {
             fixture.session.oversight.pendingAutoWake != nil
         }
@@ -13485,7 +13485,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(stamped.instant, expectedInstant)
         XCTAssertEqual(stamped.observerEndpoint, reserved.observerEndpoint)
 
-        await clock.advanceWithoutFiring(seconds: 120)
+        clock.advanceWithoutFiring(seconds: 120)
         XCTAssertTrue(fixture.viewModel.test_linkExecution.agentSessionLinkAcquirePhysicalDispatch(
             for: fixture.session,
             dispatchID: .autoWake(wakeID: reserved.wakeID)
@@ -13542,7 +13542,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
         XCTAssertEqual(fixture.session.oversight.routineWakeIntervalSeconds, 300)
 
-        await clock.advanceWithoutFiring(seconds: 120)
+        clock.advanceWithoutFiring(seconds: 120)
         XCTAssertTrue(try driveToPhysicalDispatch(fixture, wakeID: reserved.wakeID))
         let expectedInstant = await clock.instant
         XCTAssertEqual(
@@ -14107,7 +14107,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let oldToken = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
         await MainActor.run { settings.setAutomaticWakesPaused(true, commit: false) }
         XCTAssertNil(fixture.session.oversight.periodicDeadline)
-        await clock.advanceWithoutFiring(seconds: 1800)
+        clock.advanceWithoutFiring(seconds: 1800)
         runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: oldToken, deadline: oldDeadline)
         runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
         XCTAssertNil(fixture.session.oversight.periodicDeadline)
@@ -14140,7 +14140,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: dispatchID))
         runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: dispatchID)
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 2, edgeSequenceOffset: 1)
-        await clock.advanceWithoutFiring(seconds: 120)
+        clock.advanceWithoutFiring(seconds: 120)
         await MainActor.run { settings.setAutomaticWakesPaused(false, commit: false) }
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
         XCTAssertNotNil(fixture.session.oversight.snoozeDeadlineTask, "Resume defers the retained update to the original spacing boundary")
@@ -14228,7 +14228,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertTrue(viewModel.test_runtimeHost.w25SetWakePolicySync(.periodicIdle(.enabled(true)), for: endpoint))
         let deadline = try XCTUnwrap(session.oversight.periodicDeadline, "A restored chat does not need outbound links or a catalog to arm Keep-alive")
         let token = try XCTUnwrap(session.oversight.periodicDeadlineToken)
-        await clock.advanceWithoutFiring(seconds: 600)
+        clock.advanceWithoutFiring(seconds: 600)
         runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)
         let reservation = try XCTUnwrap(session.oversight.pendingAutoWake)
         XCTAssertTrue(reservation.isPeriodic)
@@ -14332,7 +14332,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         runtime.agentSessionLinkReleasePromptInventoryHold(
             hold, for: endpoint, publishing: Self.inventory(observerSessionID: fixture.sessionID, revision: 2, targetCount: 0)
         )
-        await clock.advanceWithoutFiring(seconds: 600)
+        clock.advanceWithoutFiring(seconds: 600)
         runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)
         XCTAssertNil(session.oversight.periodicDeadline, "Removing the last link keeps the old setting dormant")
         XCTAssertNil(session.oversight.pendingAutoWake)
@@ -14368,7 +14368,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     ) async throws -> UUID {
         let token = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
         let deadline = try XCTUnwrap(fixture.session.oversight.periodicDeadline)
-        await clock.advanceWithoutFiring(seconds: 600)
+        clock.advanceWithoutFiring(seconds: 600)
         fixture.viewModel.test_linkExecution.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)
         let attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         attempt.task?.cancel() // This suite drives the real physical seam without launching a provider.
@@ -14609,7 +14609,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let (fixture, clock, endpoint) = try await periodicFixture()
         let original = try XCTUnwrap(fixture.session.oversight.periodicDeadline)
         let token = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
-        await clock.advanceWithoutFiring(seconds: 300)
+        clock.advanceWithoutFiring(seconds: 300)
         fixture.session.noteMonitorObservationInputsChanged()
         fixture.viewModel.test_linkExecution.agentSessionLinkReconcilePeriodicWake(for: endpoint)
         XCTAssertEqual(fixture.session.oversight.periodicDeadline, original)
@@ -14619,7 +14619,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         fixture.viewModel.test_linkExecution.agentSessionLinkReconcilePeriodicWake(for: endpoint)
         let expectedDeadline_5 = await clock.instant.advanced(by: .seconds(600))
         XCTAssertEqual(fixture.session.oversight.periodicDeadline, expectedDeadline_5)
-        await clock.advanceWithoutFiring(seconds: 300)
+        clock.advanceWithoutFiring(seconds: 300)
         fixture.viewModel.test_linkExecution.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: original)
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
     }
@@ -16798,7 +16798,7 @@ extension AgentSessionLinkAutoWakeTests {
             // invented universal cycle dampener or a new retry/backoff rule.
             for round in 0 ..< 8 {
                 if round > 0 {
-                    await clock.advanceWithoutFiring(seconds: 299)
+                    clock.advanceWithoutFiring(seconds: 299)
                     for fixture in [a, b] {
                         fixture.session.oversight.autoWakeOnUpdates = true
                         let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(fixture.viewModel, tabID: fixture.tabID)
@@ -16807,7 +16807,7 @@ extension AgentSessionLinkAutoWakeTests {
                         XCTAssertNil(fixture.session.oversight.pendingAutoWake, "Fresh ordinary debt must still respect the existing interval")
                     }
                     XCTAssertEqual(calls.count, round * 2)
-                    await clock.advanceWithoutFiring(seconds: 1)
+                    clock.advanceWithoutFiring(seconds: 1)
                 }
                 for fixture in [a, b] {
                     fixture.session.oversight.autoWakeOnUpdates = true
@@ -16909,7 +16909,7 @@ extension AgentSessionLinkAutoWakeTests {
         let suppressed = try XCTUnwrap(fixture.session.oversight.suppressedWakeFingerprint)
         fixture.session.runState = .completed
         for _ in 0 ..< 100 {
-            await clock.advanceWithoutFiring(seconds: 6)
+            clock.advanceWithoutFiring(seconds: 6)
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
             XCTAssertNil(fixture.session.oversight.pendingAutoWake)
         }
@@ -17430,6 +17430,14 @@ extension AgentSessionLinkAutoWakeTests {
 
         // 3. Periodic wake under positive limit defers queued message text and its receipt;
         //    under off (0), normal batching includes it.
+        // Purposeful messages can wake even with routine updates disabled. Intercept them
+        // before publication and throughout the policy changes in this manual dispatch test.
+        var sawReevaluatedWake = false
+        runtime.test_beforeRoutineIdleFollowUpStart = { _, _ in
+            sawReevaluatedWake = true
+            return false
+        }
+        defer { runtime.test_beforeRoutineIdleFollowUpStart = nil }
         session.oversight.autoWakeOnUpdates = false
         runtime.agentSessionLinkPublishPassiveStatusNotices(mixedSnapshot, to: observer)
         if let existing = session.oversight.pendingAutoWake {
@@ -17454,12 +17462,7 @@ extension AgentSessionLinkAutoWakeTests {
 
         // Repeat with limit off (0): live policy reevaluation immediately schedules the previously
         // held message wake; clearing that wake lets us verify periodic batching when limit is off.
-        var sawReevaluatedWake = false
-        runtime.test_beforeRoutineIdleFollowUpStart = { _, _ in
-            sawReevaluatedWake = true
-            return false
-        }
-        defer { runtime.test_beforeRoutineIdleFollowUpStart = nil }
+        sawReevaluatedWake = false
         await MainActor.run { _ = settings.setAutomaticLinkTurnLimit(0, commit: false) }
         try await AsyncTestWait.waitUntil("disabling turn limit reevaluates pending work", timeout: 2) {
             session.oversight.pendingAutoWake != nil || sawReevaluatedWake
@@ -17468,9 +17471,10 @@ extension AgentSessionLinkAutoWakeTests {
             session.oversight.pendingAutoWake != nil || sawReevaluatedWake,
             "Disabling the limit must immediately reevaluate pending work"
         )
-        session.oversight.pendingAutoWake?.task?.cancel()
-        session.oversight.pendingAutoWake = nil
-        runtime.test_beforeRoutineIdleFollowUpStart = nil
+        if let reevaluated = session.oversight.pendingAutoWake {
+            runtime.cancelAgentSessionLinkAutoWake(for: observer, reason: .eligibilityLost)
+            await reevaluated.task?.value
+        }
         runtime.agentSessionLinkReconcilePeriodicWake(for: observer)
         _ = try await reservePeriodic(fixture, clock: clock, endpoint: observer)
         session.oversight.pendingAutoWake?.phase = .preparingDispatch

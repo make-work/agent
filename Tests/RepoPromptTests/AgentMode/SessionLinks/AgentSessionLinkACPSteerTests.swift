@@ -831,16 +831,14 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         // A managed prompt must not pick up local files. In this case the draft is already back before closing.
         XCTAssertEqual(fixture.session.draftText, tags.isEmpty ? "" : "typed local draft")
         XCTAssertEqual(sink.outcome, .delivered(.queuedFollowUp))
-        let closing = AgentSessionLinkStopSignal<Void>()
+        let closingScope = fixture.viewModel.test_runtimeScope
         var closed = false
         let close = Task {
-            closing.finish(())
             await fixture.viewModel.prepareForWindowClose()
             closed = true
         }
-        // prepareForWindowClose fences its private scope before its first suspension.
-        // This same-actor signal precedes the call without an intervening await.
-        await closing.value()
+        // The close crosses actors before it fences the scheduled follow-up.
+        try await AsyncTestWait.waitUntil("private scope entered retirement") { closingScope.isRetiring }
         XCTAssertFalse(closed)
         release.finish(())
         await finished.value()

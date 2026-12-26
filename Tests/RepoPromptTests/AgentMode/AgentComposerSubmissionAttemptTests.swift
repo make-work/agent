@@ -2605,6 +2605,12 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         agent.setAgentModeActive(true)
         try await AsyncTestWait.waitUntil("select codex row 1 tab") { agent.currentTabID == sourceTab.id }
         let session = await agent.ensureSessionReady(tabID: sourceTab.id, expectedWorkspaceID: workspace.id)
+        // The synthetic active turn must start after activation has finished publishing
+        // its roots and carrier. A change during dispatch invalidates the input lease.
+        await window.workspaceManager.waitUntilPostSwitchGitDataLoadComplete()
+        await window.workspaceManager.debugDrainScheduledSaves()
+        window.apiSettingsViewModel.isCodexConnected = true
+        window.apiSettingsViewModel.refreshAgentAvailability()
         return .init(agent: agent, host: host, session: session, directory: directory)
     }
 
@@ -2629,7 +2635,11 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             await AgentSessionActor.run { host.codexCoordinator.testCodexSendObserverWaitEntered = nil }
         }
         let bootstrapAttempts = OSAllocatedUnfairLock(initialState: 0)
-        if !bootstrapReady {
+        if bootstrapReady {
+            // A live turn already owns a registered transport when its next input arrives.
+            let ready = await host.route.ensureHostProviderTransport()
+            XCTAssertTrue(ready)
+        } else {
             await agent.test_initializeRunService(mcpServerEnabler: {
                 bootstrapAttempts.withLock { $0 += 1 }
                 if cancelDuringSetup {

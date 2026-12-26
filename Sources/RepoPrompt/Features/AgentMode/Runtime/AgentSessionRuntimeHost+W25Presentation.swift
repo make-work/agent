@@ -1226,6 +1226,15 @@ extension AgentSessionRuntimeHost {
         restorationStore: AgentTranscriptRestorationStore,
         owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner?, baseRevision: Int
     ) async -> AgentW25PersistedLoadResult {
+        // A retained host can be presented again under a new activation epoch. Qualify
+        // this load against the presenter that issued it, including after the disk read.
+        func presenterIsCurrent() -> Bool {
+            guard let activation = workspaceActivation else { return true }
+            guard let owner, let presenter = activation.lifecycleProjectionOwner else { return activation.isPresenterCurrent }
+            let snapshot = presenter.w25_snapshot()
+            return activation.isCurrent && owner.workspaceID == activation.key.owner.workspaceID
+                && snapshot.isOwnerCurrent && snapshot.owner == owner
+        }
         func currentScope() -> AgentSessionPresentationScope? {
             owner.map {
                 AgentSessionPresentationScope(
@@ -1236,15 +1245,13 @@ extension AgentSessionRuntimeHost {
         }
         func isOperationCurrent() -> Bool {
             guard session.activePersistedLoadID == loadOperationID, !session.bindingTransitionInProgress else { return false }
-            let isPresenterCurrent = workspaceActivation?.isPresenterCurrent ?? true
-            guard isPresenterCurrent, scope.sessions[session.tabID] === session else { return true }
+            guard presenterIsCurrent(), scope.sessions[session.tabID] === session else { return true }
             if let attempt { return restorationStore.record(for: session.tabID)?.phase == .loading(attempt) && attempt.scope == currentScope() }
             return restorationStore.record(for: session.tabID)?.attempt == nil
         }
         func settled(_ exit: AgentPersistedLoadExit, missingOrigin: AgentMissingPayloadOrigin? = nil, shouldApplyBindings: Bool = false) -> AgentW25PersistedLoadResult {
             w25_refreshSnapshotCache(for: session)
-            let isPresenterCurrent = workspaceActivation?.isPresenterCurrent ?? true
-            if isPresenterCurrent, let attempt, scope.sessions[attempt.scope.tabID] === session, currentScope() == attempt.scope {
+            if presenterIsCurrent(), let attempt, scope.sessions[attempt.scope.tabID] === session, currentScope() == attempt.scope {
                 _ = restorationStore.settle(attempt, exit: exit, missingOrigin: missingOrigin)
             }
             scope.noteDirectoryStateChanged(for: session)
@@ -1352,8 +1359,7 @@ extension AgentSessionRuntimeHost {
             return settled(.loadFailed)
         case let .payload(payload):
             guard !session.hasLoadedPersistedState else { return .init(outcome: .ignored, bindingsSnapshot: nil) }
-            let isPresenterCurrent = workspaceActivation?.isPresenterCurrent ?? true
-            let mayApply = !Task.isCancelled && isPresenterCurrent && scope.sessions[session.tabID] === session
+            let mayApply = !Task.isCancelled && presenterIsCurrent() && scope.sessions[session.tabID] === session
             if !mayApply, hydration.isCurrent { session.recordRestorationInterrupted(); return settled(.cancelled) }
             guard mayApply, hydration.writer.session === session, hydration.isCurrent,
                   payload.sessionID == hydrationToken.requestedSessionID, hydrationToken.transition.matches(session)
