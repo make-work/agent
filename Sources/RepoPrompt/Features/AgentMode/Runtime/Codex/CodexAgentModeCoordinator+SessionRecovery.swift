@@ -1176,11 +1176,15 @@ extension CodexAgentModeCoordinator {
                     ) {
                         return .skipped
                     }
-                    if expectedRunID == nil {
-                        return await settleCodexIdleRecovery(
-                            session: session,
-                            snapshot: snapshot
-                        )
+                    // Progress can supersede the reconnect read. A later confirmed idle probe
+                    // on that same attempt settles it without consuming a second reconnect.
+                    let alreadyReconnected = expectedRunID.map {
+                        codexRecoveryAttemptKeys.contains(.init(runID: $0, runAttemptID: expectedRunAttemptID))
+                    } ?? false
+                    if expectedRunID == nil || (alreadyReconnected && snapshot.runtimeStatus == .idle) {
+                        guard session.isCurrentRunAttemptForCurrentBinding(recoveryOwnership, expectedRunID: expectedRunID),
+                              !hasCodexStartupClaim(for: session) else { return .skipped }
+                        return await settleCodexIdleRecovery(session: session, snapshot: snapshot)
                     }
                     stallRecoveryReason = .idle
                     recordCodexWatchdogTransition(
