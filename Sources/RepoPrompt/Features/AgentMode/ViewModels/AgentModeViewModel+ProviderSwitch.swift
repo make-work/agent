@@ -914,11 +914,6 @@ extension AgentModeViewModel {
         guard let preview = providerSwitchPreview, preview.id == id, !preview.isReview,
               let words = preview.wordLimit,
               providerSwitchPreviewBlocker(preview) == nil, let claim = await providerSwitchClaim(preview) else { return }
-        defer {
-            Task { @MainActor [weak self] in
-                await self?.releaseComposerSubmitClaim(claim)
-            }
-        }
         let host = runtimeHost
         let rowID = UUID()
         let request = AgentSessionHandoffRuntime.ProviderSwitchSummaryRequest(
@@ -931,7 +926,7 @@ extension AgentModeViewModel {
             let testGenerate = test_providerSwitchGeneration
             let testStart = test_providerSwitchGenerationStart
         #endif
-        guard let result = await host.w25_generateProviderSwitchHandover(
+        let result = await host.w25_generateProviderSwitchHandover(
             tabID: preview.tabID,
             expectedSessionObjectID: preview.sessionObjectID,
             request: request,
@@ -979,7 +974,9 @@ extension AgentModeViewModel {
                 self?.providerSwitchPreview?.generationItemID = rowID
                 self?.providerSwitchPreview?.selected = .summary
             }
-        ) else { return }
+        )
+        await releaseComposerSubmitClaim(claim)
+        guard let result else { return }
         guard providerSwitchPreview?.id == id, providerSwitchPreview?.generationItemID == rowID else { return }
         switch result {
         case .started:
@@ -1159,11 +1156,6 @@ extension AgentModeViewModel {
               // quiescence withdraws queued input through Stop without cancelling its own claim.
               let claim = await providerSwitchClaim(preview, discard: discard, allowsPendingStartWithdrawal: false)
         else { return false }
-        defer {
-            Task { @MainActor [weak self] in
-                await self?.releaseComposerSubmitClaim(claim)
-            }
-        }
 
         let parameters: AgentSessionHandoffRuntime.ProviderSwitchDestination.ParameterChange?
         if let intent = preview.cursorParameterIntent,
@@ -1308,11 +1300,13 @@ extension AgentModeViewModel {
                 providerSwitchPreview = nil
             }
         )
-        return await runtimeHost.w25_applyProviderSwitch(
+        let applied = await runtimeHost.w25_applyProviderSwitch(
             request,
             claim: claim,
             approvalStore: applyEditsApprovalStore,
             callbacks: callbacks
         )
+        await releaseComposerSubmitClaim(claim)
+        return applied
     }
 }
