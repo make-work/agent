@@ -57,6 +57,25 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             _ = AgentTranscriptProjectionBuilder.build(from: saved)
             XCTAssertEqual(builds, 1, "Explicit presentation must still build the projection")
         }
+
+        func testPersistenceParsesEachRepeatedPayloadOnceBeyondFirstCacheWindow() throws {
+            let context = AgentToolResultProcessingContext(cachesToolExecutions: false)
+            let count = AgentToolResultProcessingContext.maxCachedJSONEntryCount * 2 + 1
+            for index in 0 ..< count {
+                let payload = #"{"result":\#(index)}"#
+                for _ in 0 ..< 3 {
+                    XCTAssertEqual(context.jsonObject(from: payload)?["result"] as? Int, index)
+                }
+            }
+            let metrics = context.snapshotMetrics()
+            XCTAssertEqual(metrics.jsonParseCacheMissCount, count)
+            XCTAssertEqual(metrics.jsonParseCacheHitCount, count * 2)
+
+            for value in ["é", "e\u{301}"] {
+                let decoded = try XCTUnwrap(context.jsonObject(from: #"{"path":"\#(value)"}"#)?["path"] as? String)
+                XCTAssertEqual(Array(decoded.utf8), Array(value.utf8))
+            }
+        }
     #endif
 
     func testCompactConclusionTrimsAtUnicodeScalarBoundaries() {
