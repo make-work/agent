@@ -270,14 +270,15 @@ package struct ACPDirectModelSelectionRequest {
     }
 }
 
-/// A report applies to the advertised base named in the same update. A nil effort means
-/// the report was applicable but unresolvable; a nil report means no applicable update.
+/// An omitted selector differs from a present effort that cannot be resolved.
 package struct ACPDirectSessionEffortReport {
     package let baseModelRaw: String
+    package let includesEffort: Bool
     package let effortRaw: String?
 
-    package init(baseModelRaw: String, effortRaw: String?) {
+    package init(baseModelRaw: String, includesEffort: Bool, effortRaw: String?) {
         self.baseModelRaw = baseModelRaw
+        self.includesEffort = includesEffort
         self.effortRaw = effortRaw
     }
 }

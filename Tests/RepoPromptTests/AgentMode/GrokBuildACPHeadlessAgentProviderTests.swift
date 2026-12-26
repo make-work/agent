@@ -144,6 +144,14 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
     }
 
     func testNewerDifferentBaseReportAfterAcknowledgementIsKept() async throws {
+        try await checkNewerReport(requested: "grok-4.5", reportedBase: "grok-4.6", reportedEffort: "high")
+    }
+
+    func testNewerModelOnlyReportBlocksPromptAndRequiresCorrectiveSelection() async throws {
+        try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.5", reportedEffort: nil)
+    }
+
+    private func checkNewerReport(requested: String, reportedBase: String, reportedEffort: String?) async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
             config: GrokBuildAgentConfig(
@@ -153,18 +161,19 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
             ),
             extraEnvironment: [
                 "ACP_RECORD_PATH": harness.recordURL.path,
-                "ACP_POST_ACK_DIFFERENT_BASE_REPORT": "1"
+                "ACP_POST_ACK_MODEL": reportedBase,
+                "ACP_POST_ACK_EFFORT": reportedEffort.map { "eff-\($0)" } ?? ""
             ]
         )
         let request = ACPRunRequest(
             agentKind: .grokBuild,
-            modelString: "grok-4.5",
+            modelString: requested,
             workspacePath: harness.workspace.path,
             resumeSessionID: nil,
             attachments: [],
             taskLabelKind: nil
         )
-        let reportProcessed = expectation(description: "newer different-base report processed")
+        let reportProcessed = expectation(description: "newer selection report processed")
         let controller = try ACPAgentSessionController(
             provider: provider,
             runRequest: request,
@@ -191,7 +200,8 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         await controller.debugSuspendNextConfigurationMutationPostcheck()
         let selectionTask = Task { () -> String? in
             do {
-                try await controller.setSessionModel("grok-4.5")
+                try await controller.setSessionModel(requested)
+                try await controller.prompt(AgentMessage(userMessage: "must not leave"), request: request)
                 return nil
             } catch {
                 return error.localizedDescription
@@ -203,17 +213,25 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         await controller.debugResumeConfigurationMutationPostcheck()
         let failure = await selectionTask.value
         let reported = await controller.currentDiscoveredSessionModels()
-        await controller.shutdown()
-
-        XCTAssertTrue(failure?.contains("no longer confirms requested model 'grok-4.5'") == true, "unexpected failure: \(failure ?? "none")")
-        XCTAssertEqual(reported?.currentModelRaw, "grok-4.6")
-        XCTAssertEqual(reported?.currentEffortRaw, "high")
+        let requestedBase = requested == "grok-4.6-max" ? "grok-4.6" : requested
+        XCTAssertTrue(failure?.contains("no longer confirms requested model '\(requestedBase)'") == true, "unexpected failure: \(failure ?? "none")")
+        XCTAssertEqual(reported?.currentModelRaw, reportedBase)
+        XCTAssertEqual(reported?.currentEffortRaw, reportedEffort)
         XCTAssertEqual(reported?.options, initial.options)
         let setModelCalls = harness.recordedMethods("session/set_model")
         XCTAssertEqual(setModelCalls.count, 1)
-        XCTAssertEqual(setModelCalls.first?["modelId"] as? String, "grok-4.5")
+        XCTAssertEqual(setModelCalls.first?["modelId"] as? String, requestedBase)
         let meta = setModelCalls.first?["_meta"] as? [String: Any]
-        XCTAssertNil(meta?["reasoningEffort"])
+        XCTAssertEqual(meta?["reasoningEffort"] as? String, requested == requestedBase ? nil : "maximum")
+        if reportedEffort == nil {
+            do {
+                try await controller.setSessionModel(requested)
+                XCTAssertEqual(harness.recordedMethods("session/set_model").count, 2)
+            } catch {
+                XCTFail("Corrective selection failed: \(error)")
+            }
+        }
+        await controller.shutdown()
         XCTAssertTrue(harness.recordedMethods("session/prompt").isEmpty)
     }
 
@@ -648,7 +666,7 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         post_selection_effort_id = os.environ.get("ACP_POST_SELECTION_EFFORT_ID")
         selection_replies = json.loads(os.environ.get("ACP_SELECTION_REPLIES", "[]"))
         withhold_set_model_response = os.environ.get("ACP_WITHHOLD_SET_MODEL_RESPONSE") == "1"
-        post_ack_different_base_report = os.environ.get("ACP_POST_ACK_DIFFERENT_BASE_REPORT") == "1"
+        post_ack_model = os.environ.get("ACP_POST_ACK_MODEL")
         selected_model = "grok-4.6"
         late_effort_report_pending = False
 
@@ -744,9 +762,14 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                 if effort_report_order == "before":
                     config_update(reported_effort_id)
                 late_effort_report_pending = effort_report_order == "after" or post_selection_effort_id is not None
-                respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
-                if post_ack_different_base_report:
-                    config_update("eff-high", model="grok-4.6")
+                if post_ack_model and params.get("_meta"):
+                    entry = {"modelId": selected_model, "_meta": params["_meta"]}
+                    respond(request_id, {"_meta": {"modelState": {"currentModelId": selected_model, "availableModels": [entry]}}})
+                else:
+                    respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
+                if post_ack_model:
+                    config_update(os.environ.get("ACP_POST_ACK_EFFORT") or None, model=post_ack_model)
+                    post_ack_model = None
             elif method == "session/prompt":
                 if ADVERTISE_CONFIG_OPTIONS:
                     # A subsequent request fences the late report behind selection completion.

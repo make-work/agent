@@ -366,7 +366,7 @@ extension ACPAgentSessionController {
                 // Never overwrite a different-base report that arrived after this acknowledgement.
                 if let reported = discoveredSessionModels,
                    reported.currentModelRaw != baseModel,
-                   let reportSequence = reported.currentEffortInboundSequence,
+                   let reportSequence = reported.currentModelInboundSequence,
                    reportSequence > selectionResponse.inboundSequence
                 {
                     throw ControllerError.protocolViolation("newer ACP configuration state no longer confirms requested model '\(baseModel)'")

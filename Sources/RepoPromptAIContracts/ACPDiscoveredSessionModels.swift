@@ -6,6 +6,8 @@ package struct ACPDiscoveredSessionModels: Equatable {
     /// The session's active reasoning effort (e.g. Grok's `_meta.reasoningEffort`), when the
     /// provider advertises one. Lets the controller skip redundant effort mutations.
     package var currentEffortRaw: String?
+    /// The model selector may arrive without an effort selector.
+    package var currentModelInboundSequence: UInt64?
     /// Ephemeral provenance copied from the controller's existing inbound sequence for an
     /// applicable direct effort report (including an unresolvable report). Bootstrap/warmed
     /// effort has no report provenance and cannot confirm a subsequent mutation.

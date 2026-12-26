@@ -291,14 +291,11 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
         let effortOptions = configOptions.filter {
             $0["id"] as? String == "reasoning_effort" && $0["category"] as? String == "thought_level"
         }
-        guard !effortOptions.isEmpty,
-              let reportedModel = configOptions.first(where: { $0["id"] as? String == "model" })?["currentValue"] as? String,
-              let base = options.first(where: {
-                  $0.effortVariant == nil && $0.rawValue.caseInsensitiveCompare(
-                      reportedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                  ) == .orderedSame
-              })
-        else { return nil }
+        let selectors = configOptions.filter { $0["id"] as? String == "model" }
+        guard selectors.count == 1, let raw = selectors[0]["currentValue"] as? String else { return nil }
+        let reportedModel = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bases = options.filter { $0.effortVariant == nil && $0.rawValue.caseInsensitiveCompare(reportedModel) == .orderedSame }
+        guard bases.count == 1, let base = bases.first else { return nil }
         // Resolve against the base named in this report, not the controller's prior model.
         // An applicable unknown/ambiguous ID clears effort; absence leaves it untouched.
         let effort = effortOptions.count == 1 ? directEffortWireState.reportedEffort(
@@ -306,7 +303,7 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
             baseModelRaw: base.rawValue,
             idRaw: effortOptions[0]["currentValue"] as? String
         ) : nil
-        return ACPDirectSessionEffortReport(baseModelRaw: base.rawValue, effortRaw: effort?.rawValue)
+        return ACPDirectSessionEffortReport(baseModelRaw: base.rawValue, includesEffort: !effortOptions.isEmpty, effortRaw: effort?.rawValue)
     }
 
     package func makeDirectModelSelectionRequest(
