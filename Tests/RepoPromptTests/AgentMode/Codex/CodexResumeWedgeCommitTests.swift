@@ -2715,10 +2715,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 let submitted = await fixture.viewModel.submitUserTurn(text: "/computer-use off", tabID: session.tabID)
                 XCTAssertEqual(submitted, .submitted)
             } else {
-                CodexComputerUseWorkflow.setEnabledForTesting(false)
-                CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
-                // Re-enabling globally must not undo this chat's revocation or admission fence.
-                CodexComputerUseWorkflow.setEnabledForTesting(true)
+                // Settings change on the main thread, while the sessions belong to the session actor.
+                await MainActor.run {
+                    CodexComputerUseWorkflow.setEnabledForTesting(false)
+                    CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
+                    // Re-enabling globally must not undo this chat's revocation or admission fence.
+                    CodexComputerUseWorkflow.setEnabledForTesting(true)
+                }
+                XCTAssertTrue(controller.computerUseAutoApprovalRevoked)
+                XCTAssertFalse(controller.computerUseRevokedOffSessionActor, "The host must change its sessions on their own actor")
             }
             XCTAssertFalse(session.codexComputerUseOwnershipTransitionHolds.isEmpty)
             let entered = await gate.waitUntilEntered(timeout: 4)
@@ -2740,8 +2745,26 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             try await AsyncTestWait.waitUntil("Computer Use off retirement releases admission", timeout: 4) {
                 controller.shutdownCount == 1 && session.codexComputerUseOwnershipTransitionHolds.isEmpty
             }
+            let nextTurnUsesIt = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+            XCTAssertFalse(nextTurnUsesIt, "A run started after off must not use Computer Use")
             await fixture.coordinator.shutdownCodexSession(session)
         }
+    }
+
+    func testComputerUseSettingOffOnMainRefusesTheNextRunBeforeRevocation() async {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture([])
+        let session = fixture.session
+        session.runState = .idle
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let admittedWhileOn = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertTrue(admittedWhileOn)
+        // No notification: the setting alone must refuse a run that gets in before the revocation.
+        await MainActor.run { CodexComputerUseWorkflow.setEnabledForTesting(false) }
+        let admittedAfterOff = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertFalse(admittedAfterOff)
+        XCTAssertFalse(session.isCodexComputerUseArmed)
     }
 
     func testComputerUseProviderSwitchRevokesApprovalBeforeAsyncRetirement() async {
@@ -4380,6 +4403,7 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     }
 
     var computerUseAutoApprovalRevoked = false
+    var computerUseRevokedOffSessionActor = false
     var shutdownGate: TestReleaseFence?
     private let continuation: AsyncStream<CodexNativeSessionController.Event>.Continuation
     let events: AsyncStream<CodexNativeSessionController.Event>
@@ -4655,6 +4679,7 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
 
     func revokeComputerUseAutoApproval() {
         computerUseAutoApprovalRevoked = true
+        if !AgentSessionActor.shared.isCurrentExecutionContextOnActor() { computerUseRevokedOffSessionActor = true }
     }
 
     func shutdown() async {
