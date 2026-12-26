@@ -5787,6 +5787,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testOnlyKeyedSendFailuresDescribeKeyReuse() throws {
+            let failures: [(AgentSessionLinkSendFailure, Bool)] = [
+                (.targetBusy, true), (.persistenceIndeterminate, false), (.steerNotAccepted, true), (.steerUnconfirmed, false)
+            ]
+            for (failure, retryable) in failures {
+                XCTAssertFalse(failure.message.contains("idempotency_key"))
+                let response = AgentSessionLinkResponseRenderer.sendBlockedValue(failure, targetSessionID: UUID()).objectValue
+                XCTAssertEqual(response?["retryable"], .bool(retryable))
+                let detail = try XCTUnwrap(response?["detail"]?.stringValue)
+                XCTAssertTrue(detail.contains(retryable ? "same idempotency_key" : "idempotency_key is spent"))
+            }
+        }
+
         func testForceSwitchForeignHandoffStaysHardWhileSourceIsBusy() async throws {
             // Exercise the existing foreign-slot fixture with each independent live busy flag.
             // These are VM admission states, not evidence of a provider producing the overlap.
@@ -5823,6 +5836,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let chosen = try XCTUnwrap(preview.chosen)
                     XCTAssertNil(chosen.unavailable)
                     XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard(AgentSessionLinkSendFailure.targetBusy.message))
+                    XCTAssertEqual(vm.providerSwitchPreviewBlocker(preview), "The session is busy or changing.")
                     await AgentSessionActor.run {
                         XCTAssertEqual(session.pendingApproval, approval, "Admission must not resolve the pending approval")
                     }
