@@ -2047,6 +2047,39 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(saves.events.isEmpty)
     }
 
+    func testUnavailableTabCleanupAfterHostNoticeClearsOriginalPresentation() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let vm = fixture.vm
+        let original = await vm.ensureSessionReady(tabID: tabID)
+        let target = try XCTUnwrap(vm.captureUnavailableTabRemoval(for: original))
+        let host = vm.runtimeHost
+        let membership = await host.w25_membershipIdentity(forTabID: tabID)
+        let identity = ObjectIdentifier(original)
+        await vm.synchronizeRunPresentationAttachmentsAsync(previous: [:])
+        XCTAssertNotNil(vm.runPresentationAttachments[identity])
+        _ = await host.w25_installRestorationRecoveryObserver(tabID: tabID)
+        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspace.id, tabID: tabID, itemID: UUID(), control: "details")
+        vm.ui.transcript.setDisclosureChoice(true, for: key)
+
+        let detached = try await host.w25_detachUnavailableSession(
+            tabID: tabID, membership: XCTUnwrap(membership), expectedRestoration: target.origin.writer.restoration,
+            archiving: false, workspaceID: workspace.id
+        )
+        XCTAssertTrue(detached)
+        vm.w25_applySessionSnapshotChange(tabID: tabID)
+        XCTAssertNil(vm.sessions[tabID])
+        vm.detachUnavailableRuntimeSession(tabID: tabID, original: original)
+        XCTAssertNil(vm.ui.transcript.disclosureChoice(for: key))
+        let observerCleared = await AgentSessionActor.run { original.onRestorationRecoveryNoticeChanged == nil }
+        XCTAssertTrue(observerCleared)
+        try await AsyncTestWait.waitUntil("original presentation detached") {
+            await MainActor.run { vm.runPresentationAttachments[identity] == nil }
+        }
+    }
+
     func testRemoveUnavailableTabDoesNotCancelLoadOfObjectReacquiredDuringDetachment() async throws {
         @AgentSessionActor
         final class ReacquireFlag {

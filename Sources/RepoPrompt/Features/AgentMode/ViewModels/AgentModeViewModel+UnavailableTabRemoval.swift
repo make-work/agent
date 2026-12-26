@@ -341,7 +341,7 @@ extension AgentModeViewModel {
         if let current = sessions[tabID], current !== session { return true }
         if let attempt = transcriptRestoration.record(for: tabID)?.attempt, attempt != target.attempt { return false }
         transcriptRestoration.removeTab(tabID)
-        detachUnavailableRuntimeSession(tabID: tabID)
+        detachUnavailableRuntimeSession(tabID: tabID, original: session)
         if sessions[tabID] == nil {
             removePendingUIRefresh(for: tabID)
             tabDraftText.removeValue(forKey: tabID)

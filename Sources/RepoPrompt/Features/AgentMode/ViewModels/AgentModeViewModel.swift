@@ -641,8 +641,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         w25_cachedSessionsByTabID
     }
 
-    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true, _ mutate: () -> Void) {
-        let previous = sessions
+    func applyRuntimeSessionMutation(
+        removing shouldClearDisclosure: ((UUID) -> Bool)? = nil,
+        keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true,
+        alreadyRemoved: (tabID: UUID, session: TabSession)? = nil,
+        _ mutate: () -> Void
+    ) {
+        var previous = sessions
+        if let alreadyRemoved, previous[alreadyRemoved.tabID] == nil {
+            previous[alreadyRemoved.tabID] = alreadyRemoved.session
+        }
         // Preserve @Published's will-change ordering without a second stored dictionary.
         if publishWillChange {
             objectWillChange.send()
@@ -711,8 +719,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    func detachUnavailableRuntimeSession(tabID: UUID) {
-        applyRuntimeSessionMutation(removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false) {
+    func detachUnavailableRuntimeSession(tabID: UUID, original: TabSession) {
+        // A host notification may have already removed the mirror. Cleanup still owns the old attachment.
+        applyRuntimeSessionMutation(
+            removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false,
+            alreadyRemoved: (tabID, original)
+        ) {
             if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
                 w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
             }

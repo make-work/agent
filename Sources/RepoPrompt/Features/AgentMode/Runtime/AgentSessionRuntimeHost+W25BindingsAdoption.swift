@@ -1397,6 +1397,7 @@ extension AgentSessionRuntimeHost {
         else { return false }
         scope.removeSession(tabID: tabID)
         guard scope.sessions[tabID] !== session else { return false }
+        session.onRestorationRecoveryNoticeChanged = nil
         session.persistedLoadTask?.cancel()
         session.persistedLoadTask = nil
         session.cancelEphemeralRuntimeState()
