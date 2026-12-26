@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import MCP
 import os
@@ -11,104 +10,6 @@ import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-
-/// Lock-backed mirror of per-window `AgentModeViewModel.runtimeSessionStore.id` and
-/// `ownerValidatedSessionIndex` worktree summaries so synchronous `@AgentSessionActor`
-/// `SessionAdminWindowsWorktreeHost` queries never hop to `@MainActor`.
-final class W25WindowSessionWorktreeCache: Sendable {
-    static let shared = W25WindowSessionWorktreeCache()
-
-    private struct WindowRecord {
-        var scopeID: UUID
-        var worktreeSummariesBySessionID: [UUID: [AgentSessionWorktreeBindingSummary]]
-    }
-
-    private struct State {
-        var recordsByViewModelID: [ObjectIdentifier: WindowRecord] = [:]
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    @MainActor
-    enum ObserverStore {
-        private final class WeakBox {
-            weak var object: AgentModeViewModel?
-            init(_ object: AgentModeViewModel) {
-                self.object = object
-            }
-        }
-
-        private static var entries: [ObjectIdentifier: (owner: WeakBox, cancellables: Set<AnyCancellable>)] = [:]
-
-        static func register(viewModel: AgentModeViewModel) {
-            let key = ObjectIdentifier(viewModel)
-            refresh(viewModel: viewModel, key: key)
-            pruneDeadObservers()
-            var cancellables: Set<AnyCancellable> = []
-            viewModel.sessionIndexStore.objectWillChange
-                .sink { [weak viewModel] _ in
-                    Task {
-                        guard let viewModel else {
-                            unregister(key: key)
-                            return
-                        }
-                        refresh(viewModel: viewModel, key: key)
-                    }
-                }
-                .store(in: &cancellables)
-            NotificationCenter.default.publisher(for: .agentSessionBindingDidChange)
-                .sink { [weak viewModel] _ in
-                    Task {
-                        guard let viewModel else {
-                            unregister(key: key)
-                            return
-                        }
-                        refresh(viewModel: viewModel, key: key)
-                    }
-                }
-                .store(in: &cancellables)
-            entries[key] = (WeakBox(viewModel), cancellables)
-        }
-
-        private static func unregister(key: ObjectIdentifier) {
-            entries.removeValue(forKey: key)
-            W25WindowSessionWorktreeCache.shared.state.withLock {
-                $0.recordsByViewModelID.removeValue(forKey: key)
-            }
-        }
-
-        private static func pruneDeadObservers() {
-            let dead = entries.compactMap { $0.value.owner.object == nil ? $0.key : nil }
-            for key in dead {
-                unregister(key: key)
-            }
-        }
-
-        private static func refresh(viewModel: AgentModeViewModel, key: ObjectIdentifier) {
-            let scopeID = viewModel.runtimeSessionStore.id
-            var summaries: [UUID: [AgentSessionWorktreeBindingSummary]] = [:]
-            for (id, entry) in viewModel.ownerValidatedSessionIndex where !entry.worktreeBindingSummaries.isEmpty {
-                summaries[id] = entry.worktreeBindingSummaries
-            }
-            W25WindowSessionWorktreeCache.shared.state.withLock { state in
-                state.recordsByViewModelID[key] = WindowRecord(
-                    scopeID: scopeID,
-                    worktreeSummariesBySessionID: summaries
-                )
-            }
-        }
-    }
-
-    func scopeID(for viewModel: AgentModeViewModel) -> UUID? {
-        let key = ObjectIdentifier(viewModel)
-        return state.withLock { $0.recordsByViewModelID[key]?.scopeID }
-    }
-
-    func worktreeSummaries(for viewModel: AgentModeViewModel, sessionID: UUID) -> [AgentSessionWorktreeBindingSummary]? {
-        let key = ObjectIdentifier(viewModel)
-        return state.withLock { $0.recordsByViewModelID[key]?.worktreeSummariesBySessionID[sessionID] }
-    }
-}
 
 /// Lock-backed admission mirror shared by `@MainActor` `HostContextBuilderRun` subclasses so
 /// `MCPDiscoveryRegistration.accepts(_:)` can evaluate admission off-main without touching `@MainActor`.

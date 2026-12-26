@@ -38,6 +38,17 @@ extension AgentModeViewModel {
         )
     }
 
+    func isCurrentSession(_ snapshot: AgentStatusPillsSessionSnapshot) -> Bool {
+        guard let session = sessions[snapshot.tabID], ObjectIdentifier(session) == snapshot.sessionIdentity,
+              runtimeHost.w25_liveSession(for: snapshot.tabID) === session,
+              !runtimeHost.scope.isPendingRemoval(session)
+        else { return false }
+        if let mirror = session.liveProjectionMirror() {
+            return mirror.persistentBinding == snapshot.persistentSessionBindingIdentity
+        }
+        return true
+    }
+
     /// Single read-only value adapter for status-pill projections backed by cached snapshots and `AgentSessionDirectory`.
     func statusPillsSessionSnapshot(for tabID: UUID?) -> AgentStatusPillsSessionSnapshot? {
         guard let tabID else { return nil }
@@ -55,7 +66,7 @@ extension AgentModeViewModel {
         Task { [weak self] in
             guard let snapshot = await host.w25StatusPillsSessionSnapshot(tabID: tabID),
                   let self,
-                  ObjectIdentifier(runtimeHost) == ObjectIdentifier(host)
+                  runtimeHost === host, isCurrentSession(snapshot)
             else { return }
             let previous = ui.statusPills.cachedSessionSnapshot(for: tabID)
             ui.statusPills.cacheSessionSnapshot(snapshot, for: tabID)
@@ -121,6 +132,7 @@ extension AgentModeViewModel {
             )
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
             if let updatedSnapshot {
+                guard isCurrentSession(updatedSnapshot) else { return }
                 ui.statusPills.cacheSessionSnapshot(updatedSnapshot, for: tabID)
             }
             if currentTabID == tabID {
@@ -291,13 +303,20 @@ extension AgentModeViewModel {
             }
         }
         let host = runtimeHost
-        let previousTask = w25_pendingInitialStartLocationTasks[tabID]
+        let previousTask = w25_pendingInitialStartLocationTasks[tabID]?.task
+        let id = UUID()
         let task = Task { [weak self] in
+            defer {
+                if self?.w25_pendingInitialStartLocationTasks[tabID]?.id == id {
+                    self?.w25_pendingInitialStartLocationTasks[tabID] = nil
+                }
+            }
             await previousTask?.value
             _ = await self?.session(for: tabID)
             let (changed, updatedSnapshot) = await host.w25SelectInitialStartLocation(selection, tabID: tabID)
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
             if let updatedSnapshot {
+                guard isCurrentSession(updatedSnapshot) else { return }
                 ui.statusPills.cacheSessionSnapshot(updatedSnapshot, for: tabID)
             }
             if changed {
@@ -305,11 +324,11 @@ extension AgentModeViewModel {
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
         }
-        w25_pendingInitialStartLocationTasks[tabID] = task
+        w25_pendingInitialStartLocationTasks[tabID] = (id, task)
     }
 
     func w25_awaitPendingInitialStartLocation(for tabID: UUID?) async {
-        guard let tabID, let task = w25_pendingInitialStartLocationTasks[tabID] else { return }
+        guard let tabID, let task = w25_pendingInitialStartLocationTasks[tabID]?.task else { return }
         await task.value
     }
 

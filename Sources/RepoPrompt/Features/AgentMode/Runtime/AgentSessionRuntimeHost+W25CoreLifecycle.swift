@@ -497,6 +497,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_makeBootstrapSnapshot() -> W25HostBootstrapSnapshot {
+        _ = w25_refreshAllSnapshotCaches()
         let isPreservable = route.identity.kind == .independent
             && !scope.isRetiring
             && workspaceActivation?.owns(scope: scope, route: route) == true
@@ -508,8 +509,7 @@ extension AgentSessionRuntimeHost {
             workspaceActivation: workspaceActivation,
             isRetiring: scope.isRetiring,
             isPreservable: isPreservable,
-            saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs,
-            tabSnapshots: w25_makeAllTabSessionSnapshots()
+            saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs
         )
     }
 
@@ -731,6 +731,8 @@ extension AgentSessionRuntimeHost {
 
     func w25_refreshSnapshotCache(for session: AgentTabSession) {
         let tabID = session.tabID
+        // A queued refresh can outlive its session. Only scope changes remove cached membership.
+        guard scope.sessions[tabID] === session else { return }
         let snapshot = w25_makeTabSessionSnapshot(session)
         let interaction = w25_makeTabInteractionSnapshot(session)
         let payloads = session.ephemeralToolResultPayloadByItemID
@@ -1717,25 +1719,6 @@ extension AgentSessionRuntimeHost {
 
     func w25_markSkillCatalogDirty(folder: String, reason: String) async {
         w25_resolvedSkillCatalog().markDirty(folder: folder, reason: reason)
-    }
-
-    func w25_installPendingUserTurnState(
-        _ pendingState: AgentModeViewModel.PendingUserTurnState,
-        tabID: UUID
-    ) async {
-        guard let destinationSession = scope.sessions[tabID] else { return }
-        destinationSession.selectedWorkflow = pendingState.workflow
-        destinationSession.pendingFileAttachments = pendingState.attachments
-        destinationSession.pendingTaggedFileAttachments = pendingState.taggedFileAttachments
-        destinationSession.pendingInitialStartLocation = pendingState.initialStartLocation
-    }
-
-    func w25_clearPendingUserTurnState(tabID: UUID) async {
-        guard let session = scope.sessions[tabID] else { return }
-        session.selectedWorkflow = nil
-        session.pendingFileAttachments.removeAll()
-        session.pendingTaggedFileAttachments.removeAll()
-        session.pendingInitialStartLocation = .local
     }
 
     func w25_reconcileCustomWorkflows(

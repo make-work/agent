@@ -766,9 +766,7 @@ extension AgentModeViewModel {
             baseRevision: activeTranscriptPresentation.revision
         )
         guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-        if let snapshot = result.bindingsSnapshot {
-            ui.statusPills.cacheBindingsSnapshot(snapshot)
-        }
+        if let snapshot = result.bindingsSnapshot, !cacheCurrentBindings(snapshot) { return }
         if case let .settled(exit, missingOrigin, shouldApplyBindings) = result.outcome {
             if let attempt {
                 ui.statusPills.cacheRestorationRecord(
@@ -1297,8 +1295,8 @@ extension AgentModeViewModel {
                 owners: owners,
                 baseRevision: activeTranscriptPresentation.revision
             )
-            if let snapshot = commitResult.bindingsSnapshot {
-                ui.statusPills.cacheBindingsSnapshot(snapshot)
+            if let snapshot = commitResult.bindingsSnapshot, !cacheCurrentBindings(snapshot) {
+                return .blockedByActiveDifferentSession
             }
             switch commitResult.status {
             case .blockedByPreparedRuntime:

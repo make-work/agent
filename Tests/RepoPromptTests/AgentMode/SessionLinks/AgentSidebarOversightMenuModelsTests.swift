@@ -76,6 +76,19 @@ final class AgentSidebarOversightMenuModelsTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testLateSidebarDeliveryPreservesRuntimeCandidatesForSparseMerge() async {
+        let removed = candidate(windowID: 1)
+        let added = candidate(windowID: 2)
+        let earlier = AgentSessionLinkPresentation.SidebarOversightSnapshot(candidatesByEndpoint: [removed.domainEndpoint: removed])
+        let presentation = AgentSessionLinkPresentation(sidebarOversightSnapshot: earlier)
+        await AgentSessionActor.run {
+            presentation.apply(sidebarOversightSnapshot: .init(candidatesByEndpoint: [added.domainEndpoint: added]))
+        }
+        presentation.update(sidebarOversightSnapshot: earlier)
+        XCTAssertEqual(Set(presentation.latestSidebarOversightSnapshot.candidatesByEndpoint.keys), [added.domainEndpoint])
+    }
+
     /// Builds projection inputs for a row. `linked` are inbound (the row is the target);
     /// `linkedTargets` are outbound (the row is the observer).
     private func inputs(

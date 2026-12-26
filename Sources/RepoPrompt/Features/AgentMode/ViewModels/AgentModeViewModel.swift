@@ -618,6 +618,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
             clearRestorationRecoveryObserver(on: oldSession)
             if sessions[tabID] == nil {
+                ui.statusPills.clearTabCaches(for: tabID)
                 ui.transcript.updateRestorationRecoveryNotice(nil, for: tabID)
             }
         }
@@ -651,7 +652,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_tabSessionSnapshotsByTabID.removeAll()
             w25_pendingWorktreeMergeReviewByTabID.removeAll()
             w25_activeWorktreeMergeConflictByTabID.removeAll()
-            w25_pendingUserTurnStateByTabID.removeAll()
         }
     }
 
@@ -669,7 +669,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
             w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
             w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
-            w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
         }
     }
 
@@ -681,7 +680,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
             w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
             w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
-            w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
         }
     }
 
@@ -1269,8 +1267,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     let listeners = MainActorListenerRegistry()
     var w25_sessionMutationTailTask: Task<Void, Never>?
-    var w25_pendingInitialStartLocationTasks: [UUID: Task<Void, Never>] = [:]
-    var w25_renamePersistenceTasksByTabID: [UUID: Task<Void, Never>] = [:]
+    var w25_pendingInitialStartLocationTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+    var w25_renamePersistenceTasksByTabID: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
 
     func w25_drainPendingDraftWrites() async {
         await runtimeHost.w25DrainPendingDraftOps()
@@ -1785,8 +1783,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var w25_cachedSessionsByTabID: [UUID: TabSession] = [:]
     var w25_pendingWorktreeMergeReviewByTabID: [UUID: PendingWorktreeMergeReview] = [:]
     var w25_activeWorktreeMergeConflictByTabID: [UUID: AgentSessionWorktreeMergeOperation] = [:]
-    var w25_pendingUserTurnStateByTabID: [UUID: PendingUserTurnState] = [:]
-    static var w25_pendingUserTurnStateByObjectID: [ObjectIdentifier: PendingUserTurnState] = [:]
     let w25_lifecycleReconciler = MainActorLifecycleProjectionReconciler()
     var w25_outstandingProvisionalTargetsCache: [UUID: MCPSessionTarget] = [:]
     var w25_initialBootstrapTask: Task<Void, Never>?

@@ -84,10 +84,10 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
     }
 
     private func syncSnapshots(for viewModel: AgentModeViewModel) async {
-        let snapshots = await AgentSessionActor.run {
+        _ = await AgentSessionActor.run {
             viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
         }
-        viewModel.w25_applyAllTabSessionSnapshots(snapshots)
+        viewModel.w25_applyAllTabSessionSnapshots()
     }
 
     private func sourceSelection(
