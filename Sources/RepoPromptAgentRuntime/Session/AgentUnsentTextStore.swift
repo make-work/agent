@@ -23,7 +23,7 @@ package actor AgentUnsentTextStore {
     }
 
     private struct Workspace {
-        /// Oldest input first. An empty list marks a deleted tab, so a later read cannot bring it back.
+        /// Oldest input first. An empty list marks a deleted tab or chat, so a later read cannot bring it back.
         var tabs: [UUID: [Entry]] = [:]
         var locate: Locate
         var isRead = false
@@ -235,6 +235,7 @@ package actor AgentUnsentTextStore {
         guard text.contains(where: { !$0.isWhitespace }) else { return }
         workspaces.withLockUnchecked { workspaces in
             var workspace = workspaces[workspaceID] ?? Workspace(locate: { nil })
+            guard workspace.tabs[sessionID]?.isEmpty != true else { return } // The chat was deleted.
             workspace.tabs[sessionID, default: []].append(Entry(draft: .init(text: text, tags: [], workflow: nil, queuedID: UUID())))
             workspace.isChanged = true
             workspaces[workspaceID] = workspace
@@ -245,7 +246,8 @@ package actor AgentUnsentTextStore {
     /// Hands over what `keep` has, oldest first.
     package nonisolated func takeKept(ofChat sessionID: UUID, in workspaceID: UUID) -> [String] {
         let kept = workspaces.withLockUnchecked { workspaces in
-            guard let kept = workspaces[workspaceID]?.tabs.removeValue(forKey: sessionID) else { return [Entry]() }
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return [Entry]() }
+            workspaces[workspaceID]?.tabs[sessionID] = nil
             workspaces[workspaceID]?.isChanged = true
             return kept
         }
@@ -256,7 +258,8 @@ package actor AgentUnsentTextStore {
     /// Moves what `keep` has to the chat's tab, where the next `claim` finds it.
     package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) {
         workspaces.withLockUnchecked { workspaces in
-            guard let kept = workspaces[workspaceID]?.tabs.removeValue(forKey: sessionID), !kept.isEmpty else { return }
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return }
+            workspaces[workspaceID]?.tabs[sessionID] = nil
             workspaces[workspaceID]?.tabs[tabID, default: []] += kept
             workspaces[workspaceID]?.isChanged = true
         }
