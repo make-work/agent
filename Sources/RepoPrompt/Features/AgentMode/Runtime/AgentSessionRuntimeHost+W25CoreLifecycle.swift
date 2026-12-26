@@ -1672,11 +1672,6 @@ extension AgentSessionRuntimeHost {
         w25Aux.lifecycleAuthority.record(event)
     }
 
-    func w25_settleHostContextCommits(_ commitIDs: Set<UUID>) async {
-        guard !commitIDs.isEmpty else { return }
-        workspaceActivation?.settleHostContextCommits(commitIDs)
-    }
-
     func w25_markSkillCatalogDirty(folder: String, reason: String) async {
         w25_resolvedSkillCatalog().markDirty(folder: folder, reason: reason)
     }

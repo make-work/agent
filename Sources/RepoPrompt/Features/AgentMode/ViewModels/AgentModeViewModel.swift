@@ -1812,6 +1812,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var w25_runtimeScopeID: UUID?
     weak var w25_workspaceActivation: AgentSessionHostWorkspaceActivation?
     var w25_hasCanonicalWorkspaceActivation: Bool { w25_workspaceActivation != nil }
+    struct W25PresentedActivation {
+        weak var value: AgentSessionHostWorkspaceActivation?
+    }
+
+    /// Hosts this window has shown. Their idle chats stay protected after it moves to another workspace.
+    var w25_presentedActivationsByScopeID: [UUID: W25PresentedActivation] = [:]
     var w25_isHostPreservable = false
     var w25_hostIsRetiring = false
     var w25_saveInFlightSessionIDs: Set<UUID> = []

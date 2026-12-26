@@ -621,11 +621,8 @@ extension AgentModeViewModel {
                     self?.w25_recordLifecycleEvent(event)
                 }
             )
-            if !outcome.adoptedHostContextCommitIDs.isEmpty {
-                let commitIDs = outcome.adoptedHostContextCommitIDs
-                Task { [runtimeHost] in
-                    await runtimeHost.w25_settleHostContextCommits(commitIDs)
-                }
+            for presented in w25_presentedActivationsByScopeID.values {
+                presented.value?.settleHostContextCommits(outcome.adoptedHostContextCommitIDs)
             }
             return outcome
         }
@@ -676,6 +673,7 @@ extension AgentModeViewModel {
                     return nil
                 }
                 let localSnapshot = w25_tabSessionSnapshotsByTabID[tab.id]
+                let presentedActivation = directoryEntry.flatMap { w25_presentedActivationsByScopeID[$0.scopeID]?.value }
                 var isLive = false
                 var bindingGeneration: UUID?
                 var transitionGeneration: UInt64 = 0
@@ -696,13 +694,15 @@ extension AgentModeViewModel {
                           let entry = directoryEntry,
                           entry.tabID == tab.id,
                           !entry.isRetiring,
+                          // After a workspace switch the last presenter still repairs its idle chats. A mirror never does.
                           w25_runtimeScopeID == nil || entry.scopeID == w25_runtimeScopeID
+                          || presentedActivation?.lifecycleProjectionOwner === sessionIndexStore
                 {
                     isLive = true
                     bindingGeneration = entry.bindingGeneration ?? localSnapshot?.persistentBinding?.generation
                     transitionGeneration = entry.bindingTransitionGeneration
                     hasActiveRun = entry.runState.isActive || tabsWithActiveAgentRun.contains(tab.id)
-                    hostContextWrites = w25_workspaceActivation?.hostContextWrites(for: tab.id)
+                    hostContextWrites = presentedActivation?.hostContextWrites(for: tab.id)
                     if hostContextWrites != nil,
                        let workspaceManager, !workspaceManager.isSwitchingWorkspace,
                        ownedWorkspaceID == workspace.id,

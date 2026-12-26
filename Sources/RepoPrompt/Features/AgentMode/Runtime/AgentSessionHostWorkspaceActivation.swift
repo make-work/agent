@@ -160,7 +160,16 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private(set) var isReleased = false
-    private(set) weak var lifecycleProjectionOwner: AgentWorkspaceSessionIndexStore?
+    private struct WeakProjectionOwner: Sendable {
+        weak var value: AgentWorkspaceSessionIndexStore?
+    }
+
+    /// Catalog repair runs on the main actor and must see the last presenter without waiting.
+    private nonisolated let projectionOwner = OSAllocatedUnfairLock(initialState: WeakProjectionOwner())
+    nonisolated var lifecycleProjectionOwner: AgentWorkspaceSessionIndexStore? {
+        projectionOwner.withLock { $0.value }
+    }
+
     private var cachedSettingsReleased = false
     private var cachedLatestOwner: AgentWorkspaceSessionIndexStore.SessionIndexOwner?
     private var cachedModelAvailability: AgentModelCatalog.AvailabilityContext = .none
@@ -378,7 +387,7 @@ final class AgentSessionHostWorkspaceActivation {
             && (presenter.sessionIndexOwnerSnapshot == nil || presenter.sessionIndexOwnerSnapshot == owner)
         guard isCurrent, savedTarget == nil, owner.workspaceID == key.owner.workspaceID,
               presenterOwnsEpoch else { return }
-        lifecycleProjectionOwner = presenter
+        projectionOwner.withLock { $0.value = presenter }
     }
 
     func owns(scope: AgentSessionRuntimeStore.Scope, route: MCPHostRouteResources) -> Bool {
@@ -535,7 +544,7 @@ final class AgentSessionHostWorkspaceActivation {
         hostContextWritesByTabID.withLock { $0[tabID] }
     }
 
-    func settleHostContextCommits(_ ids: Set<UUID>) {
+    nonisolated func settleHostContextCommits(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         hostContextWritesByTabID.withLock { writes in
             for tabID in writes.keys {

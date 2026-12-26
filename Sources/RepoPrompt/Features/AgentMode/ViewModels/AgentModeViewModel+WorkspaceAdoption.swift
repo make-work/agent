@@ -1586,6 +1586,8 @@ extension AgentModeViewModel {
         w25_runtimeScopeID = snapshot.scopeID
         w25_cachedSkillCatalog = snapshot.skillCatalog
         w25_workspaceActivation = snapshot.workspaceActivation
+        w25_presentedActivationsByScopeID = w25_presentedActivationsByScopeID.filter { $0.value.value != nil }
+        w25_presentedActivationsByScopeID[snapshot.scopeID] = .init(value: snapshot.workspaceActivation)
         w25_isHostPreservable = snapshot.isPreservable
         w25_hostIsRetiring = snapshot.isRetiring
         w25_saveInFlightSessionIDs = snapshot.saveInFlightSessionIDs
