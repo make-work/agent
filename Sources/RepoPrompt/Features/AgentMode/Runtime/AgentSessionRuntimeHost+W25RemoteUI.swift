@@ -640,7 +640,7 @@ extension AgentSessionRuntimeHost {
         sessionID: UUID,
         message: String,
         files: [RemoteAttachmentUploads.File],
-        authorizeDispatch: @escaping @Sendable () async throws -> Void,
+        authorizeDispatch: @escaping RemoteDispatchAuthorization,
         activeWindows: @escaping @MainActor @Sendable () -> [WindowState]?
     ) async throws -> RemoteCommandResponse {
         let session = writer.session
@@ -659,8 +659,13 @@ extension AgentSessionRuntimeHost {
         }
         func revalidate() async throws {
             try Task.checkCancellation()
-            try await authorizeDispatch()
-            guard let windows = await activeWindows(), isTargetCurrent(),
+            // Check the live grant last, without yielding between window lookup and authorization.
+            let windows = try await MainActor.run {
+                let current = activeWindows()
+                try authorizeDispatch()
+                return current
+            }
+            guard let windows, isTargetCurrent(),
                   AgentSessionCarrierResolver.judge(
                       windows: windows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
                   ).agrees
