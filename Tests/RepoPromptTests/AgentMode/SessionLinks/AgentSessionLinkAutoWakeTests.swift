@@ -2289,7 +2289,30 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
         }
         await AgentSessionActor.run { XCTAssertNil(host.scope.drafts.pendingTabDrafts[taggedTab]) }
+
+        // New Chat waits for the setting in the second workspace. Leave before it settles.
+        let setting = TestReleaseFence(name: "hold the setting before New Chat")
+        defer { setting.release() }
+        agent.enqueueSettingChange { _ in await setting.enterAndWait() }
+        guard await setting.waitUntilEntered() else { return XCTFail("Setting did not start") }
+        let requested = expectation(description: "New Chat reached draft creation")
+        var requestedTab: UUID?
+        agent.test_beforeNewComposerDraft = { id in
+            requestedTab = id
+            requested.fulfill()
+        }
+        let opening = Task { @MainActor in await agent.openNewAgentComposer() }
+        await fulfillment(of: [requested], timeout: 10)
+        agent.test_beforeNewComposerDraft = nil
+        let abandonedTab = try XCTUnwrap(requestedTab)
         try await activateVisibleLifetimeWorkspace(first, in: window)
+        setting.release()
+        await opening.value
+        await AgentSessionActor.run {
+            XCTAssertNil(host.scope.sessions[abandonedTab])
+            XCTAssertNil(taggedHost.scope.sessions[abandonedTab])
+        }
+        XCTAssertNil(window.workspaceManager.composeTab(with: abandonedTab))
         editor().storeDraft(tabID, "saved", editor().loadDraft(tabID).restorationSequence)
 
         for typed in ["", "typed"] {
