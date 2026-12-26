@@ -5241,12 +5241,24 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             try await verifyRunnerRefusal(.openCode, queued: true)
         }
 
-        private func verifyRunnerRefusal(_ agent: AgentProviderKind, queued: Bool) async throws {
+        func testHandoverStartSlotRefusalAfterAcceptanceRestoresLocalSend() async throws {
+            try await verifyRunnerRefusal(.openCode, queued: false, refusesStartSlot: true)
+            try await verifyRunnerRefusal(.claudeCode, queued: false, refusesStartSlot: true)
+        }
+
+        func testHandoverStartSlotRefusalAfterAcceptanceReturnsQueuedInput() async throws {
+            try await verifyRunnerRefusal(.openCode, queued: true, refusesStartSlot: true)
+        }
+
+        /// The runner accepts the start before it asks for its start slot, which fails when the server cannot be enabled.
+        private func verifyRunnerRefusal(_ agent: AgentProviderKind, queued: Bool, refusesStartSlot: Bool = false) async throws {
             var refusals: [AgentProviderKind] = []
-            try await withFixture(rejectRunner: { refusals.append($0) }) { fixture in
+            try await withFixture(rejectRunner: { refusals.append($0) }, refusesStartSlot: refusesStartSlot) { fixture in
                 let vm = fixture.viewModel
                 let session = fixture.sourceSession
                 fixture.window.promptManager.apiSettingsViewModel?.isCodexConnected = true
+                fixture.window.promptManager.apiSettingsViewModel?.isClaudeCodeConnected = true
+                try await AsyncTestWait.waitUntil("provider availability") { vm.agentAvailabilityContext.claudeCodeAvailable }
                 let model = vm.defaultModelRaw(for: agent)
                 await AgentSessionActor.run {
                     session.selectedAgent = agent
@@ -5269,7 +5281,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let result = try await linkedSend(fixture, message: text)
                     XCTAssertEqual(result, .blocked(.targetBusy))
                 }
-                XCTAssertEqual(refusals, [agent])
+                XCTAssertEqual(refusals, [refusesStartSlot ? .codexExec : agent])
                 let saved = try XCTUnwrap(lastSave)
                 XCTAssertEqual(saved.pendingHandoffProviderSwitchDelivery, .ready)
                 XCTAssertFalse(saved.transcript?.turns.contains { $0.request?.text == text } == true)
@@ -8498,10 +8510,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
     #endif
 
-    private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, _ body: (Fixture) async throws -> Void) async throws {
+    private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, refusesStartSlot: Bool = false, _ body: (Fixture) async throws -> Void) async throws {
         GlobalSettingsStore.shared.setFeatures([.history: true])
         defer { GlobalSettingsStore.shared.setFeatures([.history: false]) }
-        let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository, rejectRunner: rejectRunner)
+        let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository, rejectRunner: rejectRunner, refusesStartSlot: refusesStartSlot)
         do {
             try await body(fixture)
         } catch {
@@ -8511,7 +8523,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         await cleanup(fixture)
     }
 
-    private func makeFixture(computerUseReady: Bool = false, pickerProviderConstruction: (() -> Void)? = nil, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil) async throws -> Fixture {
+    private func makeFixture(computerUseReady: Bool = false, pickerProviderConstruction: (() -> Void)? = nil, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, refusesStartSlot: Bool = false) async throws -> Fixture {
         let rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionLinkHandoffInheritanceTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -8543,6 +8555,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         },
                         claudeControllerFactory: claudeFactory,
                         acpProviderFactory: { agent, model in
+                            if refusesStartSlot {
+                                return UnstartedACPProvider()
+                            }
                             if let rejectRunner {
                                 await rejectRunner(agent)
                                 throw CocoaError(.fileReadUnknown)
@@ -8684,6 +8699,41 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         let sourceTabID: UUID
         let sourceSession: AgentModeViewModel.TabSession
         let workspace: WorkspaceModel
+    }
+}
+
+/// Lets a run get as far as its start slot. Nothing may launch it.
+private struct UnstartedACPProvider: ACPAgentProvider {
+    let providerID = ACPProviderID.openCode
+
+    func support(for _: ACPRunRequest) async throws -> ACPSupportResult {
+        .supported
+    }
+
+    func makeLaunchConfiguration(for request: ACPRunRequest) throws -> ACPLaunchConfiguration {
+        ACPLaunchConfiguration(
+            providerID: providerID, command: "/usr/bin/false", arguments: [], environment: [:],
+            workingDirectory: request.workspacePath, additionalPathHints: [], enableDebugLogging: false
+        )
+    }
+
+    func makeSessionConfiguration(for request: ACPRunRequest, mcpServer _: RepoPromptMCPServerConfiguration) throws -> ACPSessionConfiguration {
+        ACPSessionConfiguration(
+            mode: .new, workingDirectory: request.workspacePath ?? FileManager.default.temporaryDirectory.path, mcpServers: []
+        )
+    }
+
+    func buildPromptBlocks(for _: AgentMessage, request _: ACPRunRequest) throws -> [[String: Any]] {
+        XCTFail("A refused start slot must not build a prompt")
+        return []
+    }
+
+    func normalizeSessionUpdate(_: [String: Any], sessionID _: String) -> [NormalizedAgentRuntimeEvent] {
+        []
+    }
+
+    func normalizeError(_ error: Error) -> Error {
+        error
     }
 }
 

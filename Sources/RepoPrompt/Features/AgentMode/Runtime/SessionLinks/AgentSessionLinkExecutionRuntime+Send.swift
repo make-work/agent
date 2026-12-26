@@ -975,6 +975,10 @@ extension AgentSessionLinkExecutionRuntime {
             }
             guard liveSession.pendingHandoff.providerSwitchDelivery == .ready else { return .blocked(.persistenceIndeterminate) }
             if managedStart?.isRevoked == true { return await undo(.linkRevoked) }
+            // Only the prompt size check makes a started handover ready again by itself.
+            if unwrittenAttempt != nil, handoff.providerSwitchDelivery == .ready {
+                return await undo(.providerHandoverDoesNotFit)
+            }
             return await undo(stopFence.permitsQueuedDelivery(to: liveSession) ? .targetBusy : .targetStopped)
         }
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring,
@@ -1079,7 +1083,18 @@ extension AgentSessionLinkExecutionRuntime {
             if !stopFence.permitsStart(of: liveSession) { return await withheld("startupStopFence") }
             return await withheld(startRecorder.hasRecordedOutcome ? "startupRefused" : "startupReturnedWithoutOutcome")
         }
+        let attemptTask = liveSession.agentTask
         releaseComposerSubmitClaim(claim)
+        // A runner accepts the start before it writes. Its failure can still prove that nothing was sent.
+        if nativeOutcome == nil, providerSwitchPreparation != nil, let startedAttempt,
+           await dispatchObservation?.outcome() == .notAttempted
+        {
+            await attemptTask?.value
+            await owner.execution?.terminalCommitBarrier.awaitTerminalPublication(
+                for: startedAttempt, lifecycle: liveSession.runLifecycle
+            )
+            return await withheld("startedWithoutWrite", unwrittenAttempt: startedAttempt)
+        }
         if startRecorder.outcome.didStart {
             agentSessionLinkClearWaitingOnAfterAcceptedTurn(liveSession)
         } else if let index = liveSession.items.firstIndex(where: { $0.id == savedItemID }) {
