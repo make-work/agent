@@ -47,6 +47,7 @@ extension AgentModeViewModel {
     func enqueueComposerMessage(
         tabID: UUID, rawDraftSnapshot: String? = nil, delivery: AgentQueuedComposerTurn.Delivery = .afterTurn
     ) async -> QueueComposerMessageResult {
+        await w25_drainPendingDraftWrites()
         let host = runtimeHost
         let admission = w25MakeQueueAdmission(for: tabID)
         return await host.w25EnqueueComposerMessage(

@@ -861,7 +861,7 @@ extension AgentSessionRuntimeHost {
     #endif
 
     nonisolated func w25CachedDraftText(for tabID: UUID) -> String {
-        w25SnapshotCache.withLock { $0.drafts?.cachedText(for: tabID) } ?? ""
+        w25CachedDraftState(for: tabID).snapshot.text
     }
 
     func w25HasUnshownDraftText(for tabID: UUID) async -> Bool {
@@ -997,16 +997,14 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    func w25_notifySessionsChanged() {
-        let snapshots = w25_refreshAllSnapshotCaches()
-        guard let callback = w25Aux.presentationCallbacks?.onSessionsChanged else { return }
-        Task { await callback(snapshots) }
-    }
-
     // MARK: - Host Composition Bootstrap
 
     func w25_installSessionSync(_ session: AgentTabSession) -> W25TabSessionSnapshot {
+        let alreadyInstalled = scope.sessions[session.tabID] === session
         scope.installSession(session)
+        if alreadyInstalled {
+            scope.noteDirectoryStateChanged(for: session)
+        }
         scope.drafts.takeUnsentText(for: session)
         w25_refreshSnapshotCache(for: session)
         return w25_makeTabSessionSnapshot(session)
@@ -1183,7 +1181,7 @@ extension AgentSessionRuntimeHost {
                         )
                         return .init(store: store, lookupSource: source)
                     },
-                    initialThreadInput: { _, _ in nil },
+                    initialThreadInput: { [weak self] session, _ in await self?.w25_captureLegacyInitialThreadInput(for: session) },
                     modelDisplayName: { [weak aux] session in
                         let key = "\(session.selectedAgent.rawValue)|\(session.selectedModelRaw)"
                         return aux?.workspaceInputs.modelDisplayNamesByKey[key] ?? session.selectedModelRaw

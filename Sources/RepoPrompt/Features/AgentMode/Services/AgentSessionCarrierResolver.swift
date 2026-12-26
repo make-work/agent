@@ -440,6 +440,9 @@ enum AgentSessionCarrierResolver {
             let workspaceSnapshot = window.workspaceManager.w25_carrierSnapshot()
             snapshotsByWindow[key] = workspaceSnapshot
             let direct = workspaceSnapshot.sessionCarriers(sessionIDs: ids)
+            #if DEBUG
+                window.workspaceManager.w25_recordDebugCarrierRowVisits(direct.count)
+            #endif
             allTabIDs.formUnion(direct.map(\.tab.id))
             directByWindow[key] = direct
         }
@@ -454,6 +457,9 @@ enum AgentSessionCarrierResolver {
             let additional = workspaceSnapshot.sessionCarriers(
                 sessionIDs: [], tabIDs: allTabIDs, excludingSessionIDs: ids
             )
+            #if DEBUG
+                window.workspaceManager.w25_recordDebugCarrierRowVisits(additional.count)
+            #endif
             carriersByWindow[key] = (direct + additional).map { carrier in
                 let tab = carrier.tab
                 let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
@@ -487,18 +493,32 @@ enum AgentSessionCarrierResolver {
         in window: WindowState
     ) -> [UUID: AgentModeViewModel.AuthoritativeLiveSessionState] {
         guard !sessionIDs.isEmpty else { return [:] }
+        #if DEBUG
+            window.agentModeViewModel.w25_recordDebugBindingResolutionBuild()
+        #endif
         let scope = window.agentModeViewModel.w25_currentRuntimeScope
         let workspaceSnapshot = window.workspaceManager.w25_carrierSnapshot()
         var liveTabIDsBySessionID: [UUID: Set<UUID>] = [:]
-        for (tabID, session) in scope.sessions {
-            if let id = session.activeAgentSessionID, sessionIDs.contains(id) {
-                liveTabIDsBySessionID[id, default: []].insert(tabID)
+        var visitedLiveClaims = 0
+        for id in sessionIDs {
+            let liveTabs = scope.liveSessionTabIDs(for: id)
+            if !liveTabs.isEmpty {
+                liveTabIDsBySessionID[id] = liveTabs
+                visitedLiveClaims += liveTabs.count
             }
         }
         let direct = workspaceSnapshot.sessionCarriers(sessionIDs: sessionIDs)
+        #if DEBUG
+            window.workspaceManager.w25_recordDebugCarrierRowVisits(direct.count)
+        #endif
         let tabIDs = Set(direct.map(\.tab.id)).union(liveTabIDsBySessionID.values.flatMap { $0 })
+        let byTabs = workspaceSnapshot.sessionCarriers(sessionIDs: [], tabIDs: tabIDs)
+        #if DEBUG
+            window.workspaceManager.w25_recordDebugCarrierRowVisits(byTabs.count)
+            window.agentModeViewModel.w25_recordDebugBindingClaimRowVisits(max(visitedLiveClaims, byTabs.count))
+        #endif
         var carrierTabIDsBySessionID: [UUID: Set<UUID>] = [:]
-        for carrier in workspaceSnapshot.sessionCarriers(sessionIDs: [], tabIDs: tabIDs) {
+        for carrier in byTabs {
             if let id = carrier.tab.activeAgentSessionID {
                 carrierTabIDsBySessionID[id, default: []].insert(carrier.tab.id)
             }

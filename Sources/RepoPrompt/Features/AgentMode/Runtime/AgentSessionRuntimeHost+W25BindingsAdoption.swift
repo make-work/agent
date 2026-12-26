@@ -127,8 +127,8 @@ extension AgentSessionRuntimeHost {
         scope.drafts.takeUnsentText(for: newSession)
         interactions.ensureApprovalSync(for: newSession)
         w25_installRestorationRecoveryObserverSync(on: newSession)
-        w25_notifySessionsChanged()
-        return (newSession, w25_makeTabSessionSnapshot(newSession), true)
+        let snapshot = w25_notifySessionChanged(tabID: tabID) ?? w25_makeTabSessionSnapshot(newSession)
+        return (newSession, snapshot, true)
     }
 
     func w25_activateTabSession(
@@ -205,7 +205,7 @@ extension AgentSessionRuntimeHost {
             scope.drafts.takeUnsentText(for: newSession)
             interactions.ensureApprovalSync(for: newSession)
             w25_installRestorationRecoveryObserverSync(on: newSession)
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
             session = newSession
         }
 
@@ -317,7 +317,7 @@ extension AgentSessionRuntimeHost {
         session.worktreeBindings = []
         session.worktreeMergeOperations = []
         scope.noteDirectoryStateChanged(for: session)
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
         return true
     }
 
@@ -368,7 +368,7 @@ extension AgentSessionRuntimeHost {
             sessionID: sessionID,
             workspaceID: bindingWorkspaceID
         ))
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
         return true
     }
 
@@ -391,7 +391,7 @@ extension AgentSessionRuntimeHost {
                 sessionID: explicitSessionID,
                 workspaceID: claimWorkspaceID
             ))
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
         }
         guard let boundID = session.activeAgentSessionID else {
             return .init(needsDiskLoad: false, activeSessionID: nil)
@@ -434,7 +434,7 @@ extension AgentSessionRuntimeHost {
             return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
         }
         var qualifiesUnscopedBinding = false
-        if session.activeAgentSessionID == targetSessionID {
+        if resolvedFreshCreation == nil, session.activeAgentSessionID == targetSessionID {
             guard let workspaceID = compareAndSetWorkspaceID,
                   let binding = session.persistentSessionBindingIdentity
             else {
@@ -533,18 +533,18 @@ extension AgentSessionRuntimeHost {
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
         }
-        w25_notifySessionsChanged()
+        let snapshot = w25_notifySessionChanged(tabID: tabID) ?? w25_makeTabSessionSnapshot(session)
         return .init(
             binding: binding,
             previousSessionID: previousSessionID,
             creationHandle: creationHandle,
-            snapshot: w25_makeTabSessionSnapshot(session)
+            snapshot: snapshot
         )
     }
 
     func w25_removeSession(tabID: UUID) async {
         scope.removeSession(tabID: tabID)
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
     }
 
     func w25_clearAllSessions() async {
@@ -1128,7 +1128,7 @@ extension AgentSessionRuntimeHost {
         let captured = scope.sessions[tabID]
         if let captured {
             scope.removeSession(tabID: tabID)
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
         }
         await teardownObserver?(tabID)
         if let session = captured {
@@ -1297,7 +1297,7 @@ extension AgentSessionRuntimeHost {
                 AgentUnsentTextStore.shared.discard(tabID, in: workspaceID)
             }
         }
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
         return scope.sessions[tabID] !== session
     }
 

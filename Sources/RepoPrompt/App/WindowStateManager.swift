@@ -149,6 +149,10 @@ class WindowStatesManager: ObservableObject {
         didSet { publishRoutingInventory() }
     }
 
+    nonisolated var isTerminatingSnapshot: Bool {
+        routingInventory.snapshot.isTerminating
+    }
+
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
     let linkCensuses = NSMapTable<NSUUID, AgentSessionLinkCensusStore>.strongToWeakObjects()

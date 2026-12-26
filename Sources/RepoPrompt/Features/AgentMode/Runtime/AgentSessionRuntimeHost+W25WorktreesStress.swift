@@ -697,7 +697,7 @@ extension AgentSessionRuntimeHost {
             created.selectedModelRaw = defaultModelRaw
             created.initializeUnboundConversation(isForegroundDraft: false)
             scope.installSession(created)
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
             return created
         }
 

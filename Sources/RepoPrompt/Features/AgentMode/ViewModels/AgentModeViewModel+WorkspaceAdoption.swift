@@ -291,8 +291,10 @@ extension AgentModeViewModel {
             // suspension during preparation so edits made while Retry runs are included.
             let current = workspaceManager?.activeWorkspace ?? workspace
             return Dictionary(uniqueKeysWithValues: current.composeTabs.compactMap { tab in
-                let text = w25_tabSessionSnapshotsByTabID[tab.id]?.draftText ?? tabDraftText[tab.id]?.text
-                return text.map { (tab.id, $0) }
+                let cached = outgoing.w25CachedDraftText(for: tab.id)
+                if !cached.isEmpty { return (tab.id, cached) }
+                let text = w25_liveTabSnapshot(for: tab.id)?.draftText ?? tabDraftText[tab.id]?.text
+                return text.flatMap { $0.isEmpty ? nil : (tab.id, $0) }
             })
         }
         // Clear the departing presenter's projection, not the retained execution state.
@@ -366,6 +368,7 @@ extension AgentModeViewModel {
             if bypassesAgentSessionPersistenceSuppressionForTesting {
                 destination.w25_setBypassesPersistenceSuppressionOverrideSync(true)
             }
+            await w25_drainPendingDraftWrites()
             let retryDraftsToMove = destination !== outgoing ? retryDraftTexts() : [:]
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 retryDraftsByTabID: retryDraftsToMove,
@@ -1411,6 +1414,29 @@ extension AgentModeViewModel {
         }
     }
 
+    func w25_applySessionSnapshotChange(tabID: UUID, snapshot: W25TabSessionSnapshot?) {
+        if let snapshot {
+            w25_applyTabSessionSnapshot(snapshot)
+            if let live = runtimeHost.w25_liveSession(for: tabID) {
+                w25_cachedSessionsByTabID[tabID] = live
+            }
+        } else {
+            let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
+            if let prev = w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID),
+               let prevSessionID = prev.activeAgentSessionID,
+               Self.w25_liveWorktreeBindingsBySessionID[prevSessionID]?.scopeID == scopeID
+            {
+                Self.w25_liveWorktreeBindingsBySessionID.removeValue(forKey: prevSessionID)
+            }
+            w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
+            w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
+            w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
+            if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
+                w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
+            }
+        }
+    }
+
     func w25_applyAllTabSessionSnapshots(_ snapshots: [UUID: W25TabSessionSnapshot]) {
         let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
         Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)
@@ -1595,6 +1621,25 @@ extension AgentModeViewModel {
         box.value?.w25_applyAllTabSessionSnapshots(snapshots)
     }
 
+    private static func w25_applySessionChange(_ box: W25WeakViewModelBox, _ tabID: UUID, _ snapshot: W25TabSessionSnapshot?) {
+        box.value?.w25_applySessionSnapshotChange(tabID: tabID, snapshot: snapshot)
+    }
+
+    private static func w25_captureInitialThreadPresentationInput(
+        _ box: W25WeakViewModelBox,
+        _ tabID: UUID
+    ) -> W25InitialThreadPresentationInput? {
+        guard let vm = box.value, let promptManager = vm.promptManager else { return nil }
+        let isActiveTab = tabID == vm.currentTabID
+        if isActiveTab {
+            vm.workspaceManager?.publishActiveComposeTabSnapshot(commitToMemory: true)
+        }
+        let tabState = vm.workspaceManager?.composeTab(with: tabID)
+        let promptText = isActiveTab ? promptManager.promptText : tabState?.promptText
+        let selection = tabState?.selection ?? StoredSelection()
+        return W25InitialThreadPresentationInput(selection: selection, promptText: promptText)
+    }
+
     private static func w25_applyRestorationNotice(_ box: W25WeakViewModelBox, _ tabID: UUID, _ notice: AgentSessionRestorationRecoveryNotice?) {
         box.value?.restorationRecoveryNoticeDidChange(for: tabID, notice: notice)
     }
@@ -1671,6 +1716,12 @@ extension AgentModeViewModel {
         return W25HostPresentationCallbacks(
             onSessionsChanged: { snapshots in
                 await Self.w25_applySessions(box, snapshots)
+            },
+            onSessionChanged: { tabID, snapshot in
+                await Self.w25_applySessionChange(box, tabID, snapshot)
+            },
+            onInitialThreadPresentationInput: { tabID in
+                await Self.w25_captureInitialThreadPresentationInput(box, tabID)
             },
             onRestorationNoticeChanged: { tabID, notice in
                 await Self.w25_applyRestorationNotice(box, tabID, notice)

@@ -371,11 +371,11 @@ extension AgentSessionLinkRuntimeBridge {
         candidateAvailabilityNotificationPending = true
         Task { @AgentSessionActor [weak self] in
             guard let self else { return }
-            candidateAvailabilityNotificationPending = false
+            defer { self.candidateAvailabilityNotificationPending = false }
             guard !isFrozenForTermination else { return }
-            Task { @MainActor in
+            await Task { @MainActor in
                 NotificationCenter.default.post(name: .agentSessionLinkCandidatesDidChange, object: nil)
-            }
+            }.value
         }
     }
 

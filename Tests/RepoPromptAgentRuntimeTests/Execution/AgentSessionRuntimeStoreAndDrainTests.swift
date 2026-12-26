@@ -1118,42 +1118,53 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
         session.parentSessionID = parentID
         scope.installSession(session)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        var lastRevision: UInt64 = 0
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertEqual(
                 directory.foreignParent(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, excluding: otherScopeID),
                 parentID
             )
+            return directory.revision
         }
 
         let target = AgentSessionLaneArchiveTarget(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
         let admission = store.makeLaneArchiveAdmission([target])
         XCTAssertTrue(admission.acquire())
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertEqual(directory.entry(scopeID: scopeID, tabID: tabID)?.isLaneArchiving, true)
             XCTAssertNil(
                 directory.foreignParent(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, excluding: otherScopeID)
             )
+            return directory.revision
         }
 
         admission.release()
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertEqual(directory.entry(scopeID: scopeID, tabID: tabID)?.isLaneArchiving, false)
+            return directory.revision
         }
 
         scope.setWorkspaceAdoptionPending(true)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertEqual(directory.entry(scopeID: scopeID, tabID: tabID)?.isAwaitingWorkspaceAdoption, true)
             XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID))
+            return directory.revision
         }
 
         scope.setWorkspaceAdoptionPending(false)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        _ = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertNotNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID))
+            return directory.revision
         }
     }
 }

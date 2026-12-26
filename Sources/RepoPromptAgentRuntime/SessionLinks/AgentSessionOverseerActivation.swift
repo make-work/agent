@@ -3,7 +3,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Explicit opt-in belongs to one session object and exact binding, never to a run/controller or UUID.
-package struct AgentSessionOverseerActivation: Hashable {
+package struct AgentSessionOverseerActivation: Hashable, Sendable {
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
     package let token: UUID
 
@@ -17,7 +17,7 @@ package struct AgentSessionOverseerActivation: Hashable {
 }
 
 /// An eligible, memory-only incarnation read. The object identity fences activation across awaits.
-package struct AgentSessionOverseerBootstrapState: Equatable {
+package struct AgentSessionOverseerBootstrapState: Equatable, Sendable {
     package let sessionIdentity: ObjectIdentifier
     package let provider: AgentProviderKind
     package let activation: AgentSessionOverseerActivation?

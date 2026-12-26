@@ -75,7 +75,7 @@ package enum AgentSessionLinkAutoWakeSnooze {
 /// Both halves are load-bearing. A target session UUID alone is reused by unlink/relink, and an
 /// in-place observer rebind keeps the `TabSession` while advancing the endpoint's generations — so
 /// either half alone would let a replacement inherit a predecessor's suppression.
-package struct AgentSessionLinkAutoWakeSnoozeKey: Hashable {
+package struct AgentSessionLinkAutoWakeSnoozeKey: Hashable, Sendable {
     package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     package let reference: DomainAgentSessionLinkReference
 
@@ -101,7 +101,7 @@ package enum AgentSessionLinkAutoWakeSnoozeCommand: Equatable, Sendable {
 }
 
 /// One live suppression, held only in process memory and only on its owning session.
-package struct AgentSessionLinkAutoWakeSnoozeRecord: Equatable {
+package struct AgentSessionLinkAutoWakeSnoozeRecord: Equatable, Sendable {
     package let key: AgentSessionLinkAutoWakeSnoozeKey
     /// Monotonic by construction: a wall-clock adjustment can move the displayed expiry but can never
     /// change which lanes may admit a turn.

@@ -369,20 +369,24 @@ extension AgentModeViewModel {
     }
 
     func synchronizeRunPresentationAttachments(previous: [UUID: TabSession]) {
+        Task { @MainActor [weak self] in
+            await self?.synchronizeRunPresentationAttachmentsAsync(previous: previous)
+        }
+    }
+
+    func synchronizeRunPresentationAttachmentsAsync(previous: [UUID: TabSession]) async {
         w25_syncPresentationWindowState()
         let host = runtimeHost
         let previousObjectIDs = previous.mapValues(ObjectIdentifier.init)
         let canAttach = !hasPreparedForWindowClose && !hasDetachedClosingPresentation
         let callbacks = makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
-        Task { @MainActor [weak self] in
-            let updated = await host.w25_synchronizeRunPresentationAttachments(
-                previousSessionObjectIDs: previousObjectIDs,
-                canAttach: canAttach,
-                callbacks: callbacks
-            )
-            guard let self, runtimeHost === host else { return }
-            runPresentationAttachments = updated
-        }
+        let updated = await host.w25_synchronizeRunPresentationAttachments(
+            previousSessionObjectIDs: previousObjectIDs,
+            canAttach: canAttach,
+            callbacks: callbacks
+        )
+        guard runtimeHost === host else { return }
+        runPresentationAttachments = updated
     }
 
     /// A managed lane or saved writer can be installed directly in the host between
