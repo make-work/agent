@@ -90,31 +90,38 @@ actor MCPService: Sendable {
 
     /// Broadcasts the current snapshot to every state subscriber.
     private func yieldState() {
+        notifyDashboardUpdate()
         let snapshot = snapshot()
         for (_, continuation) in stateSubscribers {
             continuation.yield(snapshot)
         }
     }
 
-    /// Subscribers for dashboard updates (multicast to all windows)
-    private var dashboardSubscribers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var dashboardSubscribers: [UUID: (continuation: AsyncStream<DashboardSnapshot>.Continuation, needsInitial: Bool)] = [:]
+    private var lastDashboard: DashboardSnapshot?
+    private var dashboardRefresh: Task<Void, Never>?
+    private var dashboardDirty = false
 
-    /// Creates a new dashboard update stream for a subscriber.
-    /// Each subscriber gets their own stream to avoid event stealing between windows.
-    func subscribeToDashboardUpdates() -> (id: UUID, stream: AsyncStream<Void>) {
+    func subscribeToDashboardUpdates() -> (id: UUID, stream: AsyncStream<DashboardSnapshot>) {
         let id = UUID()
-        var continuation: AsyncStream<Void>.Continuation!
-        let stream = AsyncStream<Void> { cont in
-            continuation = cont
-        }
-        dashboardSubscribers[id] = continuation
+        let (stream, continuation) = AsyncStream<DashboardSnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        dashboardSubscribers[id] = (continuation, true)
+        refreshDashboardIfIdle()
         return (id, stream)
+    }
+
+    /// An open status view needs current idle times. A read already underway can serve it too.
+    func refreshDashboardIfIdle() {
+        if dashboardRefresh == nil { notifyDashboardUpdate() }
     }
 
     /// Unsubscribes from dashboard updates
     func unsubscribeFromDashboardUpdates(id: UUID) {
-        if let cont = dashboardSubscribers.removeValue(forKey: id) {
-            cont.finish()
+        dashboardSubscribers.removeValue(forKey: id)?.continuation.finish()
+        if dashboardSubscribers.isEmpty {
+            lastDashboard = nil
+            dashboardRefresh?.cancel()
+            dashboardRefresh = nil
         }
     }
 
@@ -437,7 +444,7 @@ actor MCPService: Sendable {
     // ──────────────────────────────────────────────
 
     /// Dashboard connection entry mirroring ServerNetworkManager's model
-    struct DashboardConnection: Identifiable {
+    struct DashboardConnection: Identifiable, Equatable {
         let id: UUID
         let clientName: String
         let windowID: Int?
@@ -447,7 +454,6 @@ actor MCPService: Sendable {
         let lastToolCallAt: Date?
         let totalToolCalls: Int
         let idleSeconds: TimeInterval?
-        let hasInFlightCalls: Bool
         let activeToolScope: ConnectionDashboardActiveToolScope?
         let activeToolScopes: [ConnectionDashboardActiveToolScope]
         var activeToolScopeCount: Int {
@@ -467,21 +473,57 @@ actor MCPService: Sendable {
     }
 
     /// Tool call history entry for dashboard display
-    struct ToolCallHistoryEntry: Identifiable {
-        let id = UUID()
+    struct ToolCallHistoryEntry: Identifiable, Equatable {
+        let id: UUID
         let timestamp: Date
         let toolName: String
         let clientName: String
     }
 
     /// Complete dashboard snapshot exposed to UI
-    struct DashboardSnapshot {
+    struct DashboardSnapshot: Equatable {
         let isRunning: Bool
         let diagnostics: MCPDiagnostics
         let connections: [DashboardConnection]
         let recentToolCalls: [ToolCallHistoryEntry]
         let alwaysAllowedClients: [String]
         let autoApproveAllClients: Bool
+
+        struct WindowActivity: Equatable {
+            var live = 0
+            var executing = 0
+            var newest: ConnectionDashboardActiveToolScope?
+        }
+
+        private(set) var activity: [Int: WindowActivity] = [:]
+        private(set) var unbound = 0
+
+        init(
+            isRunning: Bool, diagnostics: MCPDiagnostics, connections: [DashboardConnection],
+            recentToolCalls: [ToolCallHistoryEntry], alwaysAllowedClients: [String], autoApproveAllClients: Bool
+        ) {
+            self.isRunning = isRunning
+            self.diagnostics = diagnostics
+            self.connections = connections
+            self.recentToolCalls = recentToolCalls
+            self.alwaysAllowedClients = alwaysAllowedClients
+            self.autoApproveAllClients = autoApproveAllClients
+            for connection in connections {
+                if connection.state == .ready || connection.state == .waiting {
+                    if let id = connection.windowID {
+                        activity[id, default: .init()].live += 1
+                    } else {
+                        unbound += 1
+                    }
+                }
+                for scope in connection.activeToolScopes {
+                    activity[scope.windowID, default: .init()].executing += 1
+                    if activity[scope.windowID]?.newest.map({ scope.sequence > $0.sequence }) ?? true {
+                        activity[scope.windowID]?.newest = scope
+                    }
+                }
+            }
+        }
     }
 
     /// Returns a complete dashboard snapshot for the UI
@@ -498,8 +540,7 @@ actor MCPService: Sendable {
                 createdAt: $0.createdAt,
                 lastToolCallAt: $0.lastToolCallAt,
                 totalToolCalls: $0.totalToolCalls,
-                idleSeconds: $0.idleSeconds,
-                hasInFlightCalls: $0.hasInFlightCalls,
+                idleSeconds: $0.idleSeconds?.rounded(.down),
                 activeToolScope: $0.activeToolScope,
                 activeToolScopes: $0.activeToolScopes,
                 sessionKey: $0.sessionKey
@@ -508,7 +549,7 @@ actor MCPService: Sendable {
 
         let recentToolCalls = raw.connections.recentToolCalls.map {
             ToolCallHistoryEntry(
-                timestamp: $0.timestamp,
+                id: $0.id, timestamp: $0.timestamp,
                 toolName: $0.toolName,
                 clientName: $0.clientName
             )
@@ -550,15 +591,38 @@ actor MCPService: Sendable {
 
     // ──────────────────────────────────────────────
 
-    /// Notify that dashboard data has changed (connection added/removed, tool call, etc.)
-    /// Called by ServerNetworkManager when connection state changes.
-    /// Broadcasts to all subscribed windows.
+    /// One read for the whole process. A change during the actor hops requests one more pass.
     func notifyDashboardUpdate() {
-        mcpServiceLog("Broadcasting dashboard update to \(dashboardSubscribers.count) subscriber(s)")
-        for (_, continuation) in dashboardSubscribers {
-            continuation.yield(())
+        guard !dashboardSubscribers.isEmpty else { return }
+        dashboardDirty = true
+        guard dashboardRefresh == nil else { return }
+        dashboardRefresh = Task {
+            while dashboardDirty, !Task.isCancelled {
+                dashboardDirty = false
+                let next = await dashboardSnapshot()
+                guard !Task.isCancelled else { return }
+                #if DEBUG
+                    dashboardReads += 1
+                #endif
+                let changed = next != lastDashboard
+                lastDashboard = next
+                for (id, subscriber) in dashboardSubscribers where changed || subscriber.needsInitial {
+                    if subscriber.needsInitial { dashboardSubscribers[id]?.needsInitial = false }
+                    subscriber.continuation.yield(next)
+                }
+            }
+            if !Task.isCancelled { dashboardRefresh = nil }
         }
     }
+
+    #if DEBUG
+        private var dashboardReads = 0
+
+        func dashboardReadCountForTesting() async -> Int {
+            await dashboardRefresh?.value
+            return dashboardReads
+        }
+    #endif
 }
 
 /// Existing app adapter owns redacted diagnostics, not the neutral carrier.

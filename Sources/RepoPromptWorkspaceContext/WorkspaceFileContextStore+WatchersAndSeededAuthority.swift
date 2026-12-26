@@ -180,10 +180,12 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    package func fileSystemDeltaEvents() -> AsyncStream<WorkspaceFileSystemDeltaEvent> {
+    package func fileSystemDeltaEvents(
+        accepting accepts: @escaping @Sendable (FileSystemDelta) -> Bool = { _ in true }
+    ) -> AsyncStream<WorkspaceFileSystemDeltaEvent> {
         let streamID = UUID()
         return AsyncStream { continuation in
-            fileSystemDeltaContinuations[streamID] = continuation
+            fileSystemDeltaContinuations[streamID] = (accepts, continuation)
             continuation.onTermination = { [weak self] _ in
                 Task { await self?.removeFileSystemDeltaContinuation(id: streamID) }
             }

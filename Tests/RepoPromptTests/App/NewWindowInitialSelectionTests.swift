@@ -12334,6 +12334,21 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
 final class SessionLinkPlacementIndexTests: XCTestCase {
     private typealias Index = SessionLinkPlacementIndex
 
+    func testTopologyBurstOpensAtMostOneDiagnosticSubscription() async throws {
+        let fixture = try await makeFixture()
+        let index = Index()
+        defer { index.stop() }
+        var starts = 0
+        func store() -> DomainWorkspaceStore {
+            starts += 1
+            return fixture.store
+        }
+        for _ in 0 ..< 35 {
+            index.start(store: store()) { _ in [] }
+        }
+        XCTAssertEqual(starts, 1)
+    }
+
     func testAChangeReadsOnlyItsWorkspaceAndKeepsThePreviousEntryUntilTheReadFinishes() async throws {
         let fixture = try await makeFixture()
         var changed = makeWorkspace("Changed", open: [UUID()])

@@ -654,7 +654,7 @@ extension AgentModeViewModel {
     ) {
         // Native row providers capture the UUID from the sidebar's cached row.
         // Publish identity changes even when no index refresh is in flight.
-        syncSidebarUIState(refresh: true, reason: .sessionList)
+        syncSidebarUIState(refresh: true, reason: .sessionList, changedTabIDs: [tabID])
         guard let token = activeSessionIndexRefreshToken,
               sessionIndexStore.isOwnerCurrent(token.owner),
               activeSessionIndexRefreshValidTabIDs.contains(tabID)

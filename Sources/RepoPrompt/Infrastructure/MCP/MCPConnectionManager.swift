@@ -1563,6 +1563,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     /// ─────────────  Tool call history (for dashboard display)  ─────────────
     struct ToolCallHistoryEntry {
+        let id = UUID()
         let timestamp: Date
         let toolName: String
         let clientName: String

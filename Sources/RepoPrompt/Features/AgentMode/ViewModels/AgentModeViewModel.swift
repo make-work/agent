@@ -654,7 +654,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ui.transcript.clearDisclosureChoices(for: tabID)
             }
         }
+        var changedTabIDs: Set<UUID> = []
         for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
+            changedTabIDs.insert(tabID)
             clearRestorationRecoveryObserver(on: oldSession)
             if sessions[tabID] == nil {
                 ui.statusPills.clearTabCaches(for: tabID)
@@ -662,13 +664,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         for (tabID, newSession) in sessions where previous[tabID] !== newSession {
+            changedTabIDs.insert(tabID)
             installRestorationRecoveryObserver(on: newSession)
         }
         if syncAttachments {
             synchronizeRunPresentationAttachments(previous: previous)
         }
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
-        syncSidebarUIState(refresh: true, reason: .sessionList)
+        syncSidebarUIState(refresh: true, reason: .sessionList, changedTabIDs: changedTabIDs)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
         // delete, MCP control teardown) instead of five separate call sites that could drift.
         if keepsOversight {
@@ -1094,6 +1097,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// user-relevant terminal/waiting state in the background. Seeding on
     /// first observation prevents persisted restored sessions from showing
     /// spurious attention badges on launch. Ephemeral, per VM instance.
+    #if DEBUG
+        var test_sidebarWriterLookups = 0
+    #endif
     var sidebarForeignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
     var sidebarObservedRunStateByTabID: [UUID: AgentSessionRunState] = [:]
     var pendingTabIDForLoad: UUID?

@@ -216,6 +216,15 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         localInputIndex.invalidateStructure()
     }
 
+    /// The newest user in the working items can change during an active tool turn.
+    var indexedUserItemID: UUID?
+    package var latestUserItemID: UUID? {
+        #if DEBUG
+            test_latestUserIndexReads += 1
+        #endif
+        return indexedUserItemID
+    }
+
     var peerAssistantPositions = IndexSet()
     var stampedPeerAssistantPositions: [UUID: IndexSet] = [:]
     package internal(set) var stagedPeerAssistantPosition: (startKey: Int, position: Int?)?
@@ -531,6 +540,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     private var lastObservedRestorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
     #if DEBUG
         package var test_incrementalRetentionCompactionCount = 0
+        package var test_latestUserIndexReads = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
         package var test_commandFactsReadCount = 0
     #endif

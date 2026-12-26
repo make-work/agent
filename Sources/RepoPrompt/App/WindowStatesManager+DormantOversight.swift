@@ -69,18 +69,19 @@ extension WindowStatesManager {
     /// Checks the placement index against open windows. Diagnostics only: link and routing
     /// decisions must keep using the windows themselves.
     func shadowCompareSessionLinkPlacements() {
-        guard !AppLaunchConfiguration.isUnitTestProcess else { return }
-        switch agentSessionOversightRestoreTopologyState {
-        // Restoring windows need the main thread more than this comparison does.
-        case .pending, .suppressed: return
-        default: break
-        }
-        let composition = AppDomainRuntimeComposition.shared
-        let index = composition.sessionLinkPlacementIndex
-        index.start(store: composition.runtime.workspaceStore) { [weak self] snapshot in
-            self?.sessionLinkWindowReports(against: snapshot)
-        }
-        index.scheduleComparison()
+        #if DEBUG
+            guard !AppLaunchConfiguration.isUnitTestProcess else { return }
+            switch agentSessionOversightRestoreTopologyState {
+            case .pending, .suppressed: return
+            default: break
+            }
+            let composition = AppDomainRuntimeComposition.shared
+            let index = composition.sessionLinkPlacementIndex
+            index.start(store: composition.runtime.workspaceStore) { [weak self] snapshot in
+                self?.sessionLinkWindowReports(against: snapshot)
+            }
+            index.scheduleComparison()
+        #endif
     }
 
     func sessionLinkWindowReports(

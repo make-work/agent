@@ -1403,20 +1403,10 @@ extension MCPServerViewModel {
     }
 
     func refreshDashboardCloseSafetyProjection() {
-        dashboardLiveWindowConnections = 0
-        dashboardLiveUnboundConnections = 0
-        dashboardWindowExecutionCount = 0
-        var newest: ConnectionDashboardActiveToolScope?
-        for connection in dashboard?.connections ?? [] {
-            if connection.state == .ready || connection.state == .waiting {
-                if connection.windowID == windowID { dashboardLiveWindowConnections += 1 }
-                if connection.windowID == nil { dashboardLiveUnboundConnections += 1 }
-            }
-            for scope in connection.activeToolScopes where scope.windowID == windowID {
-                dashboardWindowExecutionCount += 1
-                if newest.map({ scope.sequence > $0.sequence }) ?? true { newest = scope }
-            }
-        }
-        dashboardWindowToolName = newest?.toolName
+        let activity = dashboard?.activity[windowID]
+        dashboardLiveWindowConnections = activity?.live ?? 0
+        dashboardLiveUnboundConnections = dashboard?.unbound ?? 0
+        dashboardWindowExecutionCount = activity?.executing ?? 0
+        dashboardWindowToolName = activity?.newest?.toolName
     }
 }

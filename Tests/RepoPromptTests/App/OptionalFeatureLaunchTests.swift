@@ -577,6 +577,36 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
     }
 
     @AgentSessionActor
+    func testLiveStateReusesLastUserAcrossCapturesAndTracksTurnEdits() async {
+        let session = AgentTabSession(tabID: UUID())
+        let workspaceID = UUID()
+        let first = UUID()
+        session.items = [.user("First", id: first, sequenceIndex: 0)] + (1 ... 300).map {
+            AgentChatItem(kind: .assistant, text: "Output", sequenceIndex: $0)
+        }
+        session.runState = .running
+        let reads = session.test_latestUserIndexReads
+        for _ in 0 ..< 100 {
+            let entry = AgentsMapDirectSendRouting.makeLiveStateSessionEntry(
+                session: session, workspaceID: workspaceID, name: "Running"
+            )
+            XCTAssertEqual(entry.activeTurnID, first.uuidString)
+        }
+        XCTAssertEqual(session.test_latestUserIndexReads - reads, 100)
+        let next = UUID()
+        session.appendItem(.user("Next", id: next))
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentTurnRequestID(for: session), next)
+
+        let replacement = UUID()
+        session.replaceItem(at: 301, with: .user("Replacement", id: replacement, sequenceIndex: 301))
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentTurnRequestID(for: session), replacement)
+        session.removeItem(at: 301)
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentTurnRequestID(for: session), first)
+        session.items = []
+        XCTAssertNil(session.latestUserItemID)
+    }
+
+    @AgentSessionActor
     func testSessionEntryNeverLeaksTranscriptBodyOrDraftTextAndNullsIdleStep() async throws {
         let dir = try makeTempDirectory()
         let fileURL = dir.appendingPathComponent("AgentsMap/live-state.json")
