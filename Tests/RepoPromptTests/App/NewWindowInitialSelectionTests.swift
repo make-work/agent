@@ -1057,7 +1057,7 @@ import XCTest
                 }
 
                 @MainActor func openWindow() async throws -> WindowState {
-                    let window = f.makeWindow()
+                    let window = f.makeWindow(intent: .empty, registry: registry)
                     await window.workspaceManager.awaitInitialized()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                     registry.allWindows.append(window)
@@ -1131,13 +1131,27 @@ import XCTest
                 XCTAssertEqual(mismatch.differences.map(\.placement?.tabID), [tabs[0].id])
 
                 let second = try await openWindow()
-                try await enter(workspace, in: second)
-                try await assertAgreement(after: "opening the same project twice", showing: [tabs[0], tabs[0]])
+                try await enter(other, in: second)
+                try await assertAgreement(after: "opening another project", showing: [tabs[0], otherTab])
+                let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                first.nsWindow = native
+                defer { withExtendedLifetime(native) { first.nsWindow = nil } }
+                let reopened = await second.workspaceManager.openWorkspaceFromLibrary(workspace)
+                XCTAssertEqual(reopened, .switched)
+                XCTAssertGreaterThan(native.fronts, 0)
+                XCTAssertEqual(first.workspaceManager.activeWorkspaceID, workspace.id)
+                XCTAssertEqual(second.workspaceManager.activeWorkspaceID, other.id)
+                try await assertAgreement(after: "revealing the existing project", showing: [tabs[0], otherTab])
                 let windows = try XCTUnwrap(registry.sessionLinkWindowReports(against: index.snapshot))
-                let sessionID = try XCTUnwrap(tabs[0].activeAgentSessionID)
-                XCTAssertEqual(
-                    SessionLinkPlacementIndex.compare(index.snapshot, windows: windows).duplicateOpenCounts[sessionID], 2
+                XCTAssertTrue(SessionLinkPlacementIndex.compare(index.snapshot, windows: windows).duplicateOpenCounts.isEmpty)
+
+                // The diagnostic must still catch duplicate reports from a legacy session.
+                let owner = try XCTUnwrap(windows.first { $0.windowID == first.windowID })
+                let duplicate = SessionLinkPlacementIndex.WindowReport(
+                    windowID: second.windowID, workspaceID: owner.workspaceID, placements: owner.placements, isSettled: true
                 )
+                let sessionID = try XCTUnwrap(tabs[0].activeAgentSessionID)
+                XCTAssertEqual(SessionLinkPlacementIndex.compare(index.snapshot, windows: [owner, duplicate]).duplicateOpenCounts[sessionID], 2)
 
                 let sampled = samples
                 index.scheduleComparison()
