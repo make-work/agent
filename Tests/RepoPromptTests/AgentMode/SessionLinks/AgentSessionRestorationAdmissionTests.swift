@@ -1242,6 +1242,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(result, .removed)
         XCTAssertEqual(AgentUnsentTextStore.shared.takeKept(ofChat: sessionID, in: workspace.id), ["Typed elsewhere"])
         XCTAssertNil(fixture.vm.sessions[tabID])
+        XCTAssertNil(fixture.vm.transcriptRestoration.record(for: tabID))
         XCTAssertEqual(fixture.prompt.activeComposeTabID, next.id)
         XCTAssertEqual(try Data(contentsOf: siblingFile), siblingBytes)
         XCTAssertEqual(try Data(contentsOf: historyFile), historyBytes)

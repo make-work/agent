@@ -336,8 +336,10 @@ extension AgentModeViewModel {
             archiving: target.archiving,
             workspaceID: workspaceID
         ) else { return false }
-        // The host may have published a replacement while detaching the original membership.
-        guard sessions[tabID] === session else { return true }
+        // The host's notification can clear the mirror before this resumes. Finish cleanup
+        // for the original tab, but leave any replacement session or restoration alone.
+        if let current = sessions[tabID], current !== session { return true }
+        if let attempt = transcriptRestoration.record(for: tabID)?.attempt, attempt != target.attempt { return false }
         transcriptRestoration.removeTab(tabID)
         detachUnavailableRuntimeSession(tabID: tabID)
         if sessions[tabID] == nil {
