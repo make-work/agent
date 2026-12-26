@@ -1312,6 +1312,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             window.renameSession(tabID: f.session.tabID, to: "First new name")
             window.renameSession(tabID: f.session.tabID, to: "Last new name")
         }
+        // Both names reach the owner while its save is still held.
+        await window.test_waitForPendingRenames()
         f.session.appendItem(.user("Sent after the rename"))
         write.release()
         await saving.value
