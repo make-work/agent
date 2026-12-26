@@ -6701,6 +6701,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
+                        // Initial hydration can schedule a save of the default effort. Finish it before
+                        // replacing the file, while the live session still has no handover.
+                        try await onSessionActor {
+                            try await vm.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspace.id).get()
+                        }
                         let (sessionID, lastItemID, nextSeq, existingItems) = try await AgentSessionActor.run {
                             try (
                                 XCTUnwrap(session.activeAgentSessionID),
@@ -6726,7 +6731,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 nextSequenceIndex: later.sequenceIndex + 1
                             )
                         }
-                        _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: fixture.workspace)
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: fixture.workspace, durability: .requireOwnCommit)
                         fixture.window.promptManager.apiSettingsViewModel?.isOpenCodeConnected = true
                         await AgentSessionActor.run {
                             session.selectedAgent = .openCode
@@ -6763,11 +6768,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             XCTAssertEqual(scheduled, .submitted)
                             let task = try XCTUnwrap(pending)
                             let result = await task.value
-                            XCTAssertEqual(result, .blocked(message: expected))
-                            try await AsyncTestWait.waitUntil("the restored switch refusal notice is shown") {
-                                vm.draftRestorationEvent?.message == expected
+                            let refusal = AgentModeViewModel.UserTurnSubmissionResult.blocked(message: expected)
+                            XCTAssertEqual(result, refusal)
+                            // On an unexpected result, still check the actual loaded state below.
+                            if result == refusal {
+                                try await AsyncTestWait.waitUntil("the restored switch refusal notice is shown") {
+                                    vm.draftRestorationEvent?.message == expected
+                                }
+                                XCTAssertEqual(vm.draftRestorationEvent?.message, expected)
                             }
-                            XCTAssertEqual(vm.draftRestorationEvent?.message, expected)
                         }
                         XCTAssertEqual(starts, 0)
                         let savedPayload = saved.pendingHandoffPayload
