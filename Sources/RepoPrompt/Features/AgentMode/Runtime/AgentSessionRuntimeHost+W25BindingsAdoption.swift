@@ -23,6 +23,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_makeSession(
         tabID: UUID,
+        inheritSelectionFrom owner: AgentModeViewModel.ModelSelectionOwner? = nil,
         selectedAgent: AgentProviderKind,
         selectedModelRaw: String,
         selectedReasoningEffortRaw: String?,
@@ -38,9 +39,15 @@ extension AgentSessionRuntimeHost {
             }
         #endif
         let newSession = scope.makeSession(tabID: tabID, perfRecorder: perfRecorder)
-        newSession.selectedAgent = selectedAgent
-        newSession.selectedModelRaw = selectedModelRaw
-        newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        if let owner, owner.host == ObjectIdentifier(self), let source = w25SettingTargetSync(owner) {
+            newSession.selectedAgent = source.selectedAgent
+            newSession.selectedModelRaw = source.selectedModelRaw
+            newSession.selectedReasoningEffortRaw = source.selectedReasoningEffortRaw
+        } else {
+            newSession.selectedAgent = selectedAgent
+            newSession.selectedModelRaw = selectedModelRaw
+            newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        }
         newSession.autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
         if let indexEntry {
             w25_seedUnhydratedSession(newSession, from: indexEntry)

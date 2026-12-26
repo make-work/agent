@@ -330,6 +330,9 @@ extension AgentModeViewModel {
     }
 
     func makeSession(for tabID: UUID) async -> TabSession {
+        // A refresh can show the old picker values while the click is still queued.
+        let source = modelSelectionTask == nil ? nil : modelSelectionOwner(for: currentTabID)
+        if source != nil { await modelSelectionTask?.value }
         let explicitSessionID = explicitActiveSessionID(for: tabID)
         let indexEntry = explicitSessionID.flatMap { ownerValidatedSessionIndex[$0] }
         let draft = tabDraftText.removeValue(forKey: tabID)
@@ -343,6 +346,7 @@ extension AgentModeViewModel {
         }()
         let newSession = await runtimeHost.w25_makeSession(
             tabID: tabID,
+            inheritSelectionFrom: source,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw,
