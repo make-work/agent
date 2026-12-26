@@ -5991,6 +5991,20 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
 
     // MARK: Waiting-instruction continuations
 
+    func testWaitingForInstructionValidatesLifecycleTargetOnMainActor() async throws {
+        let fixture = try await makeFixture(agent: .claudeCode)
+        fixture.session.beginRunAttempt(source: "test.waiting.lifecycle")
+        fixture.session.pendingInstructions = ["continue the review"]
+        let target = try await fixture.viewModel.resolveAgentSessionLifecycleMutationTarget(
+            tabID: fixture.tabID, expectedSessionID: fixture.sessionID, intent: .waitForInstruction
+        )
+
+        let response = try await fixture.viewModel.waitForNextUserInstruction(target: target)
+
+        XCTAssertEqual(response.text, "continue the review")
+        XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
+    }
+
     func testQueuedContinuationComposesAtDrainTimeWithCurrentMembership() async throws {
         let fixture = try await makeFixture(agent: .claudeCode)
         fixture.session.beginRunAttempt(source: "test.waiting.adapter")
