@@ -10,9 +10,13 @@ extension AgentModeViewModel {
     }
 
     func setAutoEditEnabled(_ enabled: Bool, tabID: UUID? = nil) {
+        let tabID = tabID ?? currentTabID
         // Every window shares the default for new chats. Stored in the click, so the last click wins.
-        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
-        guard let tabID = tabID ?? currentTabID else {
+        // A read-only chat always refuses "on", so that must not become the default either.
+        if !enabled || tabID.flatMap({ w25_liveTabSnapshot(for: $0) })?.blocksProviderOperations != true {
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
+        }
+        guard let tabID else {
             autoEditEnabled = enabled
             syncAllActiveUIState()
             return

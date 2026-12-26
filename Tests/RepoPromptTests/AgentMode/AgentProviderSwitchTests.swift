@@ -167,6 +167,26 @@ import RepoPromptAgentRuntime
             XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
         }
 
+        @AgentSessionActor
+        func testReadOnlyChatCanOnlyTurnTheAutoEditDefaultOff() async throws {
+            let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+            defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            fixture.session.subscriptionAccountBinding = .detached
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: fixture.session)
+            await MainActor.run {
+                ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+                vm.setAutoEditEnabled(true)
+                XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+                ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+                vm.setAutoEditEnabled(false)
+                XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+            }
+            await vm.modelSelectionTask?.value
+        }
+
         /// A running request reads the stored level, so a withdrawn permission must not wait in the queue.
         @AgentSessionActor
         func testLowerPermissionLevelIsStoredWhileAnEarlierChangeIsHeld() async throws {
