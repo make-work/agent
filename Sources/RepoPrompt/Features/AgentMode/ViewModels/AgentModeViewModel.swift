@@ -1366,6 +1366,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Passive: runs synchronously when that queued adoption task finishes, on every exit.
         var test_afterWorkspaceSwitchAdoptionCompleted: (@MainActor (SessionIndexOwner) -> Void)?
         var test_afterPreparingWorkspaceHost: (@MainActor (SessionIndexOwner) async -> Void)?
+        /// Suspension after the last currency check, before the text for the destination is read.
+        var test_beforeMovingDrafts: (@MainActor () async -> Void)?
         var test_workspaceSwitchOversightBridge: AgentSessionLinkRuntimeBridge?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every exit.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?

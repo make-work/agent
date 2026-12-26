@@ -385,6 +385,9 @@ extension AgentModeViewModel {
                 }
             #endif
             await w25_drainPendingDraftWrites()
+            #if DEBUG
+                await test_beforeMovingDrafts?()
+            #endif
             let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 movedDrafts: movedDrafts,
