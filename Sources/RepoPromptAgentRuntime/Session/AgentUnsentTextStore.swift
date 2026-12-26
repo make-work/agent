@@ -255,13 +255,14 @@ package actor AgentUnsentTextStore {
         return kept.map(\.draft.text)
     }
 
-    /// Moves what `keep` has to the chat's tab, where the next `claim` finds it.
-    package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) {
+    /// Moves what `keep` has to the chat's tab, where the next `claim` finds it. False if there is nothing.
+    package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) -> Bool {
         workspaces.withLockUnchecked { workspaces in
-            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return }
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return false }
             workspaces[workspaceID]?.tabs[sessionID] = nil
             workspaces[workspaceID]?.tabs[tabID, default: []] += kept
             workspaces[workspaceID]?.isChanged = true
+            return true
         }
     }
 

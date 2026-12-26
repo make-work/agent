@@ -981,6 +981,7 @@ package final class AgentSessionRuntimeStore {
                 if discardedRecovery {
                     scope.drafts.ledger.retireRecovery(tabID: session.tabID)
                 }
+                scope.drafts.returnDraftToItsChat(from: session)
                 let change = scope.updateLiveSessionBindingIndex(tabID: session.tabID, publishDirectory: false)
                 if let previous = change.previousSessionID { affectedSessionIDs.insert(previous) }
                 if let current = change.currentSessionID { affectedSessionIDs.insert(current) }

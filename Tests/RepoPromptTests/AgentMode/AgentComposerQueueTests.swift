@@ -323,9 +323,9 @@ final class AgentComposerQueueTests: XCTestCase {
 
     /// While the tab loads another chat it still has the old chat's ID. Refused text belongs to that old chat only.
     func testTextRefusedDuringAChatSwitchWaitsForItsOwnChat() async throws {
-        for isReply in [false, true] {
+        for input in ["Return", "Queue", "reply"] {
             for isSwitchRefused in [false, true] {
-                let label = "reply: \(isReply), switch refused: \(isSwitchRefused)"
+                let label = "\(input), switch refused: \(isSwitchRefused)"
                 let fixture = try await makeBusyFixture()
                 defer { fixture.cleanUp() }
                 let session = fixture.session, vm = fixture.viewModel, tab = session.tabID, host = vm.test_runtimeHost
@@ -334,17 +334,30 @@ final class AgentComposerQueueTests: XCTestCase {
                 let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
                 let ownBinding = try XCTUnwrap(session.persistentSessionBindingIdentity)
                 let readiness = session.qualifiedRestorationReadiness
-                if !isReply { storeDraft(vm, tabID: tab, "mine") }
+                let otherBinding = AgentPersistentSessionBindingIdentity(
+                    tabID: tab, sessionID: UUID(), workspaceID: ownBinding.workspaceID
+                )
+                if input != "reply" { storeDraft(vm, tabID: tab, "mine") }
 
                 let generation = session.beginPersistentBindingTransition()
                 let transition = session.persistentBindingTransitionToken()
-                if isReply {
+                if input == "reply" {
                     XCTAssertTrue(host.w25ReturnReply("mine", to: session, sessionID: ownBinding.sessionID), label)
                 } else {
-                    let result = await Task { @MainActor in
-                        await Self.outcome(of: Self.queue(vm, target, "mine"))
+                    let wasRefused = await Task { @MainActor in
+                        if input == "Queue" {
+                            guard case .refused = await Self.outcome(of: Self.queue(vm, target, "mine")) else { return false }
+                            return true
+                        }
+                        let attempt = AgentComposerSubmitAttempt(
+                            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "mine"
+                        )
+                        guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
+                            attempt, text: "mine", active: false, presentationStore: vm.ui.composer
+                        ) else { return false }
+                        return await submission.value == .blocked(message: "")
                     }.value
-                    guard case .refused = result else { return XCTFail("\(label): \(String(describing: result))") }
+                    XCTAssertTrue(wasRefused, label)
                 }
                 XCTAssertEqual(session.draftText, "", label)
                 XCTAssertTrue(session.pendingInstructions.isEmpty, label)
@@ -355,15 +368,24 @@ final class AgentComposerQueueTests: XCTestCase {
                         readiness, session: session, expectedTransition: transition
                     )
                 } else {
-                    session.installPersistentSessionBinding(.init(tabID: tab, sessionID: UUID(), workspaceID: ownBinding.workspaceID))
+                    session.installPersistentSessionBinding(otherBinding)
                     vm.test_drafts.takeUnsentText(for: session)
                     XCTAssertEqual(session.draftText, "", label)
                     session.installPersistentSessionBinding(ownBinding)
                     vm.test_drafts.takeUnsentText(for: session)
                 }
                 XCTAssertEqual(session.draftText, "mine", label)
+
+                // Text that is back in its chat must not follow the tab into the next one either.
+                session.beginPersistentBindingTransition()
+                session.installPersistentSessionBinding(otherBinding)
                 vm.test_drafts.takeUnsentText(for: session)
-                XCTAssertEqual(session.draftText, "mine", label)
+                XCTAssertEqual(session.draftText, "", label)
+                session.installPersistentSessionBinding(ownBinding)
+                for _ in 0 ..< 2 {
+                    vm.test_drafts.takeUnsentText(for: session)
+                    XCTAssertEqual(session.draftText, "mine", label)
+                }
             }
         }
     }
