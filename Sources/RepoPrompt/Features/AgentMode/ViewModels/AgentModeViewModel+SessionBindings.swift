@@ -55,12 +55,14 @@ extension AgentModeViewModel {
         }
 
         if refusedWorkspaceActivationOwner != nil {
+            expectUnsentTextInLoadingWorkspace()
             pendingTabIDForLoad = tabID
             activeSessionLoadInProgressTabID = nil
             if !isActiveUISyncSuppressed { syncComposerUIState(tabID: tabID) }
             return
         }
         if shouldDeferForWorkspaceSwitch || (canonicalWorkspaceHostPreparation != nil && isAwaitingWorkspaceAdoption) {
+            expectUnsentTextInLoadingWorkspace()
             pendingTabIDForLoad = tabID
             activeSessionLoadInProgressTabID = tabID
             publishLoadingTranscriptPresentation(tabID: tabID)

@@ -72,6 +72,26 @@ extension AgentModeViewModel {
         }
     }
 
+    /// The old host keeps the composer's text until the new one is there, or for good if the adoption gives up.
+    private func expectUnsentText(of workspace: WorkspaceModel?) {
+        // A tab can have been added since the switch.
+        let workspace = workspace.map { workspaceManager?.workspace(withID: $0.id) ?? $0 }
+        let tabIDs = Set(workspace?.composeTabs.map(\.id) ?? []), workspaceID = workspace?.id
+        let location = workspace.flatMap {
+            $0.isEphemeral || suppressesAgentSessionPersistence
+                ? nil : WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        }
+        runtimeHost.w25EnqueueDraftOp { host in
+            host.scope.drafts.expect(tabIDs: tabIDs, of: workspaceID, locate: { location })
+        }
+    }
+
+    /// For a tab that is added while its workspace is loading or can't be opened.
+    func expectUnsentTextInLoadingWorkspace() {
+        guard let workspace = workspaceManager?.activeWorkspace, workspaceAdoption?.owner.workspaceID == workspace.id else { return }
+        expectUnsentText(of: workspace)
+    }
+
     func performWorkspaceAdoption(
         _ workspace: WorkspaceModel?,
         owner: SessionIndexOwner,
@@ -156,15 +176,7 @@ extension AgentModeViewModel {
             guard sessionIndexStore.isOwnerCurrent(owner) else { return }
         }
         let outgoing = runtimeHost
-        // The old host keeps the composer's text until the new one is there, or for good if this adoption gives up.
-        let newTabIDs = Set(workspace?.composeTabs.map(\.id) ?? [])
-        let newLocation = workspace.flatMap {
-            $0.isEphemeral || suppressesAgentSessionPersistence
-                ? nil : WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
-        }
-        outgoing.w25EnqueueDraftOp { host in
-            host.scope.drafts.expect(tabIDs: newTabIDs, of: owner.workspaceID, locate: { newLocation })
-        }
+        expectUnsentText(of: workspace)
         let presenterWindowID = windowID
         let activityCoordinator = workspaceManager?.workspaceActivityCoordinator ?? WindowStatesManager.shared.workspaceActivityCoordinator
         let activationLease: WorkspaceActivityCoordinator.ActivationLease?

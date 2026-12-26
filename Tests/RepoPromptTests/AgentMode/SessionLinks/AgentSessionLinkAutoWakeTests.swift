@@ -2336,6 +2336,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return (0 ..< 2).map { _ in host.w25UnseenReturn(tabID: tabID)?.message }
         }
         XCTAssertEqual(messages, ["Not sent again", nil])
+        await agent.synchronizeRunPresentationAttachmentsAsync(previous: [:])
 
         // The user typed on from text that came back unseen. The editor must not get that text once more.
         let (moved, unseen) = await AgentSessionActor.run {
@@ -2433,10 +2434,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await activateVisibleLifetimeWorkspace(fourth, in: window, expectsHost: false)
         agent.canonicalWorkspaceHostPreparation = prepareHost
         editor().storeDraft(fourthTabID, "waiting", editor().loadDraft(fourthTabID).restorationSequence)
+        guard case let .created(addedTab) = await window.promptManager.createBlankComposeTab(schedulesWorkspaceSave: false) else {
+            return XCTFail("A tab can be added although the workspace could not start")
+        }
+        editor().storeDraft(addedTab.id, "added", editor().loadDraft(addedTab.id).restorationSequence)
+        await window.promptManager.switchComposeTab(fourthTabID)
         try await activateVisibleLifetimeWorkspace(first, in: window)
         let unsentText = agent.runtimeHost.w25CurrentUnsentTextStore
         XCTAssertFalse(unsentText.hasRecordedInput(for: fourthTabID, in: third.id), "The window was in the third workspace before")
         XCTAssertTrue(unsentText.hasRecordedInput(for: fourthTabID, in: fourth.id))
+        XCTAssertFalse(unsentText.hasRecordedInput(for: addedTab.id, in: third.id))
+        XCTAssertTrue(unsentText.hasRecordedInput(for: addedTab.id, in: fourth.id), "A tab added after the refusal is saved there too")
         try await activateVisibleLifetimeWorkspace(fourth, in: window)
         let fourthHost = agent.runtimeHost
         await addVisibleLifetimeHostCleanup(fourthHost)
