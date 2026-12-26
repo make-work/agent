@@ -1383,7 +1383,9 @@ extension WindowState {
            command.fileList.isEmpty,
            command.promptText == nil
         {
-            return await applyRemainingPayload(queuedCommand)
+            guard applyStoredPromptIfNeeded(command) else { return .terminal(.failed(.payloadApplicationFailed)) }
+            if command.focus == true { focusWindowIfPossible() }
+            return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
         }
 
         if let workspaceName = command.workspaceName, !workspaceName.isEmpty {

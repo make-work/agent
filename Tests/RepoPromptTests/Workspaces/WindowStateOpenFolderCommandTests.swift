@@ -2498,6 +2498,22 @@ import XCTest
             XCTAssertEqual(receivingWindow.promptManager.promptText, "receiving-before")
         }
 
+        func testSavingOnlyAStoredPromptDoesNotRequireASettledTab() async throws {
+            let window = await makeWindow()
+            window.setAutomaticCommandProcessingForTesting(false)
+            window.promptManager.setIsSwitchingComposeTab(true)
+            defer { window.promptManager.setIsSwitchingComposeTab(false) }
+            let title = UUID().uuidString
+            var completions: [AppCommandExecutionResult] = []
+            window.enqueueCommand(AppCommand(
+                workspaceName: nil, fileList: [], promptText: nil, folderPath: nil,
+                newPrompt: (title, "saved"), focus: false, ephemeral: nil, persist: nil
+            )) { completions.append($0) }
+            await window.processCommands()
+            XCTAssertEqual(completions, [.completed(workspaceID: window.workspaceManager.activeWorkspaceID)])
+            XCTAssertEqual(window.promptManager.storedPrompts.count { $0.title == title }, 1)
+        }
+
         func testForwardedCommandCannotWriteToTabSelectedDuringFileResolution() async throws {
             let owner = await makeWindow()
             let receiver = await makeWindow()
