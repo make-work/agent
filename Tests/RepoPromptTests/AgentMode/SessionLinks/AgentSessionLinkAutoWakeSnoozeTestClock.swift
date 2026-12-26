@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// Deterministic replacement for the Auto-wake snooze clock.
@@ -67,7 +68,7 @@ final class AgentSessionLinkAutoWakeSnoozeTestClock {
     /// Moves the monotonic clock without letting any deadline task observe it.
     ///
     /// This is the "delayed timer" state: records have elapsed, but nothing has cleaned them up.
-    func advanceWithoutFiring(seconds: Int) {
+    nonisolated func advanceWithoutFiring(seconds: Int) {
         state.withLock { state in
             state.instant = state.instant.advanced(by: .seconds(seconds))
             state.wallNow = state.wallNow.addingTimeInterval(TimeInterval(seconds))
@@ -75,7 +76,7 @@ final class AgentSessionLinkAutoWakeSnoozeTestClock {
     }
 
     /// Resumes every sleeper whose deadline is now due, exactly once.
-    func fireDueSleepers() {
+    nonisolated func fireDueSleepers() {
         let due: [Sleeper] = state.withLock { state in
             let due = state.sleepers.filter { $0.deadline <= state.instant }
             state.sleepers.removeAll { $0.deadline <= state.instant }
@@ -87,7 +88,7 @@ final class AgentSessionLinkAutoWakeSnoozeTestClock {
         }
     }
 
-    func advance(seconds: Int) {
+    nonisolated func advance(seconds: Int) {
         advanceWithoutFiring(seconds: seconds)
         fireDueSleepers()
     }
@@ -129,7 +130,8 @@ final class AgentSessionLinkAutoWakeSnoozeTestClock {
                 }
             }
         } onCancel: {
-            Task { @MainActor in
+            // Serialize cancellation with the owner that replaces and fires deadlines.
+            Task { @AgentSessionActor in
                 Self.cancelSleeper(id, state: state)
             }
         }

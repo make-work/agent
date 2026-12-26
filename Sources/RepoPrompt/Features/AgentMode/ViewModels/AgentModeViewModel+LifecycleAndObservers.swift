@@ -702,7 +702,7 @@ extension AgentModeViewModel {
                     bindingGeneration = entry.bindingGeneration ?? localSnapshot?.persistentBinding?.generation
                     transitionGeneration = entry.bindingTransitionGeneration
                     hasActiveRun = entry.runState.isActive || tabsWithActiveAgentRun.contains(tab.id)
-                    hostContextWrites = w25_hostContextWritesByTabID[tab.id]
+                    hostContextWrites = w25_workspaceActivation?.hostContextWrites(for: tab.id)
                     if hostContextWrites != nil,
                        let workspaceManager, !workspaceManager.isSwitchingWorkspace,
                        ownedWorkspaceID == workspace.id,

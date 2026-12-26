@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -57,7 +58,10 @@ final class AgentSessionHostWorkspaceActivation {
     private var savedPrompt: (text: String, clearsOverride: Bool)?
     private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
-    private var hostContextWritesByTabID: [UUID: AgentSessionLifecycleAuthority.HostContextWrites] = [:]
+    // Catalog delivery can precede the writer's return. Both actors must see the same pending receipt.
+    private nonisolated let hostContextWritesByTabID = OSAllocatedUnfairLock(
+        initialState: [UUID: AgentSessionLifecycleAuthority.HostContextWrites]()
+    )
     private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
 
@@ -506,7 +510,7 @@ final class AgentSessionHostWorkspaceActivation {
         let commit = AgentSessionLifecycleAuthority.HostContextCommit(
             previousTab: previousTab, committedTab: workspace.composeTabs[index]
         )
-        guard hostContextWritesByTabID[tabID, default: .init()].begin(commit) else {
+        guard hostContextWritesByTabID.withLock({ $0[tabID, default: .init()].begin(commit) }) else {
             throw AgentHostWorkspaceResources.Failure.contextChanged
         }
         let outcome = await authority.store.replaceWorkingContext(
@@ -517,23 +521,27 @@ final class AgentSessionHostWorkspaceActivation {
         guard outcome.errorCode == nil, let after = outcome.workspace,
               after.document.contentDigest == document.contentDigest
         else {
-            hostContextWritesByTabID[tabID]?.finish(commit.id, succeeded: false)
-            if hostContextWritesByTabID[tabID]?.isEmpty == true { hostContextWritesByTabID[tabID] = nil }
+            hostContextWritesByTabID.withLock { writes in
+                writes[tabID]?.finish(commit.id, succeeded: false)
+                if writes[tabID]?.isEmpty == true { writes[tabID] = nil }
+            }
             throw AgentHostWorkspaceResources.Failure.contextChanged
         }
-        hostContextWritesByTabID[tabID]?.finish(commit.id, succeeded: true)
+        hostContextWritesByTabID.withLock { $0[tabID]?.finish(commit.id, succeeded: true) }
         return after
     }
 
-    func hostContextWrites(for tabID: UUID) -> AgentSessionLifecycleAuthority.HostContextWrites? {
-        hostContextWritesByTabID[tabID]
+    nonisolated func hostContextWrites(for tabID: UUID) -> AgentSessionLifecycleAuthority.HostContextWrites? {
+        hostContextWritesByTabID.withLock { $0[tabID] }
     }
 
     func settleHostContextCommits(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        for tabID in hostContextWritesByTabID.keys {
-            hostContextWritesByTabID[tabID]?.settle(ids)
-            if hostContextWritesByTabID[tabID]?.isEmpty == true { hostContextWritesByTabID[tabID] = nil }
+        hostContextWritesByTabID.withLock { writes in
+            for tabID in writes.keys {
+                writes[tabID]?.settle(ids)
+                if writes[tabID]?.isEmpty == true { writes[tabID] = nil }
+            }
         }
     }
 

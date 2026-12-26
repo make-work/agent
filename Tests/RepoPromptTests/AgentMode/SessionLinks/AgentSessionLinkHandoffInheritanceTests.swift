@@ -896,6 +896,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("required writer held") { writer.entered }
                 vm.cancelProviderSwitchPreview()
                 vm.renameSession(tabID: session.tabID, to: "User title while writer is held")
+                await vm.test_waitForPendingRenames()
                 let userSave = try await AgentSessionActor.run { try XCTUnwrap(session.saveDebounceTask) }
                 await userSave.value
                 XCTAssertEqual(writes, 1, "The user save must defer, not enter another writer")

@@ -1123,6 +1123,15 @@ package final class AgentSessionRuntimeStore {
             return session
         }
 
+        private nonisolated let unsentTextStoreLock = OSAllocatedUnfairLock(initialState: AgentUnsentTextStore.shared)
+        package nonisolated var currentUnsentTextStore: AgentUnsentTextStore {
+            unsentTextStoreLock.withLock { $0 }
+        }
+
+        package func noteUnsentTextStoreChanged(_ store: AgentUnsentTextStore) {
+            unsentTextStoreLock.withLock { $0 = store }
+        }
+
         package lazy var submissions = AgentSessionComposerSubmitRuntime(scope: self)
         package lazy var continuation = AgentSessionRunContinuationRuntime(scope: self)
         package lazy var persistence = AgentSessionPersistenceRuntime(scope: self)

@@ -512,8 +512,15 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 
                     @AgentSessionActor
                     func cleanupPreparedRoutes() async {
+                        // Remove live run mappings before retiring the routes that own them.
+                        let connectionsToRemove = registeredConnections
+                        registeredConnections.removeAll()
+                        for connectionID in connectionsToRemove {
+                            await manager.debugRemoveConnection(connectionID)
+                        }
                         var drainedHosts: [ObjectIdentifier: AgentSessionRuntimeHost] = [:]
                         for entry in preparedRoutes.reversed() {
+                            entry.writer.session.runState = .idle
                             entry.writer.session.endCurrentRunAttempt(source: "cleanup-oracle-scope")
                             entry.writer.session.clearRunID(ifCurrent: entry.runID)
                             linksHost.endPreparedOversightPreparation(entry.sessionID)
@@ -523,12 +530,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         for host in drainedHosts.values where !host.scope.hasReleasedWriterClaims || !host.route.isClosing {
                             let drain = host.beginFinalShutdown()
                             drain.startIfNeeded()
-                            _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
-                        }
-                        let connectionsToRemove = registeredConnections
-                        registeredConnections.removeAll()
-                        for connectionID in connectionsToRemove {
-                            await manager.debugRemoveConnection(connectionID)
+                            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+                            XCTAssertEqual(outcome, .released)
                         }
                         if !baseline.isRunning { await manager.stop() }
                         await manager.setEnabled(baseline.isEnabled)
@@ -557,6 +560,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         registeredConnections.append(connectionID)
                         session.installRunID(runID)
                         _ = session.beginRunAttempt(source: "oracle-scope-test")
+                        session.runState = .running
                         preparedRoutes.append((targetSessionID, host, writer, runID))
                         await manager.debugInstallDirectAdmissionConnectionForTesting(
                             connectionID: connectionID,
@@ -597,7 +601,19 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
                         let otherStore = WorkspaceFileContextStore()
 
-                        // 1. Linked child A runs a 2-member group ask_oracle with export_response=true while B churns in the same store.
+                        // Capture all three selections before changing Git or watcher state. The
+                        // shared churn must occur while each provider request is actually in flight.
+                        let routeMain = try await prepareBoundRoute(for: sessionMainOnly)
+                        let mainStore = try XCTUnwrap(routeMain.host.workspaceActivation?.catalogFileLease?.resources.files)
+                        XCTAssertTrue(mainStore === store, "Main-only session shares the workspace store")
+                        let routeMixed = try await prepareBoundRoute(for: sessionMixed)
+                        XCTAssertTrue(routeMixed.host.workspaceActivation?.catalogFileLease?.resources.files === store)
+                        func releaseWorktrees() async {
+                            await materializer.release(sessionID: ownerB)
+                            await materializer.release(sessionID: sessionA)
+                            await materializer.release(sessionID: sessionMixed)
+                        }
+
                         let invocationA = ToolInvocationContext.trustedLocal(
                             toolName: MCPWindowToolName.askOracle,
                             metadata: .init(connectionID: routeA.connectionID, clientName: nil, windowID: routeA.host.routeID, invocationID: UUID())
@@ -614,9 +630,39 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                                 invocation: invocationA
                             )
                         }
+                        let mainTask = Task { @AgentSessionActor in
+                            try await routeMain.host.executeHostOracle(
+                                name: MCPWindowToolName.askOracle,
+                                args: [
+                                    "message": .string("SIBLING_MAIN_ONLY"),
+                                    "model": .string(AIModel.gpt54Mini.rawValue),
+                                    "additional_oracles": .array([])
+                                ],
+                                invocation: .trustedLocal(
+                                    toolName: MCPWindowToolName.askOracle,
+                                    metadata: .init(connectionID: routeMain.connectionID, clientName: nil, windowID: routeMain.host.routeID, invocationID: UUID())
+                                )
+                            )
+                        }
+                        let mixedTask = Task { @AgentSessionActor in
+                            try await routeMixed.host.executeHostOracle(
+                                name: MCPWindowToolName.askOracle,
+                                args: [
+                                    "message": .string("SIBLING_MIXED_ROOT"),
+                                    "model": .string(AIModel.gpt54Mini.rawValue),
+                                    "additional_oracles": .array([])
+                                ],
+                                invocation: .trustedLocal(
+                                    toolName: MCPWindowToolName.askOracle,
+                                    metadata: .init(connectionID: routeMixed.connectionID, clientName: nil, windowID: routeMixed.host.routeID, invocationID: UUID())
+                                )
+                            )
+                        }
                         do {
-                            try await AsyncTestWait.waitUntil("both group lanes for A reached the provider", timeout: 20) {
-                                await oracleTransport.calls(matching: "SIBLING_GROUP_A").count == 2
+                            try await AsyncTestWait.waitUntil("group, main-only and mixed-root requests reached the provider", timeout: 20) {
+                                let tags = await oracleTransport.capturedCalls.map(\.tag)
+                                return tags.filter { $0 == "SIBLING_GROUP_A" }.count == 2
+                                    && tags.contains("SIBLING_MAIN_ONLY") && tags.contains("SIBLING_MIXED_ROOT")
                             }
 
                             // Control: create a worktree without binding it in the store.
@@ -693,89 +739,18 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             XCTAssertFalse(FileManager.default.fileExists(atPath: mainRoot.appendingPathComponent(relativeExport).path))
                             XCTAssertFalse(FileManager.default.fileExists(atPath: worktreeB1.appendingPathComponent(relativeExport).path))
                             XCTAssertFalse(FileManager.default.fileExists(atPath: worktreeB2.appendingPathComponent(relativeExport).path))
-                        } catch {
-                            groupTaskA.cancel()
-                            await oracleTransport.finishAllHeld()
-                            var taskFailureDetail = ""
-                            do {
-                                _ = try await groupTaskA.value
-                            } catch let taskError {
-                                taskFailureDetail = " (groupTaskA error: \(type(of: taskError)): \(taskError))"
-                            }
-                            XCTFail("Phase 1 (group A) failed: \(type(of: error)): \(error)\(taskFailureDetail)")
-                            await materializer.release(sessionID: ownerB)
-                            await materializer.release(sessionID: sessionA)
-                            throw error
-                        }
 
-                        // 2. Control: main-only (unbound) A survives sibling B churn in the same store.
-                        let routeMain = try await prepareBoundRoute(for: sessionMainOnly)
-                        let mainStore = try XCTUnwrap(routeMain.host.workspaceActivation?.catalogFileLease?.resources.files)
-                        XCTAssertTrue(mainStore === store, "Main-only session shares the workspace store")
-                        let mainTask = Task { @AgentSessionActor in
-                            try await routeMain.host.executeHostOracle(
-                                name: MCPWindowToolName.askOracle,
-                                args: [
-                                    "message": .string("SIBLING_MAIN_ONLY"),
-                                    "model": .string(AIModel.gpt54Mini.rawValue),
-                                    "additional_oracles": .array([])
-                                ],
-                                invocation: .trustedLocal(
-                                    toolName: MCPWindowToolName.askOracle,
-                                    metadata: .init(connectionID: routeMain.connectionID, clientName: nil, windowID: routeMain.host.routeID, invocationID: UUID())
-                                )
-                            )
-                        }
-                        do {
-                            try await AsyncTestWait.waitUntil("main-only ask_oracle reached provider", timeout: 20) {
-                                await oracleTransport.calls(matching: "SIBLING_MAIN_ONLY").count == 1
-                            }
-                            _ = await materializer.materialize(sessionID: ownerB, bindings: [bindingB1], visibleRoots: visibleRoots)
-                            await materializer.release(sessionID: ownerB)
                             let mainCalls = await oracleTransport.calls(matching: "SIBLING_MAIN_ONLY")
+                            XCTAssertEqual(mainCalls.count, 1)
                             let mainCall = try XCTUnwrap(mainCalls.first)
                             XCTAssertTrue(mainCall.combinedXML.contains("MAIN_CHECKOUT_MARKER"))
                             XCTAssertFalse(mainCall.combinedXML.contains("WORKTREE_A_MARKER"))
                             await oracleTransport.complete(callID: mainCall.id, text: "Main-only OK")
                             let mainResult = try await mainTask.value
                             XCTAssertEqual(mainResult.objectValue?["response"]?.stringValue, "Main-only OK")
-                        } catch {
-                            mainTask.cancel()
-                            await oracleTransport.finishAllHeld()
-                            var taskFailureDetail = ""
-                            do {
-                                _ = try await mainTask.value
-                            } catch let taskError {
-                                taskFailureDetail = " (mainTask error: \(type(of: taskError)): \(taskError))"
-                            }
-                            XCTFail("Phase 2 (main-only) failed: \(type(of: error)): \(error)\(taskFailureDetail)")
-                            await materializer.release(sessionID: ownerB)
-                            throw error
-                        }
 
-                        // 3. Control: mixed-root A (repo bound to wt-a + secondaryRepo canonical) survives sibling B churn.
-                        let routeMixed = try await prepareBoundRoute(for: sessionMixed)
-                        let mixedTask = Task { @AgentSessionActor in
-                            try await routeMixed.host.executeHostOracle(
-                                name: MCPWindowToolName.askOracle,
-                                args: [
-                                    "message": .string("SIBLING_MIXED_ROOT"),
-                                    "model": .string(AIModel.gpt54Mini.rawValue),
-                                    "additional_oracles": .array([])
-                                ],
-                                invocation: .trustedLocal(
-                                    toolName: MCPWindowToolName.askOracle,
-                                    metadata: .init(connectionID: routeMixed.connectionID, clientName: nil, windowID: routeMixed.host.routeID, invocationID: UUID())
-                                )
-                            )
-                        }
-                        do {
-                            try await AsyncTestWait.waitUntil("mixed-root ask_oracle reached provider", timeout: 20) {
-                                await oracleTransport.calls(matching: "SIBLING_MIXED_ROOT").count == 1
-                            }
-                            _ = await materializer.materialize(sessionID: ownerB, bindings: [bindingB1], visibleRoots: visibleRoots)
-                            await materializer.release(sessionID: ownerB)
                             let mixedCalls = await oracleTransport.calls(matching: "SIBLING_MIXED_ROOT")
+                            XCTAssertEqual(mixedCalls.count, 1)
                             let mixedCall = try XCTUnwrap(mixedCalls.first)
                             XCTAssertTrue(mixedCall.combinedXML.contains("WORKTREE_A_MARKER"))
                             XCTAssertTrue(mixedCall.combinedXML.contains("REPO2_CANONICAL_MARKER"))
@@ -783,23 +758,34 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             await oracleTransport.complete(callID: mixedCall.id, text: "Mixed-root OK")
                             let mixedResult = try await mixedTask.value
                             XCTAssertEqual(mixedResult.objectValue?["response"]?.stringValue, "Mixed-root OK")
+
+                            // A fresh main-only lookup must still work after the sibling was unloaded.
+                            let followUp = try await routeMain.host.executeHostOracle(
+                                name: MCPWindowToolName.askOracle,
+                                args: ["message": .string("AFTER_CHURN"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])],
+                                invocation: .trustedLocal(
+                                    toolName: MCPWindowToolName.askOracle,
+                                    metadata: .init(connectionID: routeMain.connectionID, clientName: nil, windowID: routeMain.host.routeID, invocationID: UUID())
+                                )
+                            )
+                            XCTAssertEqual(followUp.objectValue?["response"]?.stringValue, "Controlled Oracle reply from " + AIModel.gpt54Mini.rawValue)
+                            let evidence = await oracleTransport.lastPromptEvidence
+                            XCTAssertTrue(evidence.contains("MAIN_CHECKOUT_MARKER"))
+                            XCTAssertFalse(evidence.contains("WORKTREE_A_MARKER"))
                         } catch {
+                            groupTaskA.cancel()
+                            mainTask.cancel()
                             mixedTask.cancel()
-                            await oracleTransport.finishAllHeld()
-                            var taskFailureDetail = ""
-                            do {
-                                _ = try await mixedTask.value
-                            } catch let taskError {
-                                taskFailureDetail = " (mixedTask error: \(type(of: taskError)): \(taskError))"
+                            await oracleTransport.finishAllHeld(stopHolding: true)
+                            for task in [groupTaskA, mainTask, mixedTask] {
+                                if case let .failure(failure) = await task.result, !(failure is CancellationError) {
+                                    XCTFail("Sibling worktree Oracle request failed with \(failure)")
+                                }
                             }
-                            XCTFail("Phase 3 (mixed-root) failed: \(type(of: error)): \(error)\(taskFailureDetail)")
-                            await materializer.release(sessionID: ownerB)
+                            await releaseWorktrees()
                             throw error
                         }
-
-                        await materializer.release(sessionID: ownerB)
-                        await materializer.release(sessionID: sessionA)
-                        await materializer.release(sessionID: sessionMixed)
+                        await releaseWorktrees()
                         await cleanupPreparedRoutes()
                     } catch {
                         await cleanupPreparedRoutes()
@@ -3598,7 +3584,9 @@ actor ControlledHostOracleTransport {
         continuation.finish(throwing: error)
     }
 
-    func finishAllHeld() {
+    func finishAllHeld(stopHolding: Bool = false) {
+        // A send already packaging its prompt can arrive after cancellation.
+        if stopHolding { heldTags.removeAll() }
         let pending = heldContinuations
         heldContinuations.removeAll()
         for continuation in pending.values {

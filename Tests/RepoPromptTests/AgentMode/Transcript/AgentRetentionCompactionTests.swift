@@ -376,6 +376,9 @@ import RepoPromptAgentRuntime
                 }
                 let itemsBeforeSave = session.items
                 session.isDirty = true
+                // Silent hydration skips the normal presentation update. Publish the fixture's
+                // raw payloads without running the repair that the save must perform.
+                viewModel.test_runtimeHost.w25_refreshSnapshotCache(for: session)
                 return (payload, revision, secondResultID, secondPayload, secondRevision, itemsBeforeSave)
             }
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: tabID, itemID: completedItem.id), payload)

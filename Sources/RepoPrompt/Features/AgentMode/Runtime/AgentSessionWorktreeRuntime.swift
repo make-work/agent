@@ -563,12 +563,7 @@ final class AgentSessionWorktreeRuntime {
             bindingsPublished = true
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
-            if let before = previousCanonicalLocation,
-               let after = links?.canonicalOversightLocationProjection(forTabID: session.tabID),
-               before.endpoint == after.endpoint, before.label != after.label
-            {
-                AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
-            }
+            invalidateChangedLocation(previousCanonicalLocation, tabID: session.tabID)
             afterCommit?()
             let change = WorktreeBindingsChange(
                 tabID: session.tabID,
@@ -635,6 +630,12 @@ final class AgentSessionWorktreeRuntime {
         }
     }
 
+    private func invalidateChangedLocation(_ before: AgentSessionLinkLocationProjection?, tabID: UUID) {
+        guard let before, let after = scope?.linkExecution?.canonicalOversightLocationProjection(forTabID: tabID),
+              before.endpoint == after.endpoint, before.label != after.label else { return }
+        AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
+    }
+
     @discardableResult
     func commitBindings(
         _ bindings: [AgentSessionWorktreeBinding],
@@ -642,7 +643,9 @@ final class AgentSessionWorktreeRuntime {
     ) -> CommitBindingsResult? {
         let previous = session.worktreeBindings
         guard previous != bindings else { return nil }
+        let location = scope?.linkExecution?.canonicalOversightLocationProjection(forTabID: session.tabID)
         session.worktreeBindings = bindings
+        invalidateChangedLocation(location, tabID: session.tabID)
         session.isDirty = true
         scope?.persistence.scheduleSave(for: session)
         return CommitBindingsResult(

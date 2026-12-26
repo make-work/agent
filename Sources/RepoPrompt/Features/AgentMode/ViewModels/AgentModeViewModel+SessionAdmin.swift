@@ -587,14 +587,16 @@ extension AgentModeViewModel {
         } else {
             removeSessionIndex(forTabID: tabID)
         }
-        if await host.w25SessionMatches(tabID: tabID, session: liveSession) {
+        if await host.w25SessionMatches(tabID: tabID, session: liveSession), runtimeHost === host {
             if tabDraftText[tabID] == nil { draftRestorationLedger.remove(tabID: tabID) }
             removeRuntimeSession(tabID: tabID)
-            await host.w25_removeSession(tabID: tabID)
             tabsWithActiveAgentRun.remove(tabID)
             mcpControlledTabIDs.remove(tabID)
             sessionIndexStore.removeSortDate(forTabID: tabID)
             removePendingUIRefresh(for: tabID)
+            await w25_sessionMutationTailTask?.value
+        } else if let liveSession, runtimeHost !== host {
+            await host.w25_removeSession(tabID: tabID, matching: liveSession)
         }
         let keepsTab = closesTab.flatMap { closesTab in
             workspaceManager?.collectMCPTabContextComposeSnapshot(
@@ -603,9 +605,10 @@ extension AgentModeViewModel {
         } ?? false
         if !keepsTab {
             _ = await promptManager?.removeComposeTabs(withIDs: [tabID], expandCascade: false, isMutationContextCurrent: { [self] in
-                sidebarLiveSessionSnapshot(for: tabID) == nil && tabDraftText[tabID] == nil
-                    && !preparation.hasDraftIntake
-                    && host.w25_cachedTabSnapshot(for: tabID)?.hasDraftIntake != true
+                let draft = host.w25CachedDraftState(for: tabID)
+                return runtimeHost === host && sidebarLiveSessionSnapshot(for: tabID) == nil && tabDraftText[tabID] == nil
+                    && !preparation.hasDraftIntake && pendingFileIntakesByTabID[tabID] == nil
+                    && draft.pendingAttachments.isEmpty && draft.pendingTaggedFiles.isEmpty
                     && !AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: workspaceID)
                     && workspaceManager?.activeWorkspaceID == workspaceID
                     && workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID) == sessionID

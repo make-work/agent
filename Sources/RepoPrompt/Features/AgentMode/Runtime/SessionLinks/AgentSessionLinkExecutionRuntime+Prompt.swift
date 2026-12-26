@@ -534,7 +534,9 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
         // The dashboard's pending-updates section is derived from this queue, and a receipt changes
         // it without changing any link row, so no projection publication is guaranteed.
-        requestUIRefresh(tabID: endpoint.tabID)
+        if let session = sessions[endpoint.tabID] {
+            scope?.presentation.oversightBindingChanged(session)
+        }
     }
 
     /// Fences one exact incarnation's prompt inventory and retracts its published value.

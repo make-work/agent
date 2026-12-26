@@ -2545,14 +2545,13 @@ extension AgentTranscriptRestorationLifecycleTests {
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             let activationGeneration = viewModel.test_sessionActivationGeneration
-            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID])
-            let initialLoadTask = await sessionLoadTask(for: session)
-            XCTAssertNil(initialLoadTask, "precondition: continuation has not taken its first turn")
+            XCTAssertNil(viewModel.sessions[fixture.tabID], "precondition: continuation has not taken its first turn")
 
             XCTAssertTrue(viewModel.test_resumePendingActiveSessionLoadIfNeeded(updatedTabIDs: [fixture.tabID]))
             XCTAssertEqual(viewModel.test_sessionActivationGeneration, activationGeneration, "resume joined")
 
             await fixture.gate.waitUntilEntered()
+            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID])
             let loadTask = try await requireSessionLoadTask(for: session)
             await fixture.gate.open()
             await loadTask.value

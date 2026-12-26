@@ -2171,7 +2171,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 session.runState = .completed
                 vm.test_refreshDerivedTranscriptState(session, reason: .manualRefresh)
                 let original = try XCTUnwrap(session.transcript.turns.last)
-                if stale { session.derivedTranscriptSyncState = nil }
                 let activeSiblingID = try await MainActor.run {
                     let activeSibling = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id != session.tabID })
                     vm.test_setCurrentTabIDOverride(activeSibling.id)
@@ -2200,9 +2199,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 let claim = try XCTUnwrap(vm.test_linkExecution.agentSessionLinkPromptClaim(for: session, dispatchID: .autoWake(wakeID: wake)))
                 XCTAssertTrue(claim.routineQuietCheckIn)
                 XCTAssertNotNil(vm.test_linkExecution.agentSessionLinkPrepareAutoWakeDispatch(wakeID: wake, endpoint: endpoint))
-                var rebuilds = 0
-                AgentTranscriptDebugInstrumentation.configure(.init(rebuildHandler: { _ in rebuilds += 1 }))
-                defer { AgentTranscriptDebugInstrumentation.reset() }
                 let binding = vm.test_runtimeHost.providerBindingService
                 let preferences = binding.preferences
                 let runtime = ClaudeControllerLaunchPolicy.resolve(
@@ -2228,6 +2224,12 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 await provider.setSendSuspension { await acceptedReturn.enterAndWait() }
                 let before = await provider.heldTurnSnapshot
                 let recorder = AgentRunStartOutcomeRecorder()
+                // Sibling completion and its saves can refresh this transcript during setup.
+                // Establish the requested currency at the dispatch boundary we measure.
+                if stale { session.derivedTranscriptSyncState = nil }
+                var rebuilds = 0
+                AgentTranscriptDebugInstrumentation.configure(.init(rebuildHandler: { _ in rebuilds += 1 }))
+                defer { AgentTranscriptDebugInstrumentation.reset() }
                 await vm.startAgentRun(tabID: session.tabID, initialMessage: "", directStartOptions: .laneUpdate(wakeID: wake), startOutcome: recorder)
                 XCTAssertEqual(recorder.outcome, .accepted)
                 guard await acceptedReturn.waitUntilEntered() else {

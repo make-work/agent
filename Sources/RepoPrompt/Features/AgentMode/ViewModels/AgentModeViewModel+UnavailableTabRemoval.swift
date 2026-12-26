@@ -313,6 +313,11 @@ extension AgentModeViewModel {
         membership: AgentSessionRuntimeStore.MembershipIdentity
     ) async -> Bool {
         guard sessions[tabID] === session else { return true }
+        if let cachedSnapshot = w25_tabSessionSnapshotsByTabID[tabID] {
+            guard cachedSnapshot.persistentBinding == target.origin.writer.restoration.bindingIdentity,
+                  cachedSnapshot.bindingTransitionGeneration == target.origin.writer.restoration.bindingTransitionGeneration
+            else { return false }
+        }
         if let snapshot = w25_liveTabSnapshot(for: tabID, session: session) {
             guard snapshot.persistentBinding == target.origin.writer.restoration.bindingIdentity,
                   snapshot.bindingTransitionGeneration == target.origin.writer.restoration.bindingTransitionGeneration

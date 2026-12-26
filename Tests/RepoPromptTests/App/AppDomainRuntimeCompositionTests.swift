@@ -2862,6 +2862,12 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         await cold.refresh(from: activation)
         await AgentSessionActor.run {
             XCTAssertFalse(cold.available, "A metadata refresh alone cannot establish active tab membership")
+            #if DEBUG
+                XCTAssertEqual(cold.indexObservationStarts, 1)
+                cold.rebuild()
+                cold.rebuild(reconcile: true)
+                XCTAssertEqual(cold.indexObservationStarts, 1, "Rebuilding the same census must reuse its index observer")
+            #endif
         }
         try await verifyDetachedChildCensus(candidate, store: store, fixture: fixture)
 
