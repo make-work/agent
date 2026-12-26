@@ -1976,7 +1976,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(drain === quitDrain)
         XCTAssertFalse(fence.permitsStart(of: f.session))
         XCTAssertTrue(host.beginAuthorizedRetirement() === drain)
-        let unsettledAfterDrain = await MainActor.run { AppDelegate.hasUnsettledAgentExecution() }
+        let unsettledAfterDrain = AgentSessionRuntimeStore.sharedHasUnsettledAgentExecutionSnapshot()
         XCTAssertTrue(unsettledAfterDrain, "The drain, not the presenter, owns the pending teardown")
         let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
         guard result == .released else { return XCTFail("Authorized retirement must complete: \(result)") }
