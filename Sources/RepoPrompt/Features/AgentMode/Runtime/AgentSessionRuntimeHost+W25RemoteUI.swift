@@ -298,16 +298,14 @@ extension AgentSessionRuntimeHost {
 
     func w25RemoteLiveSessionSnapshots(
         workspaceID: UUID,
-        expectedSessionIDsByTabID: [UUID: UUID]
+        chats: [(sessionID: UUID, tabID: UUID)]
     ) async -> [UUID: RemoteLiveSessionSnapshot] {
         var result: [UUID: RemoteLiveSessionSnapshot] = [:]
-        for (tabID, expectedSessionID) in expectedSessionIDsByTabID {
-            guard let session = scope.sessions[tabID],
-                  session.activeAgentSessionID == expectedSessionID
-            else { continue }
-            result[tabID] = Self.w25RemoteLiveSessionSnapshotSync(
+        for (sessionID, tabID) in chats {
+            guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID else { continue }
+            result[sessionID] = Self.w25RemoteLiveSessionSnapshotSync(
                 for: session,
-                sessionID: expectedSessionID,
+                sessionID: sessionID,
                 workspaceID: workspaceID,
                 mcpRuntime: scope.mcp
             )

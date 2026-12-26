@@ -1265,6 +1265,41 @@ final class RemoteIrohSecurityTests: XCTestCase {
         } catch RemoteWorkspaceVoiceError.unavailable {}
     }
 
+    func testRunningChatSharingItsTabStaysActiveWhenAPhoneConnects() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 1, chatCount: 1)
+        let gateway = fixture.gateway
+        let running = fixture.entry
+        // The first chat in the index is a saved one, and it names the running chat's tab.
+        var other: AgentSessionIndexEntry
+        var index: [UUID: AgentSessionIndexEntry]
+        repeat {
+            other = AgentSessionIndexEntry(
+                id: UUID(), tabID: running.tabID, name: "Earlier chat", savedAt: running.savedAt, itemCount: 1,
+                autoEditEnabled: false, hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+            index = [other.id: other, running.id: running]
+        } while index.values.first?.id != other.id
+        fixture.install(index, in: fixture.windows[0])
+        XCTAssertEqual(fixture.windows[0].agentModeViewModel.sessionIndex.values.first?.id, other.id)
+
+        // Baseline, no phone, phone reading, phone connected, no phone.
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        let sessions = await gateway.test_snapshot().sessions
+        XCTAssertEqual(sessions.first { $0.sessionID == running.id }?.runState, .working)
+        XCTAssertEqual(sessions.first { $0.sessionID == other.id }?.runState, .idle)
+    }
+
     private func sessionNames(in events: [RemoteEvent]) -> [String] {
         events.compactMap { event in
             guard case let .session(summary) = event.payload else { return nil }

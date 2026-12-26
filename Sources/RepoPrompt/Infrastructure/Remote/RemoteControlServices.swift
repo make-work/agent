@@ -618,13 +618,10 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 Array(index.values)
             }
             guard !entries.isEmpty else { continue }
-            let expectedByTabID = Dictionary(
-                entries.map { ($0.tabID, $0.id) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            let liveSnapshotsByTabID = await context.agentMode.runtimeHost.w25RemoteLiveSessionSnapshots(
+            // Saved chats can share a tab. Only the one bound to its live session is live.
+            let liveSnapshotsBySessionID = await context.agentMode.runtimeHost.w25RemoteLiveSessionSnapshots(
                 workspaceID: workspaceID,
-                expectedSessionIDsByTabID: expectedByTabID
+                chats: entries.map { (sessionID: $0.id, tabID: $0.tabID) }
             )
             let canReuseShared = context.agentMode.agentAvailabilityContext == sharedSourceAvailability
                 && context.agentMode.availableAgents == sharedSourceAgents
@@ -645,8 +642,7 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 discoveryLookups = builtLookups
             }
             for entry in entries {
-                let candidateSnapshot = liveSnapshotsByTabID[entry.tabID]
-                let liveSnapshot = candidateSnapshot?.sessionID == entry.id ? candidateSnapshot : nil
+                let liveSnapshot = liveSnapshotsBySessionID[entry.id]
                 let runState = liveSnapshot.map { Self.mapRunState($0.runState) }
                     ?? Self.mapPersistedRunState(entry.lastRunStateRaw)
                 let transcriptRevision: UInt64?
