@@ -829,6 +829,7 @@ extension AgentModeViewModel {
     }
 
     func providerSwitchPreviewDidChange(_ session: TabSession) {
+        guard providerSwitchPreview != nil else { return }
         Task { [weak self] in
             await self?.providerSwitchPreviewDidChangeAsync(session)
         }
