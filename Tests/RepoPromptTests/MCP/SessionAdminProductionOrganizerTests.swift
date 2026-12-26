@@ -1953,6 +1953,60 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         }
     }
 
+    func testUnarchivePreservesConcurrentCarrierEditsAndRefusesChangedTarget() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let fixture = try await Fixture.make(ephemeral: false)
+            do {
+                let window = fixture.window
+                let manager = window.workspaceManager
+                let workspaceID = try XCTUnwrap(fixture.workspaceID)
+                let restoreID = try XCTUnwrap(fixture.targetTab.activeAgentSessionID)
+                let changedID = UUID()
+                let restore = StashedTab(tab: fixture.targetTab)
+                let changed = StashedTab(tab: ComposeTabState(name: "Before", activeAgentSessionID: changedID))
+                let closed = ComposeTabState(name: "Close during authorization")
+                let opened = ComposeTabState(name: "New tab", promptText: "Keep this edit")
+                let other = StashedTab(tab: closed)
+                let caller = fixture.callerTab
+                XCTAssertTrue(manager.replaceComposeTabCarriers(
+                    workspaceID: workspaceID, composeTabs: [caller, closed], stashedTabs: [restore, changed]
+                ))
+                try window.promptManager.loadComposeTabsFromWorkspace(fixture.workspace())
+                let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
+                let result = await organizer.unarchive([restoreID, changedID]) { id in
+                    // Authorization runs after resolution. Queue the edit ahead of the main-actor
+                    // replacement so this exercises the gap without a timer or a test-only hook.
+                    if id == restoreID {
+                        DispatchQueue.main.async {
+                            XCTAssertEqual(manager.activeWorkspace?.stashedTabs, [restore, changed])
+                            var edited = changed
+                            edited.tab.name = "Edited while archived"
+                            XCTAssertTrue(manager.replaceComposeTabCarriers(
+                                workspaceID: workspaceID, composeTabs: [caller, opened], stashedTabs: [other, edited, restore]
+                            ))
+                        }
+                    }
+                    return true
+                }
+                let durable = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+                for after in try [fixture.workspace(), XCTUnwrap(durable)] {
+                    XCTAssertEqual(after.composeTabs.map(\.id), [caller.id, opened.id, restore.tab.id])
+                    XCTAssertEqual(after.composeTabs.first { $0.id == opened.id }?.promptText, "Keep this edit")
+                    XCTAssertEqual(after.stashedTabs.map(\.id), [other.id, changed.id])
+                    XCTAssertEqual(after.stashedTabs.first?.tab.id, closed.id)
+                    XCTAssertEqual(after.stashedTabs.last?.tab.name, "Edited while archived")
+                }
+                XCTAssertEqual(result.restored, [restoreID])
+                XCTAssertEqual(result.failures[changedID]?.reason, "target_changed")
+                XCTAssertEqual(result.failures[changedID]?.localChanges, false)
+                await fixture.cleanup()
+            } catch {
+                await fixture.cleanup()
+                throw error
+            }
+        }
+    }
+
     func testUnarchiveDoesNotClaimSuccessWhenBeforeSaveRestashesTheCarrier() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let fixture = try await Fixture.make(ephemeral: false)
