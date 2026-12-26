@@ -1660,6 +1660,8 @@ import XCTest
                     let linksHost = manager.agentSessionLinksHost
                     manager.beginPreparedOversightPreparation(sessionID)
                     defer { manager.endPreparedOversightPreparation(sessionID) }
+                    // Finish any shared cleanup that sampled the manager before this hold existed.
+                    await linksHost.runPreparedOversightCleanup()
                     let writer = try await linksHost.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
                     let writerHost = try await AgentSessionActor.run { try XCTUnwrap(writer.scope.executableHost) }
                     f.ownSavedHostForCleanup(writerHost, sessionID: sessionID)
@@ -1678,10 +1680,6 @@ import XCTest
                         }
                     }
                     do {
-                        // Let the link take a settled session over, without the cleanup that would retire its host first.
-                        await manager.preparedOversightCleanupTask?.value
-                        manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
-
                         let registry = WindowStatesManager.makeForTesting(
                             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("independent-session-link-\(UUID()).json")
                         )
@@ -1727,6 +1725,10 @@ import XCTest
                                 return nil
                             }
                         }
+                        // Hold the writer through presence and Spotlight. Join cleanup on both actors before allowing takeover.
+                        await manager.preparedOversightCleanupTask?.value
+                        await linksHost.runPreparedOversightCleanup()
+                        manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
                         await router.route(url: url)
 
                         let notice = window.workspaceManager.pendingWorkspaceSwitchBlockedNotice
