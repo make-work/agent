@@ -777,6 +777,42 @@ final class MainWindowSceneHostTests: XCTestCase {
         }
     }
 
+    func testQuittingKeepsAnEditThatWasStillWaitingWhenQuitBegan() async throws {
+        let sessionID = UUID()
+        let tab = ComposeTabState(name: "Current", activeAgentSessionID: sessionID)
+        let model = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
+            try await saveChat(sessionID, in: tab, of: workspace)
+            let file = try unsentTextFile(of: workspace)
+            func savedTexts() throws -> [String: [String]] {
+                try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: file)).mapValues { $0.map(\.text) }
+            }
+            let owner = manager()
+            let (_, state, window) = try agentDetailScene(in: owner)
+            let vm = state.agentModeViewModel
+            try await open(workspace, tabID: tab.id, in: state)
+            _ = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: workspace.id)
+            try await AsyncTestWait.waitUntil("The saved text is read") { AgentUnsentTextStore.shared.isRead(workspace.id) }
+            vm.storeDraftText(for: tab.id, "First")
+            await vm.w25_drainPendingDraftWrites()
+
+            // Reserve the drain, as if the session actor were busy when the user typed and quit.
+            vm.runtimeHost.w25SnapshotCache.withLock { $0.isDraftDrainScheduled = true }
+            vm.storeDraftText(for: tab.id, "First and last")
+            let oracleInvocations = OracleBackgroundInvocationRegistry()
+            owner.signalTermination(oracleInvocations: oracleInvocations)
+            await AgentUnsentTextStore.shared.flushAll()
+            XCTAssertEqual(try savedTexts(), [tab.id.uuidString: ["First"]], "The first write does not wait for the edit")
+
+            await owner.shutdownAllAgentSessions(oracleInvocations: oracleInvocations)
+            XCTAssertEqual(try savedTexts(), [tab.id.uuidString: ["First and last"]])
+
+            let runtime = vm.runtimeHost
+            await tearDown(owner, windows: [window])
+            await releaseWriters(of: [runtime])
+        }
+    }
+
     func testToolCallLinkedMessageQueuedMessageAndWakeReachAChatWhoseWindowWasNeverDrawn() async throws {
         let settings = GlobalSettingsStore.shared
         let paused = settings.scalarPreferences.agentMode?.automaticWakesPaused

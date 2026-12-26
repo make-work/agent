@@ -1798,6 +1798,8 @@ class WindowStatesManager: ObservableObject {
         _ = await hostShutdown.value
         // Providers get no longer than that. Unfinished saves do, up to the quit deadline.
         await store.w25FinishRetainedDrainSavesForQuit()
+        // Quit's first write started before this. It can miss the last edit and text returned since.
+        await AgentUnsentTextStore.shared.flushAll()
         closingWindowReferences.removeAll { reference in
             guard let window = reference.value else { return true }
             return participatingWindowIdentities.contains(ObjectIdentifier(window))
