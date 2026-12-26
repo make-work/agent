@@ -85,7 +85,7 @@ extension AgentComposerActions {
         }
         return AgentComposerActions(
             queueMessage: { target, text, sequence in
-                guard isCurrent() else { return nil }
+                guard isCurrent() else { return false }
                 return agentModeVM.moveComposerInputToQueue(target, text: text, acknowledgingThrough: sequence, delivery: .afterTurn)
             },
             cancelQueuedMessage: { tabID, id in

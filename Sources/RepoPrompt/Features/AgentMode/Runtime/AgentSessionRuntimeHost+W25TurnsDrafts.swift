@@ -1074,10 +1074,10 @@ extension AgentSessionRuntimeHost {
         case refused(AgentSessionComposerSubmitClaimRejection?)
     }
 
-    /// A Return that `waits` goes to the queue first. If nothing has to wait anymore, it is sent.
+    /// A Return that waits has a `queueAdmission` and goes to the queue first. If nothing has to wait anymore, it is sent.
     func w25SendComposerInput(
-        _ attempt: AgentComposerSubmitAttempt, acknowledgingThrough sequence: UInt64, waits: Bool,
-        admission: W25QueueAdmission, presentationRejection: String?,
+        _ attempt: AgentComposerSubmitAttempt, acknowledgingThrough sequence: UInt64,
+        queueAdmission: W25QueueAdmission?, presentationRejection: String?,
         foregroundDraftCarrierProvider: @Sendable (UUID, UUID) -> ComposeTabState?,
         execute: @escaping @Sendable (AgentSessionComposerSubmitClaim) async -> W25TurnSubmissionResult
     ) -> W25ComposerSend {
@@ -1086,10 +1086,10 @@ extension AgentSessionRuntimeHost {
             if scope.sessions[attempt.sourceTabID]?.hasDraftIntake == true {
                 return "Wait for the attachment to finish importing before sending this message."
             }
-            if waits {
+            if let queueAdmission {
                 switch w25EnqueueComposerMessage(
                     tabID: attempt.sourceTabID, rawDraftSnapshot: attempt.rawDraftSnapshot, delivery: .steerWhenReady,
-                    admission: admission
+                    admission: queueAdmission
                 ) {
                 case .queued:
                     outcome = .queued
@@ -1112,7 +1112,7 @@ extension AgentSessionRuntimeHost {
                 return nil
             case let .rejected(rejection):
                 outcome = .refused(rejection)
-                return admission.staleMessage
+                return AgentModeViewModel.staleComposerSubmitTargetMessage
             }
         }
         return outcome

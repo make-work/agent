@@ -26,7 +26,7 @@ extension AgentModeViewModel {
         )
         ui.composer.pendingSubmissions[attempt.id] = pending
         if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = pending }
-        let admission = w25MakeQueueAdmission(for: target.tabID)
+        let queueAdmission = waits ? w25MakeQueueAdmission(for: target.tabID) : nil
         let presentationRejection = submitTargetRejectionReason(target, session: sessions[target.tabID])
         let activeWorkspaceID = workspaceManager?.activeWorkspaceID
         let foregroundCarrier = workspaceManager?.composeTab(with: target.tabID)
@@ -45,7 +45,7 @@ extension AgentModeViewModel {
         host.w25SetOptimisticDraft(.init(text: "", restorationSequence: sequence), for: target.tabID)
         host.w25EnqueueDraftOp { host in
             continuation.yield(host.w25SendComposerInput(
-                attempt, acknowledgingThrough: sequence, waits: waits, admission: admission,
+                attempt, acknowledgingThrough: sequence, queueAdmission: queueAdmission,
                 presentationRejection: presentationRejection,
                 foregroundDraftCarrierProvider: { workspaceID, tabID in
                     guard activeWorkspaceID == workspaceID, foregroundCarrier?.id == tabID else { return nil }

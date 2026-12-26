@@ -39,9 +39,7 @@ final class AgentComposerQueueTests: XCTestCase {
         let firstQueued = await Task { @MainActor in
             let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
             actions.storeDraft(tab, "first", 0)
-            return await Self.outcome(of: vm.moveComposerInputToQueue(
-                target, text: "first", acknowledgingThrough: 0, delivery: .steerWhenReady
-            ))
+            return await Self.outcome(of: Self.queue(vm, target, "first", delivery: .steerWhenReady))
         }.value
         XCTAssertEqual(firstQueued, .queued)
         let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromote: { vm.test_runtimeHost.w25CanPromoteQueuedComposerMessage($0, for: session) }).first)
@@ -58,11 +56,13 @@ final class AgentComposerQueueTests: XCTestCase {
             let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
             let restored = actions.loadDraft(tab)
             actions.storeDraft(tab, restored.text, restored.restorationSequence)
-            let queued = await Self.outcome(of: actions.queueMessage(target, restored.text, restored.restorationSequence))
-            return (restored.text, queued)
+            let isTaken = actions.queueMessage(target, restored.text, restored.restorationSequence)
+            await vm.w25_drainPendingDraftWrites()
+            return (restored.text, isTaken)
         }.value
         XCTAssertEqual(restoredText, "first")
-        XCTAssertEqual(reQueued, .queued)
+        XCTAssertTrue(reQueued)
+        XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), ["first"])
         let secondQueued = await vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "second")
         XCTAssertEqual(secondQueued, .queued)
         storeDraft(vm, tabID: tab, "newer")
@@ -110,6 +110,20 @@ final class AgentComposerQueueTests: XCTestCase {
 
     private let unreadableTag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
 
+    /// Nil if the editor keeps the text.
+    @MainActor
+    private static func queue(
+        _ vm: AgentModeViewModel, _ target: AgentComposerSubmitTarget, _ text: String,
+        delivery: AgentQueuedComposerTurn.Delivery = .afterTurn
+    ) -> AsyncStream<AgentModeViewModel.QueueComposerMessageResult>? {
+        let (results, continuation) = AsyncStream<AgentModeViewModel.QueueComposerMessageResult>.makeStream()
+        let isTaken = vm.moveComposerInputToQueue(target, text: text, acknowledgingThrough: 0, delivery: delivery) { result in
+            continuation.yield(result)
+            continuation.finish()
+        }
+        return isTaken ? results : nil
+    }
+
     @MainActor
     private static func outcome(
         of results: AsyncStream<AgentModeViewModel.QueueComposerMessageResult>?
@@ -130,7 +144,7 @@ final class AgentComposerQueueTests: XCTestCase {
             let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
             let result = await Task { @MainActor in
                 vm.addPendingTaggedFile(tabID: tab, relativePath: "Before.swift")
-                let results = vm.moveComposerInputToQueue(target, text: "run", acknowledgingThrough: 0, delivery: delivery)
+                let results = Self.queue(vm, target, "run", delivery: delivery)
                 vm.addPendingTaggedFile(tabID: tab, relativePath: "After.swift")
                 vm.storeDraftText(for: tab, "run tests")
                 return await Self.outcome(of: results)
@@ -167,7 +181,7 @@ final class AgentComposerQueueTests: XCTestCase {
                     let result = await submission.value
                     return result == .blocked(message: "") && !vm.ui.composer.hasPendingSubmission(tabID: tab)
                 }
-                let results = vm.moveComposerInputToQueue(target, text: "run", acknowledgingThrough: 0, delivery: .afterTurn)
+                let results = Self.queue(vm, target, "run")
                 vm.storeDraftText(for: tab, newer)
                 guard case .refused = await Self.outcome(of: results) else { return false }
                 return true
@@ -328,9 +342,7 @@ final class AgentComposerQueueTests: XCTestCase {
                     XCTAssertTrue(host.w25ReturnReply("mine", to: session, sessionID: ownBinding.sessionID), label)
                 } else {
                     let result = await Task { @MainActor in
-                        await Self.outcome(of: vm.moveComposerInputToQueue(
-                            target, text: "mine", acknowledgingThrough: 0, delivery: .afterTurn
-                        ))
+                        await Self.outcome(of: Self.queue(vm, target, "mine"))
                     }.value
                     guard case .refused = result else { return XCTFail("\(label): \(String(describing: result))") }
                 }
@@ -378,9 +390,7 @@ final class AgentComposerQueueTests: XCTestCase {
                 guard let paste = vm.beginDraftAttachmentIntake(tabID: tab) else { return false }
                 defer { paste.cancel() }
                 if send == "Queue" {
-                    let results = vm.moveComposerInputToQueue(
-                        target, text: "look at this", acknowledgingThrough: 0, delivery: .afterTurn
-                    )
+                    let results = Self.queue(vm, target, "look at this")
                     guard case .refused = await Self.outcome(of: results) else { return false }
                     return true
                 }
@@ -414,9 +424,7 @@ final class AgentComposerQueueTests: XCTestCase {
             let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
             guard let attach = actions.prepareFileAttachment(tab) else { return false }
             let fileImport = attach([file])
-            let results = vm.moveComposerInputToQueue(
-                target, text: "look at this", acknowledgingThrough: 0, delivery: .afterTurn
-            )
+            let results = Self.queue(vm, target, "look at this")
             let result = await Self.outcome(of: results)
             await fileImport.value
             guard case .refused = result else { return false }
@@ -439,7 +447,7 @@ final class AgentComposerQueueTests: XCTestCase {
         let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
         let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
         let isRight = await Task { @MainActor in
-            let results = vm.moveComposerInputToQueue(target, text: "first", acknowledgingThrough: 0, delivery: .afterTurn)
+            let results = Self.queue(vm, target, "first")
             let paste = vm.beginDraftAttachmentIntake(tabID: tab)
             defer { paste?.cancel() }
             let result = await Self.outcome(of: results)

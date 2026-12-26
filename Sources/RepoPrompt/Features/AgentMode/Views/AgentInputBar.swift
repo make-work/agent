@@ -26,10 +26,10 @@ struct AgentComposerActions {
         case rejected(AgentSessionComposerSubmitClaimRejection)
     }
 
-    /// Takes the text at once. Nil leaves it in the editor, which shows a chat that this tab no longer has.
+    /// Takes the text at once. False leaves it in the editor, which shows a chat that this tab no longer has.
     var queueMessage: (
         _ target: AgentComposerSubmitTarget, _ text: String, _ acknowledgedSequence: UInt64
-    ) -> AsyncStream<AgentModeViewModel.QueueComposerMessageResult>? = { _, _, _ in nil }
+    ) -> Bool = { _, _, _ in false }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) async -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) async -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }

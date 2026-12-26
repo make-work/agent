@@ -45,23 +45,21 @@ extension AgentModeViewModel {
 
     /// Moves the composer's input into one queue entry. This takes its turn in the draft order: every edit made
     /// until now belongs to the message, every later one to the next draft. A refusal returns the text.
-    /// Nil moves nothing, because the editor shows a chat that this tab no longer has.
+    /// False moves nothing, because the editor shows a chat that this tab no longer has.
     func moveComposerInputToQueue(
         _ target: AgentComposerSubmitTarget, text: String, acknowledgingThrough sequence: UInt64,
-        delivery: AgentQueuedComposerTurn.Delivery
-    ) -> AsyncStream<QueueComposerMessageResult>? {
+        delivery: AgentQueuedComposerTurn.Delivery, completion: @escaping @Sendable (QueueComposerMessageResult) -> Void = { _ in }
+    ) -> Bool {
         let host = runtimeHost
-        guard sequence >= host.w25CachedDraftState(for: target.tabID).replacementSequence else { return nil }
+        guard sequence >= host.w25CachedDraftState(for: target.tabID).replacementSequence else { return false }
         let admission = w25MakeQueueAdmission(for: target.tabID)
-        let (results, continuation) = AsyncStream<QueueComposerMessageResult>.makeStream()
         host.w25SetOptimisticDraft(.init(text: "", restorationSequence: sequence), for: target.tabID)
         host.w25EnqueueDraftOp { host in
-            continuation.yield(host.w25QueueComposerInput(
+            completion(host.w25QueueComposerInput(
                 text, for: target, acknowledgingThrough: sequence, delivery: delivery, admission: admission
             ))
-            continuation.finish()
         }
-        return results
+        return true
     }
 
     @discardableResult

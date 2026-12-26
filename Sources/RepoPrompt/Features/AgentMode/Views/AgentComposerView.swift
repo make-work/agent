@@ -798,7 +798,7 @@ struct AgentComposerView: View, Equatable {
         guard !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || hasPendingAttachments || props.hasSelectedWorkflow
         else { return false }
-        guard actions.queueMessage(target, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) != nil else {
+        guard actions.queueMessage(target, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) else {
             showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
             return true
         }
