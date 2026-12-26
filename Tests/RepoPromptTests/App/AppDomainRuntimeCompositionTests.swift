@@ -3103,6 +3103,43 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testPresentedReplySupersededDuringAdmissionReportsOnceWithoutAppending() async throws {
+        let (_, host, session, _, route) = try await makeDetachedNotificationFixture()
+        let marker = await AgentSessionActor.run {
+            session.runState = .completed
+            host.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+            return AgentNotificationTurnMarker.make(from: session)
+        }
+        let request = AgentNotificationActionRequest(
+            notificationKind: .turnComplete, tabID: route.tabID, sessionID: route.sessionID,
+            interaction: nil, action: .reply, userText: "late reply", turnMarker: marker
+        )
+        var preferences = NotificationPreferences.defaults
+        preferences.replyFromCompletion = true
+        var failures = 0
+        let outcome = await host.w25DispatchPresentedNotificationAction(
+            request, preferences: preferences, approvalStore: ApplyEditsApprovalStore(),
+            isTerminating: {
+                // Another turn finishes during the first hop after notification validation.
+                await AgentSessionActor.run {
+                    if AgentNotificationTurnMarker.make(from: session) == marker {
+                        session.appendItem(.user("newer", sequenceIndex: session.nextSequenceIndex))
+                    }
+                }
+                return false
+            },
+            replyWasNotConfirmed: { @MainActor in failures += 1 }
+        )
+        XCTAssertEqual(outcome, .applied)
+        try await AsyncTestWait.waitUntil("reply failure reported") { failures > 0 }
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.text, "newer")
+            XCTAssertFalse(session.items.contains { $0.text == "late reply" })
+        }
+        XCTAssertEqual(failures, 1)
+    }
+
+    @MainActor
     func testNotificationReplyReachesDetachedInstructionWaitOrReportsThatItDidNot() async throws {
         let (_, host, session, command, route) = try await makeDetachedNotificationFixture()
         let (links, attemptBox) = try await AgentSessionActor.run {
