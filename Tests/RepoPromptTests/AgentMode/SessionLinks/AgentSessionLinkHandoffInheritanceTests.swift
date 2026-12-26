@@ -6753,6 +6753,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             let task = try XCTUnwrap(pending)
                             let result = await task.value
                             XCTAssertEqual(result, .blocked(message: expected))
+                            try await AsyncTestWait.waitUntil("the restored switch refusal notice is shown") {
+                                vm.draftRestorationEvent?.message == expected
+                            }
                             XCTAssertEqual(vm.draftRestorationEvent?.message, expected)
                         }
                         XCTAssertEqual(starts, 0)
