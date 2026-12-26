@@ -132,19 +132,13 @@ package enum AgentComposerDraftRestorationReducer {
         return restoredText + "\n" + existingText
     }
 
+    /// Only the sequence tells what the editor has seen. Equal text can be the same words typed again.
     package static func apply(
         _ operation: AgentComposerDraftRestorationOperation,
         to currentLocalText: String,
         acknowledgedSequence: UInt64
     ) -> String {
-        let missingFragments = operation.fragments.filter { $0.sequence > acknowledgedSequence }
-        guard !missingFragments.isEmpty else { return currentLocalText }
-        if currentLocalText == operation.composedDraftText
-            || currentLocalText == operation.draftTextBeforeRestoration
-        {
-            return operation.composedDraftText
-        }
-        return missingFragments.reduce(currentLocalText) { text, fragment in
+        operation.fragments.filter { $0.sequence > acknowledgedSequence }.reduce(currentLocalText) { text, fragment in
             compose(restoredText: fragment.text, above: text)
         }
     }

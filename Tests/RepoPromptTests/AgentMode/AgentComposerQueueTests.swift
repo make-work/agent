@@ -145,7 +145,8 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testRefusedQueueAndWaitingReturnGiveTheTextBackOnceAboveNewerTyping() async throws {
-        for waits in [false, true] {
+        // The next message can be the same words. It is still a second message.
+        for (waits, newer) in [(false, "run tests"), (true, "run tests"), (false, "run"), (true, "run")] {
             let fixture = try await makeBusyFixture()
             defer { fixture.cleanUp() }
             let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
@@ -162,18 +163,29 @@ final class AgentComposerQueueTests: XCTestCase {
                     guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
                         attempt, text: "run", active: false, presentationStore: vm.ui.composer, waits: true
                     ) else { return false }
-                    vm.storeDraftText(for: tab, "run tests")
+                    vm.storeDraftText(for: tab, newer)
                     let result = await submission.value
                     return result == .blocked(message: "") && !vm.ui.composer.hasPendingSubmission(tabID: tab)
                 }
                 let results = vm.moveComposerInputToQueue(target, text: "run", acknowledgingThrough: 0, delivery: .afterTurn)
-                vm.storeDraftText(for: tab, "run tests")
+                vm.storeDraftText(for: tab, newer)
                 guard case .refused = await Self.outcome(of: results) else { return false }
                 return true
             }.value
             XCTAssertTrue(wasRefused)
             await vm.w25_drainPendingDraftWrites()
-            XCTAssertEqual(session.draftText, "run\nrun tests")
+            XCTAssertEqual(session.draftText, "run\n\(newer)")
+            try await AsyncTestWait.waitUntil("the editor hears of the return") {
+                await MainActor.run { vm.draftRestorationEvent?.operation != nil }
+            }
+            let event = await MainActor.run { vm.draftRestorationEvent?.operation }
+            let operation = try XCTUnwrap(event)
+            let displayed = AgentComposerDraftRestorationReducer.apply(operation, to: newer, acknowledgedSequence: 0)
+            XCTAssertEqual(displayed, "run\n\(newer)")
+            let sequence = try XCTUnwrap(operation.fragments.last?.sequence)
+            await MainActor.run { vm.storeDraftText(for: tab, displayed, acknowledgingThrough: sequence) }
+            await vm.w25_drainPendingDraftWrites()
+            XCTAssertEqual(session.draftText, "run\n\(newer)")
             XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
             XCTAssertTrue(session.pendingInstructions.isEmpty)
             XCTAssertNil(session.activeComposerSubmitAttempt)
