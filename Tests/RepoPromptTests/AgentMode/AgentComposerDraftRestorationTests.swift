@@ -177,6 +177,33 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(otherPending, ["X"])
     }
 
+    func testReloadBeforeDraftDrainOnlyAcknowledgesVisibleReturns() async throws {
+        let vm = await makeViewModel()
+        let tab = UUID()
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        await restoreDraft(on: vm, tabID: tab, text: "Returned", message: "", strategy: .prependAlways)
+        let operation = try XCTUnwrap(vm.draftRestorationEvent?.operation)
+
+        // Reserve the drain so the remount sees the editor write before it reaches the writer.
+        await vm.w25_drainPendingDraftWrites()
+        vm.runtimeHost.w25SnapshotCache.withLock { $0.isDraftDrainScheduled = true }
+        actions.storeDraft(tab, "Typing", 0)
+        let loaded = actions.loadDraft(tab)
+        XCTAssertEqual(loaded.text, "Typing")
+        XCTAssertEqual(loaded.restorationSequence, 0)
+        await vm.w25_drainPendingDraftWrites()
+        actions.storeDraft(tab, loaded.text, loaded.restorationSequence)
+        await vm.w25_drainPendingDraftWrites()
+        XCTAssertEqual(vm.runtimeHost.w25CachedDraftText(for: tab), "Returned\nTyping")
+
+        let displayed = AgentComposerDraftRestorationReducer.apply(
+            operation, to: loaded.text, acknowledgedSequence: loaded.restorationSequence
+        )
+        try actions.storeDraft(tab, displayed, XCTUnwrap(operation.fragments.last?.sequence))
+        await vm.w25_drainPendingDraftWrites()
+        XCTAssertEqual(actions.loadDraft(tab).text, "Returned\nTyping")
+    }
+
     func testLoadingDraftBetweenTwoRefusalsPreservesBothRecoverySequences() async throws {
         let vm = await makeViewModel()
         let tab = UUID(), other = UUID()

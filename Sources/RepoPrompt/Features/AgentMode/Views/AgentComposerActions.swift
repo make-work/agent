@@ -137,19 +137,18 @@ extension AgentComposerActions {
             },
             loadDraft: { tabID in
                 guard isCurrent() else { return .init(text: "", restorationSequence: 0) }
-                let cached = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID)
-                let text = !cached.snapshot.text.isEmpty
-                    ? cached.snapshot.text
-                    : (agentModeVM.tabDraftText[tabID]?.text
-                        ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
-                        ?? "")
-                let restorationSequence = cached.snapshot.restorationSequence
+                let snapshot = agentModeVM.runtimeHost.w25CachedDraftState(
+                    for: tabID,
+                    fallbackText: agentModeVM.tabDraftText[tabID]?.text
+                        ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText ?? ""
+                ).snapshot
+                let restorationSequence = snapshot.restorationSequence
                 if restorationSequence > 0 {
                     agentModeVM.runtimeHost.w25EnqueueDraftOp { host in
                         host.w25AcknowledgeDraftLedger(tabID: tabID, through: restorationSequence)
                     }
                 }
-                return AgentComposerDraftSnapshot(text: text, restorationSequence: restorationSequence)
+                return AgentComposerDraftSnapshot(text: snapshot.text, restorationSequence: restorationSequence)
             },
             send: { attempt, text in
                 guard isCurrent() else { return .rejected(.missingSession) }

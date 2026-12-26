@@ -88,7 +88,7 @@ extension AgentModeViewModel {
     /// overwrite a recovery that has not reached the editor yet.
     func storeDraftText(for tabID: UUID, _ text: String, acknowledgingThrough sequence: UInt64 = 0) {
         let host = runtimeHost
-        host.w25SetOptimisticDraftText(text, for: tabID)
+        host.w25SetOptimisticDraft(.init(text: text, restorationSequence: sequence), for: tabID)
         let onDraftTextChange: @Sendable (UUID, String) -> Void = { [weak self] tabID, previousText in
             Task { @MainActor [weak self] in
                 self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
