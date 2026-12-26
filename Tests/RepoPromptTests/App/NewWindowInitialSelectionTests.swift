@@ -1057,7 +1057,7 @@ import XCTest
                 }
 
                 @MainActor func openWindow() async throws -> WindowState {
-                    let window = f.makeWindow()
+                    let window = f.makeWindow(intent: .empty, registry: registry)
                     await window.workspaceManager.awaitInitialized()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                     registry.allWindows.append(window)
@@ -1131,13 +1131,27 @@ import XCTest
                 XCTAssertEqual(mismatch.differences.map(\.placement?.tabID), [tabs[0].id])
 
                 let second = try await openWindow()
-                try await enter(workspace, in: second)
-                try await assertAgreement(after: "opening the same project twice", showing: [tabs[0], tabs[0]])
+                try await enter(other, in: second)
+                try await assertAgreement(after: "opening another project", showing: [tabs[0], otherTab])
+                let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                first.nsWindow = native
+                defer { withExtendedLifetime(native) { first.nsWindow = nil } }
+                let reopened = await second.workspaceManager.openWorkspaceFromLibrary(workspace)
+                XCTAssertEqual(reopened, .switched)
+                XCTAssertGreaterThan(native.fronts, 0)
+                XCTAssertEqual(first.workspaceManager.activeWorkspaceID, workspace.id)
+                XCTAssertEqual(second.workspaceManager.activeWorkspaceID, other.id)
+                try await assertAgreement(after: "revealing the existing project", showing: [tabs[0], otherTab])
                 let windows = try XCTUnwrap(registry.sessionLinkWindowReports(against: index.snapshot))
-                let sessionID = try XCTUnwrap(tabs[0].activeAgentSessionID)
-                XCTAssertEqual(
-                    SessionLinkPlacementIndex.compare(index.snapshot, windows: windows).duplicateOpenCounts[sessionID], 2
+                XCTAssertTrue(SessionLinkPlacementIndex.compare(index.snapshot, windows: windows).duplicateOpenCounts.isEmpty)
+
+                // The diagnostic must still catch duplicate reports from a legacy session.
+                let owner = try XCTUnwrap(windows.first { $0.windowID == first.windowID })
+                let duplicate = SessionLinkPlacementIndex.WindowReport(
+                    windowID: second.windowID, workspaceID: owner.workspaceID, placements: owner.placements, isSettled: true
                 )
+                let sessionID = try XCTUnwrap(tabs[0].activeAgentSessionID)
+                XCTAssertEqual(SessionLinkPlacementIndex.compare(index.snapshot, windows: [owner, duplicate]).duplicateOpenCounts[sessionID], 2)
 
                 let sampled = samples
                 index.scheduleComparison()
@@ -2360,7 +2374,11 @@ import XCTest
                     releasedWriter.withLock { $0 = true }
 
                     await window.promptManager.switchComposeTab(foreground.id)
-                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
+                    let completed = projection()
+                    let completedRow = try XCTUnwrap(completed.filteredSessions.first { $0.tabID == lane.id })
+                    XCTAssertEqual(completedRow.sessionID, sessionID)
+                    XCTAssertEqual(viewModel.sidebarRunState(for: completedRow, in: completed), .completed)
+                    XCTAssertEqual(completedRow.searchFieldSource.runState, .completed)
                     await AgentSessionActor.run { writer.session.runState = .failed }
                     try await AsyncTestWait.waitUntil("a background failure raises sidebar attention") {
                         sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == .failed
@@ -2419,9 +2437,10 @@ import XCTest
                     return await linksHost.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: preparingReplacement)
                 }
                 endedPreparation = true
-                let hasSnapshot = await MainActor.run { transcript.snapshot != nil }
-                XCTAssertTrue(hasSnapshot)
-                linksHost.endPreparedOversightPreparation(sessionID)
+                await MainActor.run {
+                    XCTAssertNotNil(transcript.snapshot)
+                    WindowStatesManager.shared.endPreparedOversightPreparation(sessionID)
+                }
                 _ = await linksHost.releasePreparedOversightOwnerForVisit(sessionID: sessionID)
                 do {
                     try await AsyncTestWait.waitUntil("writer release delivered during handoff") {
@@ -2451,19 +2470,36 @@ import XCTest
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Child workspace")
             workspace.composeTabs = [foreground, lane]
             workspace.activeComposeTabID = childSelectedOnEntry ? lane.id : foreground.id
-            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
+            let other = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
+            let system = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            try await Fixture.run(seeds: [system, other, workspace]) { fixture in
                 try await fixture.withScopedRuntime {
-                    let first = fixture.makeWindow()
-                    let second = fixture.makeWindow()
-                    for window in [first, second] {
+                    let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.base.appendingPathComponent("windows.json"))
+                    let first = fixture.makeWindow(intent: .empty, registry: registry)
+                    let second = fixture.makeWindow(intent: .empty, registry: registry)
+                    for window in [second, first] {
                         await window.workspaceManager.awaitInitialized()
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                        registry.registerWindowState(window)
                     }
-                    // Cover both a local tab visit and opening the workspace with the live child
-                    // already selected. In the latter case its writer must predate both windows' visits.
+                    defer {
+                        registry.unregisterWindowState(second)
+                        registry.unregisterWindowState(first)
+                    }
+                    registry.loadWindowRestoreSessionIfNeeded()
+                    let otherOpened = await second.workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+                    XCTAssertTrue(otherOpened.didSwitch)
+                    let adopted = await second.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                    XCTAssertTrue(adopted)
+                    fixture.ownAgentHostForCleanup(second.agentModeViewModel.runtimeHost)
+                    second.promptManager.promptText = "other draft"
+
+                    // Cover both a local tab visit and opening the project with the child already selected.
                     if !childSelectedOnEntry {
                         let switched = await first.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                         XCTAssertTrue(switched.didSwitch)
+                        let ready = await first.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                        XCTAssertTrue(ready)
                     }
                     let active = try XCTUnwrap(first.workspaceManager.workspace(withID: workspace.id))
                     XCTAssertEqual(active.activeComposeTabID, workspace.activeComposeTabID)
@@ -2512,35 +2548,55 @@ import XCTest
                             }
                         }
                     }
-                    let route = AgentSessionDeepLinkRoute(
-                        workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID, interactionID: approval.id
-                    )
-                    for window in [first, second] {
-                        let model = window.agentModeViewModel
-                        model.setAgentModeActive(true)
-                        let routed = await window.routeToAgentSession(route, validatedWorkspace: active)
-                        fixture.ownAgentHostForCleanup(model.runtimeHost)
-                        XCTAssertFalse(model.runtimeHost === writerHost, "A child host cannot own the entire window")
-                        let (hasPresenter, isCurrent) = await AgentSessionActor.run {
-                            (writer.scope.presentation.hasPresenter(for: writer.session), writer.isCurrent)
-                        }
-                        XCTAssertFalse(hasPresenter)
-                        XCTAssertTrue(isCurrent)
+                    let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: fixture.runtime.workspaceStore)
+                    let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                    first.nsWindow = native
+                    defer { withExtendedLifetime(native) { first.nsWindow = nil } }
+                    let firstVM = first.agentModeViewModel
+                    firstVM.setAgentModeActive(true)
+                    @MainActor func openQuestion(hint: WindowState) async throws -> AgentWindowSessionProjection {
+                        let route = AgentSessionDeepLinkRoute(
+                            windowID: hint.windowID, workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID, interactionID: approval.id
+                        )
+                        var revealed: [UUID] = []
+                        let observation = firstVM.notificationAttention.revealRequests.sink { revealed.append($0) }
+                        defer { observation.cancel() }
+                        let fronts = native.fronts
+                        let routed = await router.route(agentSession: route)
+                        fixture.ownAgentHostForCleanup(firstVM.runtimeHost)
                         XCTAssertEqual(routed, .routed)
-                        XCTAssertTrue(model.isAgentSessionDisplayed(tabID: lane.id, sessionID: sessionID))
-                        XCTAssertNil(model.sessions[lane.id])
+                        XCTAssertGreaterThan(native.fronts, fronts)
+                        XCTAssertEqual(revealed, [lane.id])
+                        XCTAssertTrue(firstVM.isAgentSessionDisplayed(tabID: lane.id, sessionID: sessionID))
+                        XCTAssertNil(firstVM.sessions[lane.id])
+                        XCTAssertFalse(firstVM.runtimeHost === writerHost, "A child host cannot own the entire window")
+                        await AgentSessionActor.run {
+                            XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
+                            XCTAssertTrue(writer.isCurrent)
+                        }
+                        XCTAssertEqual(second.workspaceManager.activeWorkspaceID, other.id)
+                        XCTAssertNil(second.workspaceManager.pendingWorkspaceSwitchBlockedNotice)
+                        XCTAssertEqual(second.promptManager.promptText, "other draft")
+                        return try XCTUnwrap(firstVM.ui.sharedSession.current)
                     }
-                    let activeReader = try XCTUnwrap(first.agentModeViewModel.ui.sharedSession.current)
-                    let hidden = second.agentModeViewModel
-                    let oldReader = try XCTUnwrap(hidden.ui.sharedSession.current)
-                    activeReader.draft.text = "first reader"
-                    oldReader.draft.text = "second reader"
-                    hidden.setAgentModeActive(false)
+                    let oldReader = try await openQuestion(hint: childSelectedOnEntry ? first : second)
+                    oldReader.draft.text = "first reader"
+                    firstVM.setAgentModeActive(false)
                     oldReader.submitApprovalDecision(requestID: approval.id, decision: .decline)
                     let pendingAfterHiddenDecline = await AgentSessionActor.run { writer.session.pendingApproval?.id }
                     XCTAssertEqual(pendingAfterHiddenDecline, approval.id)
-                    let inactiveSend = await oldReader.send("second reader")
+                    let inactiveSend = await oldReader.send("first reader")
                     guard case .blocked = inactiveSend else { return XCTFail("A hidden reader must not send") }
+
+                    // The other window's hint must return to the owner, even when another tab is selected.
+                    firstVM.setAgentModeActive(true)
+                    await first.promptManager.switchComposeTab(foreground.id)
+                    XCTAssertEqual(first.promptManager.activeComposeTabID, foreground.id)
+                    let activeReader = try await openQuestion(hint: second)
+                    XCTAssertFalse(activeReader === oldReader)
+                    XCTAssertFalse(oldReader.isCurrent())
+                    XCTAssertTrue(activeReader.isCurrent())
+                    XCTAssertEqual(activeReader.draft.text, "first reader")
                     if lateCleanup {
                         let transcript = activeReader.transcript
                         let targetID = transcript.writerIdentity.sessionID
@@ -2563,7 +2619,6 @@ import XCTest
                         manager.endPreparedOversightPreparation(sessionID)
                         held.withLock { $0 = false }
                     }
-                    let firstVM = first.agentModeViewModel
                     try await AsyncTestWait.waitUntil("visible reader takes over after release", timeout: 15) {
                         await AgentSessionActor.run {
                             firstVM.test_sessions[lane.id]?.hasLoadedPersistedState == true
@@ -2574,17 +2629,20 @@ import XCTest
                         let sawRelease = await AgentSessionActor.run { visit.sawRelease }
                         XCTAssertEqual(sawRelease, true)
                     }
-                    XCTAssertNil(hidden.sessions[lane.id])
-                    hidden.setAgentModeActive(true)
-                    let successor = try XCTUnwrap(hidden.ui.sharedSession.current)
-                    XCTAssertFalse(successor === oldReader)
-                    XCTAssertTrue(successor.isCurrent())
-                    XCTAssertFalse(oldReader.isCurrent())
-                    XCTAssertFalse(successor.isRetainedSession)
-                    XCTAssertEqual(successor.draft.text, "second reader")
-                    let firstDraftText = await AgentSessionActor.run { firstVM.test_drafts.text(for: lane.id) }
-                    XCTAssertEqual(firstDraftText, "first reader")
-                    XCTAssertNil(hidden.sessions[lane.id])
+                    XCTAssertNil(firstVM.ui.sharedSession.current)
+                    XCTAssertFalse(activeReader.isCurrent())
+                    await AgentSessionActor.run {
+                        guard case let .unique(successor) = AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: active.id, sessionID: sessionID) else {
+                            return XCTFail("Expected one writer after handoff")
+                        }
+                        XCTAssertFalse(writer.isCurrent)
+                        XCTAssertTrue(successor.isCurrent)
+                        XCTAssertTrue(successor.session === firstVM.test_sessions[lane.id])
+                        XCTAssertTrue(successor.session.permitsBoundOperationAndSave)
+                        XCTAssertEqual(firstVM.test_drafts.text(for: lane.id), "first reader")
+                    }
+                    XCTAssertNil(second.agentModeViewModel.sessions[lane.id])
+                    XCTAssertEqual(second.promptManager.promptText, "other draft")
                 }
             }
         }
@@ -4073,6 +4131,10 @@ import XCTest
                 if rejected {
                     guard case .blocked = result else { return XCTFail("Expected refusal") }
                     XCTAssertEqual(window.abandonedRestoreCount, 1)
+                    let retained = registry.captureCurrentSessionForTesting().windows.filter { $0.workspaceID == Fixture.requestedID }
+                    XCTAssertEqual(retained.map(\.sceneID), [window.sceneID])
+                    XCTAssertEqual(retained.first?.workspaceInstanceNumber, 1)
+
                     let fresh = f.makeWindow(intent: .empty, registry: registry)
                     registry.registerWindowState(fresh)
                     defer { registry.unregisterWindowState(fresh) }
@@ -4084,9 +4146,10 @@ import XCTest
                     let opened = await freshManager.requestWorkspaceSwitch(to: workspace)
                     XCTAssertTrue(opened.didSwitch)
                     let rows = registry.captureCurrentSessionForTesting().windows.filter { $0.workspaceID == Fixture.requestedID }
-                    XCTAssertEqual(rows.count, 2)
-                    XCTAssertEqual(rows.first { $0.sceneID == window.sceneID }?.workspaceInstanceNumber, 1)
-                    XCTAssertEqual(rows.first { $0.sceneID == fresh.sceneID }?.workspaceInstanceNumber, 2)
+                    XCTAssertEqual(rows.map(\.sceneID), [fresh.sceneID], "The live owner supersedes the retained scene")
+                    XCTAssertEqual(rows.first?.workspaceInstanceNumber, 2)
+                    XCTAssertNil(manager.activeWorkspaceID)
+                    XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
                 } else {
                     XCTAssertFalse(window.restoreLifetime.hasAcceptedRestore)
                 }
