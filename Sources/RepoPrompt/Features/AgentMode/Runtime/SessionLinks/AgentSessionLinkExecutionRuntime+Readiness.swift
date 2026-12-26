@@ -7,6 +7,10 @@ extension AgentSessionLinkExecutionRuntime {
         AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session)
     }
 
+    static func providerSwitchDelivery(_ session: TabSession) -> AgentProviderSwitchDelivery? {
+        AgentSessionLinkDeliveryReadiness.providerSwitchDelivery(session)
+    }
+
     static func providerSwitchUnconfirmed(_ session: TabSession) -> Bool {
         AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session)
     }

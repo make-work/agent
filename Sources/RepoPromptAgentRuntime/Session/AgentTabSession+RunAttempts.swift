@@ -188,23 +188,6 @@ package extension AgentTabSession {
         return endRunAttempt(ifCurrent: ownership, source: source)
     }
 
-    /// Makes a staged handover ready again after a start that ended before a provider claimed it.
-    /// A claimed handover may have been sent, so it keeps waiting for the user's review.
-    /// - Parameter endedAttempt: the run attempt that carried it, or nil if none began.
-    /// - Returns: whether it changed and needs a save.
-    @discardableResult
-    func restoreUnclaimedProviderSwitch(endedAttempt: AgentRunOwnership?) -> Bool {
-        guard pendingHandoff.providerSwitchDelivery == .sending, pendingHandoff.isStagedForSend,
-              let proof = pendingHandoff.providerSwitchDispatch,
-              proof.dispatchID == nil, proof.runOwnership == endedAttempt,
-              proof.binding == currentRestorationBindingToken else { return false }
-        pendingHandoff.providerSwitchDelivery = .ready
-        pendingHandoff.isStagedForSend = false
-        pendingHandoff.providerSwitchDispatch = nil
-        isDirty = true
-        return true
-    }
-
     private func noteQuietProgress(
         _ acceptance: AgentRunProgressAcceptance,
         kind: AgentRunLivenessSignalKind,

@@ -564,10 +564,6 @@ package extension AgentRunCoreHooks {
                 session.waitingPrompt = nil
                 session.runState = terminalState
                 _ = session.endRunAttempt(ifCurrent: ownership, source: source)
-                // The commit saves this. Codex decides itself which of its failed starts can be undone.
-                if terminalState != .completed, session.selectedAgent != .codexExec {
-                    session.restoreUnclaimedProviderSwitch(endedAttempt: ownership)
-                }
             },
             retainProcessRunIdentity: { runID, terminalTurnID in
                 AgentModeProcessRunIdentity.retainProcessRunID(

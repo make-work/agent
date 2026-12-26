@@ -1155,9 +1155,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await assertCodexSwitchStartup(.replacedDuringRefresh)
     }
 
+    func testCodexSwitchRouteRefusalLeavesHandoverForTheNextSend() async throws {
+        try await assertCodexSwitchStartup(.routeUnavailable)
+    }
+
     private enum SwitchStartup {
         case rejected, timeout, stopped, staleGeneration, newerDraft, replacedWriter, saveFailure
-        case rejectedReplacement, guidance, replacedDuringRefresh
+        case rejectedReplacement, guidance, replacedDuringRefresh, routeUnavailable
     }
 
     private struct SwitchRefresh: CodexManagedAuthRecovering {
@@ -1199,12 +1203,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         case .timeout: .startTimeout
         case .stopped, .staleGeneration, .newerDraft, .replacedWriter: .suspendedDiscoveryFailure(gate)
         case .rejectedReplacement, .guidance, .replacedDuringRefresh: .startupAuthFailure
+        case .routeUnavailable: .success("unrouted-thread")
         }
         let guidance = scenario == .guidance ? "Fixture requires an explicit sign-in." : nil
         let refresh = SwitchRefresh(gate: scenario == .replacedDuringRefresh ? gate : nil, guidance: guidance)
         let retry = WedgeFakeCodexController.Response.success("retried-thread")
         let fixture = try await makeCanonicalSwitchSubmissionFixture(
-            plans: scenario == .rejectedReplacement ? [[response], [.discoveryFailure, retry], [retry]] : [[response, retry], [retry]],
+            plans: scenario == .rejectedReplacement ? [[response], [.discoveryFailure, retry], [retry]] : [[response, retry, retry], [retry, retry], [retry]],
             authRecovery: refresh
         )
         let vm = fixture.viewModel
@@ -1281,6 +1286,11 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             let submission = await vm.executePresentedComposerSubmitAttempt(text: draft, claim: claim)
             XCTAssertEqual(submission, .submitted)
         }
+        let links = vm.test_linkExecution
+        if scenario == .routeUnavailable {
+            links.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            links.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in nil }
+        }
         try await submitDraft()
         if [.newerDraft, .stopped, .staleGeneration, .replacedWriter, .replacedDuringRefresh].contains(scenario) {
             guard await gate.waitUntilEntered(timeout: 4) else { return XCTFail("Startup did not reach the rejection gate") }
@@ -1324,7 +1334,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 XCTAssertNil(session.agentTask)
             }
         } else {
-            let detail = guidance ?? (scenario == .timeout ? "timed out" : "Tool catalog not ready")
+            let detail = guidance ?? (scenario == .timeout ? "timed out" : scenario == .routeUnavailable ? "route qualification" : "Tool catalog not ready")
             try await AsyncTestWait.waitUntil("Fresh startup failure settles", timeout: 10) {
                 session.items.contains { $0.kind == .error && $0.text.contains(detail) }
                     && session.activeRunOwnership == nil && session.agentTask == nil
@@ -1349,7 +1359,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(session.draftText, text)
             return
         }
-        guard [.rejected, .rejectedReplacement, .guidance].contains(scenario) else {
+        guard [.rejected, .rejectedReplacement, .guidance, .routeUnavailable].contains(scenario) else {
             XCTAssertNil(saveRecorder.readySave)
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
             XCTAssertTrue(session.items.contains { $0.id == rejectedID })
@@ -1377,11 +1387,24 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(session.items.prefix(historyIDs.count).map(\.id), historyIDs)
         XCTAssertFalse(session.items.contains { $0.id == rejectedID })
         XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+        if scenario == .routeUnavailable {
+            // Like a wake, this start has no message to give back.
+            guard case let .success(preparation) = await links.providerSwitchSendAdmission(session: session, input: "wake") else {
+                return XCTFail("A returned handover must be sendable")
+            }
+            _ = await vm.startAgentRun(tabID: session.tabID, initialMessage: "wake", providerSwitchPreparation: preparation)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertEqual(AgentSessionLinkExecutionRuntime.providerSwitchDelivery(session), .ready)
+            XCTAssertTrue(fixture.factory.controllers.allSatisfy { $0.startedTurnCount == 0 })
+            links.test_agentSessionLinkHasActiveOutboundLink = { _ in false }
+        }
         try await submitDraft()
         try await AsyncTestWait.waitUntil("Explicit retry clears the handover", timeout: 10) {
             session.pendingHandoff.providerSwitchDelivery == nil && fixture.factory.controllers.contains { $0.startedTurnCount > 0 }
         }
-        XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), Array(repeating: nil, count: starts + 1))
+        if scenario != .routeUnavailable {
+            XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), Array(repeating: nil, count: starts + 1))
+        }
         XCTAssertEqual(fixture.factory.controllers.reduce(0) { $0 + $1.startedTurnCount }, 1)
         let turns = fixture.factory.controllers.flatMap(\.startedTexts)
         XCTAssertEqual(turns.count, 1)

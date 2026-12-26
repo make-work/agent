@@ -311,6 +311,7 @@ final class ACPIntegratedAgentModeRunner {
                     providerControlCommand: nil,
                     receipt: receipt, providerLaunchInput: providerLaunchInput,
                     makeLease: makeLease,
+                    opening: opening,
                     startOutcome: startOutcome,
                     localComposerCandidate: localComposerCandidate
                 )
@@ -559,6 +560,7 @@ final class ACPIntegratedAgentModeRunner {
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
         makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease,
+        opening: AgentRunOpeningInput? = nil,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         localComposerCandidate: UUID? = nil
     ) {
@@ -611,6 +613,7 @@ final class ACPIntegratedAgentModeRunner {
                 attachmentReservationID: attachmentReservationID,
                 providerControlCommand: providerControlCommand,
                 leaseDisposition: leaseDisposition,
+                opening: opening,
                 startOutcome: startOutcome,
                 localComposerCandidate: localComposerCandidate
             )
@@ -1423,7 +1426,8 @@ final class ACPIntegratedAgentModeRunner {
             runID: runID,
             runAttemptID: runAttemptID,
             controller: controller,
-            attachmentReservationID: attachmentReservationID
+            attachmentReservationID: attachmentReservationID,
+            opening: phase == .setup ? opening : nil
         )
     }
 
@@ -1444,6 +1448,7 @@ final class ACPIntegratedAgentModeRunner {
         attachmentReservationID: UUID?,
         providerControlCommand: AgentProviderControlCommand? = nil,
         leaseDisposition: ProviderControlLeaseDisposition? = nil,
+        opening: AgentRunOpeningInput? = nil,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         localComposerCandidate: UUID? = nil
     ) async {
@@ -1619,7 +1624,8 @@ final class ACPIntegratedAgentModeRunner {
             runID: runID,
             runAttemptID: runAttemptID,
             controller: controller,
-            attachmentReservationID: attachmentReservationID
+            attachmentReservationID: attachmentReservationID,
+            opening: phase == .setup ? opening : nil
         )
     }
 }

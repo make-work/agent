@@ -307,7 +307,6 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.bindingObservation.updateBindings(session)
             }
             if carriesSwitchHandover {
-                startOutcome?.handoverDidNotFit = true
                 let recover = startOutcome?.recoverUnwrittenProviderSwitch
                 startOutcome?.recoverUnwrittenProviderSwitch = nil
                 if let recover {
@@ -952,9 +951,11 @@ extension ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID,
         controller: ACPAgentSessionController,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        opening: AgentRunOpeningInput?
     ) async {
         guard case let .terminal(outcome) = classification.report.result else { return }
+        let opening = Task.isCancelled ? nil : opening
         let terminalState: AgentSessionRunState = switch outcome.kind {
         case .completed:
             .completed
@@ -963,7 +964,7 @@ extension ACPIntegratedAgentModeRunner {
         case .failed:
             .failed
         }
-        await finalize(
+        let revision = await finalize(
             session: session,
             runID: runID,
             runAttemptID: runAttemptID,
@@ -974,8 +975,11 @@ extension ACPIntegratedAgentModeRunner {
             notifyTurnComplete: terminalState == .completed,
             shouldShutdownController: terminalState != .completed && !classification.retainsController,
             retainsController: classification.retainsController,
-            attachmentDisposition: classification.attachmentDisposition
+            attachmentDisposition: opening == nil ? classification.attachmentDisposition : .keepFiles
         )
+        if revision != nil, let opening {
+            hooks.core.returnOpening(opening, session: session, message: "The agent did not start. Your message was restored.")
+        }
     }
 
     func noteACPInput(session: AgentTabSession, owner: AgentRunOwnership, runID: UUID, controller: ACPAgentSessionController) {

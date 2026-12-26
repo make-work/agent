@@ -384,13 +384,6 @@ final class AgentSessionRunStartRuntime {
         }
         guard await owner.mcp.prepareWaitTrackingForRunStart(session: session, stopFence: stopFence) else { return nil }
         guard runInputIsCurrent() else { return nil }
-        // A start that ends before a run attempt takes the staged handover must not strand it.
-        var stagedSwitchIsUnused = false
-        defer {
-            if stagedSwitchIsUnused, writer.isCurrent, session.restoreUnclaimedProviderSwitch(endedAttempt: nil) {
-                owner.persistence.scheduleSave(for: session)
-            }
-        }
         // A lane update has no user-authored base instruction, so every augmentation this applies —
         // skill context, tagged-file expansion, attachment rendering, staged handoff — is user-only
         // work with nothing to act on. Skipping it is what keeps the turn's only new provider input
@@ -399,7 +392,6 @@ final class AgentSessionRunStartRuntime {
         if session.pendingHandoff.providerSwitchDelivery != nil {
             guard directStartOptions.providerControlCommand?.claudeWakeCompaction == nil else { return nil }
             switchMessages = await links.prepareProviderSwitchHandoverForSend(providerSwitchPreparation, session: session, stopFence: stopFence)
-            stagedSwitchIsUnused = switchMessages != nil
             guard inputIsCurrent() else { return nil }
             guard switchMessages != nil else {
                 let message = environment.providerSwitchRefusal(session)
@@ -476,7 +468,6 @@ final class AgentSessionRunStartRuntime {
 
         #if DEBUG
             if await environment.test_startOverride?(session, augmentedInitialMessage, initialMessageForRun) == true {
-                stagedSwitchIsUnused = false
                 guard inputIsCurrent() else { return nil }
                 AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
                 startOutcome?.recordAccepted()
@@ -529,15 +520,9 @@ final class AgentSessionRunStartRuntime {
         }
         candidateTransferred = true
         claudeEventsTransferred = true
-        stagedSwitchIsUnused = false
         let wasActiveBeforeStart = session.runState.isActive
         let startedAt = Date()
         let outcomeRecorder = startOutcome ?? AgentRunStartOutcomeRecorder()
-        if switchMessages != nil, directStartOptions.periodicWakeID != nil || directStartOptions.laneUpdateWakeID != nil {
-            outcomeRecorder.recoverRejectedCodexStart = { ownership, _ in
-                await links.providerSwitchRecoverRejectedCodexStart(session: session, ownership: ownership, inputID: nil)
-            }
-        }
         let outcome = await environment.composition().startRun(
             tabID: tabID,
             session: session,
@@ -555,7 +540,6 @@ final class AgentSessionRunStartRuntime {
             initialUserItemID: directStartOptions.initialUserItemID,
             preparedClaudeEvents: preparedClaudeEvents
         )
-        stagedSwitchIsUnused = switchMessages != nil && !outcomeRecorder.outcome.didStart
         if writer.isCurrent, session.recordRunMetadataIfAccepted(
             wasActiveBeforeStart: wasActiveBeforeStart,
             dispatchAccepted: outcomeRecorder.outcome.didStart,

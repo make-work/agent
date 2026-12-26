@@ -29,7 +29,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let owner = scope, !owner.hasReleasedWriterClaims else { return .failure(.targetStopped) }
         defer { withExtendedLifetime(owner) {} }
         guard commands.isAvailable(), owner.sessions[session.tabID] === session else { return .failure(.targetStopped) }
-        guard let delivery = session.pendingHandoff.providerSwitchDelivery else { return .success(nil) }
+        guard let delivery = Self.providerSwitchDelivery(session) else { return .success(nil) }
         guard delivery == .ready else {
             guard Self.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.providerSwitchUnconfirmed) }
             return .failure(Self.providerSwitchNeedsReview(session) ? .providerHandoverNeedsReview : .targetNotIdle)
@@ -375,7 +375,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func providerSwitchRecoverRejectedCodexStart(
-        session: TabSession, ownership: AgentRunOwnership, inputID: UUID?, restoreComposer: () -> Void = {}
+        session: TabSession, ownership: AgentRunOwnership, inputID: UUID, restoreComposer: () -> Void
     ) async {
         let sending = session.pendingHandoff
         guard session.selectedAgent == .codexExec, sending.providerSwitchDelivery == .sending,
@@ -477,7 +477,9 @@ extension AgentSessionLinkExecutionRuntime {
               let proof = session.pendingHandoff.providerSwitchDispatch,
               proof.binding == session.currentRestorationBindingToken,
               proof.runOwnership == revision.ownership,
-              proof.runID == nil || proof.runID == revision.expectedRunID
+              proof.runID == nil || proof.runID == revision.expectedRunID,
+              // An unclaimed proof stays after a failed run. It shows that nothing was written.
+              proof.dispatchID != nil || revision.terminalState == .completed
         else { return }
         session.pendingHandoff.providerSwitchDispatch = nil
     }
@@ -944,9 +946,7 @@ extension AgentSessionLinkExecutionRuntime {
         )
         /// A linked row after a pending handover's cutoff blocks the user's next send.
         /// Keep the claim until its removal is durable, even when the caller was cancelled.
-        func withheld(
-            _ check: String, unwrittenAttempt: AgentRunOwnership? = nil, didNotFit: Bool = false
-        ) async -> AgentSessionLinkSendTransactionOutcome {
+        func withheld(_ check: String, unwrittenAttempt: AgentRunOwnership? = nil) async -> AgentSessionLinkSendTransactionOutcome {
             defer { releaseComposerSubmitClaim(claim) }
             deliveryLog.notice("Start withheld check=\(check, privacy: .public) item=\(savedItemID.uuidString, privacy: .private(mask: .hash))")
             guard let preparation = providerSwitchPreparation, let undo else { return .delivered(persistedOnly) }
@@ -961,12 +961,10 @@ extension AgentSessionLinkExecutionRuntime {
             else { return .blocked(.persistenceIndeterminate) }
             let original = preparation.handoff.providerSwitchDispatch
             if let unwrittenAttempt {
-                // Direct teardown leaves the associated proof. Terminal publication clears it.
+                // An unclaimed proof stays associated. Terminal publication clears a claimed one.
                 if let proof = handoff.providerSwitchDispatch {
                     guard proof == original?.associatingRun(unwrittenAttempt) else { return .blocked(.persistenceIndeterminate) }
-                } else if handoff.providerSwitchDelivery == .sending,
-                          liveSession.lastTerminalCommitRevision?.ownership != unwrittenAttempt
-                {
+                } else if liveSession.lastTerminalCommitRevision?.ownership != unwrittenAttempt {
                     return .blocked(.persistenceIndeterminate)
                 }
             } else if let proof = handoff.providerSwitchDispatch, proof != original {
@@ -979,7 +977,10 @@ extension AgentSessionLinkExecutionRuntime {
             }
             guard liveSession.pendingHandoff.providerSwitchDelivery == .ready else { return .blocked(.persistenceIndeterminate) }
             if managedStart?.isRevoked == true { return await undo(.linkRevoked) }
-            if didNotFit { return await undo(.providerHandoverDoesNotFit) }
+            // Only the prompt size check makes a started handover ready again by itself.
+            if unwrittenAttempt != nil, handoff.providerSwitchDelivery == .ready {
+                return await undo(.providerHandoverDoesNotFit)
+            }
             return await undo(stopFence.permitsQueuedDelivery(to: liveSession) ? .targetBusy : .targetStopped)
         }
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring,
@@ -1094,9 +1095,7 @@ extension AgentSessionLinkExecutionRuntime {
             await owner.execution?.terminalCommitBarrier.awaitTerminalPublication(
                 for: startedAttempt, lifecycle: liveSession.runLifecycle
             )
-            return await withheld(
-                "startedWithoutWrite", unwrittenAttempt: startedAttempt, didNotFit: startRecorder.handoverDidNotFit
-            )
+            return await withheld("startedWithoutWrite", unwrittenAttempt: startedAttempt)
         }
         if startRecorder.outcome.didStart {
             agentSessionLinkClearWaitingOnAfterAcceptedTurn(liveSession)
@@ -1175,7 +1174,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     static func providerSwitchStartRefusal(_ session: TabSession) -> AgentSessionLinkSendFailure {
-        session.pendingHandoff.providerSwitchDelivery == .ready ? .providerHandoverNeedsReview : .providerSwitchUnconfirmed
+        providerSwitchDelivery(session) == .ready ? .providerHandoverNeedsReview : .providerSwitchUnconfirmed
     }
 
     private func rollbackNoncomposerStagedRow(

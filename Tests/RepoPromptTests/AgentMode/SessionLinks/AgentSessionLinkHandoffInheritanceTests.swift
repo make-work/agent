@@ -2660,7 +2660,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         guard case .failure(.targetNotIdle) = await vm.test_linkExecution.providerSwitchSendAdmission(session: session, input: "unrelated new input") else { return XCTFail("Concurrent input must see existing busy") }
                         let preparing = try XCTUnwrap(session.oversight.pendingAutoWake)
                         session.oversight.pendingAutoWake = .init(wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: preparing.queueEpoch, queueRevision: 0, wakeFingerprint: preparing.wakeFingerprint, admissionBasis: preparing.admissionBasis, attemptedFingerprint: nil, physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil, stopFence: preparing.stopFence)
-                        XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session), "An unrelated preparing wake cannot mask this proof's orphan state")
+                        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session), "An unrelated preparing wake cannot own this proof")
                         session.oversight.pendingAutoWake = preparing
                         release.finish(())
                     }
@@ -5307,7 +5307,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         lastSave?.pendingHandoffProviderSwitchDelivery == .ready
                     }
                     await AgentSessionActor.run {
-                        XCTAssertEqual(session.pendingHandoff, original)
+                        XCTAssertEqual(AgentSessionLinkExecutionRuntime.providerSwitchDelivery(session), .ready)
+                        XCTAssertEqual(session.pendingHandoff.payload, original.payload)
                         XCTAssertEqual(session.items.count(where: { $0.kind == .user }), rows)
                     }
                     var starts: [String] = []
@@ -5323,13 +5324,18 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testOnlyAHandoverNoProviderClaimedBecomesReadyAgain() async throws {
+        /// An unclaimed handover was never written. A claimed one may have been, so it waits for a review.
+        func testEndedRunMakesOnlyAnUnclaimedHandoverSendable() async throws {
             for claimed in [false, true] {
                 try await withFixture { fixture in
                     let session = fixture.sourceSession
                     try await installLinkedSwitch(fixture)
                     let preparation = try await switchPreparation(fixture)
-                    fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("claim.json") }
+                    var saves: [AgentProviderSwitchDelivery?] = []
+                    fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+                        saves.append(saved.pendingHandoffProviderSwitchDelivery)
+                        return fixture.rootURL.appendingPathComponent("claim.json")
+                    }
                     await onSessionActor {
                         let links = fixture.viewModel.test_linkExecution
                         let messages = await links.prepareProviderSwitchHandoverForSend(preparation, session: session, stopFence: .init(session: session))
@@ -5340,22 +5346,87 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         if claimed {
                             XCTAssertTrue(links.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: .headlessRun(runID: runID)))
                         }
-                        XCTAssertFalse(session.restoreUnclaimedProviderSwitch(endedAttempt: nil), "Another start cannot restore it")
+                        XCTAssertEqual(AgentSessionLinkExecutionRuntime.providerSwitchDelivery(session), .sending, "A live run keeps it")
                         XCTAssertTrue(session.endRunAttempt(ifCurrent: ownership, source: "test.switch.claim"))
-                        XCTAssertEqual(session.restoreUnclaimedProviderSwitch(endedAttempt: ownership), !claimed)
-                        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, claimed ? .sending : .ready)
-                        XCTAssertEqual(session.pendingHandoff.payload, preparation.handoff.payload)
+                        session.isDirty = true
+                        _ = await fixture.viewModel.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspace.id)
+                        switch await links.providerSwitchSendAdmission(session: session, input: "again") {
+                        case let .success(next):
+                            XCTAssertFalse(claimed)
+                            XCTAssertEqual(next?.handoff.payload, preparation.handoff.payload)
+                        case let .failure(failure):
+                            XCTAssertTrue(claimed)
+                            XCTAssertEqual(failure, .providerSwitchUnconfirmed)
+                        }
                     }
+                    XCTAssertEqual(saves.first, .sending, "A start saves sending before it may write")
+                    XCTAssertEqual(saves.last, claimed ? .sending : .ready)
                 }
             }
         }
 
+        /// The person sends again while the failed start is still cleaning up.
+        func testLateEndOfAFailedStartLeavesTheRetryAlone() async throws {
+            var refusals = 0
+            try await withFixture(rejectRunner: { _ in refusals += 1 }) { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let text = "send this again"
+                let retrySave = TestReleaseFence(name: "retry saves its handover")
+                defer { retrySave.release() }
+                try await installLinkedSwitch(fixture)
+                var holdsRetry = false
+                vm.test_setAgentSessionSaver { saved, _, _ in
+                    if holdsRetry, saved.pendingHandoffProviderSwitchDelivery == .sending { await retrySave.enterAndWait() }
+                    return fixture.rootURL.appendingPathComponent("retry.json")
+                }
+                vm.storeDraftText(for: session.tabID, text)
+                let first = try await composerClaim(fixture, text: text)
+                _ = await vm.executeComposerSubmitAttempt(text: text, claim: first)
+                try await AsyncTestWait.waitUntil("first message comes back", timeout: 10) {
+                    guard refusals == 1 else { return false }
+                    return await AgentSessionActor.run {
+                        session.draftText == text && session.activeComposerSubmitAttempt == nil && session.activeRunOwnership == nil
+                    }
+                }
+                var starts: [String] = []
+                vm.test_providerSwitchStart = { _, user, _ in await MainActor.run { starts.append(user) } }
+                holdsRetry = true
+                let second = try await composerClaim(fixture, text: text)
+                let retry = Task { await vm.executeComposerSubmitAttempt(text: text, claim: second) }
+                guard await retrySave.waitUntilEntered() else { return }
+                try await AgentSessionActor.run {
+                    let staged = session.pendingHandoff
+                    let ended = try XCTUnwrap(session.lastTerminalCommitRevision)
+                    vm.test_linkExecution.providerSwitchRunSettled(session, revision: ended, publication: .accepted(successorEpoch: nil))
+                    XCTAssertEqual(session.pendingHandoff, staged)
+                    XCTAssertNotNil(staged.providerSwitchDispatch)
+                }
+                retrySave.release()
+                let result = await retry.value
+                XCTAssertEqual(result, .submitted)
+                try await AsyncTestWait.waitUntil("retry reaches the provider") { !starts.isEmpty }
+                let (payload, rows) = await AgentSessionActor.run {
+                    (session.pendingHandoff.payload, session.items.count(where: { $0.kind == .user && $0.text == text }))
+                }
+                XCTAssertEqual(rows, 1)
+                let handover = try XCTUnwrap(payload)
+                XCTAssertEqual(starts, [handover + "\n\n" + text])
+            }
+        }
+
+        /// The start slot is granted, but the provider process fails before the first prompt.
+        func testFailedProviderProcessBeforeThePromptLeavesTheChatSendable() async throws {
+            try await verifyRunnerRefusal(.openCode, queued: false, typed: true, failsBootstrap: true)
+            try await verifyRunnerRefusal(.openCode, queued: false, failsBootstrap: true)
+        }
+
         /// The runner accepts the start before it asks for its start slot, which fails when the server cannot be enabled.
         private func verifyRunnerRefusal(
-            _ agent: AgentProviderKind, queued: Bool, typed: Bool = false, refusesStartSlot: Bool = false
+            _ agent: AgentProviderKind, queued: Bool, typed: Bool = false, refusesStartSlot: Bool = false, failsBootstrap: Bool = false
         ) async throws {
             var refusals: [AgentProviderKind] = []
-            try await withFixture(rejectRunner: { refusals.append($0) }, refusesStartSlot: refusesStartSlot) { fixture in
+            try await withFixture(rejectRunner: { refusals.append($0) }, refusesStartSlot: refusesStartSlot, failsBootstrap: failsBootstrap) { fixture in
                 let vm = fixture.viewModel
                 let session = fixture.sourceSession
                 fixture.window.promptManager.apiSettingsViewModel?.isCodexConnected = true
@@ -5380,6 +5451,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         await AgentSessionActor.run { !session.hasDirectFollowUps }
                     }
                 } else if typed {
+                    let file = fixture.rootURL.appendingPathComponent("unsent.png")
+                    try Data("unsent".utf8).write(to: file)
+                    let image = AgentFileAttachment(source: .localFile(path: file.path), title: "Unsent")
+                    if failsBootstrap { await AgentSessionActor.run { session.pendingFileAttachments = [image] } }
                     vm.storeDraftText(for: session.tabID, text)
                     let claim = try await composerClaim(fixture, text: text)
                     let result = await vm.executeComposerSubmitAttempt(text: text, claim: claim)
@@ -5391,6 +5466,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         return await AgentSessionActor.run {
                             session.draftText == text && session.activeComposerSubmitAttempt == nil && session.activeRunOwnership == nil
                         }
+                    }
+                    if failsBootstrap {
+                        await AgentSessionActor.run {
+                            XCTAssertEqual(session.pendingFileAttachments, [image])
+                            session.pendingFileAttachments = []
+                        }
+                        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
                     }
                 } else {
                     let result = try await linkedSend(fixture, message: text)
@@ -5404,7 +5486,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 await AgentSessionActor.run {
                     XCTAssertNil(session.activeRunOwnership)
                     XCTAssertNil(session.activeComposerSubmitAttempt)
-                    XCTAssertEqual(session.pendingHandoff, original)
+                    XCTAssertEqual(AgentSessionLinkExecutionRuntime.providerSwitchDelivery(session), .ready)
+                    XCTAssertEqual(session.pendingHandoff.payload, original.payload)
+                    if !typed { XCTAssertEqual(session.pendingHandoff, original) }
                     XCTAssertFalse(session.items.contains { $0.text == text })
                     if queued || typed { XCTAssertEqual(session.draftText, text) }
                 }
@@ -8636,10 +8720,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
     #endif
 
-    private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, refusesStartSlot: Bool = false, _ body: (Fixture) async throws -> Void) async throws {
+    private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, refusesStartSlot: Bool = false, failsBootstrap: Bool = false, _ body: (Fixture) async throws -> Void) async throws {
         GlobalSettingsStore.shared.setFeatures([.history: true])
         defer { GlobalSettingsStore.shared.setFeatures([.history: false]) }
-        let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository, rejectRunner: rejectRunner, refusesStartSlot: refusesStartSlot)
+        let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository, rejectRunner: rejectRunner, refusesStartSlot: refusesStartSlot, failsBootstrap: failsBootstrap)
         do {
             try await body(fixture)
         } catch {
@@ -8649,7 +8733,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         await cleanup(fixture)
     }
 
-    private func makeFixture(computerUseReady: Bool = false, pickerProviderConstruction: (() -> Void)? = nil, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, refusesStartSlot: Bool = false) async throws -> Fixture {
+    private func makeFixture(computerUseReady: Bool = false, pickerProviderConstruction: (() -> Void)? = nil, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, refusesStartSlot: Bool = false, failsBootstrap: Bool = false) async throws -> Fixture {
         let rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionLinkHandoffInheritanceTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -8686,12 +8770,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             }
                             if let rejectRunner {
                                 await rejectRunner(agent)
+                                if failsBootstrap { return UnstartedACPProvider() }
                                 throw CocoaError(.fileReadUnknown)
                             }
                             return try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: model)
                         },
                         mcpServerEnabler: {
-                            guard let rejectRunner else { return true }
+                            guard let rejectRunner, !failsBootstrap else { return true }
                             await rejectRunner(.codexExec)
                             return false
                         },
@@ -8828,7 +8913,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
     }
 }
 
-/// Lets a run get as far as its start slot. Nothing may launch it.
+/// Lets a run get as far as its start slot, or its launch. It never answers.
 private struct UnstartedACPProvider: ACPAgentProvider {
     let providerID = ACPProviderID.openCode
 
@@ -8850,7 +8935,7 @@ private struct UnstartedACPProvider: ACPAgentProvider {
     }
 
     func buildPromptBlocks(for _: AgentMessage, request _: ACPRunRequest) throws -> [[String: Any]] {
-        XCTFail("A refused start slot must not build a prompt")
+        XCTFail("A failed start must not build a prompt")
         return []
     }
 

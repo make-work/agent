@@ -189,9 +189,6 @@ final class CodexIntegratedAgentModeRunner {
                       session.activeRunOwnership == ownership else { return outcome }
                 let source = receipt.disposition(for: session) == .ownedSuspended ? "codex.startSuspended" : (mcpServerReady ? "codex.sendRejected" : "codex.mcpBootstrapRejected")
                 session.endRunAttempt(ifCurrent: ownership, source: source)
-                if !coordinatorEntered, session.restoreUnclaimedProviderSwitch(endedAttempt: ownership) {
-                    hooks.persistence.scheduleSave(session)
-                }
             }
             return outcome
         }
@@ -230,9 +227,6 @@ final class CodexIntegratedAgentModeRunner {
             {
                 // A self-cancelled bootstrap has no Stop owner to settle it.
                 session.endRunAttempt(ifCurrent: ownership, source: "codex.bootstrapCancelled")
-                if !coordinatorEntered, session.restoreUnclaimedProviderSwitch(endedAttempt: ownership) {
-                    hooks.persistence.scheduleSave(session)
-                }
             }
             return cancelledBeforeWrite
         }

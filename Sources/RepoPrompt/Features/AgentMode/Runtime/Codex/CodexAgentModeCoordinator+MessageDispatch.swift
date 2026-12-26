@@ -510,13 +510,16 @@ extension CodexAgentModeCoordinator {
                 return .stale(reason: message)
             }
             if terminalizeRejectedSend {
+                // The message can only go back before the error row changes the chat.
+                await recoverRejectedCodexStart?(ownership, message)
                 await finalizeCodexRun(
                     session,
                     turnStatus: .failed,
                     reason: "send-route-unavailable",
                     errorMessage: message,
                     notifyOnCompleted: false,
-                    deleteDeferredFilesWhenFailureHasNoInFlight: false
+                    deleteDeferredFilesWhenFailureHasNoInFlight: false,
+                    expectedOwnership: ownership
                 )
             }
             return .preDispatchRejected(message: message)
@@ -558,13 +561,15 @@ extension CodexAgentModeCoordinator {
                 return .stale(reason: message)
             }
             if terminalizeRejectedSend {
+                await recoverRejectedCodexStart?(ownership, message)
                 await finalizeCodexRun(
                     session,
                     turnStatus: .failed,
                     reason: inputRouteIsCurrent ? "send-route-changed" : "send-mcp-route-changed",
                     errorMessage: message,
                     notifyOnCompleted: false,
-                    deleteDeferredFilesWhenFailureHasNoInFlight: false
+                    deleteDeferredFilesWhenFailureHasNoInFlight: false,
+                    expectedOwnership: ownership
                 )
             }
             return .preDispatchRejected(message: message)
