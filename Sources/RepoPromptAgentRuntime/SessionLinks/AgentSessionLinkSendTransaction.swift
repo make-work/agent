@@ -260,7 +260,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
     /// A managed `steer` found the target between states (committing its last turn, saving, changing
     /// where it runs, or taking a local submission). Nothing was delivered.
     case targetBusy = "target_busy"
-    /// A queued inbound send was withdrawn when its exact target endpoint was stopped.
+    /// Stop withdrew this message before delivery.
     case targetStopped = "target_stopped"
     /// The target is running on a provider path that cannot take live steering. Nothing was
     /// delivered; the message can be queued with `send` and `delivery: "when_sendable"`.
@@ -406,7 +406,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
         case .targetBusy:
             "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
         case .targetStopped:
-            "The queued message was withdrawn because the target was stopped and was not delivered."
+            "The session was stopped. The message was not delivered."
         case .steerUnavailable:
             "This session's provider cannot take live steering while it runs. Nothing was "
                 + "delivered. Steer again once it is idle, or queue a message with send and "

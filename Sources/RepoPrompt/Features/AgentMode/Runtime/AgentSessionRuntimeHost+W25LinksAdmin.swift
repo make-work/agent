@@ -1115,6 +1115,8 @@ extension AgentSessionRuntimeHost {
             switch outcome {
             case let .delivered(delivery) where delivery.deliveryState == .runStarted:
                 return .startedRun
+            case .blocked(.targetStopped):
+                throw MCPError.invalidParams(AgentSessionLinkSendFailure.targetStopped.message)
             case .blocked(.targetBusy):
                 throw MCPError.invalidParams(AgentModeViewModel.mcpResidentBusyError)
             case .blocked(.persistenceFailed):

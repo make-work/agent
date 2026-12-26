@@ -4876,6 +4876,61 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testStopDuringHandoverSaveReportsOnlyConfirmedWithdrawal() async throws {
+            enum Client { case resident, link, failedRemoval }
+            for client in [Client.resident, .link, .failedRemoval] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    try await installLinkedSwitch(fixture)
+                    let sessionID = try await AgentSessionActor.run { try XCTUnwrap(session.activeAgentSessionID) }
+                    let text = "stop this turn"
+                    let expected = "The session was stopped. The message was not delivered."
+                    var stopped = false
+                    var sawRemoval = false
+                    vm.test_providerSwitchStart = { _, _, _ in XCTFail("Stop must precede dispatch") }
+                    vm.test_setAgentSessionSaver { saved, _, _ in
+                        if saved.transcript?.turns.last?.request?.text == text {
+                            stopped = true
+                            await AgentSessionActor.run {
+                                session.stopState.invalidateScheduledStarts()
+                                session.stopState.invalidateQueuedDeliveries()
+                            }
+                        } else if stopped {
+                            sawRemoval = true
+                            if client == .failedRemoval { throw CocoaError(.fileWriteUnknown) }
+                        }
+                        return fixture.rootURL.appendingPathComponent("stopped.json")
+                    }
+                    if client == .resident {
+                        let resolved = try await vm.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
+                        let target = try XCTUnwrap(resolved)
+                        do {
+                            _ = try await vm.mcpSubmitResidentTask(target, text: text, workflow: nil, windowIsAvailable: { true })
+                            XCTFail("Expected a refusal")
+                        } catch let MCPError.invalidParams(detail) {
+                            XCTAssertEqual(detail, expected)
+                            XCTAssertEqual(WindowRemoteAgentControlService.remoteRejectionMessage(for: .invalidParams(detail)), expected)
+                        }
+                    } else {
+                        let result = try await linkedSend(fixture, message: text)
+                        guard case let .blocked(reason) = result else { return XCTFail("Expected a refusal") }
+                        let response = AgentSessionLinkResponseRenderer.sendBlockedValue(reason, targetSessionID: sessionID).objectValue
+                        XCTAssertEqual(response?["retryable"], .bool(false))
+                        if client == .failedRemoval {
+                            XCTAssertEqual(response?["delivered_unknown"], .bool(true))
+                            XCTAssertNotEqual(response?["detail"], .string(expected))
+                        } else {
+                            XCTAssertEqual(response?["detail"], .string(expected))
+                            XCTAssertEqual(response?["delivered"], .bool(false))
+                            XCTAssertNil(response?["delivered_unknown"])
+                        }
+                    }
+                    XCTAssertTrue(sawRemoval)
+                }
+            }
+        }
+
         func testNonLocalAcceptedRowKeepsSwitchOwnershipUntilRunAssociation() async throws {
             // Session-link and MCP sends release their composer claim before the spawned run
             // registers ownership; the durably accepted row must carry the attempt across that
