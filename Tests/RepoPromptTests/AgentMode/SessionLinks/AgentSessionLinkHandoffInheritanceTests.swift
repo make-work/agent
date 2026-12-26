@@ -6546,16 +6546,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         await release.value()
                     }
                     do {
-                        var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
                         var starts = 0
                         vm.test_providerSwitchStart = { _, _, _ in await MainActor.run { starts += 1 } }
-                        let immediate = await vm.submitUserTurn(
-                            text: "old input", tabID: session.tabID, scheduledProviderSwitchSubmission: { pending = $0 }
-                        )
-                        XCTAssertEqual(immediate, .submitted)
-                        let deferred = try XCTUnwrap(pending)
-                        if whileReading { await entered.value() }
-                        await AgentSessionActor.run {
+                        @AgentSessionActor func changeWriter() {
                             let binding = session.persistentSessionBindingIdentity
                             let members = writer.scope.sessions
                             if change == "retire" {
@@ -6567,12 +6560,28 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 XCTAssertFalse(writer.ownsPersistentClaim)
                             }
                             XCTAssertEqual(session.persistentSessionBindingIdentity, binding)
+                            writer.scope.drafts.store(tabID: session.tabID, text: change == "retire" ? "" : "successor draft")
                         }
-                        vm.storeDraftText(for: session.tabID, change == "retire" ? "" : "successor draft")
-                        let (items, saveGeneration) = await AgentSessionActor.run {
-                            let state = (session.items, session.saveRequestGeneration)
+                        let (deferred, items, saveGeneration) = try await onSessionActor {
+                            let items = session.items
+                            let saveGeneration = session.saveRequestGeneration
+                            var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
+                            let immediate = await vm.submitUserTurn(
+                                text: "old input", tabID: session.tabID,
+                                scheduledProviderSwitchSubmission: { task in
+                                    // This callback still owns the actor turn that scheduled the deferred send.
+                                    pending = task
+                                    if !whileReading { changeWriter() }
+                                }
+                            )
+                            XCTAssertEqual(immediate, .submitted)
+                            let deferred = try XCTUnwrap(pending)
+                            if whileReading {
+                                await entered.value()
+                                changeWriter()
+                            }
                             release.finish(())
-                            return state
+                            return (deferred, items, saveGeneration)
                         }
                         let result = await deferred.value
                         guard case .blocked = result else {
