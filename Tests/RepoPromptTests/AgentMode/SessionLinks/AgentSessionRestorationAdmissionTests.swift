@@ -616,7 +616,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
     func testWindowDraftIsRestoredOnlyIntoItsOwnChat() async throws {
         for changesChat in [false, true] {
             let fixture = try await makeFixture()
-            let vm = fixture.vm, host = vm.test_runtimeHost, workspaceID = fixture.workspaceID
+            let vm = fixture.vm, host = await vm.test_runtimeHost, workspaceID = fixture.workspaceID
             let created = await vm.createAndActivateSessionTab()
             let tabID = try XCTUnwrap(created)
             let session = try XCTUnwrap(vm.sessions[tabID])
