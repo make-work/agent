@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -81,6 +82,7 @@ final class AgentWindowSessionProjection: Identifiable {
         transcript = AgentRunningSessionTranscript(
             writerIdentity: writerIdentity,
             title: manager.composeTab(with: tabID)?.name ?? entry.title ?? "Agent Session",
+            initialIsLoading: !entry.hasLoadedPersistedState,
             screenUpdates: destination.ui.screenUpdates,
             carrierChanges: isRetained ? manager.$workspaces.dropFirst().map { _ in () }.eraseToAnyPublisher() : nil,
             selectionIsCurrent: selectionIsCurrent
@@ -183,9 +185,13 @@ final class AgentWindowSessionProjection: Identifiable {
         let tabID = self.tabID
         let sessionID = self.sessionID
         let store = destination?.ui.sharedSession
+        let windowStates = WindowStatesManager.shared
         let gate = AgentW25MainSelectionGate(
             isCurrentOnMain: true,
-            isClosedOrTerminating: WindowStatesManager.shared.isTerminating,
+            isClosedOrTerminating: windowStates.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true),
+            isClosedProvider: { [weak store, windowStates] in
+                windowStates.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true)
+            },
             onAccepted: { [weak self] in
                 Task { [weak self] in
                     await self?.handlePeerInputAccepted(text)
@@ -214,15 +220,18 @@ final class AgentWindowSessionProjection: Identifiable {
         }
         gate.update(
             isCurrentOnMain: isCurrent() && resolvedActions != nil,
-            isClosedOrTerminating: WindowStatesManager.shared.isTerminating
+            isClosedOrTerminating: WindowStatesManager.shared.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true)
         )
         let result = await actions.submit(text, peerInput: prepared.peerInput)
-        gate.update(isClosedOrTerminating: WindowStatesManager.shared.isTerminating)
+        gate.update(isClosedOrTerminating: WindowStatesManager.shared.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true))
         await AgentSessionRuntimeStore.w25FinishSharedSend(
             identity: identity,
             peerInput: prepared.peerInput,
             submitted: result == .submitted
         )
+        if result == .submitted {
+            handlePeerInputAccepted(text)
+        }
         return result
     }
 
@@ -540,9 +549,20 @@ final class AgentWindowSessionStore: ObservableObject {
     }
 
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
+    private var restoringDraftKeys: Set<DraftKey> = []
     /// Unsent text from closed windows, for the next window that opens the same chat.
     private static var draftsFromClosedWindows: [DraftKey: String] = [:]
-    fileprivate private(set) var isClosed = false
+    private nonisolated let isClosedLock = OSAllocatedUnfairLock(initialState: false)
+    fileprivate private(set) var isClosed = false {
+        didSet {
+            let value = isClosed
+            isClosedLock.withLock { $0 = value }
+        }
+    }
+
+    nonisolated var isClosedSnapshot: Bool {
+        isClosedLock.withLock { $0 }
+    }
 
     func closeForWindow() {
         detach()
@@ -589,8 +609,10 @@ final class AgentWindowSessionStore: ObservableObject {
               !owner.isAwaitingWorkspaceAdoption, owner.sessions[tabID] != nil
         else { return }
         let candidateSessionID = expectedSessionID ?? manager.activeAgentSessionID(forTabID: tabID)
-        guard let sessionID = candidateSessionID,
-              let draft = existingDraft(DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: sessionID)),
+        guard let sessionID = candidateSessionID else { return }
+        let draftKey = DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: sessionID)
+        guard !restoringDraftKeys.contains(draftKey),
+              let draft = existingDraft(draftKey),
               !draft.text.isEmpty,
               AgentWindowSessionProjection.hasExactCarrier(
                   manager,
@@ -599,6 +621,8 @@ final class AgentWindowSessionStore: ObservableObject {
                   sessionID: sessionID
               )
         else { return }
+        restoringDraftKeys.insert(draftKey)
+        defer { restoringDraftKeys.remove(draftKey) }
         let text = draft.text
         let eligibility = await owner.runtimeHost.w25CheckDraftRestoreEligibility(
             tabID: tabID,
@@ -618,7 +642,7 @@ final class AgentWindowSessionStore: ObservableObject {
               )
         else { return }
         if eligibility.needsRestore {
-            owner.restoreComposerDraft(
+            await owner.restoreComposerDraftAsync(
                 tabID: tabID,
                 text: text,
                 message: "Your window’s draft was restored.",
@@ -685,11 +709,18 @@ extension AgentModeViewModel {
     /// The pane refuses a session whose owner is shutting down, being deleted or ambiguous. Only a
     /// confirmed absence permits the ordinary disk restoration path to acquire a local writer.
     func presentUnavailableSessionIfNeeded(tabID: UUID) -> Bool {
-        guard canonicalWorkspaceHostPreparation != nil, sessions[tabID] == nil,
+        guard canonicalWorkspaceHostPreparation != nil,
+              sessions[tabID] == nil,
+              runtimeHost.w25_cachedTabSnapshot(for: tabID) == nil,
               let sessionID = explicitActiveSessionID(for: tabID) else { return false }
+        let blocked = AgentSessionDeletionRegistry.isDeletionInProgressSnapshot(sessionID: sessionID)
+            || AgentSessionDeletionRegistry.isPermanentlyDeletedSnapshot(sessionID: sessionID)
         _ = sessionDirectory.flushPendingBatch()
-        let entries = sessionDirectory.entries(forSessionID: sessionID)
-        guard !entries.isEmpty else { return false }
+        let localScopeID = w25EnsureScopeIDCached()
+        let entries = sessionDirectory.entries(forSessionID: sessionID).filter {
+            localScopeID == nil || $0.scopeID != localScopeID
+        }
+        guard !entries.isEmpty || blocked else { return false }
         ui.sharedSession.unavailableTabID = tabID
         guard let owner = sessionIndexOwner, let manager = workspaceManager else { return true }
         let isCurrent = sessionSelectionCheck(tabID: tabID, sessionID: sessionID, owner: owner, manager: manager)

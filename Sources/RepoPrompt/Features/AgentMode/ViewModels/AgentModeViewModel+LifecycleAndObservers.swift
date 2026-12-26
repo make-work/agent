@@ -128,7 +128,13 @@ extension AgentModeViewModel {
                 cancelMCPToolsForRun: { runID, reason in
                     _ = toolCanceller(runID, reason)
                 },
-                awaitNoActiveMCPTools: { [tools = host.route.toolExecutionRuntime] runID in
+                awaitNoActiveMCPTools: { [weak aux = host.w25Aux, tools = host.route.toolExecutionRuntime] runID in
+                    #if DEBUG
+                        if let hook = aux?.testBeforeACPToolIdleWait {
+                            try await hook()
+                            return
+                        }
+                    #endif
                     try await tools.awaitNoActiveToolExecutions(runID: runID)
                 },
                 activeAgentRunWaitQuery: { [tools = host.route.toolExecutionRuntime] runID in
@@ -185,8 +191,7 @@ extension AgentModeViewModel {
 
     func toggleComputerUse(tabID: UUID, expectedSessionIdentity: ObjectIdentifier) async {
         guard currentTabID == tabID,
-              let session = sessions[tabID], ObjectIdentifier(session) == expectedSessionIdentity,
-              computerUseComposerProps(session: session).isVisible
+              let session = sessions[tabID], ObjectIdentifier(session) == expectedSessionIdentity
         else { return }
         let toggle = await runtimeHost.w25_toggleComputerUse(
             tabID: tabID,
@@ -236,8 +241,7 @@ extension AgentModeViewModel {
         guard await inputIsCurrent(),
               currentTabID == tabID,
               let session = sessions[tabID],
-              ObjectIdentifier(session) == expectedSessionIdentity,
-              computerUseComposerProps(session: session).isVisible
+              ObjectIdentifier(session) == expectedSessionIdentity
         else { return CodexComputerUseWorkflow.ineligibleMessage }
         let host = runtimeHost
         let attachment = runPresentationAttachments[expectedSessionIdentity]
@@ -268,14 +272,11 @@ extension AgentModeViewModel {
             runtimeMessage = reqMsg
             isComputerUseEnabled = enabled
         }
-        guard let attachment else { return CodexComputerUseWorkflow.ineligibleMessage }
-        requestUIRefresh(tabID: tabID, urgent: true)
-        defer {
-            Task { [weak self, host] in
-                await host.w25_clearComputerUseArmingRequest(tabID: tabID, requestID: requestID)
-                await self?.requestUIRefresh(tabID: tabID, urgent: true)
-            }
+        guard let attachment else {
+            await host.w25_clearComputerUseArmingRequest(tabID: tabID, requestID: requestID)
+            return CodexComputerUseWorkflow.ineligibleMessage
         }
+        requestUIRefresh(tabID: tabID, urgent: true)
         func presenterIsCurrent() async -> Bool {
             guard await inputIsCurrent() else { return false }
             return !Task.isCancelled
@@ -283,7 +284,6 @@ extension AgentModeViewModel {
                 && currentTabID == tabID
                 && sessions[tabID].map(ObjectIdentifier.init) == expectedSessionIdentity
                 && sessionActivationGeneration == focusGeneration
-                && sessions[tabID].map { computerUseComposerProps(session: $0).isVisible } == true
         }
         func verifyStillCurrent() async -> (Bool, String?) {
             guard await presenterIsCurrent() else { return (false, nil) }
@@ -299,51 +299,57 @@ extension AgentModeViewModel {
             let isStillCurrent = await presenterIsCurrent()
             return (check.isCurrent && isStillCurrent, check.operationAdmissionFailureMessage)
         }
-        let (initialOK, _) = await verifyStillCurrent()
-        guard initialOK else { return CodexComputerUseWorkflow.ineligibleMessage }
-        if let runtimeMessage { return runtimeMessage }
-        if !isComputerUseEnabled {
-            let accepted: Bool = if let confirmOptIn {
-                await confirmOptIn()
-            } else {
-                await presentComputerUseOptIn()
+        func performArming() async -> String? {
+            let (initialOK, _) = await verifyStillCurrent()
+            guard initialOK else { return CodexComputerUseWorkflow.ineligibleMessage }
+            if let runtimeMessage { return runtimeMessage }
+            if !isComputerUseEnabled {
+                let accepted: Bool = if let confirmOptIn {
+                    await confirmOptIn()
+                } else {
+                    await presentComputerUseOptIn()
+                }
+                guard accepted else { return "" }
+                let (afterOptInOK, _) = await verifyStillCurrent()
+                guard afterOptInOK else { return CodexComputerUseWorkflow.ineligibleMessage }
+                GlobalSettingsStore.shared.setCodexComputerUseEnabled(true)
             }
-            guard accepted else { return "" }
-            let (afterOptInOK, _) = await verifyStillCurrent()
-            guard afterOptInOK else { return CodexComputerUseWorkflow.ineligibleMessage }
-            GlobalSettingsStore.shared.setCodexComputerUseEnabled(true)
+            let (beforeHydrationOK, _) = await verifyStillCurrent()
+            guard beforeHydrationOK else { return CodexComputerUseWorkflow.ineligibleMessage }
+            let hydrated = await ensureSessionReady(tabID: tabID)
+            guard ObjectIdentifier(hydrated) == expectedSessionIdentity else {
+                return CodexComputerUseWorkflow.ineligibleMessage
+            }
+            let (afterHydrationOK, admissionFailure) = await verifyStillCurrent()
+            guard afterHydrationOK else { return CodexComputerUseWorkflow.ineligibleMessage }
+            if let admissionFailure {
+                return admissionFailure
+            }
+            var creation: AgentSessionCreationHandle?
+            guard await w25_ensureSessionBoundToTab(tabID: tabID, onCreated: { creation = $0 }) != nil else {
+                return CodexComputerUseWorkflow.ineligibleMessage
+            }
+            let armedBindingToken = creation?.bindingToken ?? bindingToken
+            if let creation, await !commitConfiguredSessionCreation(handle: creation) {
+                return "This session could not be saved before enabling Computer Use. Retry Saving first."
+            }
+            let presenterCheck: @Sendable () async -> Bool = {
+                await presenterIsCurrent()
+            }
+            return await host.w25_armCodexComputerUse(
+                tabID: tabID,
+                expectedSessionIdentity: expectedSessionIdentity,
+                expectedAttachment: attachment,
+                requestID: requestID,
+                armedBindingToken: armedBindingToken,
+                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
+                presenterStillCurrent: presenterCheck
+            )
         }
-        let (beforeHydrationOK, _) = await verifyStillCurrent()
-        guard beforeHydrationOK else { return CodexComputerUseWorkflow.ineligibleMessage }
-        let hydrated = await ensureSessionReady(tabID: tabID)
-        guard ObjectIdentifier(hydrated) == expectedSessionIdentity else {
-            return CodexComputerUseWorkflow.ineligibleMessage
-        }
-        let (afterHydrationOK, admissionFailure) = await verifyStillCurrent()
-        guard afterHydrationOK else { return CodexComputerUseWorkflow.ineligibleMessage }
-        if let admissionFailure {
-            return admissionFailure
-        }
-        var creation: AgentSessionCreationHandle?
-        guard await w25_ensureSessionBoundToTab(tabID: tabID, onCreated: { creation = $0 }) != nil else {
-            return CodexComputerUseWorkflow.ineligibleMessage
-        }
-        let armedBindingToken = creation?.bindingToken ?? bindingToken
-        if let creation, await !commitConfiguredSessionCreation(handle: creation) {
-            return "This session could not be saved before enabling Computer Use. Retry Saving first."
-        }
-        let presenterCheck: @Sendable () async -> Bool = {
-            await presenterIsCurrent()
-        }
-        return await host.w25_armCodexComputerUse(
-            tabID: tabID,
-            expectedSessionIdentity: expectedSessionIdentity,
-            expectedAttachment: attachment,
-            requestID: requestID,
-            armedBindingToken: armedBindingToken,
-            isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
-            presenterStillCurrent: presenterCheck
-        )
+        let result = await performArming()
+        await host.w25_clearComputerUseArmingRequest(tabID: tabID, requestID: requestID)
+        requestUIRefresh(tabID: tabID, urgent: true)
+        return result
     }
 
     private func presentComputerUseOptIn() async -> Bool {
@@ -735,7 +741,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> AgentSessionLifecycleAuthority.Identity? {
-        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+        if let snapshot = w25_liveTabSnapshot(for: tabID),
            snapshot.activeAgentSessionID == expectedSessionID,
            let workspaceID = workspaceManager?.agentSessionLifecycleWorkspaceID(
                tabID: tabID, sessionID: expectedSessionID
@@ -749,7 +755,8 @@ extension AgentModeViewModel {
                 bindingTransitionGeneration: snapshot.bindingTransitionGeneration
             )
         }
-        if let scopeID = w25_runtimeScopeID,
+        _ = sessionDirectory.flushPendingBatch()
+        if let scopeID = w25_runtimeScopeID ?? w25EnsureScopeIDCached(),
            let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
            entry.sessionID == expectedSessionID,
            let workspaceID = workspaceManager?.agentSessionLifecycleWorkspaceID(
@@ -1142,7 +1149,11 @@ extension AgentModeViewModel {
         for (sessionID, parentSessionID) in provisionalParentSessionIDBySessionID {
             merge(sessionID: sessionID, parentSessionID: parentSessionID)
         }
-        for snapshot in w25_tabSessionSnapshotsByTabID.values where validComposeTabIDs.contains(snapshot.tabID) {
+        var liveSnapshotsByTabID = w25_tabSessionSnapshotsByTabID
+        for (tabID, snapshot) in runtimeHost.w25SnapshotCache.withLock({ $0.tabSnapshots }) {
+            liveSnapshotsByTabID[tabID] = snapshot
+        }
+        for snapshot in liveSnapshotsByTabID.values where validComposeTabIDs.contains(snapshot.tabID) {
             guard let sessionID = snapshot.activeAgentSessionID else { continue }
             if let explicitSessionID = explicitSessionIDByTabID[snapshot.tabID],
                explicitSessionID != sessionID
@@ -1157,7 +1168,7 @@ extension AgentModeViewModel {
         }
         if let scopeID = w25_runtimeScopeID {
             for entry in sessionDirectory.snapshot.entries(inScope: scopeID) where validComposeTabIDs.contains(entry.tabID) {
-                guard w25_tabSessionSnapshotsByTabID[entry.tabID] == nil,
+                guard liveSnapshotsByTabID[entry.tabID] == nil,
                       let sessionID = entry.sessionID
                 else { continue }
                 if let explicitSessionID = explicitSessionIDByTabID[entry.tabID],

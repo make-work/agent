@@ -6310,7 +6310,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let f = try fixture(initialThreadInput: { session in
             let original = try XCTUnwrap(session.oversight.pendingAutoWake)
             await MainActor.run { settings.setAutomaticWakesPaused(true, commit: false) }
-            XCTAssertNil(session.oversight.pendingAutoWake)
+            try await AsyncTestWait.waitUntil("automatic wake pause cancels pending wake") {
+                session.oversight.pendingAutoWake == nil
+            }
             await MainActor.run { settings.setAutomaticWakesPaused(false, commit: false) }
             session.oversight.pendingAutoWake = .init(
                 wakeID: successorID, observerEndpoint: original.observerEndpoint,

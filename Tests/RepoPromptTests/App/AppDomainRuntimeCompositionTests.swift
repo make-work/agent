@@ -3761,18 +3761,46 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 @MainActor
 final class DebugSessionStorageLocationsTests: XCTestCase {
     func testDefaultAppDomainRuntimeUsesIsolatedWritableXCTestStorage() throws {
+        let locations = AppProfileLocations.current
         let configuration = AppDomainRuntimeComposition.shared.runtime.configuration
         let root = AppProfileLocations.currentDomainRuntimeStorageDirectory
         XCTAssertEqual(configuration.storageDirectory, root)
-        XCTAssertEqual(
-            root.deletingLastPathComponent().path,
-            FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
-        )
-        let live = AppProfileLocations.current.applicationSupportRoot.resolvingSymlinksInPath()
-        XCTAssertFalse(root.resolvingSymlinksInPath().pathComponents.starts(with: live.pathComponents))
+        XCTAssertEqual(configuration.workspaceStorageDirectory, AppProfileLocations.currentDomainRuntimeWorkspaceDirectory)
+
+        if AppProfileLocations.isSandboxedTestStorageDirectory(locations.applicationSupportRoot) {
+            XCTAssertEqual(root, locations.applicationSupportRoot)
+            XCTAssertEqual(configuration.workspaceStorageDirectory, locations.workspaceRoot)
+            XCTAssertEqual(configuration.workspaceStorageDirectory, AgentSessionDataService.defaultWorkspaceRootURL())
+            XCTAssertEqual(configuration.workspaceStorageDirectory, WorkspaceStoragePaths.defaultRoot)
+            let unsandboxedHomeAppSupport = URL(
+                fileURLWithPath: "/Users/fixture/Library/Application Support/\(locations.identity.applicationStateDirectoryName)",
+                isDirectory: true
+            )
+            let isolatedFallback = AppProfileLocations.domainRuntimeStorageDirectory(
+                defaultDirectory: unsandboxedHomeAppSupport,
+                isUnitTestProcess: true,
+                environment: [:]
+            )
+            XCTAssertEqual(
+                isolatedFallback.deletingLastPathComponent().path,
+                FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+            )
+            XCTAssertFalse(
+                isolatedFallback.resolvingSymlinksInPath().pathComponents.starts(
+                    with: unsandboxedHomeAppSupport.resolvingSymlinksInPath().pathComponents
+                )
+            )
+        } else {
+            XCTAssertEqual(
+                root.deletingLastPathComponent().path,
+                FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+            )
+            let live = locations.applicationSupportRoot.resolvingSymlinksInPath()
+            XCTAssertFalse(root.resolvingSymlinksInPath().pathComponents.starts(with: live.pathComponents))
+        }
 
         let probe = root.appendingPathComponent("app-runtime-policy-\(UUID().uuidString).json")
-        if AppProfileLocations.current.identity.isolatesState {
+        if locations.identity.isolatesState {
             let policy = try XCTUnwrap(configuration.metadataPathPolicy)
             XCTAssertTrue(policy.roots.contains(root))
             try policy.validate(probe)

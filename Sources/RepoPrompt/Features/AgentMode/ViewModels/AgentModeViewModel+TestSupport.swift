@@ -196,6 +196,7 @@ extension AgentModeViewModel {
 
         func test_setCurrentTabIDOverride(_ tabID: UUID?) {
             test_currentTabIDOverride = tabID
+            w25_pushWorkspaceInputs()
         }
 
         /// Installs the real production observers for a fixture-attached prompt manager.
@@ -231,6 +232,7 @@ extension AgentModeViewModel {
             self.workspaceManager = workspaceManager
             installPromptManagerCascadeResolvers(promptManager)
             installAgentSessionLifecycleProjectionAuthority()
+            w25_pushWorkspaceInputs()
         }
 
         func test_setAllowsScheduledDerivedTranscriptRefreshWithoutPromptManager(_ value: Bool) {
@@ -514,6 +516,7 @@ extension AgentModeViewModel {
             sessionIndexStore.setSessionIndex(entries)
             sessionIndexStore.rebuildSessionSortDatesFromIndex()
             sessionIndexStore.setSessionListCacheReadyDirectly(true)
+            w25_pushWorkspaceInputs()
         }
 
         func test_sessionTreeCascadePlan(

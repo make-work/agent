@@ -1184,7 +1184,8 @@ import XCTest
             XCTAssertNil(vm.composerSubmitDisabledReason(tabID: selected, session: vm.sessions[selected]))
             XCTAssertNil(vm.sessions[selected])
             vm.setAgentModeActive(true)
-            XCTAssertEqual(vm.makeComposerSubmitTarget(tabID: selected, session: vm.sessions[selected])?.route, .createAgentSessionFromSourceTab)
+            let target = await vm.makeComposerSubmitTargetAsync(tabID: selected, session: vm.sessions[selected])
+            XCTAssertEqual(target?.route, .createAgentSessionFromSourceTab)
             let peerSession = await vm.session(for: chat.tabID, createIfNeeded: true)
             XCTAssertNil(peerSession)
             XCTAssertNil(vm.sessions[chat.tabID])
@@ -1472,6 +1473,7 @@ import XCTest
             let projection = try XCTUnwrap(vm.ui.sharedSession.current)
             XCTAssertEqual(projection.tabID, shared.tab)
             projection.draft.text = "Continue this draft after handoff"
+            await projection.transcript.awaitInitialRefreshIfNeeded()
             let originalRunState = await AgentSessionActor.run { original.runState }
             XCTAssertEqual(projection.transcript.snapshot?.runState, originalRunState)
             XCTAssertTrue(projection.isCurrent())

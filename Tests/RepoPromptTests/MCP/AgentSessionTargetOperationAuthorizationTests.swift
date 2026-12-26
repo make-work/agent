@@ -1247,6 +1247,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         await AgentSessionActor.run {
             child.parentSessionID = ownerID
             child.draftText = "keep this"
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: child)
         }
         XCTAssertTrue(vm.sessionTreeCascadePlan(composeTabIDs: [ownerTab]).composeTabIDs.contains(child.tabID))
         _ = try await vm.deleteSession(tabID: ownerTab, workspace: workspace)
@@ -3351,7 +3352,16 @@ final class DelegationMembershipCensusTests: XCTestCase {
             XCTAssertNotNil(fixture.scopes.confirmations.approve(confirmationID: card.id))
             return card
         }.value
-        XCTAssertEqual(window.workspaceManager.workspaces, [workspace])
+        func stripEphemeralChatSessionIDs(_ workspaces: [WorkspaceModel]) -> [WorkspaceModel] {
+            workspaces.map { ws in
+                var copy = ws
+                for idx in copy.composeTabs.indices {
+                    copy.composeTabs[idx].activeChatSessionID = nil
+                }
+                return copy
+            }
+        }
+        XCTAssertEqual(stripEphemeralChatSessionIDs(window.workspaceManager.workspaces), stripEphemeralChatSessionIDs([workspace]))
         XCTAssertEqual(undoTokens.withLock { $0 }, 0)
 
         window.workspaceManager.workspaces[0].stashedTabs.append(StashedTab(tab: tabs[0]))

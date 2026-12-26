@@ -1120,7 +1120,7 @@ extension ACPAgentSessionController {
         }
         // Permission can change while an admitted prompt crosses to this actor.
         if payload["method"] as? String == "session/prompt", provider.providerID == .antigravity,
-           antigravityPromptRequiresFullAccess, !antigravityFullAccessAuthority.withLock({ $0?() == true })
+           antigravityPromptRequiresFullAccess, !antigravityFullAccessAuthority.withLock({ $0.provider?() == true })
         {
             throw CancellationError()
         }

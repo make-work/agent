@@ -2210,6 +2210,11 @@ private enum SpotlightTestHelpers {
             session.markCurrentBindingHydrated()
             session.hasLoadedPersistedState = true
         }
+        let runtimeHost = vm.runtimeHost
+        let refreshedSnapshots = await AgentSessionActor.run {
+            runtimeHost.w25_refreshAllSnapshotCaches()
+        }
+        vm.w25_applyAllTabSessionSnapshots(refreshedSnapshots)
         if installMetadata {
             let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
             let entry = AgentSessionIndexEntry(
@@ -4061,6 +4066,8 @@ final class SpotlightWindowRoutingTests: XCTestCase {
             XCTAssertEqual(revealed.first?.windowID, sceneA.state.windowID)
             XCTAssertEqual(revealed.first?.tabID, tab2.id)
             XCTAssertEqual(sceneA.state.promptManager.activeComposeTabID, tab2.id)
+            // Sub-case 5 suspends on the loaded-agent tab-switch hook; exit early if cold hydration failed.
+            guard outcome == .revealed else { return }
         }
 
         // 5. Manual tab switch while loaded Spotlight agent is suspended before tab switch also cancels.

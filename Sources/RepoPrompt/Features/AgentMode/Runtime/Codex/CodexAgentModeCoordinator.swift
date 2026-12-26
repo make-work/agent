@@ -837,14 +837,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     /// Both local activation surfaces commit authority here, only after current eligibility.
     func armCodexComputerUse(
-        session: AgentTabSession, requestID: UUID, requestIsCurrent: @AgentSessionActor () -> Bool
+        session: AgentTabSession, requestID: UUID, requestIsCurrent: @AgentSessionActor () async -> Bool
     ) async throws {
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
         let runtimeMessage = await computerUseRuntimeRequirementMessage()
         let admissionMessage = runtimeMessage ?? computerUseAdmissionMessage(session: session)
+        let stillCurrent = await requestIsCurrent()
         guard admissionMessage == nil,
-              requestIsCurrent(), !Task.isCancelled,
+              stillCurrent, !Task.isCancelled,
               session.codexComputerUseArmingRequestID == requestID,
               session.persistentSessionBindingIdentity == binding,
               session.bindingTransitionGeneration == generation,

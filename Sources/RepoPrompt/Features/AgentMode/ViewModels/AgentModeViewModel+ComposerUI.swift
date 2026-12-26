@@ -78,7 +78,7 @@ extension AgentModeViewModel {
 
     func composerSessionSnapshot(for tabID: UUID, session explicitSession: TabSession? = nil) -> AgentComposerSessionSnapshot? {
         let resolvedTabID = explicitSession?.tabID ?? tabID
-        return runtimeHost.w25_cachedTabSnapshot(for: resolvedTabID)?.composerSessionSnapshot
+        return w25_liveTabSnapshot(for: resolvedTabID, session: explicitSession)?.composerSessionSnapshot
     }
 
     func makeComposerProps(tabID: UUID? = nil) -> AgentComposerProps {
@@ -133,7 +133,7 @@ extension AgentModeViewModel {
         let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
         guard !workspaceSwitchInFlight || (expectedInitialStartLocation ?? .local) != .local else { return nil }
         let carrierSessionID = explicitActiveSessionID(for: tabID)
-        let snapshot = runtimeHost.w25_cachedTabSnapshot(for: session?.tabID ?? tabID)
+        let snapshot = w25_liveTabSnapshot(for: session?.tabID ?? tabID, session: session)
         if snapshot == nil, session == nil,
            isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
            carrierSessionID == nil

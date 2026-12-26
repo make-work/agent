@@ -324,6 +324,9 @@ final class AgentSessionRuntimeHost {
             hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) }
         )
         scope.installExecutableHost(self)
+        scope.onSessionsDidChange = { [weak self] changedTabIDs in
+            self?.w25_refreshSnapshotCaches(for: changedTabIDs)
+        }
         codexCoordinator.setActiveAgentRunWaitDrain(makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()
         didCompleteBootstrapSetup = true
@@ -432,6 +435,9 @@ final class AgentSessionRuntimeHost {
         didCompleteBootstrapSetup = true
         AgentSessionRuntimeStore.shared.attachDeferredScope(scope)
         scope.installExecutableHost(self)
+        scope.onSessionsDidChange = { [weak self] changedTabIDs in
+            self?.w25_refreshSnapshotCaches(for: changedTabIDs)
+        }
         codexCoordinator.setActiveAgentRunWaitDrain(activeAgentRunWaitDrain ?? pendingActiveAgentRunWaitDrain ?? makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()
         let routeToolSupport = effectiveWorkflowRouteToolSupport

@@ -8,6 +8,8 @@ struct AgentQuietTranscriptDisplayCache {
         let tabID: UUID?
         let presentationRevision: Int
         let maskRevision: UInt64
+        let archivedSnapshotRevision: UInt64
+        let cacheInvalidationRevision: UInt64
     }
 
     struct Archive {
@@ -17,12 +19,14 @@ struct AgentQuietTranscriptDisplayCache {
         func matches(_ candidate: Key) -> Bool {
             key.session == candidate.session && key.binding == candidate.binding
                 && key.tabID == candidate.tabID && key.maskRevision == candidate.maskRevision
+                && key.archivedSnapshotRevision == candidate.archivedSnapshotRevision
         }
     }
 
     let key: Key
     let result: AgentTranscriptProjectionBuilder.DisplayMaskResult
     let renderEntries: AgentTranscriptRenderEntries
+    weak var validationSession: AgentTabSession?
 }
 
 @MainActor
@@ -75,6 +79,9 @@ extension AgentModeViewModel {
             displayMaskRevision: 0,
             hiddenSourceIDs: [],
             terminalCommitInProgress: false,
+            shouldDeferQuietDisplayForTerminalCommit: false,
+            archivedTranscriptSnapshotRevision: session.liveProjectionMirror()?.archivedTranscriptSnapshotRevision ?? 0,
+            quietDisplayCacheInvalidationRevision: session.liveProjectionMirror()?.quietDisplayCacheInvalidationRevision ?? 0,
             transcriptAutoFollowArmingState: activeTranscriptFollowBindingState.tabID == tabID
                 ? activeTranscriptFollowBindingState.armingState
                 : .armed,
@@ -84,14 +91,17 @@ extension AgentModeViewModel {
 
     private func quietDisplayKey(
         _ facts: AgentW25TranscriptSessionFacts,
-        base: AgentTranscriptPresentationSnapshot
+        base: AgentTranscriptPresentationSnapshot,
+        mirror: AgentTabSession.LiveProjectionMirror?
     ) -> AgentQuietTranscriptDisplayCache.Key {
         .init(
             session: facts.sessionIdentity,
             binding: facts.restorationBindingToken,
             tabID: base.tabID,
             presentationRevision: base.revision,
-            maskRevision: facts.displayMaskRevision
+            maskRevision: facts.displayMaskRevision,
+            archivedSnapshotRevision: mirror?.archivedTranscriptSnapshotRevision ?? facts.archivedTranscriptSnapshotRevision,
+            cacheInvalidationRevision: mirror?.quietDisplayCacheInvalidationRevision ?? facts.quietDisplayCacheInvalidationRevision
         )
     }
 
@@ -104,21 +114,24 @@ extension AgentModeViewModel {
         else { return true }
         // Inline run-state publication can reenter UI sync while the terminal barrier owns the
         // actor. Its existing phase-end callback requests the scoped refresh after that phase.
-        if facts.terminalCommitInProgress {
+        if facts.shouldDeferQuietDisplayForTerminalCommit {
             ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
             let host = runtimeHost
             Task { _ = await host.w25DeferQuietDisplayForTerminalCommitIfNeeded(tabID: tabID) }
             return false
         }
         let base = scopedActiveTranscriptPresentation(for: tabID)
-        let key = quietDisplayKey(facts, base: base)
+        let key = quietDisplayKey(facts, base: base, mirror: session.liveProjectionMirror())
         guard ui.statusPills.cachedQuietDisplay(for: tabID)?.key != key else { return true }
         let hidden = facts.hiddenSourceIDs
         let reusable = ui.statusPills.cachedQuietArchiveDisplay(for: tabID).flatMap { $0.matches(key) ? $0.region : nil }
         let archive = hidden.isEmpty ? nil : reusable ?? AgentTranscriptProjectionBuilder.maskArchiveForLocalDisplay(
             facts.archivedTranscriptSnapshot, hiddenSourceIDs: hidden
         )
-        ui.statusPills.setCachedQuietArchiveDisplay(archive.map { .init(key: key, region: $0) }, for: tabID)
+        ui.statusPills.setCachedQuietArchiveDisplay(
+            archive.map { AgentQuietTranscriptDisplayCache.Archive(key: key, region: $0) },
+            for: tabID
+        )
         var result = AgentTranscriptProjectionBuilder.maskForLocalDisplay(
             base, archivedBlocks: facts.archivedTranscriptSnapshot.blocks, hiddenSourceIDs: hidden, reusableArchive: archive
         )
@@ -132,15 +145,17 @@ extension AgentModeViewModel {
         }
         let previousRenderEntries = ui.statusPills.cachedQuietDisplay(for: tabID)?.renderEntries
             ?? (ui.transcript.snapshot.presentation.tabID == tabID ? ui.transcript.snapshot.renderEntries : nil)
+        let renderEntries = AgentTranscriptRenderEntries(
+            blocks: result.presentation.visibleBlocks,
+            recentAssistantItemIDs: result.presentation.metadata.recentAssistantItemIDs,
+            reusing: previousRenderEntries
+        )
         ui.statusPills.setCachedQuietDisplay(
-            .init(
+            AgentQuietTranscriptDisplayCache(
                 key: key,
                 result: result,
-                renderEntries: .init(
-                    blocks: result.presentation.visibleBlocks,
-                    recentAssistantItemIDs: result.presentation.metadata.recentAssistantItemIDs,
-                    reusing: previousRenderEntries
-                )
+                renderEntries: renderEntries,
+                validationSession: session
             ),
             for: tabID
         )
@@ -242,7 +257,7 @@ extension AgentModeViewModel {
         let cached = tabID.flatMap { id in
             facts.flatMap { facts in
                 ui.statusPills.cachedQuietDisplay(for: id).flatMap {
-                    $0.key == quietDisplayKey(facts, base: scopedBase) ? $0 : nil
+                    $0.key == quietDisplayKey(facts, base: scopedBase, mirror: session?.liveProjectionMirror()) ? $0 : nil
                 }
             }
         }

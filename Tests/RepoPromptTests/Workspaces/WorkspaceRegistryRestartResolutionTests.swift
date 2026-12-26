@@ -289,7 +289,7 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
         )
         let tempWS = WorkspaceModel(
             name: "Scratch Worktree",
-            repoPaths: ["/tmp/scratch-worktree"],
+            repoPaths: ["/Users/dev/scratch-worktree"],
             color: WorkspaceColor.yellow.rawValue,
             lastUsed: Date(timeIntervalSinceReferenceDate: 600),
             isSavedWorkspace: false

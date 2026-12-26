@@ -36,12 +36,14 @@ final class AgentW25MainSelectionGate: Sendable {
     }
 
     private let state: OSAllocatedUnfairLock<State>
+    private let isClosedProvider: (@Sendable () -> Bool)?
     private let onAccepted: @Sendable () -> Void
     private let onRestore: @Sendable (String) -> Void
 
     init(
         isCurrentOnMain: Bool,
         isClosedOrTerminating: Bool,
+        isClosedProvider: (@Sendable () -> Bool)? = nil,
         onAccepted: @escaping @Sendable () -> Void,
         onRestore: @escaping @Sendable (String) -> Void
     ) {
@@ -51,6 +53,7 @@ final class AgentW25MainSelectionGate: Sendable {
                 isClosedOrTerminating: isClosedOrTerminating
             )
         )
+        self.isClosedProvider = isClosedProvider
         self.onAccepted = onAccepted
         self.onRestore = onRestore
     }
@@ -67,7 +70,7 @@ final class AgentW25MainSelectionGate: Sendable {
     }
 
     var isClosedOrTerminating: Bool {
-        state.withLock(\.isClosedOrTerminating)
+        state.withLock(\.isClosedOrTerminating) || (isClosedProvider?() == true)
     }
 
     func notifyAccepted() {
@@ -136,6 +139,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     private let selectionIsCurrent: SelectionCheck?
     private var isInvalidated = false
     private var observation: AnyCancellable?
+    private var initialRefreshTask: Task<Void, Never>?
     private var coalesceTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var shownObservation: AnyCancellable?
@@ -170,9 +174,17 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         }
 
         let identity = writerIdentity
+        let (initialDoneStream, initialDoneContinuation) = AsyncStream<Void>.makeStream()
+        initialRefreshTask = Task {
+            for await _ in initialDoneStream { break }
+        }
         let driver = Task { [weak self] in
-            await self?.refreshFromRuntime()
+            // Subscribe before initial refresh so hydration/run-state signals emitted while the
+            // first refresh is in flight are never missed.
             let signals = await AgentSessionRuntimeStore.w25ObserveRunningTranscriptSignals(identity: identity)
+            await self?.refreshFromRuntime()
+            initialDoneContinuation.yield(())
+            initialDoneContinuation.finish()
             for await signal in signals {
                 guard !Task.isCancelled, let self, !isInvalidated else { break }
                 switch signal {
@@ -186,8 +198,13 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
             }
         }
         observation = AnyCancellable {
+            initialDoneContinuation.finish()
             driver.cancel()
         }
+    }
+
+    func awaitInitialRefreshIfNeeded() async {
+        await initialRefreshTask?.value
     }
 
     private func invalidate() {

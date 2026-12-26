@@ -18,7 +18,6 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-
 // MARK: - AgentSessionRuntimeHost W25 Core & Lifecycle Extension
 
 extension AgentSessionRuntimeHost {
@@ -101,6 +100,8 @@ extension AgentSessionRuntimeHost {
     @AgentSessionActor
     final class W25RuntimeHostAuxState {
         var workspaceInputs = W25HostWorkspaceInputs()
+        var hasExplicitWorkspaceInputsUpdate = false
+        var installedLockBackedSaver = false
         var skillCatalog: AgentSkillCatalog?
         var lifecycleAuthority = AgentSessionLifecycleAuthority()
         var presentationCallbacks: W25HostPresentationCallbacks?
@@ -180,6 +181,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_updateWorkspaceInputs(_ inputs: W25HostWorkspaceInputs) async {
+        w25Aux.hasExplicitWorkspaceInputsUpdate = true
         w25Aux.workspaceInputs = inputs
         scope.attachments.clearsConsumedFiles = inputs.clearConsumedAttachmentsAfterProviderConsumption
         scope.attachments.limits = inputs.sessionAttachmentLimits
@@ -210,6 +212,7 @@ extension AgentSessionRuntimeHost {
     func w25_setLinkRunCatalogProjection(
         _ projection: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection]
     ) async {
+        w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint = projection }
         scope.linkExecution?.agentSessionLinkRunCatalogProjectionByEndpoint = projection
     }
 
@@ -233,12 +236,37 @@ extension AgentSessionRuntimeHost {
         scope.linkExecution?.agentSessionLinkPeriodicObserverIsLive = isLive
     }
 
+    nonisolated func w25_setPersistenceSaverOverrideSync(
+        _ saver: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
+    ) {
+        w25SnapshotCache.withLock { $0.persistenceSaverOverride = saver }
+    }
+
+    nonisolated func w25_setBypassesPersistenceSuppressionOverrideSync(_ bypasses: Bool) {
+        w25SnapshotCache.withLock { $0.bypassesSuppressionOverride = bypasses }
+    }
+
+    func w25_installLockBackedPersistenceSaverIfNeeded() {
+        let aux = w25Aux
+        guard !aux.installedLockBackedSaver else { return }
+        aux.installedLockBackedSaver = true
+        let defaultSaver = scope.persistence.saver
+        scope.persistence.saver = { [weak self] payload, workspace, count in
+            if let override = self?.w25SnapshotCache.withLock({ $0.persistenceSaverOverride }) {
+                return try await override(payload, workspace, count)
+            }
+            return try await defaultSaver(payload, workspace, count)
+        }
+        #if DEBUG
+            w25_installLockBackedTestHooksIfNeeded()
+        #endif
+    }
+
     func w25_setPersistenceSaver(
         _ saver: @escaping @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
     ) async {
-        scope.persistence.saver = { session, workspace, count in
-            try await saver(session, workspace, count)
-        }
+        w25_setPersistenceSaverOverrideSync(saver)
+        w25_installLockBackedPersistenceSaverIfNeeded()
     }
 
     func w25_startFollowUpRun(
@@ -447,28 +475,42 @@ extension AgentSessionRuntimeHost {
         return (false, nil, startRevision, nil, true, scope.isRetiring)
     }
 
-    func w25_beginPersistedLoadTask(
+    enum W25PersistedLoadBeginOutcome: Sendable {
+        case started
+        case joinExisting(Task<Void, Never>)
+        case skip
+    }
+
+    func w25_tryBeginPersistedLoadTask(
         tabID: UUID,
         loadOperationID: UUID,
         task: Task<Void, Never>
-    ) async {
-        guard let session = scope.sessions[tabID] else { return }
+    ) async -> W25PersistedLoadBeginOutcome {
+        guard let session = scope.sessions[tabID] else { return .skip }
+        if case .creating = session.qualifiedRestorationReadiness { return .skip }
+        if session.hasLoadedPersistedState { return .skip }
+        if let existing = session.persistedLoadTask {
+            return .joinExisting(existing)
+        }
         session.activePersistedLoadID = loadOperationID
         session.persistedLoadTask = task
+        return .started
     }
 
     func w25_finishPersistedLoadTask(
         tabID: UUID,
         loadOperationID: UUID,
         task: Task<Void, Never>
-    ) async {
-        guard let session = scope.sessions[tabID] else { return }
+    ) async -> W25TabSessionSnapshot? {
+        guard let session = scope.sessions[tabID] else { return nil }
         if session.activePersistedLoadID == loadOperationID {
             session.activePersistedLoadID = nil
         }
         if session.persistedLoadTask == task {
             session.persistedLoadTask = nil
         }
+        w25_refreshSnapshotCache(for: session)
+        return w25_makeTabSessionSnapshot(session)
     }
 
     func w25_captureHydrationAttempt(
@@ -607,8 +649,10 @@ extension AgentSessionRuntimeHost {
             activeRunAttemptID: session.activeRunAttemptID,
             latestUserSequenceIndex: session.items.last(where: { $0.kind == .user })?.sequenceIndex,
             reconnectCandidateEnabled: {
-                guard let workspaceID = workspaceActivation?.key.owner.workspaceID,
-                      let sessionID = session.activeAgentSessionID
+                guard let workspaceID = workspaceActivation?.key.owner.workspaceID
+                    ?? session.persistentSessionBindingIdentity?.workspaceID
+                    ?? w25Aux.workspaceInputs.activeWorkspaceID,
+                    let sessionID = session.activeAgentSessionID
                 else { return nil }
                 return w25_resolveReconnectCandidate(
                     tabID: session.tabID,
@@ -810,7 +854,7 @@ extension AgentSessionRuntimeHost {
     #endif
 
     nonisolated func w25CachedDraftText(for tabID: UUID) -> String {
-        w25SnapshotCache.withLock { $0.drafts?.cachedText(for: tabID) } ?? ""
+        w25CachedDraftState(for: tabID).snapshot.text
     }
 
     func w25HasUnshownDraftText(for tabID: UUID) async -> Bool {
@@ -946,16 +990,14 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    func w25_notifySessionsChanged() {
-        let snapshots = w25_refreshAllSnapshotCaches()
-        guard let callback = w25Aux.presentationCallbacks?.onSessionsChanged else { return }
-        Task { await callback(snapshots) }
-    }
-
     // MARK: - Host Composition Bootstrap
 
     func w25_installSessionSync(_ session: AgentTabSession) -> W25TabSessionSnapshot {
+        let alreadyInstalled = scope.sessions[session.tabID] === session
         scope.installSession(session)
+        if alreadyInstalled {
+            scope.noteDirectoryStateChanged(for: session)
+        }
         scope.drafts.takeUnsentText(for: session)
         w25_refreshSnapshotCache(for: session)
         return w25_makeTabSessionSnapshot(session)
@@ -1041,7 +1083,9 @@ extension AgentSessionRuntimeHost {
     ) -> W25HostBootstrapSnapshot {
         finishBootstrapSetupIfNeeded()
         let aux = w25Aux
-        aux.workspaceInputs = inputs
+        if !aux.hasExplicitWorkspaceInputsUpdate {
+            aux.workspaceInputs = inputs
+        }
         aux.presentationCallbacks = callbacks
         if aux.workspaceSwitchDelegate == nil {
             let delegate = W25WorkspaceSwitchCleanupDelegate(host: self, approvalStore: applyEditsApprovalStore)
@@ -1084,6 +1128,9 @@ extension AgentSessionRuntimeHost {
 
         let resolvedCatalog = w25_resolvedSkillCatalog()
         let providerInput = scope.providerInput(skillCatalog: resolvedCatalog, perfRecorder: perfRecorder)
+        #if DEBUG
+            w25_installLockBackedTestHooksIfNeeded()
+        #endif
 
         if scope.linkExecution == nil {
             if useBootstrapPlaceholderLinks {
@@ -1127,7 +1174,7 @@ extension AgentSessionRuntimeHost {
                         )
                         return .init(store: store, lookupSource: source)
                     },
-                    initialThreadInput: { _, _ in nil },
+                    initialThreadInput: { [weak self] session, _ in await self?.w25_captureLegacyInitialThreadInput(for: session) },
                     modelDisplayName: { [weak aux] session in
                         let key = "\(session.selectedAgent.rawValue)|\(session.selectedModelRaw)"
                         return aux?.workspaceInputs.modelDisplayNamesByKey[key] ?? session.selectedModelRaw
@@ -1337,10 +1384,16 @@ extension AgentSessionRuntimeHost {
                     AgentSessionRestoreSupport.normalizedSessionTitle(aux?.workspaceInputs.tabNamesByID[tabID])
                 },
                 isSuppressed: { [weak aux] in aux?.workspaceInputs.suppressesAgentSessionPersistence ?? false },
-                bypassesSuppression: { [weak aux] in aux?.workspaceInputs.bypassesSuppressionForTesting ?? false },
+                bypassesSuppression: { [weak self, weak aux] in
+                    if let override = self?.w25SnapshotCache.withLock({ $0.bypassesSuppressionOverride }) {
+                        return override
+                    }
+                    return aux?.workspaceInputs.bypassesSuppressionForTesting ?? false
+                },
                 isPreparedSavedHost: { false },
                 creationIsCurrent: { handle in
                     handle.session.creationHandleIsCurrent(handle)
+                        || handle.session.qualifiedRestorationReadiness == .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
                 },
                 admitBinding: { [weak self, weak aux] session in
                     guard let self else { return nil }
@@ -1379,6 +1432,7 @@ extension AgentSessionRuntimeHost {
                 }
             )
         }
+        w25_installLockBackedPersistenceSaverIfNeeded()
 
         let attachments = scope.attachments
         if attachments.configuration == nil {
@@ -1669,135 +1723,6 @@ extension AgentSessionRuntimeHost {
 
     func w25_markSkillCatalogDirty(folder: String, reason: String) async {
         w25_resolvedSkillCatalog().markDirty(folder: folder, reason: reason)
-    }
-
-    func w25_toggleComputerUse(
-        tabID: UUID,
-        expectedSessionIdentity: ObjectIdentifier
-    ) async -> W25ComputerUseToggleResult {
-        guard let session = scope.sessions[tabID],
-              ObjectIdentifier(session) == expectedSessionIdentity
-        else { return .init(action: .ignored) }
-        if session.isCodexComputerUseArmed {
-            await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
-            return .init(action: .revoked)
-        }
-        return .init(action: .needsArming)
-    }
-
-    func w25_appendErrorToSessionIfCurrent(
-        tabID: UUID,
-        expectedSessionIdentity: ObjectIdentifier,
-        message: String
-    ) async {
-        guard let session = scope.sessions[tabID],
-              ObjectIdentifier(session) == expectedSessionIdentity
-        else { return }
-        session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
-    }
-
-    func w25_prepareComputerUseArming(
-        tabID: UUID,
-        expectedSessionIdentity: ObjectIdentifier,
-        expectedAttachment: AgentSessionPresentationRuntime.Attachment?
-    ) async -> W25ComputerUseArmingPrepResult {
-        guard let session = scope.sessions[tabID],
-              ObjectIdentifier(session) == expectedSessionIdentity
-        else {
-            return .init(outcome: .ineligible(CodexComputerUseWorkflow.ineligibleMessage))
-        }
-        if session.isCodexComputerUseArmed {
-            return .init(outcome: .alreadyArmed)
-        }
-        guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive else {
-            return .init(outcome: .busy("Wait for the current Codex operation to finish before enabling Computer Use."))
-        }
-        guard let expectedAttachment,
-              scope.presentation.admissionAttachment(for: session) == expectedAttachment
-        else {
-            return .init(outcome: .ineligible(CodexComputerUseWorkflow.ineligibleMessage))
-        }
-        let requestID = UUID()
-        let binding = session.persistentSessionBindingIdentity
-        let generation = session.bindingTransitionGeneration
-        let bindingToken = session.currentRestorationBindingToken
-        session.codexComputerUseArmingRequestID = requestID
-        let runtimeMessage = await codexCoordinator.computerUseRuntimeRequirementMessage()
-        let isEnabled = CodexComputerUseWorkflow.isEnabled
-        return .init(outcome: .ready(
-            requestID: requestID,
-            binding: binding,
-            transitionGeneration: generation,
-            bindingToken: bindingToken,
-            runtimeRequirementMessage: runtimeMessage,
-            isComputerUseSettingEnabled: isEnabled
-        ))
-    }
-
-    func w25_verifyComputerUseArmingOrigin(
-        tabID: UUID,
-        expectedSessionIdentity: ObjectIdentifier,
-        expectedAttachment: AgentSessionPresentationRuntime.Attachment,
-        requestID: UUID,
-        expectedBinding: AgentPersistentSessionBindingIdentity?,
-        expectedGeneration: UInt64,
-        isAwaitingWorkspaceAdoption: Bool
-    ) async -> (isCurrent: Bool, operationAdmissionFailureMessage: String?) {
-        guard let session = scope.sessions[tabID],
-              ObjectIdentifier(session) == expectedSessionIdentity,
-              scope.presentation.admissionAttachment(for: session) == expectedAttachment,
-              !scope.isRetiring,
-              workspaceActivation == nil || !isAwaitingWorkspaceAdoption,
-              session.codexComputerUseArmingRequestID == requestID,
-              session.persistentSessionBindingIdentity == expectedBinding,
-              session.bindingTransitionGeneration == expectedGeneration
-        else { return (false, nil) }
-        return (true, session.operationAdmissionFailureMessage)
-    }
-
-    func w25_armCodexComputerUse(
-        tabID: UUID,
-        expectedSessionIdentity: ObjectIdentifier,
-        expectedAttachment: AgentSessionPresentationRuntime.Attachment,
-        requestID: UUID,
-        armedBindingToken: AgentSessionRestorationBindingToken?,
-        isAwaitingWorkspaceAdoption: Bool,
-        presenterStillCurrent: @escaping @Sendable () async -> Bool
-    ) async -> String? {
-        guard let session = scope.sessions[tabID],
-              ObjectIdentifier(session) == expectedSessionIdentity
-        else { return CodexComputerUseWorkflow.ineligibleMessage }
-        let presenterOK = await presenterStillCurrent()
-        func canCommitActivation() -> Bool {
-            !Task.isCancelled
-                && !scope.isRetiring
-                && (workspaceActivation == nil || !isAwaitingWorkspaceAdoption)
-                && scope.sessions[tabID] === session
-                && scope.presentation.admissionAttachment(for: session) == expectedAttachment
-                && session.codexComputerUseArmingRequestID == requestID
-                && session.currentRestorationBindingToken == armedBindingToken
-                && session.operationAdmissionFailureMessage == nil
-        }
-        guard presenterOK, canCommitActivation() else {
-            return CodexComputerUseWorkflow.ineligibleMessage
-        }
-        do {
-            try await codexCoordinator.armCodexComputerUse(
-                session: session,
-                requestID: requestID,
-                requestIsCurrent: canCommitActivation
-            )
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
-
-    func w25_clearComputerUseArmingRequest(tabID: UUID, requestID: UUID) async {
-        guard let session = scope.sessions[tabID],
-              session.codexComputerUseArmingRequestID == requestID
-        else { return }
-        session.codexComputerUseArmingRequestID = nil
     }
 
     func w25_installPendingUserTurnState(

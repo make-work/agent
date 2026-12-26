@@ -41,7 +41,7 @@ package final class AgentSessionLinkManagedSteerSink {
     package private(set) var appendedItemID: UUID?
     private var continuation: CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>?
 
-    package init() {}
+    package nonisolated init() {}
 
     package func noteAppended(itemID: UUID) {
         guard appendedItemID == nil else { return }

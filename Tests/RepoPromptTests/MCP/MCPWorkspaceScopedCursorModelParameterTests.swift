@@ -68,6 +68,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         // Deterministic real worktree: a genuine repo + `git worktree add` (resolvable identity),
         // not an empty `.git` that may or may not resolve.
         let git = try ReviewGitRepositoryFixture()
+        defer { git.cleanup() }
         let logicalRoot = try git.makeRepository(named: "logical", files: ["README.md": "fixture"])
         let worktree = fixture.root.appendingPathComponent("linked-worktree", isDirectory: true)
         try git.runGit(["worktree", "add", "--detach", worktree.path, "HEAD"], at: logicalRoot)

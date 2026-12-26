@@ -1517,6 +1517,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     // The pre-queue projection has no queue capability. This fixture has no Codex
                     // Computer Use or compaction. Without a prompt to steer, Cursor queues in any active state.
                     expected.canQueueWhileRunning = state == .running || (agent == .cursor && state.isActive)
+                    expected.returnMustWait = agent == .cursor && state.isActive
                     XCTAssertEqual(vm.makeComposerProps(), expected, "\(agent) / \(state) / managed \(managed)")
                     var expectedStatus = vm.referenceCurrentStatusSnapshot()
                     if agent == .codexExec {

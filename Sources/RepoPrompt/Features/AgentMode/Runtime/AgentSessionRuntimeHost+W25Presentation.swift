@@ -149,6 +149,9 @@ extension AgentTabSession {
             displayMaskRevision: quietLedger.displayMaskRevision,
             hiddenSourceIDs: quietLedger.hiddenSourceIDs,
             terminalCommitInProgress: terminalCommitInProgress,
+            shouldDeferQuietDisplayForTerminalCommit: shouldDeferQuietDisplayForTerminalCommit,
+            archivedTranscriptSnapshotRevision: uiState.archivedTranscriptSnapshotRevision,
+            quietDisplayCacheInvalidationRevision: uiState.quietDisplayCacheInvalidationRevision,
             transcriptAutoFollowArmingState: transcriptAutoFollowArmingState,
             restorationRecoveryNotice: restorationRecoveryNotice
         )
@@ -1237,14 +1240,19 @@ extension AgentSessionRuntimeHost {
         }
         func isOperationCurrent() -> Bool {
             guard session.activePersistedLoadID == loadOperationID, !session.bindingTransitionInProgress else { return false }
-            guard scope.sessions[session.tabID] === session else { return true }
+            let isPresenterCurrent = workspaceActivation?.isPresenterCurrent ?? true
+            guard isPresenterCurrent, scope.sessions[session.tabID] === session else { return true }
             if let attempt { return restorationStore.record(for: session.tabID)?.phase == .loading(attempt) && attempt.scope == currentScope() }
             return restorationStore.record(for: session.tabID)?.attempt == nil
         }
         func settled(_ exit: AgentPersistedLoadExit, missingOrigin: AgentMissingPayloadOrigin? = nil, shouldApplyBindings: Bool = false) -> AgentW25PersistedLoadResult {
-            if let attempt, scope.sessions[attempt.scope.tabID] === session, currentScope() == attempt.scope {
+            w25_refreshSnapshotCache(for: session)
+            let isPresenterCurrent = workspaceActivation?.isPresenterCurrent ?? true
+            if isPresenterCurrent, let attempt, scope.sessions[attempt.scope.tabID] === session, currentScope() == attempt.scope {
                 _ = restorationStore.settle(attempt, exit: exit, missingOrigin: missingOrigin)
             }
+            scope.noteDirectoryStateChanged(for: session)
+            w25_refreshSnapshotCache(for: session)
             return .init(
                 outcome: .settled(exit: exit, missingOrigin: missingOrigin, shouldApplyBindings: shouldApplyBindings),
                 bindingsSnapshot: w25BuildBindingsSnapshot(for: session, revision: baseRevision, restorationStore: restorationStore)
@@ -1291,11 +1299,18 @@ extension AgentSessionRuntimeHost {
         if let hydration, !hydration.ownsBinding { return settleEarlyExit() }
         if suppressesPersistence { session.hasLoadedPersistedState = true; return settled(.persistenceSuppressed) }
         guard let workspace else {
-            if expectedSessionID == nil { session.hasLoadedPersistedState = true; return .init(outcome: .ignored, bindingsSnapshot: nil) }
+            if expectedSessionID == nil {
+                session.hasLoadedPersistedState = true
+                scope.noteDirectoryStateChanged(for: session)
+                w25_refreshSnapshotCache(for: session)
+                return .init(outcome: .ignored, bindingsSnapshot: nil)
+            }
             return settleEarlyExit()
         }
         guard let sessionID = expectedSessionID, let hydrationToken else {
             session.hasLoadedPersistedState = true
+            scope.noteDirectoryStateChanged(for: session)
+            w25_refreshSnapshotCache(for: session)
             return .init(outcome: .ignored, bindingsSnapshot: nil)
         }
         guard let hydration, hydration.ownsBinding, workspace.id == hydration.writer.identity.workspaceID else { return settleEarlyExit() }
@@ -1341,7 +1356,8 @@ extension AgentSessionRuntimeHost {
             return settled(.loadFailed)
         case let .payload(payload):
             guard !session.hasLoadedPersistedState else { return .init(outcome: .ignored, bindingsSnapshot: nil) }
-            let mayApply = !Task.isCancelled && scope.sessions[session.tabID] === session
+            let isPresenterCurrent = workspaceActivation?.isPresenterCurrent ?? true
+            let mayApply = !Task.isCancelled && isPresenterCurrent && scope.sessions[session.tabID] === session
             if !mayApply, hydration.isCurrent { session.recordRestorationInterrupted(); return settled(.cancelled) }
             guard mayApply, hydration.writer.session === session, hydration.isCurrent,
                   payload.sessionID == hydrationToken.requestedSessionID, hydrationToken.transition.matches(session)

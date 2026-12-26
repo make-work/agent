@@ -4242,6 +4242,10 @@ import XCTest
                 fixture.identity.sessionID
             )
 
+            _ = viewModel.makeComposerProps(tabID: fixture.leftTab.id)
+            try await waitUntil("fresh tab prepares submit target") {
+                viewModel.makeComposerProps(tabID: fixture.leftTab.id).submitTarget != nil
+            }
             let freshProps = viewModel.makeComposerProps(tabID: fixture.leftTab.id)
             let freshTarget = try XCTUnwrap(freshProps.submitTarget)
             XCTAssertEqual(freshTarget.route, .createAgentSessionFromSourceTab)
@@ -4937,9 +4941,13 @@ import XCTest
                 selection: StoredSelection(selectedPaths: ["/tmp/right"]),
                 promptText: "right prompt"
             )
+            let repoAURL = storageRoot.appendingPathComponent("recovery-a", isDirectory: true)
+            let repoBURL = storageRoot.appendingPathComponent("recovery-b", isDirectory: true)
+            try FileManager.default.createDirectory(at: repoAURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: repoBURL, withIntermediateDirectories: true)
             let workspaceA = WorkspaceModel(
                 name: "Recovery A",
-                repoPaths: ["/tmp/recovery-a"],
+                repoPaths: [repoAURL.path],
                 lastSearchQuery: "keep search",
                 selectedMetaPromptIDs: [UUID()],
                 isHiddenInMenus: true,
@@ -4949,7 +4957,7 @@ import XCTest
             let workspaceBTab = ComposeTabState(name: "Unrelated", promptText: "untouched")
             let workspaceB = WorkspaceModel(
                 name: "Recovery B",
-                repoPaths: ["/tmp/recovery-b"],
+                repoPaths: [repoBURL.path],
                 currentPromptText: "unrelated workspace",
                 composeTabs: [workspaceBTab],
                 activeComposeTabID: workspaceBTab.id

@@ -113,8 +113,13 @@ enum AgentComposerProjection {
             fileTagLookupContextIdentity: vm?.agentWorkspaceLookupContextIdentity(tabID: tabID, session: session) ?? AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
             // Exact-session editors also observe canonical text. A single window-wide
             // restoration event can be overwritten by another tab before CC's throttled refresh.
-            draftText: current ? nil : sessionSnapshot?.draftText,
-            draftReplacementSequence: sessionSnapshot.flatMap { vm?.ui.statusPills.cachedDraftReplacementSequence(for: $0.tabID) } ?? 0,
+            draftText: current ? nil : (tabID.map { vm?.runtimeHost.w25CachedDraftState(for: $0).snapshot.text } ?? sessionSnapshot?.draftText),
+            draftReplacementSequence: tabID.map { id in
+                max(
+                    vm?.runtimeHost.w25CachedDraftState(for: id).replacementSequence ?? 0,
+                    vm?.ui.statusPills.cachedDraftReplacementSequence(for: id) ?? 0
+                )
+            } ?? 0,
             canQueueWhileRunning: sessionSnapshot?.canQueueWhileRunning ?? false,
             returnMustWait: sessionSnapshot?.returnMustWait ?? false,
             hasSelectedWorkflow: current ? (vm?.selectedWorkflow != nil) : (sessionSnapshot?.hasSelectedWorkflow ?? false),

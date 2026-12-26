@@ -653,20 +653,28 @@ extension AgentSessionRuntimeHost {
         canAttach: Bool,
         callbacks: W25RunPresentationCallbacks
     ) -> [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] {
+        var changedTabIDs: Set<UUID> = []
         for (tabID, oldIdentity) in previousSessionObjectIDs {
             if scope.sessions[tabID].map(ObjectIdentifier.init) != oldIdentity {
+                changedTabIDs.insert(tabID)
                 if let attachment = w25Aux.runPresentationAttachments.removeValue(forKey: oldIdentity) {
                     scope.presentation.detach(attachment)
                 }
             }
         }
-        guard canAttach else { return w25Aux.runPresentationAttachments }
+        guard canAttach else {
+            w25_refreshSnapshotCaches(for: changedTabIDs)
+            return w25Aux.runPresentationAttachments
+        }
         scope.installDetachedNotificationSink(routeID: routeID)
         let candidates = scope.sessions.values.filter { session in
             previousSessionObjectIDs[session.tabID] != ObjectIdentifier(session)
         }
+        for session in candidates {
+            changedTabIDs.insert(session.tabID)
+        }
         w25_attachRunPresentations(candidates, attachments: &w25Aux.runPresentationAttachments, callbacks: callbacks)
-        _ = w25_refreshAllSnapshotCaches()
+        w25_refreshSnapshotCaches(for: changedTabIDs)
         return w25Aux.runPresentationAttachments
     }
 
@@ -1231,6 +1239,7 @@ extension AgentSessionRuntimeHost {
         let snapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let instructions = links.providerSwitchInstructionStrings(session, destination: resolvedDestination)
         let provenance = links.providerSwitchInstructionStrings(session, destination: resolvedDestination, includeOwedContent: false)
+        w25_refreshSnapshotCache(for: session)
         return W25ProviderSwitchOpenSnapshot(
             sessionSnapshot: snapshot,
             descriptor: descriptor,
@@ -1300,6 +1309,7 @@ extension AgentSessionRuntimeHost {
             for: session,
             context: summaryContext
         )
+        w25_refreshSnapshotCache(for: session)
         return W25ProviderSwitchPostProjection(
             readReferenceIsCurrent: readCurrent,
             reusableSummary: reusable
@@ -1360,6 +1370,7 @@ extension AgentSessionRuntimeHost {
         else { return nil }
         let snapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let provenance = links.providerSwitchInstructionStrings(session, destination: destination, includeOwedContent: false)
+        w25_refreshSnapshotCache(for: session)
         return (snapshot, provenance)
     }
 

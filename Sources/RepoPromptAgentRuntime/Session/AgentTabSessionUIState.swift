@@ -30,14 +30,23 @@ package struct AgentTabSessionUIState {
     /// A turn left the transcript after these were built. They stay on screen, but the next build must not reuse them.
     package var transcriptProjectionsAreStale = false
     package var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
+    package private(set) var archivedTranscriptSnapshotRevision: UInt64 = 0
+    package private(set) var quietDisplayCacheInvalidationRevision: UInt64 = 0
     package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
         didSet {
+            archivedTranscriptSnapshotRevision &+= 1
             quietTranscriptDisplayCacheStorage = nil
             quietTranscriptArchiveDisplayCacheStorage = nil
         }
     }
 
-    package var quietTranscriptDisplayCacheStorage: Any?
+    package var quietTranscriptDisplayCacheStorage: Any? {
+        didSet {
+            if quietTranscriptDisplayCacheStorage == nil {
+                quietDisplayCacheInvalidationRevision &+= 1
+            }
+        }
+    }
     package var quietTranscriptArchiveDisplayCacheStorage: Any?
     package var transcriptCanonicalVisibleRowCount: Int = 0
     package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero

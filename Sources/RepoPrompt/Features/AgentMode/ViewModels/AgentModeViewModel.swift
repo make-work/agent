@@ -70,6 +70,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet {
             // Hydration/performance can change without a revision, including during batched sync.
             if let tabID = activeTranscriptPresentation.tabID {
+                ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
                 Task { [runtimeHost] in
                     await runtimeHost.w25_clearQuietTranscriptDisplayCache(tabID: tabID)
                 }
@@ -635,6 +636,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func installRuntimeSessionAsync(_ session: TabSession) async {
         let host = runtimeHost
+        let previous = w25_cachedSessionsByTabID
         let snapshot = await host.w25_installSessionSync(session)
         guard runtimeHost === host else { return }
         applyRuntimeSessionMutation {
@@ -642,6 +644,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_tabIDBySessionObjectID[ObjectIdentifier(session)] = snapshot.tabID
             w25_applyTabSessionSnapshot(snapshot)
         }
+        await synchronizeRunPresentationAttachmentsAsync(previous: previous)
     }
 
     func removeRuntimeSession(tabID: UUID) {
@@ -654,6 +657,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
             if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
+                host.scope.markPendingRemoval(removed)
                 w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
             }
             w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
@@ -938,11 +942,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Latest server-observed MCP catalog projection for each exact observer incarnation.
-    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:] {
-        didSet {
-            let next = agentSessionLinkRunCatalogProjectionByEndpoint
+    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] {
+        get {
+            runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint }
+        }
+        set {
+            runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint = newValue }
             Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkRunCatalogProjection(next)
+                await runtimeHost.w25_setLinkRunCatalogProjection(newValue)
             }
         }
     }
@@ -955,11 +962,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_claudeAttachmentRestartFinished: W25MainAction?
         var test_afterProviderInputAugmentation: (@MainActor () async -> Void)? {
             didSet {
-                let hook = test_afterProviderInputAugmentation
+                let bridged: (@Sendable () async -> Void)? = test_afterProviderInputAugmentation.map { fn in
+                    { await fn() }
+                }
+                runtimeHost.w25_testSetAfterProviderInputAugmentationSync(bridged)
                 Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetAfterProviderInputAugmentation(
-                        hook.map { fn in { await fn() } }
-                    )
+                    await runtimeHost.w25_testSetAfterProviderInputAugmentation(bridged)
                 }
             }
         }
@@ -1247,10 +1255,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
+    var w25_customPersistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     #if DEBUG
         private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false {
             didSet {
                 if bypassesAgentSessionPersistenceSuppressionForTesting != oldValue {
+                    runtimeHost.w25_setBypassesPersistenceSuppressionOverrideSync(bypassesAgentSessionPersistenceSuppressionForTesting)
                     w25_pushWorkspaceInputs()
                 }
             }
@@ -1268,10 +1278,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     } {
         didSet {
             let saver = agentSessionSaver
+            let bridged: @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL = { session, workspace, count in
+                try await saver(session, workspace, count)
+            }
+            w25_customPersistenceSaverOverride = bridged
+            runtimeHost.w25_setPersistenceSaverOverrideSync(bridged)
             Task { [runtimeHost] in
-                await runtimeHost.w25_setPersistenceSaver { session, workspace, count in
-                    try await saver(session, workspace, count)
-                }
+                await runtimeHost.w25_installLockBackedPersistenceSaverIfNeeded()
             }
         }
     }
@@ -1392,6 +1405,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     let listeners = MainActorListenerRegistry()
+    var w25_draftWriteTailTask: Task<Void, Never>?
+
+    func w25_drainPendingDraftWrites() async {
+        await w25_draftWriteTailTask?.value
+    }
+
     var isAgentModeActive = false
     /// Set for a window that waits for its first show. Its open chat may have a wake due, which only starts once loaded.
     var loadsOpenChatBeforeFirstShow = false
@@ -1402,8 +1421,26 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_activeWorkspaceIDForSessionIndexOverride: UUID?
         var test_suppressesAgentSessionPersistenceOverride: Bool?
         var test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = false
-        var test_persistentBindingResolutionSnapshotBuildCount = 0
-        var test_persistentBindingClaimRowsVisited = 0
+        private nonisolated let w25_debugBindingCountersLock = OSAllocatedUnfairLock(initialState: (builds: 0, claimRows: 0))
+
+        var test_persistentBindingResolutionSnapshotBuildCount: Int {
+            get { w25_debugBindingCountersLock.withLock(\.builds) }
+            set { w25_debugBindingCountersLock.withLock { $0.builds = newValue } }
+        }
+
+        var test_persistentBindingClaimRowsVisited: Int {
+            get { w25_debugBindingCountersLock.withLock(\.claimRows) }
+            set { w25_debugBindingCountersLock.withLock { $0.claimRows = newValue } }
+        }
+
+        nonisolated func w25_recordDebugBindingResolutionBuild() {
+            w25_debugBindingCountersLock.withLock { $0.builds &+= 1 }
+        }
+
+        nonisolated func w25_recordDebugBindingClaimRowVisits(_ count: Int) {
+            guard count > 0 else { return }
+            w25_debugBindingCountersLock.withLock { $0.claimRows += count }
+        }
         var test_sidebarSessionRowsBuildCount = 0
         var test_sidebarListProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.
@@ -1466,11 +1503,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_restorationHydrationTaskDidFinish: W25MainAction?
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)? {
             didSet {
-                let hook = test_afterMCPControlRegistration
+                let bridged: (@Sendable (UUID) async -> Void)? = test_afterMCPControlRegistration.map { fn in
+                    { id in await fn(id) }
+                }
+                runtimeHost.w25_testSetAfterMCPControlRegistrationSync(bridged)
                 Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetAfterMCPControlRegistration(
-                        hook.map { fn in { id in await fn(id) } }
-                    )
+                    await runtimeHost.w25_testSetAfterMCPControlRegistration(bridged)
                 }
             }
         }
@@ -1485,11 +1523,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterFreshForegroundSessionCreation: (@MainActor (AgentSessionCreationHandle) async -> Void)?
         var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)? {
             didSet {
-                let hook = test_afterConfiguredCreationAcknowledgement
+                let bridged: (@Sendable (AgentSessionCreationHandle) async -> Void)? = test_afterConfiguredCreationAcknowledgement.map { fn in
+                    { handle in await fn(handle) }
+                }
+                runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgementSync(bridged)
                 Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgement(
-                        hook.map { fn in { handle in await fn(handle) } }
-                    )
+                    await runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgement(bridged)
                 }
             }
         }
@@ -1539,6 +1578,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         canonicalWorkspaceHostPreparation: CanonicalWorkspaceHostPreparation? = nil
     ) {
+        GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
         self.windowID = windowID
         workspaceHostBinding = WorkspaceHostBinding(runtimeHost)
         self.canonicalWorkspaceHostPreparation = canonicalWorkspaceHostPreparation
@@ -1691,9 +1731,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testRestorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             testPerfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
         ) {
+            GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
             windowID = testWindowID
             promptManager = testPromptManager
-            workspaceFileContextStore = testWorkspaceFileContextStore
+            workspaceFileContextStore = testWorkspaceFileContextStore ?? testPromptManager?.workspaceFileContextStore
             workspaceManager = testWorkspaceManager
             oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer

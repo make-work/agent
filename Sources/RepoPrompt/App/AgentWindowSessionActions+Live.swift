@@ -172,6 +172,12 @@ enum AgentSharedSessionRouter {
                 } else if vm.ui.sharedSession.current?.sessionID != sessionID || vm.ui.sharedSession.current?.isCurrent() != true {
                     _ = vm.presentSharedSessionIfNeeded(tabID: route.tabID)
                 }
+                if let projection = vm.ui.sharedSession.current,
+                   projection.tabID == route.tabID,
+                   projection.sessionID == sessionID
+                {
+                    await projection.transcript.awaitInitialRefreshIfNeeded()
+                }
                 if !Task.isCancelled, canNavigate(), window.workspaceManager.activeWorkspaceID == route.workspaceID,
                    window.promptManager.activeComposeTabID == route.tabID,
                    let projection = vm.ui.sharedSession.current, projection.tabID == route.tabID,

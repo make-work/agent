@@ -107,6 +107,79 @@ extension AgentModeViewModel {
         )
     }
 
+    func w25_liveTabSnapshot(for tabID: UUID, session: TabSession? = nil) -> W25TabSessionSnapshot? {
+        runtimeHost.w25_liveTabSnapshot(
+            for: tabID,
+            fallback: w25_tabSessionSnapshotsByTabID[tabID],
+            explicitSession: session ?? w25_cachedSessionsByTabID[tabID]
+        )
+    }
+
+    private func overlayLiveAutoWakePolicy(
+        _ props: AgentMonitorPillProps,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        tabID: UUID
+    ) -> AgentMonitorPillProps {
+        guard let session = w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID),
+              let mirror = session.liveProjectionMirror(),
+              mirror.activeAgentSessionID == endpoint.sessionID
+        else { return props }
+        var overlaid = props
+        overlaid.autoWakeOnUpdatesEnabled = mirror.autoWakeOnUpdates
+        overlaid.autoWakeTargetSessionIDs = mirror.autoWakeTargetSessionIDs
+        overlaid.routineWakeIntervalEnabled = mirror.routineWakeIntervalEnabled
+        overlaid.routineWakeIntervalSeconds = mirror.routineWakeIntervalSeconds
+        overlaid.periodicIdleWakeEnabled = mirror.periodicIdleWakeEnabled
+        overlaid.periodicIdleWakeIntervalSeconds = mirror.periodicIdleWakeIntervalSeconds
+        guard !props.outbound.isEmpty else { return overlaid }
+        let now = mirror.snoozeClock.now()
+        let wallNow = mirror.snoozeClock.wallNow()
+        let outbound = props.outbound.map { row in
+            let reference = DomainAgentSessionLinkReference(linkID: row.linkID, generation: row.generation)
+            let key = AgentSessionLinkAutoWakeSnoozeKey(observerEndpoint: endpoint, reference: reference)
+            let snoozeState: AgentMonitorAutoWakeSnoozeState? = {
+                guard let record = mirror.autoWakeSnoozes[key],
+                      let projection = AgentSessionLinkAutoWakeSnoozeProjection.make(
+                          record: record,
+                          now: now,
+                          wallNow: wallNow
+                      )
+                else { return nil }
+                return AgentMonitorAutoWakeSnoozeState(
+                    expiresAt: Date(timeIntervalSince1970: projection.expiresAt.timeIntervalSince1970.rounded()),
+                    origin: projection.origin
+                )
+            }()
+            return row.withAutoWakeState(
+                snooze: snoozeState,
+                isEffectivelySelected: mirror.isLaneEffectivelySelected(targetSessionID: row.targetSessionID)
+            )
+        }
+        guard outbound != props.outbound else { return overlaid }
+        var rebuilt = AgentMonitorPillProps(
+            sessionID: overlaid.sessionID,
+            endpoint: overlaid.endpoint,
+            outbound: outbound,
+            inbound: overlaid.inbound,
+            recentNotices: overlaid.recentNotices,
+            canAddReason: overlaid.canAddReason,
+            autoWakeOnUpdatesEnabled: overlaid.autoWakeOnUpdatesEnabled,
+            autoWakeTargetSessionIDs: overlaid.autoWakeTargetSessionIDs,
+            autoWakeUnavailableReason: overlaid.autoWakeUnavailableReason,
+            routineWakeIntervalEnabled: overlaid.routineWakeIntervalEnabled,
+            routineWakeIntervalSeconds: overlaid.routineWakeIntervalSeconds,
+            periodicIdleWakeEnabled: overlaid.periodicIdleWakeEnabled,
+            periodicIdleWakeIntervalSeconds: overlaid.periodicIdleWakeIntervalSeconds,
+            pendingUpdates: overlaid.pendingUpdates,
+            overseerBootstrapState: overlaid.overseerBootstrapState,
+            persistence: overlaid.persistence
+        )
+        rebuilt.readOnlyAutoApprovalEnabled = overlaid.readOnlyAutoApprovalEnabled
+        rebuilt.selfDisplayName = overlaid.selfDisplayName
+        rebuilt.messagesPeers = overlaid.messagesPeers
+        return rebuilt
+    }
+
     private func agentSessionLinkCandidateFromSnapshot(
         tabID: UUID,
         identity: AgentSessionLifecycleAuthority.Identity,
@@ -114,7 +187,7 @@ extension AgentModeViewModel {
         isWindowClosing: Bool,
         includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+        guard let snapshot = w25_liveTabSnapshot(for: tabID),
               let sessionID = identity.sessionID
         else { return nil }
         let locationLabel: String? = if includeLocation {
@@ -126,7 +199,7 @@ extension AgentModeViewModel {
             nil
         }
         return AgentSessionLinkEndpointCandidate(
-            windowID: windowID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
+            windowID: snapshot.observerEndpoint?.windowID ?? runtimeHost.route.identity.routeID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
             persistentBindingGeneration: identity.persistentBindingGeneration,
             bindingTransitionGeneration: identity.bindingTransitionGeneration,
             isTopLevel: snapshot.parentSessionID == nil, hasLoadedPersistedState: snapshot.hasLoadedPersistedState,
@@ -442,10 +515,9 @@ extension AgentModeViewModel {
         let persistedMeta = agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID ? agentSessionLinkPersistedSubagentMeta : []
         let indexEntries = ownerValidatedSessionIndex
         let candidateTabIDs = Set(w25_tabSessionSnapshotsByTabID.keys)
-        var carrierTabIDs: Set<UUID> = []
-        for tabID in candidateTabIDs where !workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: [tabID]).isEmpty {
-            carrierTabIDs.insert(tabID)
-        }
+        let carrierTabIDs: Set<UUID> = candidateTabIDs.isEmpty
+            ? []
+            : Set(workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: candidateTabIDs).map(\.tab.id))
         Task { [weak self, runtimeHost] in
             guard let updated = await runtimeHost.w25RebuildSubagentCensusSync(
                 activeWorkspaceID: activeWorkspaceID,
@@ -488,7 +560,7 @@ extension AgentModeViewModel {
     func agentSessionLinkAutoWakeTargetSessionIDs(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Set<UUID> {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[candidate.tabID],
+        guard let snapshot = w25_liveTabSnapshot(for: candidate.tabID),
               snapshot.activeAgentSessionID == candidate.sessionID
         else { return [] }
         return snapshot.autoWakeTargetSessionIDs
@@ -499,7 +571,14 @@ extension AgentModeViewModel {
         _ enabled: Bool,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {
-        await runtimeHost.w25SetWakePolicySync(.automaticUpdates(enabled), for: endpoint)
+        let changed = await runtimeHost.w25SetWakePolicySync(.automaticUpdates(enabled), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     @discardableResult
@@ -507,7 +586,14 @@ extension AgentModeViewModel {
         _ targetSessionIDs: Set<UUID>,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {
-        await runtimeHost.w25SetWakePolicySync(.selectedTargets(targetSessionIDs), for: endpoint)
+        let changed = await runtimeHost.w25SetWakePolicySync(.selectedTargets(targetSessionIDs), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     @discardableResult
@@ -516,7 +602,14 @@ extension AgentModeViewModel {
         seconds: Int,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {
-        await runtimeHost.w25SetWakePolicySync(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
+        let changed = await runtimeHost.w25SetWakePolicySync(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     @discardableResult
@@ -524,7 +617,14 @@ extension AgentModeViewModel {
         _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {
-        await runtimeHost.w25SetWakePolicySync(.periodicIdle(change), for: endpoint)
+        let changed = await runtimeHost.w25SetWakePolicySync(.periodicIdle(change), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     func agentSessionLinkWakePolicyDidChange(_ session: AgentTabSession) {
@@ -646,7 +746,7 @@ extension AgentModeViewModel {
         _ props: AgentMonitorPillProps,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
-        var props = props
+        var props = overlayLiveAutoWakePolicy(props, endpoint: endpoint, tabID: endpoint.tabID)
         props.endpoint = endpoint
         agentSessionLinkMutateProjectionStorage { stored in
             for stale in stored.keys where stale.tabID == endpoint.tabID && stale != endpoint {
@@ -1032,7 +1132,7 @@ extension AgentModeViewModel {
     /// tab has no durable top-level binding yet.
     func currentMonitorPillProps(tabID: UUID? = nil) -> AgentMonitorPillProps {
         guard let tabID = tabID ?? currentTabID,
-              let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+              let snapshot = w25_liveTabSnapshot(for: tabID),
               let sessionID = snapshot.activeAgentSessionID
         else {
             return AgentMonitorPillProps.empty.withPersistence(
@@ -1041,7 +1141,7 @@ extension AgentModeViewModel {
             )
         }
         let identity = agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID)
-        let endpoint = snapshot.observerEndpoint ?? identity?.monitorEndpoint(windowID: windowID)
+        let endpoint = identity?.monitorEndpoint(windowID: windowID)
         let published = endpoint.flatMap { monitorPillPropsByEndpoint[$0] }
         let eligibility = AgentSessionLinkEndpointEligibility.Input(
             hasDurableBinding: identity?.persistentBindingGeneration != nil,
@@ -1062,14 +1162,45 @@ extension AgentModeViewModel {
             roleAllowsOutboundMonitoring: snapshot.roleAllowsOutboundMonitoring,
             persistence: agentSessionLinkPersistencePresentation
         )
-        props.autoWakeOnUpdatesEnabled = snapshot.autoWakeOnUpdates
-        props.autoWakeTargetSessionIDs = snapshot.autoWakeTargetSessionIDs
-        props.routineWakeIntervalEnabled = snapshot.routineWakeIntervalEnabled
-        props.routineWakeIntervalSeconds = snapshot.routineWakeIntervalSeconds
-        props.periodicIdleWakeEnabled = snapshot.periodicIdleWakeEnabled
-        props.periodicIdleWakeIntervalSeconds = snapshot.periodicIdleWakeIntervalSeconds
-        if endpoint != nil {
-            props.overseerBootstrapState = snapshot.overseerBootstrapState
+        if let endpoint {
+            props = overlayLiveAutoWakePolicy(props, endpoint: endpoint, tabID: tabID)
+            if let cachedPending = runtimeHost.w25_cachedPendingUpdates(for: endpoint) {
+                props.pendingUpdates = cachedPending
+            } else {
+                let passive = runtimeHost.w25_cachedPassiveNotices(for: sessionID)
+                let matchingPassive = passive?.observerEndpoint == endpoint ? passive : nil
+                props.pendingUpdates = AgentMonitorPendingUpdates.make(
+                    snapshot: matchingPassive,
+                    outbound: props.outbound,
+                    wakeNowRefusal: matchingPassive == nil ? .noPendingUpdates : nil,
+                    routineWakeDeferredUntil: nil
+                )
+            }
+            if let mirror = (w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID))?.liveProjectionMirror(),
+               mirror.createdByOverseerSessionID == nil,
+               AgentSessionLinkEndpointEligibility.addDisabledReason(
+                   eligibility,
+                   roleAllowsOutboundMonitoring: snapshot.roleAllowsOutboundMonitoring
+               ) == nil
+            {
+                let activation = mirror.overseerActivation
+                if activation == nil || activation?.endpoint == endpoint {
+                    props.overseerBootstrapState = AgentSessionOverseerBootstrapState(
+                        sessionIdentity: snapshot.sessionObjectID,
+                        provider: mirror.selectedAgent,
+                        activation: activation
+                    )
+                }
+            } else if snapshot.overseerBootstrapState != nil {
+                props.overseerBootstrapState = snapshot.overseerBootstrapState
+            }
+        } else {
+            props.autoWakeOnUpdatesEnabled = snapshot.autoWakeOnUpdates
+            props.autoWakeTargetSessionIDs = snapshot.autoWakeTargetSessionIDs
+            props.routineWakeIntervalEnabled = snapshot.routineWakeIntervalEnabled
+            props.routineWakeIntervalSeconds = snapshot.routineWakeIntervalSeconds
+            props.periodicIdleWakeEnabled = snapshot.periodicIdleWakeEnabled
+            props.periodicIdleWakeIntervalSeconds = snapshot.periodicIdleWakeIntervalSeconds
         }
         return props
     }

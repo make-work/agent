@@ -93,8 +93,7 @@ extension AgentModeViewModel {
         let hasUnshownDraft = w25_tabSessionSnapshotsByTabID[tabID]?.hasUnshownDraftText == true
             || (workspaceManager?.activeWorkspaceID.map { AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: $0) } ?? false)
         if let existingSession = sessions[tabID] {
-            let isAlreadyLoaded = w25_tabSessionSnapshotsByTabID[tabID]?.hasLoadedPersistedState == true
-                || (w25_runtimeScopeID.flatMap { sessionDirectory.snapshot.entry(scopeID: $0, tabID: tabID)?.hasLoadedPersistedState } == true)
+            let isAlreadyLoaded = w25_liveTabSnapshot(for: tabID, session: existingSession)?.hasLoadedPersistedState == true
             if isAlreadyLoaded {
                 workspaceSwitchInFlight = false
                 activeSessionLoadInProgressTabID = nil
@@ -163,8 +162,7 @@ extension AgentModeViewModel {
                 return
             }
             guard sessionActivationGeneration == activationGeneration, currentTabID == tabID else { return }
-            let isAlreadyLoaded = w25_tabSessionSnapshotsByTabID[tabID]?.hasLoadedPersistedState == true
-                || (w25_runtimeScopeID.flatMap { sessionDirectory.snapshot.entry(scopeID: $0, tabID: tabID)?.hasLoadedPersistedState } == true)
+            let isAlreadyLoaded = w25_liveTabSnapshot(for: tabID, session: session)?.hasLoadedPersistedState == true
             if !isAlreadyLoaded {
                 if retainsCancelledLocalDrift(session) {
                     workspaceSwitchInFlight = false
@@ -172,7 +170,7 @@ extension AgentModeViewModel {
                     publishRetainedLocalProjection(session)
                     return
                 }
-                applySessionToBindings(session)
+                await applySessionToBindingsAsync(session)
                 await loadSessionFromDisk(for: session)
             }
             guard sessionActivationGeneration == activationGeneration else { return }
@@ -188,7 +186,8 @@ extension AgentModeViewModel {
             }
             attachSelectedHostWriterIfNeeded(session)
             ui.sharedSession.restoreDraftIfNeeded(session, in: self)
-            applySessionToBindings(session)
+            await applySessionToBindingsAsync(session)
+            guard sessionActivationGeneration == activationGeneration, currentTabID == tabID, sessions[tabID] === session else { return }
             activeSessionLoadInProgressTabID = nil
             let reconnect = await runtimeHost.w25_reconnectActiveNativeSessionIfNeeded(tabID: tabID)
             if reconnect.needsCodexReconnect {
@@ -457,6 +456,7 @@ extension AgentModeViewModel {
                 return nil
             #endif
         }()
+        let singleClaimWorkspaceID = explicitSessionID != nil ? w25_lookupSingleClaimWorkspaceID(forTabID: tabID) : nil
         guard let resolved = await host.w25_resolveOrCreateSession(
             tabID: tabID,
             explicitSessionID: explicitSessionID,
@@ -474,9 +474,7 @@ extension AgentModeViewModel {
             approvalStore: applyEditsApprovalStore,
             perfRecorder: perfRecorder,
             coalescesDerivedRefresh: coalescesDerivedRefresh,
-            lookupSingleClaimWorkspaceID: { [weak self] targetTabID in
-                await self?.w25_lookupSingleClaimWorkspaceID(forTabID: targetTabID)
-            }
+            singleClaimWorkspaceID: singleClaimWorkspaceID
         ) else {
             if let pendingDraft, tabDraftText[tabID] == nil {
                 tabDraftText[tabID] = pendingDraft
@@ -484,6 +482,7 @@ extension AgentModeViewModel {
             return nil
         }
         if runtimeHost === host {
+            let previousSessions = w25_cachedSessionsByTabID
             if resolved.created {
                 applyRuntimeSessionMutation {
                     w25_cachedSessionsByTabID[tabID] = resolved.session
@@ -498,6 +497,9 @@ extension AgentModeViewModel {
                 w25_cachedSessionsByTabID[tabID] = resolved.session
                 w25_tabIDBySessionObjectID[ObjectIdentifier(resolved.session)] = tabID
                 w25_applyTabSessionSnapshot(resolved.snapshot)
+            }
+            if resolved.created || runPresentationAttachments[ObjectIdentifier(resolved.session)] == nil {
+                await synchronizeRunPresentationAttachmentsAsync(previous: previousSessions)
             }
         }
         return resolved.session
@@ -579,6 +581,26 @@ extension AgentModeViewModel {
                 w25_applyTabSessionSnapshot(snapshot)
             }
         }
+    }
+
+    func markSessionAsFreshlyCreatedAsync(_ session: TabSession) async {
+        guard let tabID = w25_tabID(for: session) else { return }
+        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], !snapshot.isCreating {
+            return
+        }
+        let isLiveSession = sessions[tabID] === session
+        if isLiveSession { transcriptRestoration.invalidateBinding(for: tabID) }
+        sessionIndexStore.removeSortDate(forTabID: tabID)
+        if currentTabID == tabID {
+            activeSessionLoadInProgressTabID = nil
+            workspaceSwitchInFlight = false
+            setActiveTranscriptBindingsHydrated(true)
+        }
+        _ = await runtimeHost.w25_markSessionAsFreshlyCreated(tabID: tabID)
+        if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
+        if sessions[tabID] === session { syncTranscriptUIState() }
     }
 
     func session(for tabID: UUID) async -> TabSession {
@@ -686,8 +708,9 @@ extension AgentModeViewModel {
         case .runtimeOnly: nil
         case let .compareAndSet(workspaceID): workspaceID
         }
-        let hasPreparedRuntime: Bool = if let sessionID, let owners = preparedSessionRuntimes {
-            await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: sessionID)
+        let requestedSessionID = freshCreation?.sessionID ?? sessionID
+        let hasPreparedRuntime: Bool = if let requestedSessionID, let owners = preparedSessionRuntimes {
+            await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: requestedSessionID)
         } else {
             false
         }
@@ -1456,7 +1479,6 @@ extension AgentModeViewModel {
         let startRevision = loadStart.startRevision
         let hydrationToken = loadStart.hydrationToken
         let hydration: AgentSessionHydrationRuntime.Attempt?
-        let loadAttempt: AgentPersistedLoadAttempt?
         if let admittedAttempt {
             guard loadStart.captureSucceeded, let commitToken = hydrationToken else {
                 if !loadStart.isRetiring {
@@ -1474,7 +1496,6 @@ extension AgentModeViewModel {
                 return
             }
             hydration = captured
-            loadAttempt = admittedAttempt
         } else {
             if let hydrationToken {
                 guard loadStart.captureSucceeded,
@@ -1497,14 +1518,19 @@ extension AgentModeViewModel {
             } else {
                 hydration = nil
             }
-            loadAttempt = hydrationToken.flatMap {
-                admitSavedLoadAttempt(for: session, commitToken: $0, sourceItemsRevision: startRevision)
-            }
         }
         let expectedSessionID = hydrationToken?.requestedSessionID
         let loadOperationID = UUID()
-        let persistedLoadTask = Task { [weak self, loadAttempt] in
-            guard let self else { return }
+        let (readyStream, readyContinuation) = AsyncStream<AgentPersistedLoadAttempt?>.makeStream()
+        let persistedLoadTask = Task { [weak self] in
+            var resolvedAttempt: AgentPersistedLoadAttempt?
+            var shouldRun = false
+            for await attempt in readyStream {
+                resolvedAttempt = attempt
+                shouldRun = true
+                break
+            }
+            guard shouldRun, let self else { return }
             #if DEBUG
                 if hydration != nil { await test_beforePersistedHydrationExecution?() }
             #endif
@@ -1513,30 +1539,62 @@ extension AgentModeViewModel {
                 hydrationToken: hydrationToken,
                 hydration: hydration,
                 startRevision: startRevision,
-                attempt: loadAttempt,
+                attempt: resolvedAttempt,
                 loadOperationID: loadOperationID
             )
         }
-        await runtimeHost.w25_beginPersistedLoadTask(
+        switch await runtimeHost.w25_tryBeginPersistedLoadTask(
             tabID: tabID,
             loadOperationID: loadOperationID,
             task: persistedLoadTask
-        )
-        if let loadAttempt,
-           sessions[tabID] === session,
-           loadAttempt.scope == transcriptPresentationScope(for: session)
-        {
-            transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
+        ) {
+        case .started:
+            let loadAttempt: AgentPersistedLoadAttempt? = if let admittedAttempt {
+                admittedAttempt
+            } else {
+                hydrationToken.flatMap {
+                    admitSavedLoadAttempt(for: session, commitToken: $0, sourceItemsRevision: startRevision)
+                }
+            }
+            if let loadAttempt,
+               sessions[tabID] === session,
+               loadAttempt.scope == transcriptPresentationScope(for: session)
+            {
+                transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
+            }
+            readyContinuation.yield(loadAttempt)
+            readyContinuation.finish()
+        case let .joinExisting(existingTask):
+            readyContinuation.finish()
+            persistedLoadTask.cancel()
+            Self.logCodexDebug("[AgentModeVM][PersistedLoad] join inflight tab=\(tabID)")
+            await existingTask.value
+            #if DEBUG
+                logLoadTask(outcome: "joinedExistingTask")
+            #endif
+            return
+        case .skip:
+            readyContinuation.finish()
+            persistedLoadTask.cancel()
+            if let admittedAttempt, !loadStart.isRetiring {
+                settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+            }
+            #if DEBUG
+                logLoadTask(outcome: "skipped")
+            #endif
+            return
         }
         Self.logCodexDebug(
             "[AgentModeVM][PersistedLoad] start tab=\(tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
         )
         await persistedLoadTask.value
-        await runtimeHost.w25_finishPersistedLoadTask(
+        if let snapshot = await runtimeHost.w25_finishPersistedLoadTask(
             tabID: tabID,
             loadOperationID: loadOperationID,
             task: persistedLoadTask
-        )
+        ) {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
         transcriptRestoration.finishProducer(persistedLoadTask, tabID: tabID)
         #if DEBUG
             logLoadTask(outcome: "createdTaskComplete")

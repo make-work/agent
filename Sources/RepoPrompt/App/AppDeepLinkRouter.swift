@@ -1736,6 +1736,9 @@ final class AppDeepLinkRouter {
                 presenter.location.window === targetWindow,
                 presenter.location.window.sceneID == sceneID
             else { return [] }
+            if let liveSnapshot = await targetWindow.agentModeViewModel.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+                targetWindow.agentModeViewModel.w25_applyTabSessionSnapshot(liveSnapshot)
+            }
             let candidates = targetWindow.agentModeViewModel.agentSessionLinkCandidates(
                 forSessionIDs: [targetSessionID], includeLocation: false
             )[targetSessionID] ?? []

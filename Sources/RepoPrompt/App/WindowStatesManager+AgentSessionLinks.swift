@@ -94,7 +94,11 @@ extension WindowStatesManager {
             }
             guard !window.isClosing else { continue }
             if modelRoutingWindow(withID: window.windowID) === window {
-                snapshot.modelAvailabilityByWindowID[window.windowID] = window.apiSettingsViewModel.agentAvailability
+                let settings = window.apiSettingsViewModel
+                snapshot.modelAvailabilityByWindowID[window.windowID] = settings.agentAvailability
+                snapshot.modelAvailabilityProvidersByWindowID[window.windowID] = { [weak settings] in
+                    settings?.agentAvailabilitySnapshot ?? .none
+                }
                 if !knownCreatorIDs.isEmpty {
                     var labels: [UUID: String] = [:]
                     let index = window.agentModeViewModel.ownerValidatedSessionIndex

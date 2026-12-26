@@ -21,12 +21,18 @@ enum OverseerGlobalAutoApprove {
         return identity.authorityChoice(key, in: .standard, default: identity.grantsOverseerFullAccessByDefault)
     }
 
-    private static let isEnabledLock = OSAllocatedUnfairLock<@Sendable () -> Bool>(initialState: { userChoice })
+    private struct EnabledProviderBox: Sendable {
+        var provider: @Sendable () -> Bool
+    }
+
+    private static let isEnabledLock = OSAllocatedUnfairLock(
+        initialState: EnabledProviderBox(provider: { userChoice })
+    )
 
     /// Injectable for tests; production reads the user's stored setting.
     static var isEnabled: @Sendable () -> Bool {
-        get { isEnabledLock.withLock { $0 } }
-        set { isEnabledLock.withLock { $0 = newValue } }
+        get { isEnabledLock.withLock { $0.provider } }
+        set { isEnabledLock.withLock { $0.provider = newValue } }
     }
 
     private static var isUnitTestProcess: Bool {

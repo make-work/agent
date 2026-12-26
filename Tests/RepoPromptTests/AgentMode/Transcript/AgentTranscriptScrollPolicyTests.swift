@@ -1899,8 +1899,13 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
                 presentedDelayCalls.withLock { $0 += 1 }
             }
             stream.backgroundAssistantFlushDelay = {
-                backgroundDelayCalls.withLock { $0 += 1 }
-                backgroundDelayStarted.fulfill()
+                let callNumber = backgroundDelayCalls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if callNumber == 1 {
+                    backgroundDelayStarted.fulfill()
+                }
                 var iterator = backgroundDelayGate.stream.makeAsyncIterator()
                 _ = await iterator.next()
                 try Task.checkCancellation()
@@ -1917,8 +1922,12 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
 
         // Switching presentation to this session flushes pending delta immediately.
         viewModel.test_setCurrentTabIDOverride(tabID)
+        await viewModel.test_syncWorkspaceInputsToRuntime()
         XCTAssertTrue(viewModel.canBuildOrPublishActiveTranscriptBindings(for: session))
         viewModel.applySessionToBindings(session)
+        try await AsyncTestWait.waitUntil("applySessionToBindings flushed background delta") {
+            await AgentSessionActor.run { session.pendingAssistantDelta.isEmpty }
+        }
         let (pendingAfterSwitch, textAfterSwitch) = await AgentSessionActor.run {
             (session.pendingAssistantDelta, session.items.last?.text)
         }
@@ -1935,6 +1944,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         }
         await presentedTask.value
         let finalText = await AgentSessionActor.run { session.items.last?.text }
+        XCTAssertEqual(backgroundDelayCalls.withLock { $0 }, 1)
         XCTAssertEqual(presentedDelayCalls.withLock { $0 }, 1)
         XCTAssertEqual(finalText, "background chunk foreground chunk")
     }

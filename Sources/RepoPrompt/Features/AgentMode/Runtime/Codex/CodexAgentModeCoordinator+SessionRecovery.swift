@@ -280,7 +280,7 @@ extension CodexAgentModeCoordinator {
         runID: UUID,
         taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
         allowsAgentExternalControlTools: Bool = false,
-        routingStateOwner: (@Sendable () -> Bool)? = nil,
+        routingStateOwner: (@Sendable () async -> Bool)? = nil,
         reusingController: (any CodexSessionControlling)? = nil
     ) -> MCPBootstrapLease? {
         guard shouldManageCodexTooling else { return nil }

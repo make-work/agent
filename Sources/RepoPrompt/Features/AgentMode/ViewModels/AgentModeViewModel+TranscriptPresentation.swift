@@ -253,6 +253,7 @@ extension AgentModeViewModel {
         let nextRevision = (contentChanged || forceRevision)
             ? currentSnapshot.revision &+ 1
             : currentSnapshot.revision
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
         activeTranscriptPresentationScope = snapshot.isInstalledInScope
             ? transcriptPresentationScope(for: snapshot.transcriptFacts)
             : nil
@@ -647,6 +648,12 @@ extension AgentModeViewModel {
     }
 
     func applySessionToBindings(_ session: TabSession) {
+        Task { [weak self] in
+            await self?.applySessionToBindingsAsync(session)
+        }
+    }
+
+    func applySessionToBindingsAsync(_ session: TabSession) async {
         let host = runtimeHost
         let currentTabID = self.currentTabID
         let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
@@ -655,20 +662,18 @@ extension AgentModeViewModel {
         let activeSessionIDForTab = w25TabID(for: session).flatMap { workspaceManager?.activeAgentSessionID(forTabID: $0) }
         let revision = activeTranscriptPresentation.revision
         let restorationStore = transcriptRestoration
-        Task { [weak self] in
-            let snapshot = await host.w25PrepareApplySessionToBindings(
-                session: session,
-                currentTabID: currentTabID,
-                allowHeadlessFallback: allowHeadless,
-                currentPresentationTabID: presentationTabID,
-                hasWorkspaceManager: hasWorkspaceManager,
-                activeSessionIDForTab: activeSessionIDForTab,
-                revision: revision,
-                restorationStore: restorationStore
-            )
-            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            w25ApplyBindingsSnapshot(snapshot)
-        }
+        let snapshot = await host.w25PrepareApplySessionToBindings(
+            session: session,
+            currentTabID: currentTabID,
+            allowHeadlessFallback: allowHeadless,
+            currentPresentationTabID: presentationTabID,
+            hasWorkspaceManager: hasWorkspaceManager,
+            activeSessionIDForTab: activeSessionIDForTab,
+            revision: revision,
+            restorationStore: restorationStore
+        )
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        w25ApplyBindingsSnapshot(snapshot)
     }
 
     func clearBindings() {
@@ -1428,6 +1433,15 @@ extension AgentModeViewModel {
     /// Code outside the views also reads these copies, for example a new chat takes its model from
     /// them. `rebuildsTranscript: false` updates them at once while the costly transcript waits.
     func updateBindingsFromSession(_ session: TabSession, rebuildsTranscript: Bool = true) {
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
+        Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
+            await self?.updateBindingsFromSessionAsync(session, rebuildsTranscript: rebuildsTranscript)
+        }
+    }
+
+    func updateBindingsFromSessionAsync(_ session: TabSession, rebuildsTranscript: Bool = true) async {
         providerSwitchPreviewDidChange(session)
         let resolvedTabID = w25TabID(for: session)
         #if DEBUG
@@ -1469,34 +1483,29 @@ extension AgentModeViewModel {
         #else
             let includeDebugSummary = false
         #endif
-        let screenUpdates = ui.screenUpdates
-        screenUpdates.beginAsyncRefresh()
-        Task { [weak self] in
-            defer { screenUpdates.endAsyncRefresh() }
-            let snapshot = await host.w25PrepareUpdateBindingsSnapshot(
-                session: session,
-                rebuildsTranscript: rebuildsTranscript,
-                currentTabID: tabID,
-                allowHeadlessFallback: allowHeadless,
-                currentPresentationTabID: presentationTabID,
-                hasWorkspaceManager: hasWorkspaceManager,
-                activeSessionIDForTab: activeSessionIDForTab,
-                revision: revision,
-                restorationStore: restorationStore,
-                includeDebugSummary: includeDebugSummary
-            )
-            #if DEBUG
-                if includeDebugSummary {
-                    _ = await host.w25RecordPerfSessionSnapshots(
-                        source: "updateBindings",
-                        tabIDs: [snapshot.tabID],
-                        perfRecorder: recorder
-                    )
-                }
-            #endif
-            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            w25ApplyUpdateBindingsSnapshot(snapshot, rebuildsTranscript: rebuildsTranscript)
-        }
+        let snapshot = await host.w25PrepareUpdateBindingsSnapshot(
+            session: session,
+            rebuildsTranscript: rebuildsTranscript,
+            currentTabID: tabID,
+            allowHeadlessFallback: allowHeadless,
+            currentPresentationTabID: presentationTabID,
+            hasWorkspaceManager: hasWorkspaceManager,
+            activeSessionIDForTab: activeSessionIDForTab,
+            revision: revision,
+            restorationStore: restorationStore,
+            includeDebugSummary: includeDebugSummary
+        )
+        #if DEBUG
+            if includeDebugSummary {
+                _ = await host.w25RecordPerfSessionSnapshots(
+                    source: "updateBindings",
+                    tabIDs: [snapshot.tabID],
+                    perfRecorder: recorder
+                )
+            }
+        #endif
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        w25ApplyUpdateBindingsSnapshot(snapshot, rebuildsTranscript: rebuildsTranscript)
     }
 
     func selectWorkflow(_ workflow: AgentWorkflowDefinition?, tabID requested: UUID? = nil) {
@@ -1561,21 +1570,33 @@ extension AgentModeViewModel {
         reason: DerivedTranscriptRefreshReason = .manualRefresh,
         publishActivePresentation: Bool = true
     ) {
+        Task { [weak self] in
+            await self?.refreshDerivedTranscriptStateAsync(
+                for: session,
+                reason: reason,
+                publishActivePresentation: publishActivePresentation
+            )
+        }
+    }
+
+    func refreshDerivedTranscriptStateAsync(
+        for session: TabSession,
+        reason: DerivedTranscriptRefreshReason = .manualRefresh,
+        publishActivePresentation: Bool = true
+    ) async {
         let host = runtimeHost
         let revision = activeTranscriptPresentation.revision
         let restorationStore = transcriptRestoration
-        Task { [weak self] in
-            let snapshot = await host.w25RefreshDerivedTranscriptState(
-                session: session,
-                reason: reason,
-                revision: revision,
-                restorationStore: restorationStore
-            )
-            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            ui.statusPills.cacheBindingsSnapshot(snapshot)
-            if publishActivePresentation {
-                publishDerivedTranscriptSnapshot(snapshot)
-            }
+        let snapshot = await host.w25RefreshDerivedTranscriptState(
+            session: session,
+            reason: reason,
+            revision: revision,
+            restorationStore: restorationStore
+        )
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        if publishActivePresentation {
+            publishDerivedTranscriptSnapshot(snapshot)
         }
     }
 

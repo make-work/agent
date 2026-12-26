@@ -31,7 +31,7 @@ extension AgentSessionRuntimeHost {
         draft: (text: String, attachments: [AgentFileAttachment], tags: [AgentTaggedFileAttachment])?,
         perfRecorder: any AgentModePerfRecording,
         coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil
-    ) async -> AgentTabSession {
+    ) -> AgentTabSession {
         #if DEBUG
             if let coalescesDerivedRefresh {
                 scope.observation.coalescesDerivedRefresh = coalescesDerivedRefresh
@@ -76,8 +76,8 @@ extension AgentSessionRuntimeHost {
         approvalStore: ApplyEditsApprovalStore,
         perfRecorder: any AgentModePerfRecording,
         coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil,
-        lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?
-    ) async -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
+        singleClaimWorkspaceID: UUID?
+    ) -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         if let existing = scope.sessions[tabID] {
             interactions.ensureApprovalSync(for: existing)
@@ -98,7 +98,7 @@ extension AgentSessionRuntimeHost {
                 return nil
             }
         }
-        let newSession = await w25_makeSession(
+        let newSession = w25_makeSession(
             tabID: tabID,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
@@ -110,12 +110,11 @@ extension AgentSessionRuntimeHost {
             coalescesDerivedRefresh: coalescesDerivedRefresh
         )
         if let explicitSessionID, scope.permitsBinding(explicitSessionID, on: newSession) {
-            let claimWorkspaceID = await lookupSingleClaimWorkspaceID(tabID)
             _ = newSession.beginPersistentBindingTransition()
             newSession.installPersistentSessionBinding(.init(
                 tabID: tabID,
                 sessionID: explicitSessionID,
-                workspaceID: claimWorkspaceID
+                workspaceID: singleClaimWorkspaceID
             ))
         }
         if newSession.activeAgentSessionID == nil {
@@ -128,8 +127,8 @@ extension AgentSessionRuntimeHost {
         scope.drafts.takeUnsentText(for: newSession)
         interactions.ensureApprovalSync(for: newSession)
         w25_installRestorationRecoveryObserverSync(on: newSession)
-        w25_notifySessionsChanged()
-        return (newSession, w25_makeTabSessionSnapshot(newSession), true)
+        let snapshot = w25_notifySessionChanged(tabID: tabID) ?? w25_makeTabSessionSnapshot(newSession)
+        return (newSession, snapshot, true)
     }
 
     func w25_activateTabSession(
@@ -147,8 +146,8 @@ extension AgentSessionRuntimeHost {
         tabLastModified: Date?,
         approvalStore: ApplyEditsApprovalStore,
         perfRecorder: any AgentModePerfRecording,
-        lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?
-    ) async -> W25TabActivationResult {
+        singleClaimWorkspaceID: UUID?
+    ) -> W25TabActivationResult {
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         let session: AgentTabSession
         if let existing = scope.sessions[tabID] {
@@ -189,12 +188,11 @@ extension AgentSessionRuntimeHost {
                 newSession.pendingTaggedFileAttachments = draft.tags
             }
             if let explicitSessionID, scope.permitsBinding(explicitSessionID, on: newSession) {
-                let claimWorkspaceID = await lookupSingleClaimWorkspaceID(tabID)
                 _ = newSession.beginPersistentBindingTransition()
                 newSession.installPersistentSessionBinding(.init(
                     tabID: tabID,
                     sessionID: explicitSessionID,
-                    workspaceID: claimWorkspaceID
+                    workspaceID: singleClaimWorkspaceID
                 ))
             }
             if newSession.activeAgentSessionID == nil {
@@ -207,7 +205,7 @@ extension AgentSessionRuntimeHost {
             scope.drafts.takeUnsentText(for: newSession)
             interactions.ensureApprovalSync(for: newSession)
             w25_installRestorationRecoveryObserverSync(on: newSession)
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
             session = newSession
         }
 
@@ -318,7 +316,8 @@ extension AgentSessionRuntimeHost {
         session.delegationScopeID = nil
         session.worktreeBindings = []
         session.worktreeMergeOperations = []
-        w25_notifySessionsChanged()
+        scope.noteDirectoryStateChanged(for: session)
+        _ = w25_notifySessionChanged(tabID: tabID)
         return true
     }
 
@@ -369,7 +368,7 @@ extension AgentSessionRuntimeHost {
             sessionID: sessionID,
             workspaceID: bindingWorkspaceID
         ))
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
         return true
     }
 
@@ -392,7 +391,7 @@ extension AgentSessionRuntimeHost {
                 sessionID: explicitSessionID,
                 workspaceID: claimWorkspaceID
             ))
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
         }
         guard let boundID = session.activeAgentSessionID else {
             return .init(needsDiskLoad: false, activeSessionID: nil)
@@ -418,20 +417,24 @@ extension AgentSessionRuntimeHost {
         guard let session = explicitSession ?? scope.sessions[tabID] else {
             return .init(binding: nil, previousSessionID: nil, creationHandle: nil, snapshot: nil)
         }
-        if let sessionID, !scope.permitsBinding(sessionID, on: session) {
-            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
-        }
-        if sessionID != nil, hasPreparedRuntimeForRequested {
-            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
-        }
         let effectiveFreshCreationWorkspaceID = freshCreation?.workspaceID ?? freshCreationWorkspaceID
         if let effectiveFreshCreationWorkspaceID, let compareAndSetWorkspaceID,
            effectiveFreshCreationWorkspaceID != compareAndSetWorkspaceID
         {
             return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
         }
+        let resolvedFreshCreation: AgentSessionCreationClaim? = freshCreation ?? freshCreationWorkspaceID.map {
+            AgentSessionCreationClaim(workspaceID: $0)
+        }
+        let targetSessionID = resolvedFreshCreation?.sessionID ?? sessionID
+        if let targetSessionID, !scope.permitsBinding(targetSessionID, on: session) {
+            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
+        }
+        if targetSessionID != nil, hasPreparedRuntimeForRequested {
+            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
+        }
         var qualifiesUnscopedBinding = false
-        if session.activeAgentSessionID == sessionID {
+        if resolvedFreshCreation == nil, session.activeAgentSessionID == targetSessionID {
             guard let workspaceID = compareAndSetWorkspaceID,
                   let binding = session.persistentSessionBindingIdentity
             else {
@@ -474,10 +477,6 @@ extension AgentSessionRuntimeHost {
         let previousSessionID = session.activeAgentSessionID
         let previousBinding = session.persistentSessionBindingIdentity
         var deferredCreationWorkspaceID: UUID?
-        let resolvedFreshCreation: AgentSessionCreationClaim? = freshCreation ?? freshCreationWorkspaceID.map {
-            AgentSessionCreationClaim(workspaceID: $0)
-        }
-        let targetSessionID = resolvedFreshCreation?.sessionID ?? sessionID
         if let workspaceID = compareAndSetWorkspaceID {
             let currentWorkspaceSessionID = await readWorkspaceSessionID(tabID, workspaceID)
             guard currentWorkspaceSessionID == previousSessionID else {
@@ -534,18 +533,18 @@ extension AgentSessionRuntimeHost {
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
         }
-        w25_notifySessionsChanged()
+        let snapshot = w25_notifySessionChanged(tabID: tabID) ?? w25_makeTabSessionSnapshot(session)
         return .init(
             binding: binding,
             previousSessionID: previousSessionID,
             creationHandle: creationHandle,
-            snapshot: w25_makeTabSessionSnapshot(session)
+            snapshot: snapshot
         )
     }
 
     func w25_removeSession(tabID: UUID) async {
         scope.removeSession(tabID: tabID)
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
     }
 
     func w25_clearAllSessions() async {
@@ -884,8 +883,10 @@ extension AgentSessionRuntimeHost {
         inputs: W25HostWorkspaceInputs,
         callbacks: W25HostPresentationCallbacks
     ) async -> W25HostBootstrapSnapshot {
+        w25Aux.hasExplicitWorkspaceInputsUpdate = true
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks
+        w25_installLockBackedPersistenceSaverIfNeeded()
         for (tabID, text) in retryDraftsByTabID {
             scope.drafts.write(tabID: tabID, text: text)
         }
@@ -1127,7 +1128,7 @@ extension AgentSessionRuntimeHost {
         let captured = scope.sessions[tabID]
         if let captured {
             scope.removeSession(tabID: tabID)
-            w25_notifySessionsChanged()
+            _ = w25_notifySessionChanged(tabID: tabID)
         }
         await teardownObserver?(tabID)
         if let session = captured {
@@ -1296,7 +1297,158 @@ extension AgentSessionRuntimeHost {
                 AgentUnsentTextStore.shared.discard(tabID, in: workspaceID)
             }
         }
-        w25_notifySessionsChanged()
+        _ = w25_notifySessionChanged(tabID: tabID)
         return scope.sessions[tabID] !== session
+    }
+
+    // MARK: - Computer Use Arming
+
+    func w25_toggleComputerUse(
+        tabID: UUID,
+        expectedSessionIdentity: ObjectIdentifier
+    ) async -> W25ComputerUseToggleResult {
+        guard let session = scope.sessions[tabID],
+              ObjectIdentifier(session) == expectedSessionIdentity,
+              session.selectedAgent == .codexExec,
+              session.parentSessionID == nil,
+              !session.bindingTransitionInProgress
+        else { return .init(action: .ignored) }
+        if session.isCodexComputerUseArmed {
+            await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
+            w25_refreshSnapshotCache(for: session)
+            return .init(action: .revoked)
+        }
+        return .init(action: .needsArming)
+    }
+
+    func w25_appendErrorToSessionIfCurrent(
+        tabID: UUID,
+        expectedSessionIdentity: ObjectIdentifier,
+        message: String
+    ) async {
+        guard let session = scope.sessions[tabID],
+              ObjectIdentifier(session) == expectedSessionIdentity
+        else { return }
+        session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+    }
+
+    func w25_prepareComputerUseArming(
+        tabID: UUID,
+        expectedSessionIdentity: ObjectIdentifier,
+        expectedAttachment: AgentSessionPresentationRuntime.Attachment?
+    ) async -> W25ComputerUseArmingPrepResult {
+        guard let session = scope.sessions[tabID],
+              ObjectIdentifier(session) == expectedSessionIdentity,
+              session.selectedAgent == .codexExec,
+              session.parentSessionID == nil,
+              !session.bindingTransitionInProgress
+        else {
+            return .init(outcome: .ineligible(CodexComputerUseWorkflow.ineligibleMessage))
+        }
+        if session.isCodexComputerUseArmed {
+            return .init(outcome: .alreadyArmed)
+        }
+        guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive else {
+            return .init(outcome: .busy("Wait for the current Codex operation to finish before enabling Computer Use."))
+        }
+        guard let expectedAttachment,
+              scope.presentation.admissionAttachment(for: session) == expectedAttachment
+        else {
+            return .init(outcome: .ineligible(CodexComputerUseWorkflow.ineligibleMessage))
+        }
+        let requestID = UUID()
+        let binding = session.persistentSessionBindingIdentity
+        let generation = session.bindingTransitionGeneration
+        let bindingToken = session.currentRestorationBindingToken
+        session.codexComputerUseArmingRequestID = requestID
+        w25_refreshSnapshotCache(for: session)
+        let runtimeMessage = await codexCoordinator.computerUseRuntimeRequirementMessage()
+        let isEnabled = CodexComputerUseWorkflow.isEnabled
+        return .init(outcome: .ready(
+            requestID: requestID,
+            binding: binding,
+            transitionGeneration: generation,
+            bindingToken: bindingToken,
+            runtimeRequirementMessage: runtimeMessage,
+            isComputerUseSettingEnabled: isEnabled
+        ))
+    }
+
+    func w25_verifyComputerUseArmingOrigin(
+        tabID: UUID,
+        expectedSessionIdentity: ObjectIdentifier,
+        expectedAttachment: AgentSessionPresentationRuntime.Attachment,
+        requestID: UUID,
+        expectedBinding: AgentPersistentSessionBindingIdentity?,
+        expectedGeneration: UInt64,
+        isAwaitingWorkspaceAdoption: Bool
+    ) async -> (isCurrent: Bool, operationAdmissionFailureMessage: String?) {
+        guard let session = scope.sessions[tabID],
+              ObjectIdentifier(session) == expectedSessionIdentity,
+              session.selectedAgent == .codexExec,
+              session.parentSessionID == nil,
+              !session.bindingTransitionInProgress,
+              scope.presentation.admissionAttachment(for: session) == expectedAttachment,
+              !scope.isRetiring,
+              workspaceActivation == nil || !isAwaitingWorkspaceAdoption,
+              session.codexComputerUseArmingRequestID == requestID,
+              session.persistentSessionBindingIdentity == expectedBinding,
+              session.bindingTransitionGeneration == expectedGeneration
+        else { return (false, nil) }
+        return (true, session.operationAdmissionFailureMessage)
+    }
+
+    func w25_armCodexComputerUse(
+        tabID: UUID,
+        expectedSessionIdentity: ObjectIdentifier,
+        expectedAttachment: AgentSessionPresentationRuntime.Attachment,
+        requestID: UUID,
+        armedBindingToken: AgentSessionRestorationBindingToken?,
+        isAwaitingWorkspaceAdoption: Bool,
+        presenterStillCurrent: @escaping @Sendable () async -> Bool
+    ) async -> String? {
+        guard let session = scope.sessions[tabID],
+              ObjectIdentifier(session) == expectedSessionIdentity
+        else { return CodexComputerUseWorkflow.ineligibleMessage }
+        func sessionStillCurrent() -> Bool {
+            !Task.isCancelled
+                && !scope.isRetiring
+                && (workspaceActivation == nil || !isAwaitingWorkspaceAdoption)
+                && scope.sessions[tabID] === session
+                && session.selectedAgent == .codexExec
+                && session.parentSessionID == nil
+                && !session.bindingTransitionInProgress
+                && scope.presentation.admissionAttachment(for: session) == expectedAttachment
+                && session.codexComputerUseArmingRequestID == requestID
+                && session.currentRestorationBindingToken == armedBindingToken
+                && session.operationAdmissionFailureMessage == nil
+        }
+        func canCommitActivation() async -> Bool {
+            guard sessionStillCurrent() else { return false }
+            guard await presenterStillCurrent() else { return false }
+            return sessionStillCurrent()
+        }
+        guard await canCommitActivation() else {
+            return CodexComputerUseWorkflow.ineligibleMessage
+        }
+        do {
+            try await codexCoordinator.armCodexComputerUse(
+                session: session,
+                requestID: requestID,
+                requestIsCurrent: canCommitActivation
+            )
+            w25_refreshSnapshotCache(for: session)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func w25_clearComputerUseArmingRequest(tabID: UUID, requestID: UUID) async {
+        guard let session = scope.sessions[tabID],
+              session.codexComputerUseArmingRequestID == requestID
+        else { return }
+        session.codexComputerUseArmingRequestID = nil
+        w25_refreshSnapshotCache(for: session)
     }
 }

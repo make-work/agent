@@ -348,6 +348,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let git = try ReviewGitRepositoryFixture(name: "OracleWorktreeScope", parentDirectory: directory)
+        defer { git.cleanup() }
         let mainRoot = try git.makeRepository(named: "repo", files: [
             "Witness.swift": "let witnessMarker = \"MAIN_CHECKOUT_MARKER\"\n"
         ])
@@ -787,6 +788,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let git = try ReviewGitRepositoryFixture(name: "OracleOwnScopeLoss", parentDirectory: directory)
+        defer { git.cleanup() }
         let repo1 = try git.makeRepository(named: "repo1", files: ["Witness1.swift": "let r1 = \"MAIN_1\"\n"])
         let repo2 = try git.makeRepository(named: "repo2", files: ["Witness2.swift": "let r2 = \"MAIN_2\"\n"])
         let wt1A = git.sandbox.appendingPathComponent("wt1-a", isDirectory: true)
@@ -1217,6 +1219,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let git = try ReviewGitRepositoryFixture(name: "SavedHost", parentDirectory: directory)
+        defer { git.cleanup() }
         let root = try git.makeRepository(named: "repo", files: ["Witness.swift": "func savedHostNeedle() -> Int { 42 }\n// second line\n// third line\n// fourth line\n", "Transient.swift": "// temporary selection\n"])
         let file = root.appendingPathComponent("Witness.swift")
         let manuallyAddedWorktree: URL?
