@@ -1037,9 +1037,7 @@ extension AgentRunMCPToolService {
     }
 
     nonisolated static var timestampFormatter: ISO8601DateFormatter {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
+        AgentMCPToolHelpers.timestampFormatter
     }
 }
 

@@ -381,10 +381,7 @@ actor AgentsMapLiveStateProjection {
     }
 
     static func formatISO8601UTC(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        AgentMCPToolHelpers.timestamp(date)
     }
 }
 
@@ -436,18 +433,16 @@ extension WindowStatesManager {
         var openWindows: [AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor] = []
         for window in allWindows where !window.isClosing {
             guard let workspace = window.workspaceManager.activeWorkspace else { continue }
-            let tabNamesByID = Dictionary(
-                workspace.composeTabs.map { ($0.id, $0.name) },
-                uniquingKeysWith: { first, _ in first }
-            )
+            // Capture copy-on-write snapshots. Only the session actor knows which rows will be emitted.
+            let workspaceIndex = window.workspaceManager.workspaceIndexMap[workspace.id]
+            let positions = window.workspaceManager.sessionCarrierPositionsByTabID
+            let tabs = workspace.composeTabs
             let activeTabID = window.promptManager.activeComposeTabID
             let fallbackActiveSessionID = activeTabID.flatMap { tabID in
                 window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
             }
             let vm = window.agentModeViewModel
-            let indexNamesBySessionID = Dictionary(
-                uniqueKeysWithValues: vm.ownerValidatedSessionIndex.map { ($0.key, $0.value.name) }
-            )
+            let index = vm.ownerValidatedSessionIndex
             openWindows.append(.init(
                 scope: vm.runtimeSessionStore,
                 workspaceID: workspace.id,
@@ -456,8 +451,14 @@ extension WindowStatesManager {
                 isSystemWorkspace: workspace.isSystemWorkspace,
                 activeTabID: activeTabID,
                 fallbackActiveSessionID: fallbackActiveSessionID,
-                tabNamesByID: tabNamesByID,
-                indexNamesBySessionID: indexNamesBySessionID
+                tabName: { tabID in
+                    // Preserve first-in-array order for duplicate IDs and exclude stashes.
+                    guard let offset = positions[tabID]?.lazy
+                        .filter({ !$0.isStashed && $0.workspace == workspaceIndex })
+                        .map(\.tab).min(), tabs.indices.contains(offset), tabs[offset].id == tabID else { return nil }
+                    return tabs[offset].name
+                },
+                savedName: { index[$0]?.name }
             ))
         }
 

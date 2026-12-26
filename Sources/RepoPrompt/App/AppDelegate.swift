@@ -43,6 +43,21 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             remoteGatewayController?.stop()
         }),
         .spotlight: .init(start: { [unowned self] in startSpotlight() }, stop: { [unowned self] in stopSpotlight() }),
+        .agentsMapLiveState: .init(start: { [unowned self] in
+            guard !AppLaunchConfiguration.current.suppressesNonessentialLaunchSideEffects else { return }
+            let manager = WindowStatesManager.shared
+            let writer = agentsMapLiveStateProjection ?? AgentsMapLiveStateProjection { [weak manager] in
+                await manager?.captureAgentsMapLiveStateContent()
+            }
+            agentsMapLiveStateProjection = writer
+            agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak writer] in
+                writer?.markDirty()
+            }
+            writer.start()
+        }, stop: { [unowned self] in
+            agentsMapLiveStateObservations.removeAll()
+            agentsMapLiveStateProjection?.stop()
+        }),
         .operatorPresence: .init(start: { [unowned self] in
             WindowStatesManager.shared.operatorPresenceIndex.start(in: .shared)
             operatorPresenceMenu.start()
@@ -259,18 +274,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         startGlobalMCPServiceRegistration()
         optionalFeatures.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
-            let manager = WindowStatesManager.shared
-            let liveStateProjection = AgentsMapLiveStateProjection(
-                appEpoch: AppDomainRuntimeComposition.appEpoch
-            ) { [weak manager] in
-                await manager?.captureAgentsMapLiveStateContent()
-            }
-            agentsMapLiveStateProjection = liveStateProjection
-            agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak liveStateProjection] in
-                liveStateProjection?.markDirty()
-            }
-            liveStateProjection.start()
-
             // Request notification authorization
             Task {
                 await NotificationService.shared.requestAuthorization()

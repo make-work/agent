@@ -46,7 +46,7 @@ final class OptionalFeatureUpgradeTests: XCTestCase {
         for isOn in [false, true] {
             upgraded.setFeatures([
                 .mobileRemote: isOn, .contextBuilder: isOn, .spotlight: isOn, .operatorPresence: isOn, .history: isOn,
-                .branchSwitcher: isOn, .openCode: isOn, .cursor: isOn, .devin: isOn, .grokBuild: isOn,
+                .agentsMapLiveState: isOn, .branchSwitcher: isOn, .openCode: isOn, .cursor: isOn, .devin: isOn, .grokBuild: isOn,
                 .compatibleBackends: isOn, .openRouter: isOn, .customEndpoint: isOn, .azure: isOn, .otherHTTP: isOn
             ])
             XCTAssertEqual(try savedSettings(), expected)

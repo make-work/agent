@@ -827,8 +827,8 @@ enum AgentsMapDirectSendRouting {
         let isSystemWorkspace: Bool
         let activeTabID: UUID?
         let fallbackActiveSessionID: UUID?
-        let tabNamesByID: [UUID: String]
-        let indexNamesBySessionID: [UUID: String]
+        let tabName: @Sendable (UUID) -> String?
+        let savedName: @Sendable (UUID) -> String?
     }
 
     static func captureLiveStateContent(
@@ -864,8 +864,8 @@ enum AgentsMapDirectSendRouting {
                 {
                     continue
                 }
-                let name = window.tabNamesByID[session.tabID]
-                    ?? window.indexNamesBySessionID[sessionID]
+                let name = window.tabName(session.tabID)
+                    ?? window.savedName(sessionID)
                     ?? "Untitled"
                 sessions[key] = makeLiveStateSessionEntry(
                     session: session,
