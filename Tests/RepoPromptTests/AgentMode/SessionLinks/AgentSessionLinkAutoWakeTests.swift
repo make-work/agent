@@ -2241,7 +2241,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         var workspaces: [WorkspaceModel] = []
-        for name in ["First", "Second", "Third", "Fourth"] {
+        for name in ["First", "Second", "Third", "Fourth", "Fifth"] {
             let tab = ComposeTabState(activeAgentSessionID: UUID())
             var workspace = WorkspaceModel(name: name, repoPaths: [], customStoragePath: directory.appendingPathComponent(name))
             workspace.composeTabs = [tab]
@@ -2252,7 +2252,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ), for: workspace)
             workspaces.append(workspace)
         }
-        let first = workspaces[0], second = workspaces[1], third = workspaces[2], fourth = workspaces[3]
+        let first = workspaces[0], second = workspaces[1], third = workspaces[2], fourth = workspaces[3], fifth = workspaces[4]
         let tabID = try XCTUnwrap(first.activeComposeTabID)
         let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
         let agent = window.agentModeViewModel
@@ -2412,6 +2412,28 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         _ = await agent.ensureSessionReady(tabID: fourthTabID, expectedWorkspaceID: fourth.id)
         try await AsyncTestWait.waitUntil("show the text typed before the workspace could start", timeout: 10) {
             await AgentSessionActor.run { fourthHost.scope.drafts.text(for: fourthTabID) } == "waiting"
+        }
+
+        // The window closes while text is moved to a host without a chat. Another window must get that text.
+        let fifthTabID = try XCTUnwrap(fifth.activeComposeTabID)
+        editor().storeDraft(fifthTabID, "closing", editor().loadDraft(fifthTabID).restorationSequence)
+        let adoptionEnded = expectation(description: "The closing window's adoption ended")
+        agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionEnded.fulfill() }
+        agent.test_beforeMovingDrafts = {
+            agent.test_beforeMovingDrafts = nil
+            _ = agent.detachExecutionForWindowClose()
+        }
+        _ = await manager.requestWorkspaceSwitch(to: fifth, reason: "closeDuringMoveWitness", silent: true)
+        await fulfillment(of: [adoptionEnded], timeout: 10)
+        XCTAssertTrue(agent.hasDetachedClosingPresentation, "The window must close during the move")
+        await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+        let otherWindow = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+        try await activateVisibleLifetimeWorkspace(fifth, in: otherWindow)
+        let otherHost = otherWindow.agentModeViewModel.runtimeHost
+        await addVisibleLifetimeHostCleanup(otherHost)
+        _ = await otherWindow.agentModeViewModel.ensureSessionReady(tabID: fifthTabID, expectedWorkspaceID: fifth.id)
+        try await AsyncTestWait.waitUntil("show the closed window's text", timeout: 10) {
+            await AgentSessionActor.run { otherHost.scope.drafts.text(for: fifthTabID) } == "closing"
         }
     }
 

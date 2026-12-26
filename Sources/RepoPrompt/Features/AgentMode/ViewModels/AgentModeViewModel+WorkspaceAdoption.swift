@@ -469,6 +469,8 @@ extension AgentModeViewModel {
                     let workflowsByID = Dictionary(uniqueKeysWithValues: workflowStore.allWorkflows.map { ($0.id, $0) })
                     Task { await destination.w25OpenUnsentText(workspaceID: workspace.id, workflowsByID: workflowsByID) }
                 }
+                // The closing window ended only the host it had before.
+                if hasDetachedClosingPresentation || hasPreparedForWindowClose { retireEmptyDetachedHost(destination) }
                 return
             }
         } else {
