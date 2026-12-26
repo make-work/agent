@@ -1,0 +1,167 @@
+name: Build 17 tests
+
+on:
+  push:
+    branches: ['ci/build17-*']
+
+concurrency:
+  group: build17-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  repeat:
+    name: Watch ${{ matrix.what }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - what: links
+            suite: AgentSessionLinkExecutionRuntimeTests
+          - what: admission
+            suite: ConcurrentSameWorkspaceAgentRunAdmissionTests
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-minibrain
+          # Round 14, which built the same sources.
+          run-id: 51969563570
+          github-token: ${{ github.token }}
+      - name: Unpack
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          mkdir -p "$RUNNER_TEMP/watch"
+          cat > "$RUNNER_TEMP/watch/watch.py" <<'PY'
+          """Runs the first tests of one class again and again and samples a process whose test does not end."""
+          import json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import ROOT, product_directory
+          part, minutes, until_pause = sys.argv[1], float(sys.argv[2]), sys.argv[3] == 'until-pause'
+          suite = 'RepoPromptTests.' + os.environ['SUITE']
+          tests = 12
+          pause = 2.5
+          usually_slow = {'testAppQuitSavesDetachedHostThatIsMidRun'}
+          out = Path('watch') / part
+          out.mkdir(parents=True)
+          bundles = runner.resolve_bundle_selection(
+              swift_binary='swift', cwd=None, suites=[suite], prebuilt_bin_path=product_directory(ROOT))
+          command = runner.command_for_suite(suite, swift_binary='swift', bundle_selection=bundles)
+          print('command:', *command, flush=True)
+          dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
+          deadline = time.monotonic() + minutes * 60
+          paused = threading.Event()
+          results = []
+          ended = re.compile(r"Test Case '-\[\S+ (\w+)\]' (passed|failed|skipped) \(([0-9.]+) seconds\)")
+          started = re.compile(r"Test Case '-\[\S+ (\w+)\]' started")
+          def attempt(number):
+              if time.monotonic() > deadline or (until_pause and paused.is_set()):
+                  return
+              sandbox = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
+              domain = f'com.repoprompt.ce.test-sandbox.{part}.{number}'
+              environment = runner.isolated_suite_environment(
+                  sandbox, suite, userdefaults_dylib=dylib, userdefaults_suite=domain)
+              environment['SWIFT_TESTING_ENABLED'] = '0'
+              log = out / f'run-{number:03}.log'
+              samples, samplers = [], []
+              began, current, since = time.time(), None, time.monotonic()
+              with log.open('wb') as output:
+                  process = subprocess.Popen(command, env=environment, stdout=output, stderr=subprocess.STDOUT)
+              def sample(test, waited, turn):
+                  name = f'run-{number:03}-{test}-{turn}'
+                  samples.append({'test': test, 'waited': round(waited, 2), 'time': time.time(), 'file': name + '.txt'})
+                  with (out / (name + '.ps')).open('wb') as busy:
+                      subprocess.run('uptime; ps -Aro pid,ppid,state,%cpu,time,comm | head -25',
+                                     shell=True, stdout=busy, stderr=subprocess.STDOUT)
+                  samplers.append(subprocess.Popen(
+                      ['sudo', '-n', 'sample', str(process.pid), '3', '-mayDie', '-file', str(out / (name + '.txt'))],
+                      stdout=subprocess.DEVNULL, stderr=(out / (name + '.err')).open('wb')))
+              taken = 0
+              while True:
+                  code = process.poll()
+                  text = log.read_text(errors='replace')
+                  names = started.findall(text)
+                  test = names[-1] if names and len(names) > len(ended.findall(text)) else None
+                  if len(ended.findall(text)) >= tests or code is not None:
+                      break
+                  now = time.monotonic()
+                  if test != current:
+                      current, since, taken = test, now, 0
+                  waited = now - since
+                  # The second sample begins once the first has collected its 3 seconds.
+                  if test and (taken == 0 and waited > pause or taken == 1 and waited > pause + 3.2):
+                      taken += 1
+                      sample(test, waited, taken)
+                  if waited > 120:
+                      break
+                  time.sleep(0.05)
+              for sampler in samplers:
+                  try:
+                      sampler.wait(120)
+                  except subprocess.TimeoutExpired:
+                      pass
+              cut = process.poll() is None
+              if cut:
+                  process.send_signal(signal.SIGKILL)
+              process.wait()
+              cases = [(name, end, float(took)) for name, end, took in ended.findall(log.read_text(errors='replace'))]
+              results.append({'run': number, 'began': began, 'code': None if cut else process.returncode,
+                              'cases': cases, 'samples': samples})
+              if samples:
+                  print(f'run {number}: sampled', *[s['file'] for s in samples], flush=True)
+                  if any(s['test'] not in usually_slow for s in samples):
+                      paused.set()
+              for name, end, took in cases:
+                  if end == 'failed' or took > 2:
+                      print(f'run {number}: {name} {end} after {took} s', flush=True)
+              runner.cleanup_userdefaults_suite(domain)
+              shutil.rmtree(sandbox, ignore_errors=True)
+          # Two at a time, like the test groups.
+          with ThreadPoolExecutor(2) as pool:
+              list(pool.map(attempt, range(1, 1000)))
+          subprocess.run(['sudo', '-n', 'chmod', '-R', 'a+rX', str(out)])
+          (out / 'results.json').write_text(json.dumps(sorted(results, key=lambda r: r['run'])))
+          left = max(0, deadline - time.monotonic()) / 60
+          Path(os.environ['GITHUB_OUTPUT']).open('a').write(f'left={left:.1f}\n')
+          print(f'{len(results)} runs, {sum(bool(r["samples"]) for r in results)} with a pause, {left:.1f} minutes left')
+          PY
+      # Part one ends at the first pause, so that its samples can be read while the job goes on.
+      - name: Watch until the first pause
+        id: first
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: python3 "$RUNNER_TEMP/watch/watch.py" first 15 until-pause
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: watch-${{ matrix.what }}-first
+          path: watch/first
+          retention-days: 7
+      - name: Watch for the rest of the time
+        env:
+          SUITE: ${{ matrix.suite }}
+          LEFT: ${{ steps.first.outputs.left }}
+        run: python3 "$RUNNER_TEMP/watch/watch.py" rest "$LEFT" all
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: watch-${{ matrix.what }}-rest
+          path: watch/rest
+          retention-days: 7
