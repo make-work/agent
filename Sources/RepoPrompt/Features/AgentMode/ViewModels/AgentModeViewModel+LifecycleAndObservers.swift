@@ -512,8 +512,8 @@ extension AgentModeViewModel {
 
         // Save before workspace saves
         listeners.addToken(
-            workspaceManager?.addBeforeSaveListener { [weak self] _ in
-                guard let self else { return }
+            workspaceManager?.addBeforeSaveListener { [weak self] workspace in
+                guard let self, workspace.id == workspaceManager?.activeWorkspaceID else { return }
                 persistCurrentSession()
             }
         ) { [weak workspaceManager] token in

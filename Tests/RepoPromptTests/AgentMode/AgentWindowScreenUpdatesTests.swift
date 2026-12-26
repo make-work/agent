@@ -844,6 +844,29 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(fixture.lastRowText).contains("2.20"))
     }
 
+    func testInactiveWorkspaceSaveDoesNotFlushDirtyForegroundChat() async throws {
+        let fixture = try await makeFixture()
+        let model = fixture.viewModel
+        let manager = fixture.workspace
+        let active = try XCTUnwrap(manager.activeWorkspace)
+        let inactive = WorkspaceModel(name: "Background", repoPaths: [])
+        manager.workspaces.append(inactive)
+        model.promptManager = manager.promptViewModel
+        model.test_setAgentSessionSaver { _, _, _ in FileManager.default.temporaryDirectory.appendingPathComponent("chat.json") }
+        model.test_setSuppressesAgentSessionPersistence(false)
+        let session = await model.session(for: fixture.tabID)
+        await AgentSessionActor.run { session.isDirty = true }
+        let previous = manager.beforeSaveListeners.count
+        model.test_setupObservers()
+        let listener = try XCTUnwrap(manager.beforeSaveListeners.dropFirst(previous).first)
+
+        listener.listener(inactive)
+        XCTAssertTrue(model.workspaceSaveFlushTasks.isEmpty)
+        listener.listener(active)
+        XCTAssertEqual(model.workspaceSaveFlushTasks.count, 1)
+        for task in model.workspaceSaveFlushTasks.values { await task.value }
+    }
+
     func testWorkspaceFlushCapturesOnlyTheCurrentWorkspaceAndTab() async throws {
         let fixture = try await makeFixture()
         let model = fixture.viewModel
