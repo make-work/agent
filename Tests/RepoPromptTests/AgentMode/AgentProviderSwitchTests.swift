@@ -1,5 +1,6 @@
 import RepoPromptAgentRuntime
 #if DEBUG
+    import Combine
     import Darwin
     import Foundation
     import RepoPromptACPProviders
@@ -15,6 +16,58 @@ import RepoPromptAgentRuntime
         private typealias Handover = AgentProviderHandover
         private let date = Date(timeIntervalSince1970: 1_700_000_000)
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+
+        @AgentSessionActor
+        func testComposerPickerPersistsOneProviderAndModelSelection() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            try fixture.installPersistentWriter()
+            let session = fixture.session
+            let vm = fixture.viewModel
+            let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            session.selectedAgent = .codexExec
+            session.selectedModelRaw = "gpt-5.4"
+            session.isDirty = false
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+            let persistence = vm.test_persistence
+            persistence.composition = .withValues(
+                workspace: AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Picker"),
+                creationIsCurrent: { _ in false },
+                admitBinding: { current in current.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
+            )
+            let saved = expectation(description: "Selection saved")
+            var writes: [AgentSession] = []
+            persistence.debounce = {}
+            persistence.saver = { payload, _, _ in
+                writes.append(payload)
+                saved.fulfill()
+                return FileManager.default.temporaryDirectory.appendingPathComponent("\(payload.id).json")
+            }
+            let picked = try await MainActor.run {
+                vm.isRestoringState = true
+                vm.selectedAgent = .codexExec
+                vm.selectedModelRaw = "gpt-5.4"
+                vm.isRestoringState = false
+                let fallback = vm.defaultModelRaw(for: .claudeCode)
+                let model = try XCTUnwrap(["sonnet", "opus"].first { $0 != fallback && vm.isModelRawValid($0, for: .claudeCode) })
+                XCTAssertFalse(vm.isModelRawValid(vm.selectedModelRaw, for: .claudeCode))
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                var published: [String] = []
+                let observer = vm.$selectedModelRaw.dropFirst().sink { published.append($0) }
+                actions.selectAgentModel(.claudeCode, model)
+                observer.cancel()
+                XCTAssertEqual(published, [model], "An intermediate default must never enter the picker binding")
+                return model
+            }
+            await fulfillment(of: [saved], timeout: 5)
+            await session.saveDebounceTask?.value
+            XCTAssertEqual(session.selectedAgent, .claudeCode)
+            XCTAssertEqual(session.selectedModelRaw, picked)
+            XCTAssertEqual(writes.map(\.agentKind), [AgentProviderKind.claudeCode.rawValue])
+            XCTAssertEqual(writes.map(\.agentModel), [picked])
+        }
 
         @MainActor
         func testProviderSwitchGeometryClearsPillsAndComposerWithoutMovingPills() {

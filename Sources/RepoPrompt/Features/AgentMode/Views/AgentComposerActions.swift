@@ -247,8 +247,7 @@ extension AgentComposerActions {
                 guard !composerUI.props.areModelControlsDisabled,
                       agentModeVM.canSelectAgentInCurrentChat(agent) else { return }
                 AgentModelCatalog.updateLastUsedEffortIfEncoded(agentKind: agent, rawModel: rawModel)
-                agentModeVM.selectedAgent = agent
-                agentModeVM.selectModel(rawModel: rawModel)
+                agentModeVM.selectAgentModel(agent, rawModel: rawModel)
             },
             reviewAgentModel: { agent, model, intent in
                 guard isCurrent() else { return false }
