@@ -8124,6 +8124,14 @@ final class DelegationCommitFenceTests: XCTestCase {
             windowID: window.windowID, tabID: tab.id, sessionID: requester, runtime: runtime, frontDoor: { frontDoor }
         )
 
+        // The tab shows another session before the click is decided.
+        _ = await window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: session)
+        let moved = await actions.grant(request, capabilities: [.observe], threshold: 5)
+        let movedScopes = await AgentSessionActor.run { runtime.allLiveScopes() }
+        XCTAssertEqual(moved, .failure(.unknownScope))
+        XCTAssertTrue(movedScopes.isEmpty)
+        _ = await window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: requester, on: session)
+
         async let click = actions.grant(request, capabilities: [.observe], threshold: 5)
         async let secondClick = actions.grant(request, capabilities: [.observe], threshold: 5)
         let granted = await [click, secondClick].compactMap { try? $0.get() }
@@ -8134,13 +8142,14 @@ final class DelegationCommitFenceTests: XCTestCase {
 
         let scope = try XCTUnwrap(granted.first)
         let kept = UUID(), unticked = UUID()
-        let card = try await AgentSessionActor.run { () throws -> PendingBatchConfirmation in
+        let makeCard: @AgentSessionActor @Sendable (String) throws -> PendingBatchConfirmation = { key in
             guard case let .created(card) = runtime.confirmations.request(
-                scope: scope, operation: .adminSetGroup, idempotencyKey: "card", granteeTabID: tab.id, reason: .bulkThreshold,
+                scope: scope, operation: .adminSetGroup, idempotencyKey: key, granteeTabID: tab.id, reason: .bulkThreshold,
                 items: [kept, unticked].map { .init(sessionID: $0, title: "Chat", effect: "Group") }
             ) else { throw CancellationError() }
             return card
         }
+        let card = try await makeCard("card")
         // The user unticks an item and applies at once. That tick has not been stored yet.
         async let apply: Void = actions.apply(card, unticked: [unticked])
         async let secondApply: Void = actions.apply(card, unticked: [unticked])
@@ -8150,6 +8159,20 @@ final class DelegationCommitFenceTests: XCTestCase {
         let decided = await AgentSessionActor.run { runtime.confirmations.confirmations[card.id] }
         XCTAssertEqual(decided?.state, .approved)
         XCTAssertEqual(decided?.approvedSessionIDs, [kept])
+
+        // The card reopened before the stored untick reached it, so it shows the item as ticked.
+        let reopened = try await makeCard("reopened")
+        await actions.setItem(unticked, ticked: false, on: reopened)
+        await actions.apply(reopened, unticked: [])
+        // Unticked, ticked again, then applied.
+        let reticked = try await makeCard("reticked")
+        await actions.setItem(unticked, ticked: false, on: reticked)
+        await actions.setItem(unticked, ticked: true, on: reticked)
+        await actions.apply(reticked, unticked: [])
+        let approved = await AgentSessionActor.run {
+            [reopened, reticked].map { runtime.confirmations.confirmations[$0.id]?.approvedSessionIDs }
+        }
+        XCTAssertEqual(approved, [[kept], [kept, unticked]])
     }
 
     @AgentSessionActor

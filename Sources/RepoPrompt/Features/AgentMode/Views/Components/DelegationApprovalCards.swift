@@ -128,9 +128,10 @@ struct DelegationApprovalActions {
     @AgentSessionActor
     func apply(_ card: PendingBatchConfirmation, unticked: Set<UUID>) async {
         guard isShown(card), let stored = runtime.confirmations.confirmations[card.id]?.untickedSessionIDs else { return }
-        // Approve exactly what the card showed: the last tick may still be on its way.
-        for item in stored.symmetricDifference(unticked) {
-            runtime.confirmations.setItem(item, ticked: !unticked.contains(item), confirmationID: card.id)
+        // The last untick may still be on its way. Applying never ticks an item: the card can reopen
+        // before its stored ticks arrive.
+        for item in unticked.subtracting(stored) {
+            runtime.confirmations.setItem(item, ticked: false, confirmationID: card.id)
         }
         await frontDoor().approveAndApply(confirmationID: card.id, presentedTabID: tabID, presentedSessionID: sessionID)
     }
