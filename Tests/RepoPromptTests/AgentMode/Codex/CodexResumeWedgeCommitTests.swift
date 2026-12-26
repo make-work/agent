@@ -2815,6 +2815,27 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertFalse(session.isCodexComputerUseArmed)
     }
 
+    func testWaitingTurnCannotReuseAnActivationAfterOffAndOnBeforeRevocationRuns() async {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture([])
+        let session = fixture.session
+        session.runState = .idle
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        XCTAssertNil(session.codexController)
+        let initiallyAdmitted = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertTrue(initiallyAdmitted)
+
+        // The setting reads as on again before the revocation notification is handled.
+        CodexComputerUseActivation.recordSwitchOff()
+        let admitted = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertFalse(admitted)
+        XCTAssertFalse(session.isCodexComputerUseArmed)
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let rearmed = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertTrue(rearmed)
+    }
+
     func testComputerUseProviderSwitchRevokesApprovalBeforeAsyncRetirement() async {
         let fixture = await makeFixture([])
         let session = fixture.session

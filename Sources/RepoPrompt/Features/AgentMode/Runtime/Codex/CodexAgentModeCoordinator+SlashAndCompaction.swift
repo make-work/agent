@@ -142,12 +142,10 @@ extension CodexAgentModeCoordinator {
         guard !Task.isCancelled, session.pendingCodexComputerUseActivation?.id == activation.id else {
             return false
         }
-        guard computerUseAdmissionMessage(session: session) == nil else {
+        if let message = computerUseAdmissionMessage(session: session) {
             session.codexComputerUseArmingRequestID = nil
             session.pendingCodexComputerUseActivation = nil
-            throw CodexAppServerClient.ClientError.executableUnavailable(
-                computerUseAdmissionMessage(session: session) ?? CodexComputerUseWorkflow.ineligibleMessage
-            )
+            throw CodexAppServerClient.ClientError.executableUnavailable(message)
         }
         return true
     }

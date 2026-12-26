@@ -806,6 +806,16 @@ extension CodexAgentModeCoordinator {
         let wantsMemories = features.memoriesEnabled
         let wantsCapabilities = codexCapabilitiesForLaunch(session.isMCPRelated)
         let computerUseActivationID = session.pendingCodexComputerUseActivation?.id
+        func refuseComputerUseStart(_ error: Error) async {
+            if let handoverStartup {
+                guard handoverStartup.isCurrent() else { return }
+                handoverStartup.failed = true
+                await handoverStartup.reject(AgentRunExecutionContracts.providerStartupFailureMessage(for: error))
+                guard handoverStartup.isCurrent(), session.activeRunAttemptID == runAttemptIDAtEntry else { return }
+            }
+            _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
+            await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
+        }
         var wantsComputerUse: Bool
         do {
             wantsComputerUse = try await computerUseForNextTurn(session: session)
@@ -813,8 +823,7 @@ extension CodexAgentModeCoordinator {
             guard session.activeRunAttemptID == runAttemptIDAtEntry,
                   await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false else { return }
-            _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
-            await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
+            await refuseComputerUseStart(error)
             return
         }
         guard session.selectedAgent == .codexExec,
@@ -959,8 +968,7 @@ extension CodexAgentModeCoordinator {
                 guard session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
                       await allowsCodexInstallation(),
                       providerLaunchInput?.isCurrent(for: session) != false else { return nil }
-                _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
-                await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
+                await refuseComputerUseStart(error)
                 return nil
             }
             guard session.selectedAgent == .codexExec, session.runID == runID,
@@ -969,6 +977,13 @@ extension CodexAgentModeCoordinator {
                   providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting?.stopFence.permitsStart(of: session) != false else { return nil }
             let refreshedFeatures = featurePreferences()
+            if refreshedWantsComputerUse,
+               !refreshedFeatures.computerUseEnabled || session.pendingCodexComputerUseActivation?.stayedOn != true
+                || session.pendingCodexComputerUseActivation?.id != computerUseActivationID
+            {
+                await refuseComputerUseStart(CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.ineligibleMessage))
+                return nil
+            }
             let refreshedFeatureState = AgentTabSession.CodexControllerFeatureState(
                 computerUseEnabled: refreshedWantsComputerUse,
                 goalSupportEnabled: refreshedFeatures.goalSupportEnabled,
