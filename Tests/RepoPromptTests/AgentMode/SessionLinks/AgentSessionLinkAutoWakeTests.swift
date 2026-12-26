@@ -2266,7 +2266,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         var workspaces: [WorkspaceModel] = []
-        for name in ["First", "Second", "Third", "Fourth", "Fifth"] {
+        for name in ["First", "Second", "Third", "Fourth", "Fifth", "Waiting"] {
             let tab = ComposeTabState(activeAgentSessionID: UUID())
             var workspace = WorkspaceModel(name: name, repoPaths: [], customStoragePath: directory.appendingPathComponent(name))
             workspace.composeTabs = [tab]
@@ -2463,7 +2463,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         // opened before. That is not the same as emptying the field.
         let manager = window.workspaceManager
         let secondTabID = try XCTUnwrap(second.activeComposeTabID)
+        let waiting = workspaces[5]
+        let waitingTabID = try XCTUnwrap(waiting.activeComposeTabID)
+        try await activateVisibleLifetimeWorkspace(waiting, in: window)
+        _ = await agent.ensureSessionReady(tabID: waitingTabID, expectedWorkspaceID: waiting.id)
+        let waitingHost = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(waitingHost)
+        editor().storeDraft(waitingTabID, "old", editor().loadDraft(waitingTabID).restorationSequence)
+        await waitingHost.w25DrainPendingDraftOps()
         for (target, expected) in [(first, "X more\nab"), (third, "ab")] {
+            let next = target.id == first.id ? second : waiting
             let movedTabID = try XCTUnwrap(target.activeComposeTabID)
             try await activateVisibleLifetimeWorkspace(second, in: window)
             _ = await agent.ensureSessionReady(tabID: secondTabID, expectedWorkspaceID: second.id)
@@ -2477,8 +2486,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             adoptionsEnded.expectedFulfillmentCount = 2
             agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionsEnded.fulfill() }
             var textBeforeMove: String?
+            var intermediate: AgentSessionRuntimeHost?
             agent.test_beforeMovingDrafts = {
-                agent.test_beforeMovingDrafts = nil
+                agent.test_beforeMovingDrafts = { intermediate = agent.runtimeHost }
                 // The move goes on as soon as the second switch has queued its own adoption.
                 await withCheckedContinuation { (move: CheckedContinuation<Void, Never>) in
                     agent.test_afterWorkspaceSwitchAdoptionQueued = { _ in
@@ -2486,6 +2496,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                         XCTAssertEqual(agent.workspaceAdoption?.owner.workspaceID, manager.activeWorkspace?.id)
                         // What a tab change in the second workspace calls.
                         agent.expectUnsentTextInLoadingWorkspace()
+                        if next.id == waiting.id {
+                            XCTAssertTrue(agent.runtimeHost === left)
+                            let input = AgentComposerActions.make(vm: agent, subject: .currentTab, composerUI: agent.ui.composer, windowID: window.windowID)
+                            input.storeDraft(waitingTabID, "new", input.loadDraft(waitingTabID).restorationSequence)
+                        }
                         move.resume()
                     }
                     moveReached.fulfill()
@@ -2498,8 +2513,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let switchToTarget = await manager.requestWorkspaceSwitch(to: target, reason: "draftMoveWitness", silent: true)
             XCTAssertTrue(switchToTarget.didSwitch)
             await fulfillment(of: [moveReached], timeout: 10)
-            let switchBack = await manager.requestWorkspaceSwitch(to: second, reason: "draftMoveWitness", silent: true)
-            XCTAssertTrue(switchBack.didSwitch)
+            let switchAgain = await manager.requestWorkspaceSwitch(to: next, reason: "draftMoveWitness", silent: true)
+            XCTAssertTrue(switchAgain.didSwitch)
             // A refused switch queues nothing. The move must not wait for it then.
             if let owner = agent.sessionIndexStore.latestSessionIndexOwner { agent.test_afterWorkspaceSwitchAdoptionQueued?(owner) }
             await fulfillment(of: [adoptionsEnded], timeout: 10)
@@ -2513,8 +2528,26 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(leftBehind, "", "\(target.name): the text must move although another workspace is active")
 
             XCTAssertNil(agent.refusedWorkspaceActivationOwner, "The second switch must wait for the first one's host, not fail")
-            let isSecondReady = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: second.id)
-            XCTAssertTrue(isSecondReady)
+            let isReady = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: next.id)
+            XCTAssertTrue(isReady)
+            if next.id == waiting.id {
+                _ = await agent.ensureSessionReady(tabID: waitingTabID, expectedWorkspaceID: waiting.id)
+                XCTAssertEqual(editor().loadDraft(waitingTabID).text, "old\nnew")
+                XCTAssertEqual(left.w25CachedDraftText(for: waitingTabID), "")
+                let middle = try XCTUnwrap(intermediate)
+                await middle.w25DrainPendingDraftOps()
+                XCTAssertEqual(middle.w25CachedDraftText(for: waitingTabID), "")
+                let store = waitingHost.w25CurrentUnsentTextStore
+                for workspace in [second, target, waiting] {
+                    await store.synchronize(workspace.id)
+                    let location = WorkspaceSessionLocation(workspace, root: directory)
+                    let restarted = AgentUnsentTextStore()
+                    restarted.open(workspace.id, locate: { location })
+                    await restarted.synchronize(workspace.id)
+                    let saved = restarted.claim(waitingTabID, in: workspace.id, for: nil) { _ in true }
+                    XCTAssertEqual(saved.map(\.draft.text), workspace.id == waiting.id ? ["old\nnew"] : [])
+                }
+            }
 
             try await activateVisibleLifetimeWorkspace(target, in: window)
             let returned = agent.runtimeHost

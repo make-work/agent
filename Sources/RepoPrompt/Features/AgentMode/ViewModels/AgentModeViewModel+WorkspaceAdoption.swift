@@ -75,7 +75,7 @@ extension AgentModeViewModel {
     }
 
     /// The old host keeps the composer's text until the new one is there, or for good if the adoption gives up.
-    private func expectUnsentText(of workspace: WorkspaceModel?) {
+    private func expectUnsentText(of workspace: WorkspaceModel?, from previous: AgentSessionRuntimeHost? = nil) {
         // A tab can have been added since the switch.
         let workspace = workspace.map { workspaceManager?.workspace(withID: $0.id) ?? $0 }
         let tabIDs = Set(workspace?.composeTabs.map(\.id) ?? []), workspaceID = workspace?.id
@@ -83,16 +83,26 @@ extension AgentModeViewModel {
             $0.isEphemeral || suppressesAgentSessionPersistence
                 ? nil : WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
         }
+        let installing = workspaceAdoptionState.installWaiters?.workspaceID
+        // The waiting editor stays live across the host change. Keep its latest text visible until the queue catches up.
+        let transfer = previous.map { source in
+            tabIDs.compactMap { id -> (UUID, AgentSessionDraftRuntime.DraftSnapshotPayload)? in
+                let draft = source.w25CachedDraftState(for: id).snapshot
+                guard !draft.text.isEmpty, source.w25_liveSession(for: id) == nil else { return nil }
+                runtimeHost.w25SetOptimisticDraft(draft, for: id)
+                return (id, draft)
+            }
+        } ?? []
         runtimeHost.w25EnqueueDraftOp { host in
-            host.scope.drafts.expect(tabIDs: tabIDs, of: workspaceID, locate: { location })
+            previous?.w25DrainPendingDraftOps()
+            host.scope.drafts.expect(tabIDs: tabIDs, of: workspaceID, keeping: installing, from: previous?.scope.drafts, locate: { location })
+            transfer.forEach { host.w25ClearOptimisticDraft(ifMatching: $0.1, for: $0.0) }
         }
     }
 
     /// For a tab that is added while its workspace is loading or can't be opened.
     func expectUnsentTextInLoadingWorkspace() {
-        // While an earlier adoption moves its text, this would release that text. The waiting adoption calls it afterwards.
-        guard workspaceAdoptionState.installWaiters == nil,
-              let workspace = workspaceManager?.activeWorkspace, workspaceAdoption?.owner.workspaceID == workspace.id else { return }
+        guard let workspace = workspaceManager?.activeWorkspace, workspaceAdoption?.owner.workspaceID == workspace.id else { return }
         expectUnsentText(of: workspace)
     }
 
@@ -176,7 +186,8 @@ extension AgentModeViewModel {
         #endif
         // An earlier adoption in its last steps still installs its host. This one has to start from that host.
         if workspaceAdoptionState.installWaiters != nil {
-            await withCheckedContinuation { workspaceAdoptionState.installWaiters?.append($0) }
+            expectUnsentText(of: workspace)
+            await withCheckedContinuation { workspaceAdoptionState.installWaiters?.continuations.append($0) }
             guard sessionIndexStore.isOwnerCurrent(owner) else { return }
         }
         let outgoing = runtimeHost
@@ -405,9 +416,9 @@ extension AgentModeViewModel {
         }
         if preservesOrigin { detachRunPresentation() }
         if let destination {
-            workspaceAdoptionState.installWaiters = []
+            workspaceAdoptionState.installWaiters = (workspace?.id, [])
             defer {
-                let waiters = workspaceAdoptionState.installWaiters
+                let waiters = workspaceAdoptionState.installWaiters?.continuations
                 workspaceAdoptionState.installWaiters = nil
                 waiters?.forEach { $0.resume() }
             }
@@ -447,6 +458,9 @@ extension AgentModeViewModel {
             }
             let typedDrafts = movedDrafts == nil ? [:] : draftTextsToMove()
             workspaceHostBinding.host = destination
+            if destination !== outgoing, let waiting = workspaceManager?.activeWorkspace, waiting.id != workspace?.id {
+                expectUnsentText(of: waiting, from: outgoing)
+            }
             w25_applyBootstrapSnapshot(adoptedSnapshot)
             if let movedDrafts {
                 let tabIDs = Set(movedDrafts.keys).union(typedDrafts.keys)

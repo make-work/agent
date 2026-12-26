@@ -265,8 +265,8 @@ package final class AgentSessionDraftRuntime {
     }
 
     private var workspaceID: UUID?
-    /// The workspace being opened. Its tabs are typed into here until its own host is there.
-    private var incoming: (workspaceID: UUID, tabIDs: Set<UUID>)?
+    /// A workspace whose host is being installed and one waiting behind it can both have edits here.
+    private var incoming: [UUID: UUID] = [:]
     private var isReturning = false
     private var workflow: @Sendable (String) -> AgentWorkflowDefinition? = { _ in nil }
     private var composerTextVersions: [UUID: UInt64] = [:]
@@ -304,7 +304,7 @@ package final class AgentSessionDraftRuntime {
         for session in scope?.sessions.values.filter(\.composerState.hasDraft) ?? [] {
             composerInputChanged(session)
         }
-        for (tabID, draft) in pendingTabDrafts {
+        for (tabID, draft) in pendingTabDrafts where incoming[tabID] == nil {
             // A retried switch copies the text of the chats it closed. That is saved already, with its files.
             let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) {
                 $0.owner === self && $0.draft.queuedID == nil && $0.draft.text == draft.text
@@ -327,17 +327,24 @@ package final class AgentSessionDraftRuntime {
 
     /// Saves what is typed into these tabs under their own workspace, also if it can't be opened.
     /// Text for the workspace that was being opened before stays saved there, for its next host.
-    package func expect(tabIDs: Set<UUID>, of workspaceID: UUID?, locate: @escaping AgentUnsentTextStore.Locate) {
-        if let incoming, incoming.workspaceID != workspaceID {
-            for tabID in incoming.tabIDs where pendingTabDrafts.removeValue(forKey: tabID) != nil {
-                releaseUnsentText(tabID, in: incoming.workspaceID)
-                refreshCachedDraft(tabID)
-            }
+    package func expect(tabIDs: Set<UUID>, of workspaceID: UUID?, keeping installing: UUID? = nil, from previous: AgentSessionDraftRuntime? = nil, locate: @escaping AgentUnsentTextStore.Locate) {
+        for (tabID, id) in incoming where id != workspaceID && id != installing {
+            incoming[tabID] = nil
+            guard pendingTabDrafts[tabID] != nil else { continue }
+            pendingTabDrafts[tabID] = nil
+            releaseUnsentText(tabID, in: id)
         }
-        incoming = nil
         guard let workspaceID, workspaceID != self.workspaceID else { return }
         unsentTextStore.openIfNeeded(workspaceID, locate: locate)
-        incoming = (workspaceID, tabIDs)
+        tabIDs.forEach { incoming[$0] = workspaceID }
+        if let previous {
+            for (id, draft) in previous.pendingTabDrafts where tabIDs.contains(id) && previous.scope?.sessions[id] == nil {
+                pendingTabDrafts[id] = draft
+                previous.pendingTabDrafts[id] = nil
+                _ = unsentTextStore.claim(id, in: workspaceID, for: self) { $0.owner === previous && $0.draft.queuedID == nil && $0.draft == draft }
+                if let old = previous.workspaceID, old != workspaceID { unsentTextStore.record(nil, for: id, in: old, by: previous) }
+            }
+        }
         // The composer shows the new tabs a moment before this.
         for (tabID, draft) in pendingTabDrafts where tabIDs.contains(tabID) {
             if let previous = self.workspaceID { unsentTextStore.record(nil, for: tabID, in: previous, by: self) }
@@ -525,8 +532,7 @@ package final class AgentSessionDraftRuntime {
         let previous = pendingTabDrafts[tabID]
         let draft = draft.isEmpty ? nil : draft
         pendingTabDrafts[tabID] = draft
-        let isIncoming = incoming?.tabIDs.contains(tabID) == true
-        guard let workspaceID = isIncoming ? incoming?.workspaceID : workspaceID else { return }
+        guard let workspaceID = incoming[tabID] ?? workspaceID else { return }
         if previous == nil { releaseUnsentText(tabID, in: workspaceID) }
         unsentTextStore.record(draft, for: tabID, in: workspaceID, by: self)
     }
@@ -935,7 +941,7 @@ package final class AgentSessionDraftRuntime {
         if !draft.text.isEmpty {
             pendingTabDrafts[tabID] = remaining
         } else if destination.workspaceID == nil,
-                  let savedIn = incoming?.tabIDs.contains(tabID) == true ? incoming?.workspaceID : workspaceID
+                  let savedIn = incoming[tabID] ?? workspaceID
         {
             // Keep the saved copy until the arriving host opens its unsent text.
             _ = unsentTextStore.claim(tabID, in: savedIn, for: destination) {
