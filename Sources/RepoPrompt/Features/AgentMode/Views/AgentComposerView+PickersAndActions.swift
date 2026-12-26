@@ -965,7 +965,7 @@ extension AgentComposerView {
                 message: "Attach one or more files for the next turn.",
                 attachedTo: targetWindow
             )
-            await attach(urls)
+            _ = attach(urls)
         }
     }
 
@@ -1009,21 +1009,13 @@ extension AgentComposerView {
         guard !prepared.isEmpty else {
             return false
         }
-        attachPreparedAttachments(prepared, tabID: tabID, attach: attach)
-        return true
-    }
-
-    func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID, attach: @escaping ([URL]) async -> Void) {
-        let urls = prepared.map(\.url)
+        let fileImport = attach(prepared.map(\.url))
         let intake = attachmentIntake
-        let hold = actions.beginAttachmentPaste(tabID)
         Task { @MainActor in
-            defer {
-                intake.cleanupTemporaryFiles(prepared)
-                hold?.cancel()
-            }
-            await attach(urls)
+            await fileImport.value
+            intake.cleanupTemporaryFiles(prepared)
         }
+        return true
     }
 
     func normalizedServerToggleKey(_ value: String) -> String {

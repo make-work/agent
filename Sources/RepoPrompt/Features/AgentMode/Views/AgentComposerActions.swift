@@ -140,13 +140,6 @@ extension AgentComposerActions {
                 guard isCurrent() else { return }
                 _ = await agentModeVM.cancelOracleBackground(target: target)
             },
-            beginAttachmentPaste: { tabID in
-                guard tabID == currentTabID,
-                      attachmentAdmission(tabID),
-                      matchesCapturedSession(tabID: tabID)
-                else { return nil }
-                return agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
-            },
             prepareFileAttachment: { tabID in
                 // A message sent while the file is read is refused, so it must not cost the file.
                 guard tabID == currentTabID,
@@ -158,7 +151,13 @@ extension AgentComposerActions {
                           admission: { showsTab(tabID) }
                       )
                 else { return nil }
-                return { urls in await intake(urls, []) }
+                return { urls in
+                    let hold = urls.isEmpty ? nil : agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
+                    return Task { @MainActor in
+                        defer { hold?.cancel() }
+                        await intake(urls, [])
+                    }
+                }
             },
             acknowledgeAttachmentNotice: { notice in
                 guard isCurrent(), notice.tabID == currentTabID,

@@ -39,8 +39,8 @@ struct AgentComposerActions {
     let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String, _ acknowledgedSequence: UInt64, _ waits: Bool) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
-    var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
-    let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
+    /// The result holds messages back from its call on, until its task has read the files.
+    let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) -> Task<Void, Never>)?
     var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let commitTaggedFile: (_ tabID: UUID, _ suggestion: MentionSuggestion, _ displayName: String) -> Void

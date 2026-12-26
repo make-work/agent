@@ -400,6 +400,39 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
+    /// The file panel uses the same action as a paste.
+    func testMessageSentRightAfterChoosingAFileWaitsForIt() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).txt")
+        try Data("contents".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        let wasRefused = await Task { @MainActor in
+            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+            guard let attach = actions.prepareFileAttachment(tab) else { return false }
+            let fileImport = attach([file])
+            let results = vm.moveComposerInputToQueue(
+                target, text: "look at this", acknowledgingThrough: 0, delivery: .afterTurn
+            )
+            let result = await Self.outcome(of: results)
+            await fileImport.value
+            guard case .refused = result else { return false }
+            return true
+        }.value
+        XCTAssertTrue(wasRefused)
+        XCTAssertEqual(session.draftText, "look at this")
+        XCTAssertEqual(session.pendingFileAttachments.map(\.fileName), [file.lastPathComponent])
+
+        await vm.w25_drainPendingDraftWrites()
+        try await AsyncTestWait.waitUntil("the import releases the composer") { !session.hasDraftIntake }
+        let retried = await vm.enqueueComposerMessage(tabID: tab)
+        XCTAssertEqual(retried, .queued)
+        XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn).map(\.attachments.count), [1])
+    }
+
     func testFilePastedRightAfterQueueBelongsToTheNextDraft() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
