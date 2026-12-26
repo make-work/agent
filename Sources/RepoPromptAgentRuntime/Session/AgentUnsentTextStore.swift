@@ -7,7 +7,7 @@ import RepoPromptDomainRuntime
 /// `UnsentText.json` next to the workspace document follows it, off the main thread.
 package actor AgentUnsentTextStore {
     package static let shared = AgentUnsentTextStore()
-    package static let filename = "UnsentText.json"
+    package static let filename = DomainWorkspaceStoragePath.unsentTextFilename
     package typealias Locate = @Sendable () async -> WorkspaceSessionLocation?
     private static let log = Logger(subsystem: "com.repoprompt.agent", category: "unsent-text")
 
