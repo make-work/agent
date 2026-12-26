@@ -103,9 +103,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     func bind(bridge: AgentSessionLinkRuntimeBridge) {
         self.bridge = bridge
         AgentSessionLinkTurnBudgetLocalResetSink.setHandler { [weak self] sessionID, token in
-            Task { @AgentSessionActor [weak self] in
-                self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
-            }
+            self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
         }
     }
 
@@ -303,7 +301,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         // exhaustion under the lower limit is never returned when the raised limit permits it.
         while true {
             // Enqueue synchronously onto the serial writer BEFORE yielding so any subsequent
-            // synchronous local-composer reset on MainActor is strictly ordered after this spend.
+            // local composer reset on the session actor is ordered after this spend.
             let pendingSpend = writer.submitSpendTurn(pair: pair, limit: attemptLimit)
             let result = await pendingSpend.value()
             #if DEBUG
@@ -371,7 +369,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
 
     // MARK: - Local Reset & Resume
 
-    /// Invoked synchronously on MainActor when a one-use retained local-composer submission settles.
+    /// Invoked synchronously on the session actor when a retained local composer submission settles.
     /// Zero work when limit is off. Submits the indexed reset synchronously into the ordered FIFO
     /// writer before yielding so any subsequent debit is strictly ordered after it.
     func handleLocalComposerSettled(sessionID: UUID, token: UUID) {

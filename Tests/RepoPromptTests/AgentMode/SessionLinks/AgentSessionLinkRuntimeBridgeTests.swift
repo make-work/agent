@@ -15628,6 +15628,44 @@ extension AgentSessionLinkRuntimeBridgeTests {
         )
     }
 
+    func testRetainedComposerResetPrecedesTheNextAutomaticTurn() async throws {
+        let oldLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let saved = settings.automaticLinkTurnLimit()
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+            return saved
+        }
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(oldLimit, commit: false)
+        }
+        let previous = AgentSessionLinkTurnBudgetLocalResetSink.setHandler(nil)
+        let fixture = makeFixture()
+        let budget = fixture.bridge.turnBudget
+        budget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+        defer {
+            fixture.bridge.freezeForTermination()
+            AgentSessionLinkTurnBudgetLocalResetSink.setHandler(previous)
+        }
+        let observer = fixture.observer.domainEndpoint
+        let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(observer.sessionID, fixture.target.sessionID))
+        let session = AgentTabSession(tabID: observer.tabID)
+        session.installPersistentSessionBinding(.init(tabID: observer.tabID, sessionID: observer.sessionID, workspaceID: observer.workspaceID))
+        let row = AgentChatItem.user("Continue", sequenceIndex: 0)
+        session.appendItem(row)
+        let token = session.registerLocalComposerCandidate(itemID: row.id, at: 0)
+        guard case .debited = await budget.spendTurn(pair: pair, logicalDispatchID: "prior", cause: .directSend(idempotencyKey: "prior")) else {
+            return XCTFail("Expected the prior automatic turn to use the only credit")
+        }
+
+        // Stay on this actor until the next debit is submitted. A deferred reset would
+        // leave that debit behind the old hold and clear usage after the new turn.
+        XCTAssertTrue(session.settleLocalComposerOrigin(token, disposition: .retained))
+        let first = await budget.spendTurn(pair: pair, logicalDispatchID: "first", cause: .directSend(idempotencyKey: "first"))
+        guard case .debited = first else { return XCTFail("First turn after local input was refused: \(first)") }
+        let second = await budget.spendTurn(pair: pair, logicalDispatchID: "second", cause: .directSend(idempotencyKey: "second"))
+        XCTAssertEqual(second, .exhausted)
+    }
+
     func testTurnBudgetDefaultOffNeverTouchesCounterSpyAndExceedsSixteenManagedInputs() async {
         let previousLimit = await MainActor.run {
             let settings = GlobalSettingsStore.shared
