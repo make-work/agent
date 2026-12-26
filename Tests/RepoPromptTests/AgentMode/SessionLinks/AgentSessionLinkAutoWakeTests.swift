@@ -2511,12 +2511,15 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionEnded.fulfill() }
         agent.test_beforeMovingDrafts = {
             agent.test_beforeMovingDrafts = nil
-            _ = agent.detachExecutionForWindowClose()
+            window.beginClose()
         }
         _ = await manager.requestWorkspaceSwitch(to: fifth, reason: "closeDuringMoveWitness", silent: true)
         await fulfillment(of: [adoptionEnded], timeout: 10)
         XCTAssertTrue(agent.hasDetachedClosingPresentation, "The window must close during the move")
         await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+        // The window releases the workspace after its final saves.
+        WindowStatesManager.shared.unregisterWindowState(window)
+        await window.tearDown()
         let otherWindow = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
         try await activateVisibleLifetimeWorkspace(fifth, in: otherWindow)
         let otherHost = otherWindow.agentModeViewModel.runtimeHost
