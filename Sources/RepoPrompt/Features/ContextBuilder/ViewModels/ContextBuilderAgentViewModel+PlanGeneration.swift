@@ -406,9 +406,6 @@ extension ContextBuilderAgentViewModel {
                 removeIfUnreferenced: false
             )
             artifactReservationReleased = true
-            #if DEBUG
-                await runTestHooks?.afterOracleArtifactReservationReleased?(generation)
-            #endif
             try requireCurrentOracleRun(session: session, generation: generation)
             let actions = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)
             try requireCurrentOracleRun(session: session, generation: generation)
