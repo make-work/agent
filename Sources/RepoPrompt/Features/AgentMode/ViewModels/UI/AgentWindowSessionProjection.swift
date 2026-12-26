@@ -178,14 +178,12 @@ final class AgentWindowSessionProjection: Identifiable {
                 store?.enqueuePeerInputEdit(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, edit: .accepted(text))
             },
             onRestore: { [weak store] restoredText in
-                guard let store else { return false }
-                store.enqueuePeerInputRestore(
+                store?.enqueuePeerInputRestore(
                     workspaceID: workspaceID,
                     tabID: tabID,
                     sessionID: sessionID,
                     text: restoredText
-                )
-                return true
+                ) ?? false
             }
         )
         guard let prepared = await AgentSessionRuntimeStore.w25PrepareSharedSend(
@@ -539,6 +537,7 @@ final class AgentWindowSessionStore: ObservableObject {
     }
 
     private struct PeerEditQueueState {
+        var isClosed = false
         var pending: [(DraftKey, PeerEdit)] = []
         var isDrainScheduled = false
     }
@@ -548,22 +547,16 @@ final class AgentWindowSessionStore: ObservableObject {
     private var restoringDraftTasks: [DraftKey: Task<Void, Never>] = [:]
     /// Unsent text from closed windows, for the next window that opens the same chat.
     private static var draftsFromClosedWindows: [DraftKey: String] = [:]
-    private nonisolated let isClosedLock = OSAllocatedUnfairLock(initialState: false)
-    fileprivate private(set) var isClosed = false {
-        didSet {
-            let value = isClosed
-            isClosedLock.withLock { $0 = value }
-        }
-    }
 
     nonisolated var isClosedSnapshot: Bool {
-        isClosedLock.withLock { $0 }
+        peerEditQueue.withLock(\.isClosed)
     }
 
     func closeForWindow() {
-        detach()
+        // Seal before draining so no later return can miss the replacement reader.
+        peerEditQueue.withLock { $0.isClosed = true }
         drainPeerInputEdits()
-        isClosed = true
+        detach()
         for (key, draft) in drafts {
             Self.saveClosedDraft(draft.text, for: key)
         }
@@ -578,7 +571,7 @@ final class AgentWindowSessionStore: ObservableObject {
 
     private func existingDraft(_ key: DraftKey) -> AgentWindowSessionDraft? {
         if let draft = drafts[key] { return draft }
-        guard !isClosed, let text = Self.draftsFromClosedWindows.removeValue(forKey: key) else { return nil }
+        guard !isClosedSnapshot, let text = Self.draftsFromClosedWindows.removeValue(forKey: key) else { return nil }
         let draft = AgentWindowSessionDraft()
         draft.text = text
         drafts[key] = draft
@@ -593,25 +586,29 @@ final class AgentWindowSessionStore: ObservableObject {
         return draft
     }
 
+    @discardableResult
     nonisolated func enqueuePeerInputRestore(
         workspaceID: UUID,
         tabID: UUID,
         sessionID: UUID,
         text: String
-    ) {
+    ) -> Bool {
         enqueuePeerInputEdit(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, edit: .restored(text))
     }
 
-    fileprivate nonisolated func enqueuePeerInputEdit(workspaceID: UUID, tabID: UUID, sessionID: UUID, edit: PeerEdit) {
-        let shouldSchedule = peerEditQueue.withLock { state -> Bool in
+    @discardableResult
+    fileprivate nonisolated func enqueuePeerInputEdit(workspaceID: UUID, tabID: UUID, sessionID: UUID, edit: PeerEdit) -> Bool {
+        let admission = peerEditQueue.withLock { state -> (accepted: Bool, schedule: Bool) in
+            guard !state.isClosed else { return (false, false) }
             state.pending.append((DraftKey(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID), edit))
-            guard !state.isDrainScheduled else { return false }
+            guard !state.isDrainScheduled else { return (true, false) }
             state.isDrainScheduled = true
-            return true
+            return (true, true)
         }
-        if shouldSchedule {
+        if admission.schedule {
             Task { await self.drainPeerInputEdits() }
         }
+        return admission.accepted
     }
 
     fileprivate func drainPeerInputEdits() {
@@ -634,10 +631,6 @@ final class AgentWindowSessionStore: ObservableObject {
                 return
             }
             for (key, edit) in batch {
-                if isClosed {
-                    if case let .restored(text) = edit { Self.saveClosedDraft(text, for: key) }
-                    continue
-                }
                 let draft = draft(workspaceID: key.workspaceID, tabID: key.tabID, sessionID: key.sessionID)
                 switch edit {
                 case let .accepted(text):

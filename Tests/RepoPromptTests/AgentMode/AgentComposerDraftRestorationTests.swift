@@ -489,6 +489,42 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     #endif
 
+    func testReaderCloseAfterOpenCheckRefusesReturnToClaimedDraft() async throws {
+        let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+        let reader = AgentWindowSessionStore()
+        reader.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text = "Typing"
+        // Freeze the open check, then close and claim the draft before the enqueue.
+        let gate = AgentW25MainSelectionGate(
+            isCurrentOnMain: true, isClosedOrTerminating: reader.isClosedSnapshot,
+            onAccepted: {}, onRestore: { text in
+                reader.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text)
+            }
+        )
+        reader.closeForWindow()
+        let next = AgentWindowSessionStore()
+        let claimed = next.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+        try await AgentSessionActor.run {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = AgentTabSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            scope.replaceSessions([tabID: session])
+            let identity = try AgentSessionRuntimeStore.WriterIdentity(
+                scopeID: UUID(), incarnationID: UUID(), workspaceID: workspaceID,
+                restoration: XCTUnwrap(session.currentRestorationBindingToken)
+            )
+            let receipt = AgentWindowSessionPeerInput(
+                identity: identity, tabID: tabID, text: "Returned", turn: AgentSharedTurnTarget(session), gate: gate
+            )
+            receipt.accepted()
+            scope.drafts.returnToPeer(receipt, for: session)
+            XCTAssertEqual(session.draftText, "Returned")
+        }
+        reader.closeForWindow()
+        XCTAssertEqual(claimed.text, "Typing")
+        let other = AgentWindowSessionStore()
+        XCTAssertEqual(other.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, "")
+    }
+
     func testPeerRestoreSurvivesReaderCloseOnEitherSideOfDelivery() async throws {
         for closeBeforeDelivery in [true, false] {
             let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
