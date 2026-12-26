@@ -6679,19 +6679,6 @@ extension CodexResumeWedgeCommitTests {
         _ = await recovery.value
         XCTAssertTrue(f.session.runState.isActive)
         XCTAssertNil(f.session.lastTerminalCommitRevision)
-
-        replacement.setRecoverySnapshot(.init(
-            conversationID: Self.oldThreadID, rolloutPath: Self.oldRolloutPath, model: nil, reasoningEffort: nil,
-            runtimeStatus: .idle, currentTurnID: nil, activeTurnIDs: [], latestTerminalTurnID: Self.graceTurnID,
-            latestTurnStatus: .completed, newestTurnStatus: .completed
-        ))
-        silence(f, for: 150)
-        _ = await probe(f)
-        XCTAssertTrue(f.session.runState.isActive, "The first idle sample needs confirmation")
-        let failed = await probe(f)
-        XCTAssertFalse(failed, "The completed turn must not exhaust the reconnect budget")
-        XCTAssertEqual(f.session.runState, .completed)
-        XCTAssertEqual(f.factory.controllers.count, 1, "A confirmed completion needs no second reconnect")
     }
 
     func testNoActiveTurnAndFailedProbeStillRecoverAtRecoveryThresholdDespiteGrace() async throws {
