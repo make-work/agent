@@ -1296,7 +1296,9 @@ extension OracleViewModel {
                 guard let tracked = tasks[sessionID] else { return }
                 _ = await tracked.task.value
             } else {
-                for tracked in tasks.values { _ = await tracked.task.value }
+                for tracked in tasks.values {
+                    _ = await tracked.task.value
+                }
             }
         }
     }
