@@ -453,7 +453,7 @@ enum AgentSessionLinkResponseRenderer {
         }
         if let source = item.externalSource {
             payload["external_source"] = .string(source.rawValue)
-            payload["external_verified"] = .bool(false)
+            payload["external_verified"] = .bool(source.isVerified)
             if let context = item.externalContext {
                 payload["external_context"] = .string(context)
             }

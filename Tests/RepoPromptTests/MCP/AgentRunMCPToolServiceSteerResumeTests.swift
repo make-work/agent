@@ -4123,22 +4123,22 @@ final class AgentsMapDirectSendTests: XCTestCase {
     }
 
     func testExternalReadPayloadEmitsIdentityFreeSourceAndContext() throws {
-        let cases: [(AgentExternalInputMetadata, String, String?)] = [
-            (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), "local_client", "password=[redacted] ~/note"),
-            (.init(origin: .externalClient), "local_client", nil),
-            (.init(origin: .agentsMap, clientLabel: "Agents Map"), "local_client", nil),
-            (.init(origin: .connectedAgentsMap, clientLabel: "Agents Map"), "local_client", nil),
-            (.init(origin: .mcpResident, clientLabel: "MCP client"), "mcp_client", nil),
-            (.init(origin: .unknownExternal), "external_client", nil)
+        let cases: [(AgentExternalInputMetadata, String, Bool, String?)] = [
+            (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), "local_client", false, "password=[redacted] ~/note"),
+            (.init(origin: .externalClient), "local_client", false, nil),
+            (.init(origin: .agentsMap, clientLabel: "Agents Map"), "local_client", false, nil),
+            (.init(origin: .connectedAgentsMap, clientLabel: "Agents Map"), "agents_map", true, nil),
+            (.init(origin: .mcpResident, clientLabel: "MCP client"), "mcp_client", false, nil),
+            (.init(origin: .unknownExternal), "external_client", false, nil)
         ]
-        for (metadata, source, context) in cases {
+        for (metadata, source, verified, context) in cases {
             let row = AgentChatItem.user("body", sequenceIndex: 0, externalInputMetadata: metadata)
             let item = try XCTUnwrap(AgentSessionLinkTranscriptSanitizer.sanitize(row: row))
             let payload = try XCTUnwrap(AgentSessionLinkResponseRenderer.transcriptItemValue(item).objectValue)
             XCTAssertEqual(payload["role"]?.stringValue, "user")
             XCTAssertEqual(payload["text"]?.stringValue, "body")
             XCTAssertEqual(payload["external_source"]?.stringValue, source)
-            XCTAssertEqual(payload["external_verified"], .bool(false))
+            XCTAssertEqual(payload["external_verified"], .bool(verified))
             XCTAssertEqual(payload["external_context"]?.stringValue, context)
             XCTAssertNil(payload["client_label"])
             XCTAssertNil(payload["cross_session_origin"])
