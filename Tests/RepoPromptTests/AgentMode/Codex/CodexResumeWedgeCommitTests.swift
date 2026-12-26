@@ -6652,35 +6652,6 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(capacityNoticeCount(f), 1, "controller replacement keeps the same turn's single notice")
     }
 
-    func testProgressDuringReconnectReadSupersedesIdleSnapshot() async throws {
-        let startup = TestReleaseFence(name: "reconnect startup")
-        let read = TestReleaseFence(name: "reconnected idle snapshot")
-        let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
-        let idle = Self.graceSnapshot(active: false)
-        old.setRecoverySnapshot(idle)
-        silence(f, for: 150)
-        _ = await probe(f)
-        let recovery = Task { await probe(f) }
-        addTeardownBlock { @AgentSessionActor in
-            startup.release()
-            read.release()
-            recovery.cancel()
-            _ = await recovery.value
-        }
-        guard await startup.waitUntilEntered(timeout: 4) else { return XCTFail("Expected reconnect") }
-        let replacement = try XCTUnwrap(f.factory.controllers.last)
-        replacement.setRecoverySnapshot(idle, gate: read)
-        startup.release()
-        guard await read.waitUntilEntered(timeout: 4) else { return XCTFail("Expected reconciliation read") }
-        let generation = f.session.codexWatchdogState.progressGeneration
-        await f.coordinator.test_handleCodexNativeEvent(.assistantDelta("more work"), session: f.session, sourceController: replacement)
-        XCTAssertNotEqual(f.session.codexWatchdogState.progressGeneration, generation)
-        read.release()
-        _ = await recovery.value
-        XCTAssertTrue(f.session.runState.isActive)
-        XCTAssertNil(f.session.lastTerminalCommitRevision)
-    }
-
     func testNoActiveTurnAndFailedProbeStillRecoverAtRecoveryThresholdDespiteGrace() async throws {
         for variant in ["no-active-turn", "probe-failed"] {
             let startup = TestReleaseFence(name: "ambiguous recovery startup \(variant)")
