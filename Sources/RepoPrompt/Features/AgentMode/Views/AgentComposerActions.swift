@@ -76,10 +76,12 @@ extension AgentComposerActions {
 
         // Composer props carry the source session identity in submitTarget, so replacing
         // an idle session also invalidates the equatable view's retained actions.
-        let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak agentModeVM, weak composerUI] tabID in
-            guard let agentModeVM, let composerUI, isCurrent() else { return false }
-            return !composerUI.hasPendingSubmission(tabID: tabID)
-                && tabID == (active ? agentModeVM.currentTabID : currentTabID)
+        let showsTab: @MainActor (UUID) -> Bool = { [weak agentModeVM] tabID in
+            guard let agentModeVM, isCurrent() else { return false }
+            return tabID == (active ? agentModeVM.currentTabID : currentTabID)
+        }
+        let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak composerUI] tabID in
+            composerUI?.hasPendingSubmission(tabID: tabID) == false && showsTab(tabID)
         }
         return AgentComposerActions(
             queueMessage: { target, text, sequence in
@@ -146,12 +148,14 @@ extension AgentComposerActions {
                 return agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
             },
             prepareFileAttachment: { tabID in
+                // A message sent while the file is read is refused, so it must not cost the file.
                 guard tabID == currentTabID,
+                      attachmentAdmission(tabID),
                       matchesCapturedSession(tabID: tabID, allowMissingWhenActive: true),
                       let intake = agentModeVM.prepareAttachmentIntake(
                           tabID: tabID,
                           allowCreatingSession: active,
-                          admission: { attachmentAdmission(tabID) }
+                          admission: { showsTab(tabID) }
                       )
                 else { return nil }
                 return { urls in await intake(urls, []) }

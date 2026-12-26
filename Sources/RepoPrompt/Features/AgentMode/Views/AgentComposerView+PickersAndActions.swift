@@ -1022,7 +1022,6 @@ extension AgentComposerView {
                 intake.cleanupTemporaryFiles(prepared)
                 hold?.cancel()
             }
-            guard canMutateAttachments(tabID: tabID) else { return }
             await attach(urls)
         }
     }

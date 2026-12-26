@@ -235,14 +235,11 @@ extension AgentSessionRuntimeHost {
         _ = scope.sessions[tabID]?.beginDraftAttachmentIntake()
     }
 
-    func w25_beginDraftAttachmentIntakeHold(tabID: UUID, token: UUID) async {
-        // This file belongs to the next draft if a message was queued just before.
-        w25DrainPendingDraftOps()
-        guard !Task.isCancelled, let hold = scope.sessions[tabID]?.beginDraftAttachmentIntake() else { return }
-        w25Aux.draftAttachmentIntakeHolds[token] = hold
+    func w25_beginDraftAttachmentIntakeHold(tabID: UUID, token: UUID) {
+        w25Aux.draftAttachmentIntakeHolds[token] = scope.sessions[tabID]?.beginDraftAttachmentIntake()
     }
 
-    func w25_endDraftAttachmentIntakeHold(token: UUID) async {
+    func w25_endDraftAttachmentIntakeHold(token: UUID) {
         w25Aux.draftAttachmentIntakeHolds.removeValue(forKey: token)?.cancel()
     }
 

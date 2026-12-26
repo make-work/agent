@@ -307,27 +307,66 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
-    func testCancelledAttachmentIntakeCannotLeaveQueueBlockedInEitherOrder() async throws {
+    func testCancelledAttachmentImportDoesNotBlockTheQueue() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
-        let host = fixture.viewModel.test_runtimeHost
-        let session = fixture.session
-        let early = UUID()
-        await host.w25_endDraftAttachmentIntakeHold(token: early)
-        let acquisition = Task { @AgentSessionActor in
-            await host.w25_beginDraftAttachmentIntakeHold(tabID: session.tabID, token: early)
-        }
-        acquisition.cancel()
-        await acquisition.value
-        XCTAssertFalse(session.hasDraftIntake)
-
-        let late = UUID()
-        await host.w25_beginDraftAttachmentIntakeHold(tabID: session.tabID, token: late)
-        XCTAssertTrue(session.hasDraftIntake)
-        await host.w25_endDraftAttachmentIntakeHold(token: late)
+        let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+        _ = await Task { @MainActor in vm.beginDraftAttachmentIntake(tabID: tab)?.cancel() }.value
+        await vm.w25_drainPendingDraftWrites()
         try await AsyncTestWait.waitUntil("the cancelled import releases the composer") { !session.hasDraftIntake }
         let result = await enqueue("ready", .afterTurn, in: fixture)
         XCTAssertEqual(result, .queued)
+    }
+
+    /// The file is read in the background, so the message can come first. What counts is the order of the key presses.
+    func testMessageSentRightAfterAPasteWaitsForTheFile() async throws {
+        for send in ["Queue", "waiting Return", "Return"] {
+            let fixture = try await makeBusyFixture()
+            defer { fixture.cleanUp() }
+            let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+            let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+            let wasRefused = await Task { @MainActor in
+                guard let paste = vm.beginDraftAttachmentIntake(tabID: tab) else { return false }
+                defer { paste.cancel() }
+                if send == "Queue" {
+                    let results = vm.moveComposerInputToQueue(
+                        target, text: "look at this", acknowledgingThrough: 0, delivery: .afterTurn
+                    )
+                    guard case .refused = await Self.outcome(of: results) else { return false }
+                    return true
+                }
+                let attempt = AgentComposerSubmitAttempt(
+                    id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "look at this"
+                )
+                guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
+                    attempt, text: "look at this", active: false, presentationStore: vm.ui.composer,
+                    waits: send == "waiting Return"
+                ) else { return false }
+                return await submission.value == .blocked(message: "")
+            }.value
+            XCTAssertTrue(wasRefused, send)
+            XCTAssertEqual(session.draftText, "look at this", send)
+            XCTAssertTrue(session.pendingInstructions.isEmpty, send)
+            XCTAssertNil(session.activeComposerSubmitAttempt, send)
+        }
+    }
+
+    func testFilePastedRightAfterQueueBelongsToTheNextDraft() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+        let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+        let isRight = await Task { @MainActor in
+            let results = vm.moveComposerInputToQueue(target, text: "first", acknowledgingThrough: 0, delivery: .afterTurn)
+            let paste = vm.beginDraftAttachmentIntake(tabID: tab)
+            defer { paste?.cancel() }
+            let result = await Self.outcome(of: results)
+            await vm.w25_drainPendingDraftWrites()
+            let isImporting = await AgentSessionActor.run { session.hasDraftIntake }
+            return result == .queued && isImporting
+        }.value
+        XCTAssertTrue(isRight)
+        XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), ["first"])
     }
 
     func testReturnWaitsAheadOfAfterTurnMessages() async throws {

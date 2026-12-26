@@ -484,6 +484,8 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25AcquireAttachmentIntakeHold(tabID: UUID, original: AgentTabSession?, preparedFence: W25AttachmentIntakeFence?) -> W25AttachmentIntakeHold? {
+        // This file belongs to the next draft if a message was sent just before.
+        w25DrainPendingDraftOps()
         guard let session = original ?? scope.sessions[tabID],
               scope.sessions[tabID] === session || scope.drafts.isLeaving(session) else { return nil }
         let fence = w25AttachmentFence(session)
@@ -1097,6 +1099,9 @@ extension AgentSessionRuntimeHost {
             attempt.rawDraftSnapshot, id: attempt.id, for: attempt.target, acknowledgingThrough: sequence,
             staleMessage: admission.staleMessage
         ) {
+            if scope.sessions[attempt.sourceTabID]?.hasDraftIntake == true {
+                return "Wait for the attachment to finish importing before sending this message."
+            }
             if waits {
                 switch w25EnqueueComposerMessage(
                     tabID: attempt.sourceTabID, rawDraftSnapshot: attempt.rawDraftSnapshot, delivery: .steerWhenReady,
