@@ -178,11 +178,16 @@ extension AgentRunHostAdmission {
             return tabs.count == 1 && tabs[0].activeAgentSessionID == sessionID
                 && !workspace.stashedTabs.contains { $0.tab.id == tabID }
         }
+        let admissions = WorkspaceAgentAdmissionCoordinator.shared
+        if let worker = admissions.cancelledStartWorker(workspaceID: workspaceID, sessionID: sessionID) {
+            await worker.value
+            try Task.checkCancellation()
+            try expiry.throwIfExpired()
+        }
         guard try await matchesCarrier(canonicalSnapshot()) else {
             throw MCPError.invalidParams("The explicit Agent tab no longer carries the requested session.")
         }
         let reservation = UUID()
-        let admissions = WorkspaceAgentAdmissionCoordinator.shared
         guard admissions.reserveProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: reservation)
         else { throw MCPError.internalError("The Agent session target is still provisional. Retry after it settles.") }
         defer { admissions.releaseProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: reservation) }

@@ -3333,6 +3333,48 @@ final class AgentRunStartBudgetTests: XCTestCase {
         await fulfillment(of: [cancelledWorker], timeout: 2)
     }
 
+    func testRetryJoinsCancelledStartHoldingTheSameChat() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.window.agentModeViewModel
+        let manager = fixture.window.workspaceManager
+        let workspaceID = try XCTUnwrap(manager.activeWorkspaceID)
+        let held = Gate()
+        let reserved = expectation(description: "first start holds the chat")
+        vm.test_setAfterMCPSessionTargetDiscardRetired { id in
+            XCTAssertEqual(id, fixture.sessionID)
+            reserved.fulfill()
+            await held.hold()
+        }
+        let service = makeService(fixture)
+        let args: [String: Value] = ["op": .string("start"), "message": .string("hello"), "detach": .bool(true)]
+        let first = Task { try await service.execute(args: args) }
+        addTeardownBlock { @MainActor in
+            first.cancel()
+            await held.release()
+            vm.test_setAfterMCPSessionTargetDiscardRetired(nil)
+            vm.test_setBeforeMCPSessionTargetDiscardAuthorityEstablishment(nil)
+            await fixture.cleanup()
+        }
+        await fulfillment(of: [reserved], timeout: 3)
+        first.cancel()
+        do {
+            _ = try await first.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        vm.test_setAfterMCPSessionTargetDiscardRetired(nil)
+
+        let coordinator = manager.workspaceAgentAdmissionCoordinator
+        var sawCancelledOwner = false
+        vm.test_setBeforeMCPSessionTargetDiscardAuthorityEstablishment { id in
+            sawCancelledOwner = coordinator.cancelledStartWorker(workspaceID: workspaceID, sessionID: id) != nil
+            // Release only after the retry yields the main actor to the previous start.
+            Task { @MainActor in await held.release() }
+        }
+        let result = try await service.execute(args: args)
+        XCTAssertTrue(sawCancelledOwner)
+        XCTAssertEqual(result.objectValue?["session_id"], .string(fixture.sessionID.uuidString))
+    }
+
     func testPreActivationExpiryVetoesRealStarterConfigurationAndDispatch() async throws {
         let fixture = try await makeFixture()
         let vm = fixture.window.agentModeViewModel
