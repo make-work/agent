@@ -958,6 +958,7 @@ private extension XCTestCase {
         suppressPersistence: Bool = false,
         additionalTabs: [ComposeTabState] = [],
         beforeSwitch: ((AgentModeViewModel) -> Void)? = nil,
+        beforeTeardown: (@MainActor () async -> Void)? = nil,
         _ body: (Fixture) async throws -> Void
     ) async throws {
         let sandbox = try WorkspaceTestProcessSandbox.validate()
@@ -1013,8 +1014,9 @@ private extension XCTestCase {
         } catch {
             firstError = error
         }
-        // Teardown order: real loader tasks unwind before the window closes, and shared
-        // DataService state is reset only after nothing can still reach it.
+        // Teardown order: release caller-installed index gates before awaiting pending
+        // loads/refreshes, so assertion failures in body cannot deadlock teardown.
+        await beforeTeardown?()
         await cancelAndAwaitPendingLoads(in: viewModel, gate: gate)
         await viewModel.test_waitForSessionListCacheRefresh()
         do {
@@ -3733,7 +3735,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testIndexCompletionFirstStagesMetadataAndReleasesOnceSelectedSettles() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             XCTAssertNotNil(viewModel.test_ownerValidatedSidebarRestoreBaseline, "captured at owner install")
             viewModel.setAgentModeActive(true)
@@ -3763,7 +3768,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testSelectedSettlementFirstWaitsForIndexTerminalBeforeRelease() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             let activationGeneration = viewModel.test_sessionActivationGeneration
@@ -3786,7 +3794,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testInactiveAtInstallDoesNotSettleSelectedSideUntilActivationRestores() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             // The launch switch can install the owner before the Agent view activates.
             await indexGate.open()
@@ -3811,7 +3822,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testAgentModeOffDuringPendingJoinDefersUntilReactivationWithoutRelease() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             await fixture.gate.waitUntilEntered()
@@ -3833,7 +3847,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testDeactivationAfterIndexFirstKeepsBaselineAndReadinessFalse() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             await fixture.gate.waitUntilEntered()
@@ -3855,7 +3872,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testExplicitSelectionChangeAfterSwitchSettlesInitialBarrier() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             await fixture.gate.waitUntilEntered()
@@ -3874,7 +3894,11 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testClearAndSourceMutationsPreserveBaselineCoverage() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(bound: false, beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            bound: false,
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             let revision = try XCTUnwrap(viewModel.test_ownerValidatedSidebarRestoreBaseline?.revision)
@@ -3890,7 +3914,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
     func testWindowTeardownDropsJoinAndBaseline() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             XCTAssertNotNil(fixture.viewModel.test_ownerValidatedSidebarRestoreBaseline)
             await indexGate.open()
             await fixture.viewModel.prepareForWindowClose()
@@ -3904,7 +3931,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
     /// one sidebar snapshot, and that snapshot already observes final index, readiness and no baseline.
     func testReleasePublishesExactlyOneCoherentSidebarSnapshotThroughVMDelegate() async throws {
         let indexGate = PrepareGate()
-        try await withSavedSelectedTab(beforeSwitch: installGatedIndex(indexGate)) { fixture in
+        try await withSavedSelectedTab(
+            beforeSwitch: installGatedIndex(indexGate),
+            beforeTeardown: { await indexGate.open() }
+        ) { fixture in
             let viewModel = fixture.viewModel
             viewModel.setAgentModeActive(true)
             let activationGeneration = viewModel.test_sessionActivationGeneration

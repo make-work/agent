@@ -128,7 +128,13 @@ extension AgentModeViewModel {
                 cancelMCPToolsForRun: { runID, reason in
                     _ = toolCanceller(runID, reason)
                 },
-                awaitNoActiveMCPTools: { [tools = host.route.toolExecutionRuntime] runID in
+                awaitNoActiveMCPTools: { [weak aux = host.w25Aux, tools = host.route.toolExecutionRuntime] runID in
+                    #if DEBUG
+                        if let hook = aux?.testBeforeACPToolIdleWait {
+                            try await hook()
+                            return
+                        }
+                    #endif
                     try await tools.awaitNoActiveToolExecutions(runID: runID)
                 },
                 activeAgentRunWaitQuery: { [tools = host.route.toolExecutionRuntime] runID in

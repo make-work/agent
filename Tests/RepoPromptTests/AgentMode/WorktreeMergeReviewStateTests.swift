@@ -53,6 +53,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
 
     func testPhysicalContinueFenceRetainsMergeUntilAdmitted() async throws {
         let fixture = try ReviewGitRepositoryFixture(name: #function)
+        defer { fixture.cleanup() }
         let (repo, service, source, target) = try await makeConflictedPhysicalMerge(fixture)
         try fixture.write("resolved\n", to: "conflict.txt", at: repo)
         try fixture.stage("conflict.txt", at: repo)
@@ -98,6 +99,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
 
     func testPreviewArtifactFenceRejectsBeforeAnyWritesAndAdmitsCompleteArtifacts() async throws {
         let fixture = try ReviewGitRepositoryFixture(name: #function)
+        defer { fixture.cleanup() }
         let repo = try fixture.makeRepository(named: "main", files: ["base.txt": "base\n"])
         let linked = fixture.sandbox.appendingPathComponent("linked")
         try fixture.runGit(["worktree", "add", "-b", "source", linked.path], at: repo)
