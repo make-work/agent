@@ -18,6 +18,31 @@ import RepoPromptAgentRuntime
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
         @AgentSessionActor
+        func testPickerRequiresLiveOwnerButAcceptsUnboundDraft() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            let tabID = fixture.session.tabID
+            await MainActor.run {
+                let original = vm.selectedModelRaw
+                let picked = original == "sonnet" ? "opus" : "sonnet"
+                vm.test_setCurrentTabIDOverride(UUID())
+                XCTAssertNil(vm.modelSelectionOwner(for: vm.currentTabID))
+                vm.selectAgentModel(.claudeCode, rawModel: picked)
+                XCTAssertNil(vm.modelSelectionTask)
+                XCTAssertEqual(vm.selectedModelRaw, original)
+
+                vm.test_setCurrentTabIDOverride(tabID)
+                let draft = vm.modelSelectionOwner(for: tabID)
+                XCTAssertNotNil(draft)
+                XCTAssertNil(draft?.binding)
+                vm.selectAgentModel(.claudeCode, rawModel: picked)
+                XCTAssertNotNil(vm.modelSelectionTask)
+            }
+            await vm.modelSelectionTask?.value
+        }
+
+        @AgentSessionActor
         func testComposerPickerPersistsOneProviderAndModelSelection() async throws {
             let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }
