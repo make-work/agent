@@ -1022,12 +1022,17 @@ final class MainWindowSceneHostTests: XCTestCase {
         try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
             try await saveChat(sessionID, in: tab, of: workspace)
             let owner = manager()
-            let writer = try agentDetailScene(in: owner)
-            try await open(workspace, tabID: tab.id, in: writer.state)
-            let source = writer.state.agentModeViewModel
-            let session = await source.ensureSessionReady(tabID: tab.id)
-            let activeSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
-            XCTAssertEqual(activeSessionID, sessionID)
+            // A project can have a writer before its first window opens. Hold that writer
+            // through first show so an idle chat cannot hand off to the reader.
+            let windows = WindowStatesManager.shared
+            let links = windows.agentSessionLinksHost
+            windows.beginPreparedOversightPreparation(sessionID)
+            defer { windows.endPreparedOversightPreparation(sessionID) }
+            let writer = try await links.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+            let writerHost = try await AgentSessionActor.run {
+                XCTAssertEqual(writer.session.activeAgentSessionID, sessionID)
+                return try XCTUnwrap(writer.scope.executableHost)
+            }
             let reader = try agentDetailScene(in: owner)
             try await open(workspace, tabID: tab.id, in: reader.state)
             let vm = reader.state.agentModeViewModel
@@ -1057,11 +1062,18 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             XCTAssertFalse(branches().contains(Branch.detail.rawValue))
             XCTAssertNil(vm.sessions[tab.id])
-            XCTAssertTrue(source.sessions[tab.id] === session && writer.host.awaitsFirstShow)
+            await AgentSessionActor.run {
+                XCTAssertTrue(writer.isCurrent)
+                XCTAssertTrue(writerHost.scope.sessions[tab.id] === writer.session)
+                XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
+            }
             reader.window.contentView = nil
-            let hosts = [source.runtimeHost, vm.runtimeHost]
-            await tearDown(owner, windows: [reader.window, writer.window])
-            await releaseWriters(of: hosts)
+            let readerHost = vm.runtimeHost
+            await tearDown(owner, windows: [reader.window])
+            await releaseWriters(of: [readerHost])
+            let drain = await links.startSavedHostRetirement(writerHost, sessionID: sessionID, destructive: false)
+            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            XCTAssertEqual(outcome, .released)
         }
     }
 
