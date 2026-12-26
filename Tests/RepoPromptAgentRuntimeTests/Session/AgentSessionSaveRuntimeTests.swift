@@ -190,6 +190,75 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertNil(session.derivedTranscriptRefreshTask)
     }
 
+    func testFailedAdmissionPreservesOnlyAnIndependentSaveOfTheSameDraft() async throws {
+        enum Overlap: CaseIterable { case edit, replacement, none }
+        for overlap in Overlap.allCases {
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+            let scope = store.makeScope()
+            defer { withExtendedLifetime(scope) {} }
+            let persistence = scope.persistence
+            let workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Admission")
+            let tabID = UUID()
+            let session = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+            session.initializeUnboundConversation()
+            session.appendItem(.user("First"))
+            scope.replaceSessions([tabID: session])
+            let entered = expectation(description: "Admission held")
+            var release: CheckedContinuation<Void, Never>?
+            var admissions = 0
+            persistence.debounce = {}
+            persistence.composition = .withValues(
+                workspace: workspace, isPreparedSavedHost: false,
+                creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
+                admitBinding: { draft in
+                    admissions += 1
+                    if admissions == 1 {
+                        await withCheckedContinuation { release = $0
+                            entered.fulfill()
+                        }
+                        return nil
+                    }
+                    let claim = AgentSessionCreationClaim(workspaceID: workspace.id)
+                    _ = draft.beginPersistentBindingTransition()
+                    draft.installPersistentSessionBinding(.init(tabID: tabID, sessionID: claim.sessionID, workspaceID: workspace.id))
+                    return .init(sessionID: claim.sessionID, creation: draft.acceptFreshCreation(claim, workspaceID: workspace.id))
+                }
+            )
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            var writes = 0
+            persistence.saver = { payload, _, _ in
+                writes += 1
+                try JSONEncoder().encode(payload).write(to: file)
+                return file
+            }
+            persistence.scheduleSave(for: session)
+            let first = try XCTUnwrap(session.saveDebounceTask)
+            await fulfillment(of: [entered], timeout: 5)
+            if overlap != .none {
+                session.appendItem(.user("Second"))
+                persistence.scheduleSave(for: session)
+            }
+            if overlap == .replacement {
+                scope.replaceSessions([tabID: AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })])
+            }
+            release?.resume()
+            await first.value
+            await session.saveDebounceTask?.value
+            XCTAssertEqual(admissions, overlap == .edit ? 2 : 1)
+            XCTAssertEqual(writes, overlap == .edit ? 1 : 0)
+            if overlap == .edit {
+                let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file))
+                XCTAssertEqual(saved.effectiveItemCount, 2)
+                XCTAssertEqual(saved.id, session.activeAgentSessionID)
+                XCTAssertFalse(session.isDirty)
+            } else {
+                XCTAssertNil(scope.sessions[tabID]?.activeAgentSessionID)
+                XCTAssertNil(scope.sessions[tabID]?.saveDebounceTask)
+            }
+        }
+    }
+
     func testRequiredFlushJoinsFirstSaveDuringBindingAdmission() async throws {
         try await checkFirstSaveOverlap(required: true)
     }

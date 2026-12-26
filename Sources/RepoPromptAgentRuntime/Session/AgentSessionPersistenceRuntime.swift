@@ -535,13 +535,16 @@ package final class AgentSessionPersistenceRuntime {
         // Reserve before any authority check that can suspend, including the workspace hop.
         let isFirstSave = session.activeAgentSessionID == nil
         if isFirstSave { firstSaves[draft] = FirstSave() }
+        var preserveDraftRequest = false
         var committedWriter: AgentSessionRuntimeStore.Writer?
         defer {
             if isFirstSave, let pending = firstSaves.removeValue(forKey: draft) {
                 for waiter in pending.waiters {
                     waiter.resume(returning: committedWriter)
                 }
-                if pending.followUp, committedWriter?.isCurrent == true { scheduleSave(for: session) }
+                if pending.followUp, committedWriter?.isCurrent == true || preserveDraftRequest {
+                    scheduleSave(for: session)
+                }
             }
         }
         var effectiveCreationSave = creationSave
@@ -603,7 +606,14 @@ package final class AgentSessionPersistenceRuntime {
             return .notRequired
         }
         let originalToken = session.currentRestorationBindingToken
+        let draftOwner = isFirstSave ? scope?.membership(of: session) : nil
+        let draftWorkspace = isFirstSave ? composition?.workspaceID : nil
         guard let admission = await composition?.admitBinding(session) else {
+            // Preserve only an independent request made during the hop, never retry this failure.
+            preserveDraftRequest = draftOwner?.permitsBindingPreparation == true
+                && draftWorkspace != nil && self.composition?.workspaceID == draftWorkspace
+                && session.activeAgentSessionID == nil && session.isDirty
+                && !session.bindingTransitionInProgress && session.restorationAdmissionFailureMessage == nil
             return .failed(.init(operation: .save, tabID: tabID, message: "A required session binding could not be established."))
         }
         let sessionID = admission.sessionID
