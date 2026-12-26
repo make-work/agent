@@ -657,15 +657,15 @@ extension AgentSessionRuntimeHost {
                 && stopFence.permitsStart(of: session)
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: self)
         }
+        // Check the live grant last, without yielding between window lookup and authorization.
+        @MainActor func authorizedWindows() throws -> [WindowState]? {
+            let windows = activeWindows()
+            try authorizeDispatch()
+            return windows
+        }
         func revalidate() async throws {
             try Task.checkCancellation()
-            // Check the live grant last, without yielding between window lookup and authorization.
-            let windows = try await MainActor.run {
-                let current = activeWindows()
-                try authorizeDispatch()
-                return current
-            }
-            guard let windows, isTargetCurrent(),
+            guard let windows = try await authorizedWindows(), isTargetCurrent(),
                   AgentSessionCarrierResolver.judge(
                       windows: windows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
                   ).agrees
