@@ -103,7 +103,7 @@ package actor AgentsMapConnection {
         let token = Self.generateToken()
         let digest = SHA256.hash(data: Data(token.utf8))
         let digestData = Data(digest)
-        let timestamp = Self.formatUTCDate(date)
+        let timestamp = formatUTCDate(date)
         let record = StoredRecord(
             version: 1,
             tokenSHA256: digestData.base64EncodedString(),
@@ -168,7 +168,7 @@ package actor AgentsMapConnection {
               record.version == 1,
               let digest = Data(base64Encoded: record.tokenSHA256),
               digest.count == SHA256.byteCount,
-              let connectedAt = Self.parseUTCDate(record.connectedAt)
+              let connectedAt = parseUTCDate(record.connectedAt)
         else { return .unreadable }
 
         return .loaded(digest: digest, connectedAt: connectedAt)
@@ -205,19 +205,19 @@ package actor AgentsMapConnection {
         return String(decoding: out, as: UTF8.self)
     }
 
-    private static func makeDateFormatter() -> ISO8601DateFormatter {
+    private let dateFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter
+    }()
+
+    func formatUTCDate(_ date: Date) -> String {
+        dateFormatter.string(from: date)
     }
 
-    private static func formatUTCDate(_ date: Date) -> String {
-        makeDateFormatter().string(from: date)
-    }
-
-    private static func parseUTCDate(_ raw: String) -> Date? {
+    func parseUTCDate(_ raw: String) -> Date? {
         guard !raw.isEmpty else { return nil }
-        return makeDateFormatter().date(from: raw)
+        return dateFormatter.date(from: raw)
     }
 }

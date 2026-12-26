@@ -2828,6 +2828,38 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveStatePrefersRenamedOpenTabOverItsRetainedHostTitle() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let workspaceID = fixture.workspace.id
+        let tabID = try XCTUnwrap(fixture.workspace.composeTabs.first?.id)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService)
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let window = await AgentSessionActor.run {
+            host.scope.retainExecutableHost()
+            let session = host.scope.makeSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            host.scope.replaceSessions([tabID: session])
+            return AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+                scope: host.scope, workspaceID: workspaceID, workspaceName: "Original", primaryRepoPath: nil,
+                isSystemWorkspace: false, activeTabID: tabID, fallbackActiveSessionID: sessionID,
+                tabName: { _ in "Renamed locally" }, savedName: { _ in nil }
+            )
+        }
+        let retained = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [], runtimeStore: .shared)
+        let olderTitle = try XCTUnwrap(retained.sessions[sessionID.uuidString]?.name)
+        XCTAssertNotEqual(olderTitle, "Renamed locally")
+        let open = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: .shared)
+        XCTAssertEqual(open.sessions[sessionID.uuidString]?.name, "Renamed locally")
+    }
+
+    @MainActor
     func testDetachedCanonicalHostIsVisibleToOversightAndAcceptsLiveOutput() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)

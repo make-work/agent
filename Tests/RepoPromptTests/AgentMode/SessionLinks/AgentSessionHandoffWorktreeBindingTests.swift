@@ -1492,7 +1492,8 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 }
                 let destination = try XCTUnwrap(destinationOpt)
                 let (destPreparing, destExecFailure) = await AgentSessionActor.run {
-                    (destination.isPreparingInitialWorktree, destination.pendingHandoff.executionLocationFailure)
+                    XCTAssertTrue(AgentSessionLinkDeliveryReadiness.isLocallyIdle(destination))
+                    return (destination.isPreparingInitialWorktree, destination.pendingHandoff.executionLocationFailure)
                 }
                 XCTAssertTrue(destPreparing, "the incomplete destination must not run on the primary checkout")
                 XCTAssertNotNil(destExecFailure)
@@ -1518,7 +1519,8 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 let reopened = await fixture.viewModel.ensureSessionReady(tabID: destination.tabID)
                 XCTAssertTrue(reopened === replacement)
                 let (hasLoaded, reopenedFailure, reopenedPreparing) = await AgentSessionActor.run {
-                    (
+                    XCTAssertTrue(AgentSessionLinkDeliveryReadiness.isLocallyIdle(reopened))
+                    return (
                         reopened.hasLoadedPersistedState,
                         reopened.pendingHandoff.executionLocationFailure,
                         reopened.isPreparingInitialWorktree

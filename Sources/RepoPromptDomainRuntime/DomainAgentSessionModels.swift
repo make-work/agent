@@ -880,6 +880,10 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
     package static func timestamp(_ date: Date) -> String {
         timestampFormatter.withLock { $0.string(from: date) }
     }
+
+    package static func parseTimestamp(_ text: String) -> Date? {
+        timestampFormatter.withLock { $0.date(from: text) }
+    }
 }
 
 package enum DomainRuntimeCompatibilityIdentity {

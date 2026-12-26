@@ -15,6 +15,19 @@ final class AgentsMapConnectionTests: XCTestCase {
         recordURL = tempDirectory.appendingPathComponent(AgentsMapConnection.recordFileName, isDirectory: false)
     }
 
+    func testRepeatedParsingPreservesUTCAndTimestampPrecision() async {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        for _ in 0 ..< 2 {
+            let parsed = await connection.parseUTCDate("1970-01-01T01:00:00+01:00")
+            XCTAssertEqual(parsed, Date(timeIntervalSince1970: 0))
+            let date = Date(timeIntervalSince1970: 0.125)
+            let text = await connection.formatUTCDate(date)
+            XCTAssertEqual(text, "1970-01-01T00:00:00Z")
+            XCTAssertEqual(DomainAgentRunSnapshot.parseTimestamp("1970-01-01T01:00:00.125+01:00"), date)
+            XCTAssertEqual(DomainAgentRunSnapshot.timestamp(date), "1970-01-01T00:00:00.125Z")
+        }
+    }
+
     override func tearDownWithError() throws {
         if let tempDirectory {
             _ = try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDirectory.path)

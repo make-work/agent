@@ -101,6 +101,7 @@ class WindowState: ObservableObject {
             Task { await AgentSessionLinkCandidateReadinessSignal.didChange() }
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
             if isClosing {
+                windowStatesManager?.invalidateAgentsMapWindow(self)
                 windowStatesManager?.spotlightObserver?.windowStatesManagerDidBeginClosingWindow(self)
             }
         }

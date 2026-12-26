@@ -91,6 +91,8 @@ package actor GitService {
     }
 
     #if DEBUG
+        @TaskLocal package static var authorityCommandTimeoutForTesting: Duration?
+
         package enum ReceiptCreationFailurePointForTesting: Equatable {
             case targetTreeUnavailable
             case witnessCoverageInvalid

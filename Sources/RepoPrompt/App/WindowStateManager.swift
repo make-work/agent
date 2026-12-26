@@ -268,6 +268,12 @@ class WindowStatesManager: ObservableObject {
         sharedLiveWindowsLock.withLock { $0.compactMap(\.window) }
     }
 
+    weak var agentsMapWindowCache: AgentsMapWindowCache?
+
+    func observeAgentsMapWindows(_ cache: AgentsMapWindowCache) -> AnyCancellable {
+        $materializedWindows.sink { [weak self] in self?.replaceAgentsMapWindows($0, in: cache) }
+    }
+
     @Published private var materializedWindows: [WindowState] = [] {
         didSet {
             if self === WindowStatesManager.shared {
