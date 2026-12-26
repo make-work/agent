@@ -768,7 +768,10 @@ extension CodexNativeSessionController {
     }
 
     func shouldAutoApproveComputerUseCompanion(params: [String: Any]) -> Bool {
-        !withEventsStateLock { computerUseAutoApprovalRevoked }
+        // The revocation is queued on the session actor and may still be waiting.
+        CodexComputerUseWorkflow.isEnabled
+            && computerUseStayedOn
+            && !withEventsStateLock { computerUseAutoApprovalRevoked }
             && computerUseScopePrepared && computerUseAcceptedClientPath != nil
             && CodexComputerUseWorkflow.automaticallyApprovesCompanion(
                 armed: computerUseRequiresUserReview,

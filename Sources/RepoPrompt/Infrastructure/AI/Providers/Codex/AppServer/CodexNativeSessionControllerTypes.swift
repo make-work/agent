@@ -230,6 +230,8 @@ protocol CodexSessionControlling: AnyObject {
     /// Retain originating MCP cleanup through actual controller shutdown, not merely one turn.
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool
     func revokeComputerUseAutoApproval()
+    /// False once Computer Use was switched off after this controller was made, even if it is on again.
+    var computerUseStayedOn: Bool { get }
     @discardableResult
     func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery
 }
@@ -264,6 +266,10 @@ extension CodexSessionControlling {
     }
 
     func revokeComputerUseAutoApproval() {}
+
+    var computerUseStayedOn: Bool {
+        true
+    }
 
     var currentSessionReference: CodexNativeSessionController.SessionRef? {
         nil
