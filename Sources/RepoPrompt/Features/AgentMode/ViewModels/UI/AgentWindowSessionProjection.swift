@@ -184,12 +184,14 @@ final class AgentWindowSessionProjection: Identifiable {
                 }
             },
             onRestore: { [weak store] restoredText in
-                store?.enqueuePeerInputRestore(
+                guard let store else { return false }
+                store.enqueuePeerInputRestore(
                     workspaceID: workspaceID,
                     tabID: tabID,
                     sessionID: sessionID,
                     text: restoredText
                 )
+                return true
             }
         )
         guard let prepared = await AgentSessionRuntimeStore.w25PrepareSharedSend(
@@ -557,11 +559,17 @@ final class AgentWindowSessionStore: ObservableObject {
         detach()
         isClosed = true
         for (key, draft) in drafts {
-            Self.draftsFromClosedWindows[key] = AgentComposerDraftRestorationReducer.compose(
-                restoredText: draft.text, above: Self.draftsFromClosedWindows[key] ?? ""
-            )
+            Self.saveClosedDraft(draft.text, for: key)
         }
         drafts = [:]
+        // A replacement window can claim this draft before the scheduled drain runs.
+        drainPeerInputRestores()
+    }
+
+    private static func saveClosedDraft(_ text: String, for key: DraftKey) {
+        draftsFromClosedWindows[key] = AgentComposerDraftRestorationReducer.compose(
+            restoredText: text, above: draftsFromClosedWindows[key] ?? ""
+        )
     }
 
     private func existingDraft(_ key: DraftKey) -> AgentWindowSessionDraft? {
@@ -594,9 +602,8 @@ final class AgentWindowSessionStore: ObservableObject {
             return true
         }
         if shouldSchedule {
-            Task { [weak self] in
-                await self?.drainPeerInputRestores()
-            }
+            // The writer has relinquished this text. Keep its destination until delivery.
+            Task { await self.drainPeerInputRestores() }
         }
     }
 
@@ -612,7 +619,7 @@ final class AgentWindowSessionStore: ObservableObject {
                 return items
             }
             guard !batch.isEmpty else { return }
-            guard !WindowStatesManager.shared.isTerminating, !isClosed else {
+            guard !WindowStatesManager.shared.isTerminating else {
                 peerRestoreQueue.withLockUnchecked { state in
                     state.pending.removeAll()
                     state.isDrainScheduled = false
@@ -620,6 +627,10 @@ final class AgentWindowSessionStore: ObservableObject {
                 return
             }
             for entry in batch {
+                if isClosed {
+                    Self.saveClosedDraft(entry.text, for: DraftKey(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID))
+                    continue
+                }
                 let draft = draft(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID)
                 draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: entry.text, above: draft.text)
             }

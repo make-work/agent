@@ -438,6 +438,28 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     #endif
 
+    func testPeerRestoreSurvivesReaderCloseOnEitherSideOfDelivery() async throws {
+        for closeBeforeDelivery in [true, false] {
+            let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+            let reader = AgentWindowSessionStore()
+            let draft = reader.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "Newer typing"
+            reader.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: "Returned message")
+            if !closeBeforeDelivery {
+                try await AsyncTestWait.waitUntil("reader received the returned message") {
+                    draft.text == "Returned message\nNewer typing"
+                }
+            }
+            reader.closeForWindow()
+
+            let next = AgentWindowSessionStore()
+            let reopened = next.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            XCTAssertEqual(reopened.text, "Returned message\nNewer typing")
+            let other = AgentWindowSessionStore()
+            XCTAssertEqual(other.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, "")
+        }
+    }
+
     @AgentSessionActor
     func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() async {
         let scope = AgentSessionRuntimeStore().makeScope()
