@@ -129,9 +129,11 @@ package struct AgentComposerDraftRestorationLedger {
     }
 
     /// The tab's editor comes from another host and keeps the numbers it has seen there.
-    package mutating func continueCount(tabID: UUID, after other: Self) {
-        guard let last = other.tabs[tabID]?.nextSequence, last > tabs[tabID]?.nextSequence ?? 0 else { return }
-        tabs[tabID, default: TabState()].nextSequence = last
+    package mutating func continueCounts(for tabIDs: Set<UUID>, after other: Self) {
+        for tabID in tabIDs {
+            guard let last = other.tabs[tabID]?.nextSequence, last > tabs[tabID]?.nextSequence ?? 0 else { continue }
+            tabs[tabID, default: TabState()].nextSequence = last
+        }
     }
 }
 

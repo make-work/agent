@@ -932,8 +932,8 @@ extension AgentSessionRuntimeHost {
     /// The editor can already show one of this host's tabs, but it has loaded from the previous host. What was typed
     /// there goes below the text saved here. Where the two differ, the editor has to load again before it can save.
     func w25MoveDrafts(_ typedTexts: [UUID: String], of tabIDs: Set<UUID>, from outgoing: AgentSessionRuntimeHost) {
+        scope.drafts.ledger.continueCounts(for: tabIDs, after: outgoing.scope.drafts.ledger)
         for tabID in tabIDs {
-            scope.drafts.ledger.continueCount(tabID: tabID, after: outgoing.scope.drafts.ledger)
             outgoing.scope.drafts.movePendingAttachments(for: tabID, to: scope.drafts)
         }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
