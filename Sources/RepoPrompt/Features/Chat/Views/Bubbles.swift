@@ -306,6 +306,7 @@ private struct MiniProgressRing: View {
 
 struct MessageBubble: View {
     let message: AIChatMessage
+    let sessionID: UUID?
     @ObservedObject var viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
@@ -458,6 +459,7 @@ struct MessageBubble: View {
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
@@ -522,6 +524,7 @@ struct MessageBubble: View {
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
@@ -652,6 +655,7 @@ private struct EditButtonOverlay: View {
 
 private struct DeleteButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID?
     let viewModel: OracleViewModel
     @Binding var isHoveringDelete: Bool
     @Binding var showingConfirmation: Bool
@@ -662,9 +666,9 @@ private struct DeleteButtonOverlay: View {
             if showingConfirmation {
                 // Confirm button
                 Button(action: {
-                    let id = message.id
+                    guard let sessionID else { return }
                     Task {
-                        await viewModel.removeMessage(id)
+                        await viewModel.removeMessage(message.id, from: sessionID)
                     }
                 }) {
                     Image(systemName: "checkmark")
