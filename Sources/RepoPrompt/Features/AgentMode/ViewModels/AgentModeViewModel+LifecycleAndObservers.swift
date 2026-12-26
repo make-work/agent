@@ -551,9 +551,11 @@ extension AgentModeViewModel {
         skillCatalogDeltaObservationTask?.cancel()
         let workspaceFileContextStore = promptManager.workspaceFileContextStore
         skillCatalogDeltaObservationTask = Task { @MainActor [weak self] in
-            let stream = await workspaceFileContextStore.fileSystemDeltaEvents()
+            let stream = await workspaceFileContextStore.fileSystemDeltaEvents { delta in
+                AgentSkillCatalogPathFilter.isRelevant(relativePath: FileSystemDeltaPreparation.standardizedRelativePath(for: delta))
+            }
             for await event in stream {
-                guard let self, containsSkillPathDelta(event) else { continue }
+                guard let self, !Task.isCancelled else { break }
                 let rootPath = event.rootPath
                 Task { [runtimeHost] in
                     await runtimeHost.w25_markSkillCatalogDirty(folder: rootPath, reason: "fs_delta")

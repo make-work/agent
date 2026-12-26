@@ -271,7 +271,10 @@ package actor WorkspaceFileContextStore {
     var pathMutationWaitersByRootEpoch: [
         WorkspaceCodemapRootEpoch: [UUID: CheckedContinuation<Void, Never>]
     ] = [:]
-    var fileSystemDeltaContinuations: [UUID: AsyncStream<WorkspaceFileSystemDeltaEvent>.Continuation] = [:]
+    var fileSystemDeltaContinuations: [UUID: (
+        accepts: @Sendable (FileSystemDelta) -> Bool,
+        continuation: AsyncStream<WorkspaceFileSystemDeltaEvent>.Continuation
+    )] = [:]
     var appliedIndexContinuations: [UUID: AsyncStream<WorkspaceAppliedIndexBatchEvent>.Continuation] = [:]
     var searchCatalogChangeContinuations: [
         UUID: (
@@ -452,8 +455,8 @@ package actor WorkspaceFileContextStore {
         for flight in watcherInfrastructureFlightsByKey.values {
             flight.task.cancel()
         }
-        for continuation in fileSystemDeltaContinuations.values {
-            continuation.finish()
+        for subscription in fileSystemDeltaContinuations.values {
+            subscription.continuation.finish()
         }
         for continuation in appliedIndexContinuations.values {
             continuation.finish()
