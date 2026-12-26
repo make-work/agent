@@ -1127,10 +1127,18 @@ actor DomainWorkspaceContextAuthority {
         guard didBootstrap, health.acceptsMutations, !Task.isCancelled else { return false }
         let revision = catalogRevision
         let candidates = ids.compactMap { unavailableDocumentCandidate($0) }
-        guard candidates.count == ids.count, await persistence.unavailableDocumentsAreProvenAbsent(candidates),
-              !Task.isCancelled, health.acceptsMutations, revision == catalogRevision else { return false }
+        guard candidates.count == ids.count else { return false }
+        var registrations = records.mapValues { $0.document.fileURL }
+        for candidate in candidates {
+            registrations[candidate.workspaceID] = candidate.fileURL
+        }
+        guard await persistence.unavailableDocumentsAreProvenAbsent(
+            candidates, catalogRevision: revision, registrations: registrations
+        ), !Task.isCancelled, health.acceptsMutations, revision == catalogRevision else { return false }
         // Recovery may replace a registration without changing the durable catalog revision.
         return candidates.allSatisfy { unavailableDocumentCandidate($0.workspaceID) == $0 }
+            && records.count + candidates.count == registrations.count
+            && records.allSatisfy { registrations[$0.key] == $0.value.document.fileURL }
     }
 
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {
