@@ -4091,6 +4091,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        private func waitForOwnerValidatedSessionList(_ vm: AgentModeViewModel) async throws {
+            // Discard checks ownership against sidebar readiness. The refresh can finish
+            // before the selected chat releases the assembled index to window readers.
+            await vm.test_waitForSessionListCacheRefresh()
+            try await AsyncTestWait.waitUntil("the source window publishes its session list") {
+                vm.test_ownerValidatedSessionListCacheReady
+            }
+        }
+
         func testMalformedSwitchCarrierStillPermitsDirectClaimedDiscardWithoutSourceOrReset() async throws {
             for malformed in [
                 "<repoprompt_provider_handover version=\"1\" mode=\"history\" source_provider=\" \" source_model=\"model\"></repoprompt_provider_handover>",
@@ -4099,8 +4108,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
-                    // Activation starts the index refresh used by this fixture’s owner probe.
-                    await vm.test_waitForSessionListCacheRefresh()
+                    try await waitForOwnerValidatedSessionList(vm)
                     let rows = await AgentSessionActor.run {
                         session.providerSessionID = "native-context-must-survive-discard"
                         session.pendingHandoff = .init(payload: malformed, createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending)
@@ -4154,12 +4162,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
-                        // Discard checks ownership against sidebar readiness. The refresh can finish
-                        // before the selected chat releases the assembled index to window readers.
-                        await vm.test_waitForSessionListCacheRefresh()
-                        try await AsyncTestWait.waitUntil("the source window publishes its session list") {
-                            vm.test_ownerValidatedSessionListCacheReady
-                        }
+                        try await waitForOwnerValidatedSessionList(vm)
                         try await installSwitch(fixture)
                         let (originalHandoff, originalRows, sessionID) = await AgentSessionActor.run {
                             session.providerSessionID = "discard-must-not-retire-native-context"
