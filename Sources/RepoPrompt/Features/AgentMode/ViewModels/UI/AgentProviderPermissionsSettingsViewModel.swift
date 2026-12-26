@@ -100,29 +100,6 @@ struct AgentProviderControlsProjection {
         return nil
     }
 
-    static func writePermissionLevel(
-        _ id: AgentProviderPermissionLevelID,
-        defaults: UserDefaults,
-        securePermissions: AgentPermissionSecureStore?
-    ) {
-        switch id {
-        case let .codex(level):
-            CodexAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        case let .claude(level):
-            ClaudeAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        case let .openCode(level):
-            OpenCodeAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        case let .antigravity(level):
-            AntigravityAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        case let .cursor(level):
-            CursorAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        case let .grokBuild(level):
-            GrokBuildAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        case let .devin(level):
-            DevinAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
-        }
-    }
-
     static func writeClaudeToolSettingMutation(
         _ mutation: ClaudeToolSettingMutation,
         defaults: UserDefaults,
@@ -675,7 +652,7 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     }
 
     func setPermissionLevel(_ id: AgentProviderPermissionLevelID) {
-        AgentProviderControlsProjection.writePermissionLevel(
+        AgentProviderPreferenceSnapshotStore.writePermissionLevel(
             id,
             defaults: defaults,
             securePermissions: securePermissions

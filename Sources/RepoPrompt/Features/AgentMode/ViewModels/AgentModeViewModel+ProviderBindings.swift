@@ -40,11 +40,17 @@ extension AgentModeViewModel {
 
     /// The level belongs to the provider, so it applies to every chat that uses that provider.
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
+        let providerID = id.providerID
+        let preferences = providerBindingService.preferences
+        // Stored in the click, so a request that arrives next is judged by the new level.
+        AgentProviderPreferenceSnapshotStore.writePermissionLevel(
+            id, defaults: preferences.defaults, securePermissions: preferences.securePermissions
+        )
+        // Secure Antigravity writes refresh every window through the store notification.
+        guard providerID != .antigravity || preferences.securePermissions == nil else { return }
         enqueueSettingChange { [weak self] host in
-            let update = await host.w25_setProviderPermissionLevel(id)
-            // Secure Antigravity writes refresh every window through the store notification.
-            guard let self, runtimeHost === host, update.shouldNotifyChange else { return }
-            await providerPreferenceDidChangeAsync(update.providerID, bumpProviderBindingRevision: false)
+            guard let self, runtimeHost === host else { return }
+            await providerPreferenceDidChangeAsync(providerID)
         }
     }
 

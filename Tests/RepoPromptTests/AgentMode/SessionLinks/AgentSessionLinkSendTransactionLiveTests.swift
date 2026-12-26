@@ -456,11 +456,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
         let oldSubagent = subagent.map { service.providerSubagentPermissionLevel(for: $0.providerID) }
         XCTAssertEqual(oldDirect.count, direct.count, "Every pinned provider must be restorable")
+        let (defaults, secureStore) = (service.preferences.defaults, service.preferences.securePermissions)
+        let write = { (level: AgentProviderPermissionLevelID) in
+            AgentProviderPreferenceSnapshotStore.writePermissionLevel(level, defaults: defaults, securePermissions: secureStore)
+        }
         service.setSubagentPermissionPolicy(.custom)
-        direct.forEach { service.setPermissionLevel($0) }
+        direct.forEach(write)
         subagent.forEach { service.setProviderSubagentPermissionLevel($0, for: $0.providerID) }
         return {
-            oldDirect.forEach { service.setPermissionLevel($0) }
+            oldDirect.forEach(write)
             oldSubagent.forEach { service.setProviderSubagentPermissionLevel($0, for: $0.providerID) }
             service.setSubagentPermissionPolicy(policy)
         }

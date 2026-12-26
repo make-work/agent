@@ -114,17 +114,6 @@ extension AgentSessionRuntimeHost {
             .setAutoEditEnabled(enabled, for: session) != nil
     }
 
-    struct W25PermissionLevelUpdate: Equatable {
-        let providerID: AgentProviderBindingID
-        let shouldNotifyChange: Bool
-    }
-
-    func w25_setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) -> W25PermissionLevelUpdate {
-        let providerID = providerBindingService.setPermissionLevel(id)
-        let shouldNotify = providerID != .antigravity || providerBindingService.preferences.securePermissions == nil
-        return W25PermissionLevelUpdate(providerID: providerID, shouldNotifyChange: shouldNotify)
-    }
-
     func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
         await providerBindingService.applyCodexToolSettingMutation(mutation)
     }
