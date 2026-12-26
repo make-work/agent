@@ -1967,7 +1967,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             claudeCoordinator: host.claudeCoordinator, links: f.runtime,
             environment: host.makeStartupEnvironment(resources: resources)
         )
-        XCTAssertTrue(outcome.outcome.didStart)
+        XCTAssertTrue(outcome.outcome.didStart, "\(outcome.outcome)")
         let originalTask = try XCTUnwrap(f.session.agentTask)
         let fence = AgentRunStartStopFence(session: f.session)
         // Quit can fence first, before its shared-deadline driver begins observing.
