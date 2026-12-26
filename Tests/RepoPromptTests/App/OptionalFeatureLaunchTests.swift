@@ -223,6 +223,88 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
     }
 
     @AgentSessionActor
+    func testParentStaysUnsettledDuringChildPublicationAndQueuedSuccessor() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspace = UUID(), parentID = UUID(), childID = UUID()
+        let parent = scope.makeSession(tabID: UUID()), child = scope.makeSession(tabID: UUID())
+        parent.installPersistentSessionBinding(.init(tabID: parent.tabID, sessionID: parentID, workspaceID: workspace))
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: childID, workspaceID: workspace))
+        child.parentSessionID = parentID
+        scope.replaceSessions([parent.tabID: parent, child.tabID: child])
+        let window = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+            scope: scope, workspaceID: workspace, workspaceName: "Project", primaryRepoPath: nil,
+            isSystemWorkspace: false, activeTabID: nil, fallbackActiveSessionID: nil, tabName: { _ in nil }, savedName: { _ in nil }
+        )
+        let url = try makeTempDirectory().appendingPathComponent("live-state.json")
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let writer = AgentsMapLiveStateProjection(fileURL: url, now: { clock.withLock { $0 } }, registerAsActive: false) { nil }
+        @AgentSessionActor func checkRows(settled: Bool) async throws {
+            let content = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: store)
+            await writer.writeIfChanged(content)
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let rows = try XCTUnwrap(document["sessions"] as? [String: [String: Any]])
+            for id in [parentID, childID] {
+                XCTAssertEqual(rows[id.uuidString]?["settled"] as? Bool, settled)
+                let stamp = AgentsMapLiveStateProjection.formatISO8601UTC(Date(timeIntervalSince1970: 3))
+                XCTAssertEqual(rows[id.uuidString]?["settled_at"] as? String, settled ? stamp : nil)
+            }
+            clock.withLock { $0.addTimeInterval(1) }
+        }
+
+        parent.runState = .completed
+        child.runState = .running
+        child.pendingInstructions = ["continue"]
+        let release = TestReleaseFence(name: "helper terminal publication")
+        defer { release.release() }
+        let barrier = AgentRunTerminalCommitBarrier()
+        let binding = AgentRunTerminalSessionBinding(
+            tabID: child.tabID, lifecycle: child.runLifecycle, hooks: .init(
+                flushPendingAssistantDelta: {}, finalizeStreamingItems: {}, finalizePendingToolCalls: { _ in },
+                finalizeNonCodexTurnUsage: {}, cancelPendingInteractions: { _ in }, finalizeAttachments: { _, _ in },
+                setAgentRunInactive: {}, prepareTerminalPublication: {}, makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
+                updateBindings: {}, notifyAgentTurnComplete: {}, scheduleSave: {},
+                publishTerminalCommit: { _, successor in
+                    if successor != nil { await release.enterAndWait() }
+                    return .accepted(successorEpoch: nil)
+                }, startFollowUpRun: { _ in
+                    child.runState = .running
+                    child.mcpFollowUpRunPending = false
+                }
+            ),
+            validatesOwnership: { child.isCurrentRunAttemptForCurrentBinding($0, expectedRunID: $1) },
+            providerDrainGeneration: { 0 }, terminalTurnID: { nil }, queuedFollowUp: { child.pendingInstructions.first },
+            setFollowUpPending: { child.mcpFollowUpRunPending = $0 }, removeFirstQueuedFollowUp: { child.pendingInstructions.removeFirst() },
+            appendError: { _ in }, finishActiveState: { owner, state, source in
+                _ = child.endRunAttempt(ifCurrent: owner, source: source)
+                child.runState = state
+            }, retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { child.sourceItemsRevision },
+            assistantDeltaFlushGeneration: { child.assistantDeltaFlushGeneration }, latestFailureText: { nil }
+        )
+        @AgentSessionActor func finishChildTurn() async {
+            let revision = await barrier.commit(.init(
+                binding: binding, ownership: child.beginRunAttempt(source: "helper"), expectedRunID: child.runID,
+                terminalState: .completed, source: "helper", attachmentDisposition: .deleteFiles,
+                finalizeNonCodexUsage: false, supportsFollowUp: true, notifyTurnComplete: false
+            ))
+            XCTAssertNotNil(revision)
+        }
+        try await checkRows(settled: false)
+        let first = Task { @AgentSessionActor in await finishChildTurn() }
+        await release.waitUntilEntered()
+        XCTAssertEqual(child.runState, .completed)
+        XCTAssertTrue(child.mcpFollowUpRunPending)
+        try await checkRows(settled: false)
+        release.release()
+        await first.value
+        XCTAssertEqual(child.runState, .running)
+        try await checkRows(settled: false)
+        await finishChildTurn()
+        try await checkRows(settled: true)
+        try await checkRows(settled: true)
+    }
+
+    @AgentSessionActor
     func testCaptureLooksUpNamesOnlyForLoadedChats() async {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()

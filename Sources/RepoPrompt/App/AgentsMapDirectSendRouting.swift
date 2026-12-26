@@ -868,12 +868,9 @@ enum AgentsMapDirectSendRouting {
                 let name = window.tabName(session.tabID)
                     ?? window.savedName(sessionID)
                     ?? "Untitled"
-                if session.runState.isActive, let parent = session.parentSessionID { busyParents.insert(parent) }
-                sessions[key] = makeLiveStateSessionEntry(
-                    session: session,
-                    workspaceID: window.workspaceID,
-                    name: name
-                )
+                let row = makeLiveStateSessionEntry(session: session, workspaceID: window.workspaceID, name: name)
+                sessions[key] = row
+                if row.settled == false, let parent = session.parentSessionID { busyParents.insert(parent) }
             }
         }
 
@@ -918,16 +915,13 @@ enum AgentsMapDirectSendRouting {
                 let name = activation.oversightTitle(tabID: session.tabID, sessionID: sessionID)
                     ?? activation.savedTitle
                     ?? "Agent Session"
-                if session.runState.isActive, let parent = session.parentSessionID { busyParents.insert(parent) }
-                sessions[key] = makeLiveStateSessionEntry(
-                    session: session,
-                    workspaceID: workspaceID,
-                    name: name
-                )
+                let row = makeLiveStateSessionEntry(session: session, workspaceID: workspaceID, name: name)
+                sessions[key] = row
+                if row.settled == false, let parent = session.parentSessionID { busyParents.insert(parent) }
             }
         }
 
-        // As in the native link census, only live children can be running. No history read.
+        // Use each direct child's local activity before applying parent overrides.
         for id in busyParents {
             sessions[id.uuidString]?.settled = false
         }
