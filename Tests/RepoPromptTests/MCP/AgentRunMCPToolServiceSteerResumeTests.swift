@@ -815,7 +815,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         let tabID = try XCTUnwrap(workspace.activeComposeTabID)
         let sessionID = UUID()
-        let session = await vm.session(for: tabID)
+        // Seed the outgoing scope directly. Normal session lookup joins the adoption
+        // this test deliberately holds until after both admission checks.
+        let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: tabID) }
+        await vm.test_installLiveSession(session)
         let installedBinding = await vm.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, compareAndSetInWorkspaceID: workspace.id
         )

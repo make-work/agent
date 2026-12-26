@@ -3292,7 +3292,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(reducer.enqueueOverseerMessage(reference: r2, sourceEndpoint: t2, linkSetRevision: 1, body: String(repeating: "B", count: 2000)), .accepted)
         let snap = reducer.snapshot
         let requiredMessage = try XCTUnwrap(snap.overseerMessages.last)
-        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(snap, to: observer)
 
         // Stage a ready provider-switch handover.
         let request = AgentChatItem.user("retained source history", sequenceIndex: 0)
@@ -3304,6 +3303,9 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         let saveURL = FileManager.default.temporaryDirectory.appendingPathComponent("provider-switch-msg-\(UUID().uuidString).json")
         await installSessionSaver(on: fixture.viewModel) { _, _, _ in saveURL }
 
+        // Publish and take ownership on the same actor turn, before the automatic producer runs.
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(snap, to: observer)
+        session.oversight.pendingAutoWake?.task?.cancel()
         // Reserve a message-required wake specifically targeting the second message occurrence.
         let wakeID = UUID()
         let attempt = AgentSessionLinkAutoWakeAttempt(
