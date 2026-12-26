@@ -131,6 +131,42 @@ import RepoPromptAgentRuntime
             XCTAssertEqual(second.autoEditEnabled, secondAutoEdit)
         }
 
+        /// Each window has its own queue, so an older click can run after a newer one from another window.
+        @AgentSessionActor
+        func testLastAutoEditClickAcrossWindowsDecidesTheDefaultForNewChats() async throws {
+            let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+            defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+            let first = try await AgentComposerTestFixture()
+            defer { first.cleanUp() }
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+            let second = try await AgentComposerTestFixture()
+            defer { second.cleanUp() }
+            XCTAssertFalse(first.session.autoEditEnabled)
+            XCTAssertTrue(second.session.autoEditEnabled)
+            let firstWindow = first.viewModel
+            let secondWindow = second.viewModel
+            let gate = AgentComposerTestGate()
+            await MainActor.run {
+                firstWindow.enqueueSettingChange { _ in _ = await gate.wait() }
+                firstWindow.setAutoEditEnabled(true)
+                XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+                secondWindow.setAutoEditEnabled(false)
+            }
+            await secondWindow.modelSelectionTask?.value
+            try await AsyncTestWait.waitUntil("Auto-Edit is off in the second window's chat") {
+                await AgentSessionActor.run { !second.session.autoEditEnabled }
+            }
+            XCTAssertFalse(first.session.autoEditEnabled)
+            await gate.release()
+            await firstWindow.modelSelectionTask?.value
+            try await AsyncTestWait.waitUntil("Auto-Edit is on in the first window's chat") {
+                await AgentSessionActor.run { first.session.autoEditEnabled }
+            }
+            XCTAssertFalse(second.session.autoEditEnabled)
+            XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+        }
+
         /// A running request reads the stored level, so a withdrawn permission must not wait in the queue.
         @AgentSessionActor
         func testLowerPermissionLevelIsStoredWhileAnEarlierChangeIsHeld() async throws {
