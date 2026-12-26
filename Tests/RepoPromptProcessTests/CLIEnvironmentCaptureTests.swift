@@ -14,7 +14,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
             readers.signal()
         }
         let captured = await Task.detached {
-            CLIEnvironmentCache.test_captureEnvironment(
+            await CLIEnvironmentCache.test_captureEnvironment(
                 arguments: ["-c", "printf 'FIRST=one\\nVALUE=two=three\\nLAST=complete'; printf 'diagnostic\\n' >&2"],
                 beforeStdoutRead: { readers.wait() },
                 beforeStderrRead: { readers.wait() },
@@ -39,7 +39,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         defer { reader.signal() }
         let capture = Task.detached {
             defer { finished.fulfill() }
-            return CLIEnvironmentCache.test_captureEnvironment(
+            return await CLIEnvironmentCache.test_captureEnvironment(
                 arguments: ["-c", "printf 'COMPLETE=yes\\n'; printf 'diagnostic\\n' >&2"],
                 beforeStderrRead: {
                     stderrEntered.fulfill()
@@ -76,7 +76,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         }
         let capture = Task.detached {
             defer { finished.fulfill() }
-            return CLIEnvironmentCache.test_captureEnvironment(
+            return await CLIEnvironmentCache.test_captureEnvironment(
                 shell: "/nonexistent-repoprompt-shell-\(UUID().uuidString)",
                 arguments: [],
                 beforeStdoutRead: beforeRead,
@@ -121,12 +121,48 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         await fulfillment(of: [pipeClosed], timeout: 2)
     }
 
+    func testCancellationWhileShellIsRunningFinishesBeforeItsDeadline() async {
+        let started = expectation(description: "shell started")
+        let finished = expectation(description: "cancelled capture returned")
+        let capture = Task.detached {
+            defer { finished.fulfill() }
+            return await CLIEnvironmentCache.test_captureEnvironment(
+                shell: "/bin/sleep", arguments: ["15"], timeout: 15,
+                onProcessStarted: { started.fulfill() }
+            )
+        }
+        await fulfillment(of: [started], timeout: 5)
+        capture.cancel()
+        await fulfillment(of: [finished], timeout: 4)
+        let result = await capture.value
+        XCTAssertNil(result)
+    }
+
+    func testCancellationDoesNotWaitForAStalledPipeReader() async {
+        let release = DispatchSemaphore(value: 0)
+        let draining = expectation(description: "child exited with reader parked")
+        let finished = expectation(description: "capture returned before reader resumed")
+        let capture = Task.detached {
+            defer { finished.fulfill() }
+            return await CLIEnvironmentCache.test_captureEnvironment(
+                arguments: ["-c", "printf 'COMPLETE=yes'"], timeout: 15,
+                beforeStderrRead: { release.wait() }, beforeDrain: { draining.fulfill() }
+            )
+        }
+        await fulfillment(of: [draining], timeout: 5)
+        capture.cancel()
+        await fulfillment(of: [finished], timeout: 3)
+        release.signal()
+        let result = await capture.value
+        XCTAssertNil(result)
+    }
+
     func testCancellationAfterChildExitDoesNotPublishCapturedOutput() async {
         let drain = DispatchSemaphore(value: 0)
         let exited = expectation(description: "shell exited before draining")
         defer { drain.signal() }
         let capture = Task.detached {
-            CLIEnvironmentCache.test_captureEnvironment(
+            await CLIEnvironmentCache.test_captureEnvironment(
                 arguments: ["-c", "printf 'COMPLETE=yes\\n'"],
                 beforeDrain: {
                     exited.fulfill()

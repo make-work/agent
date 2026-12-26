@@ -941,7 +941,7 @@ package final class CLIProcessRunner: Sendable {
 
     /// Race drain completion against a deadline without a task-group scope that
     /// waits for the losing (uncancellable) group notification before returning.
-    private static func waitForGroup(_ group: DispatchGroup, timeout: TimeInterval) async -> Bool {
+    static func waitForGroup(_ group: DispatchGroup, timeout: TimeInterval) async -> Bool {
         await withCheckedContinuation { continuation in
             let completion = ProcessDrainCompletion(continuation)
             group.notify(queue: .global()) { completion.finish(true) }
