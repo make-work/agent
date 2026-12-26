@@ -2200,6 +2200,7 @@ import XCTest
                     XCTAssertNil(store.transcript, "Clicking a running active-tab session in the sidebar must not pop up the read-only modal")
                     XCTAssertEqual(window.promptManager.activeComposeTabID, lane.id)
                     let sidebarProjection = try XCTUnwrap(viewModel.ui.sharedSession.current)
+                    await sidebarProjection.transcript.awaitInitialRefreshIfNeeded()
                     XCTAssertEqual(sidebarProjection.transcript.snapshot?.workingRows.first?.text, original.text)
 
                     let reader = sidebarProjection.transcript
@@ -2907,6 +2908,7 @@ import XCTest
                         vm.ui.sharedSession.current != nil
                     }
                     let reader = try XCTUnwrap(vm.ui.sharedSession.current?.transcript)
+                    await reader.awaitInitialRefreshIfNeeded()
                     XCTAssertEqual(reader.snapshot?.workingRows.first?.text, message.text)
                     let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == workspace.id })
                     window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = UUID()
