@@ -1,3 +1,4 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
