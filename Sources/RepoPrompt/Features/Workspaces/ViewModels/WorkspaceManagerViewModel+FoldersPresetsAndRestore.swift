@@ -559,9 +559,25 @@ extension WorkspaceManagerViewModel {
         return WorkspaceMenuPolicy.items(in: catalog.selectableWorkspaces, query: query)
     }
 
+    private func revealOtherWindow(showing workspace: WorkspaceModel) -> WindowState? {
+        guard !workspace.isSystemWorkspace,
+              let window = windowOpenCoordinator?.findWindowState(showing: workspace.id),
+              window.workspaceManager !== self, window.isSettledShowingWorkspace(workspace.id)
+        else { return nil }
+        window.focusWindowIfPossible()
+        return window
+    }
+
     /// Only explicit UI opens advance library recency; autosave and MCP activity do not.
     @discardableResult
     func openWorkspaceFromLibrary(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
+        let windows = windowOpenCoordinator
+        guard await windows?.beginWorkspaceOpen(workspace.id) != false else { return .cancelled("Workspace opening was cancelled.") }
+        defer { windows?.workspaceNavigation.end(workspace.id) }
+        if let owner = revealOtherWindow(showing: workspace) {
+            await owner.workspaceManager.recordLibraryOpen(workspaceID: workspace.id)
+            return .switched
+        }
         let unavailable = WorkspaceOpeningAvailability.documentUnavailable
         func refuse(_ reason: WorkspaceOpeningAvailability) -> WorkspaceSwitchResult {
             refreshWorkspaceOpeningAvailability()
@@ -588,22 +604,26 @@ extension WorkspaceManagerViewModel {
               !isPreparingForWindowClose else { return refuse(unavailable) }
 
         let result = await requestWorkspaceSwitch(to: latest, reason: "user")
-        if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
+        if result.didSwitch { await recordLibraryOpen(workspaceID: latest.id) }
+        return result
+    }
+
+    private func recordLibraryOpen(workspaceID: UUID) async {
+        if let index = workspaceIndex(for: workspaceID) {
             let now = Date()
             workspaces[index].lastUsed = now
             if domainWorkspaceAuthorityClient != nil, !workspaces[index].isEphemeral {
                 let patch = DomainWorkspaceMetadataPatch(lastUsed: .set(now))
                 _ = try? await persistWorkspaceMetadataPatchThroughDomainAuthority(
-                    workspaceID: workspace.id,
+                    workspaceID: workspaceID,
                     patch: patch,
                     source: "libraryOpen"
                 )
             } else {
-                bumpStateVersion(for: workspace.id)
-                await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
+                bumpStateVersion(for: workspaceID)
+                await saveWorkspaceAsync(workspaceID: workspaceID, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
             }
         }
-        return result
     }
 
     func setWorkspaceLibraryMembership(_ workspace: WorkspaceModel, saved: Bool) async {
@@ -805,6 +825,10 @@ extension WorkspaceManagerViewModel {
         guard !Task.isCancelled else {
             return .cancelled("Folder workspace activation was cancelled.")
         }
+        let windows = policy == .appCommand ? nil : windowOpenCoordinator
+        guard await windows?.beginWorkspaceOpen(workspace.id) != false else { return .cancelled("Folder workspace activation was cancelled.") }
+        defer { windows?.workspaceNavigation.end(workspace.id) }
+        if policy != .appCommand, revealOtherWindow(showing: workspace) != nil { return .switched }
         let currentState = captureFolderOpenActivationState()
         if currentState.workspaceID == workspace.id {
             // Canonical publication must not erase evidence of stale active roots.

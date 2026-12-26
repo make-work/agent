@@ -59,6 +59,16 @@ struct WindowRestoreLifetime {
     private var inFlightAcceptances: Set<UInt64> = []
     private var protection: Protection?
 
+    private(set) var redundantRestore = false
+
+    /// The dispatch still owns its completion. Only the duplicate's capture protection ends.
+    mutating func discardDuplicate(acceptanceSequence sequence: UInt64) -> Bool {
+        guard protection?.acceptanceSequence == sequence, inFlightAcceptances.contains(sequence) else { return false }
+        protection = nil
+        redundantRestore = true
+        return true
+    }
+
     /// Even a completed or abandoned restore belongs to its saved window.
     var hasAcceptedRestore: Bool {
         acceptanceSequence != 0
@@ -89,6 +99,7 @@ struct WindowRestoreLifetime {
     /// completion, which the caller must invoke after this returns; it is never dropped.
     mutating func accept(_ entry: WindowSessionEntry, completion: (() -> Void)?) -> (() -> Void)? {
         assert(!entry.isEphemeral && !entry.isSystemWorkspace, "Ephemeral and legacy system entries are completed by the owner, never accepted")
+        redundantRestore = false
         acceptanceSequence &+= 1
         let displaced = pending?.completion
         pending = Dispatch(entry: entry, completion: completion, acceptanceSequence: acceptanceSequence)

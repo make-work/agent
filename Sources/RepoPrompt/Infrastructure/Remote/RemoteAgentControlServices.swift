@@ -991,10 +991,12 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         guard let manager = windowStatesManager else {
             throw RemoteAgentControlServiceError.workspaceNotOpen
         }
+        guard await manager.beginWorkspaceOpen(workspaceID) else { throw CancellationError() }
+        defer { manager.workspaceNavigation.end(workspaceID) }
         await manager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: workspaceID)
         try Task.checkCancellation()
         try authorizeDispatch()
-        let window = manager.allWindows.first(where: {
+        let window = manager.findWindowState(showing: workspaceID) ?? manager.allWindows.first(where: {
             !$0.isClosing && $0.workspaceManager.workspace(withID: workspaceID) != nil
         })
         let workspaceExists = manager.allWindows.contains {
@@ -1018,12 +1020,19 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 }
             }
             _ = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+            guard window.isSettledShowingWorkspace(workspaceID) else { throw RemoteAgentControlServiceError.workspaceNotOpen }
             return WindowContext(window: window)
         case .openNewWindow:
             do {
                 try authorizeDispatch()
-                let newWindow = try await manager.openNewMainWindow()
+                let newWindow = try await manager.openNewMainWindow(matchingRestoreWorkspaceID: workspaceID)
+                defer { newWindow.discardUnusedNavigationWindow() }
                 await newWindow.awaitWorkspaceRoutingReadiness()
+                await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID, openedWindowID: newWindow.windowID)
+                try authorizeDispatch()
+                if let owner = manager.findWindowState(showing: workspaceID), owner.isSettledShowingWorkspace(workspaceID) {
+                    return WindowContext(window: owner)
+                }
                 try Task.checkCancellation()
                 guard let workspace = newWindow.workspaceManager.workspace(withID: workspaceID) else {
                     throw RemoteAgentControlServiceError.workspaceNotFound

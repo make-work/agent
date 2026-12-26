@@ -726,6 +726,16 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func configureRestoreCoordinator() {
+        workspaceActivityCoordinator.windowOpenIsReserved = { [weak self] id, owner in
+            guard let self else { return false }
+            return windowOpenWaiters.contains { $0.restoreWorkspaceID == id }
+                || hasReservedRestore(for: id, excluding: owner)
+        }
+        restoreCoordinator.retireDuplicateWindow = { [weak self] id in
+            guard let state = self?.window(withID: id), state.openIntent == .nativeRestored else { return }
+            state.unusedNavigationRequest = state.sceneID
+            state.finishNavigationCleanup()
+        }
         restoreCoordinator.canUseLaunchWindow = { [weak self] id in
             guard let state = self?.window(withID: id), !state.isClosing, !state.supersededStartupRestore else { return false }
             return state.workspaceManager.activeWorkspaceID == nil && !state.workspaceManager.isSwitchingWorkspace
@@ -861,7 +871,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Finds a window that's showing a specific workspace
     func findWindowState(showing workspaceId: UUID) -> WindowState? {
-        allWindows.first { $0.workspaceManager.activeWorkspace?.id == workspaceId }
+        allWindows.first { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceId }
     }
 
     /// Counts how many windows are showing a specific workspace
@@ -975,7 +985,7 @@ class WindowStatesManager: ObservableObject {
         guard let snapshot else { return }
 
         var maxByWorkspace: [UUID: Int] = [:]
-        for entry in snapshot.windows {
+        for entry in WindowRestoreCoordinator.uniqueRestoreEntries(snapshot.windows.filter { !$0.isEphemeral && !$0.isSystemWorkspace }) {
             guard !entry.isEphemeral, let workspaceID = entry.workspaceID else { continue }
 
             // Only process entries with valid instance numbers
@@ -1218,7 +1228,9 @@ class WindowStatesManager: ObservableObject {
                 state.unusedNavigationRequest = state.sceneID
             case .nativeRestored:
                 // A delayed native scene is redundant only if its exact cold replacement won.
-                if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
+                if restoreCoordinator.discardedSceneIDs.contains(state.sceneID) {
+                    state.unusedNavigationRequest = state.sceneID
+                } else if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
                    let owner = window(withID: ownerID), !owner.isClosing,
                    owner.openIntent == .restore(slotID: state.sceneID)
                 {

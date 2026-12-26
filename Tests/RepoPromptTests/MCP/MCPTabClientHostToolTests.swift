@@ -2383,6 +2383,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     for window in windows {
                         let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
                         _ = await projection.refreshForAgentAdmission()
+                        window.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = window !== first
                         let switched = await window.workspaceManager.switchWorkspace(to: workspace, saveState: false)
                         XCTAssertTrue(switched.didSwitch)
                         _ = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)

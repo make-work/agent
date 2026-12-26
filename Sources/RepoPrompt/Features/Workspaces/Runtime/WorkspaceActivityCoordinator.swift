@@ -28,6 +28,8 @@ final class WorkspaceActivityCoordinator {
 
     private var workspaceManagersByOwnerID: [UUID: WeakWorkspaceManager] = [:]
     private var activationWorkspaceIDByLeaseID: [UUID: UUID] = [:]
+    private var activationOwnerIDByLeaseID: [UUID: UUID] = [:]
+    var windowOpenIsReserved: ((UUID, UUID) -> Bool)?
     private nonisolated let deletionLeaseMirror = OSAllocatedUnfairLock(initialState: [UUID: UUID]())
     private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:] {
         didSet {
@@ -92,6 +94,27 @@ final class WorkspaceActivityCoordinator {
         deletionLeaseIDByWorkspaceID[workspaceID] != nil
     }
 
+    func isOwnedByAnotherWindow(workspaceID: UUID, ownerID: UUID) -> Bool {
+        if windowOpenIsReserved?(workspaceID, ownerID) == true { return true }
+        if workspaceManagersByOwnerID.contains(where: { id, entry in
+            guard id != ownerID, let manager = entry.value, !manager.isPreparingForWindowClose else { return false }
+            return manager.activeWorkspaceID == workspaceID
+        }) { return true }
+        return activationOwnerIDByLeaseID.contains { leaseID, otherOwnerID in
+            otherOwnerID != ownerID && activationWorkspaceIDByLeaseID[leaseID] == workspaceID
+                && workspaceManagersByOwnerID[otherOwnerID]?.value?.isPreparingForWindowClose == false
+        }
+    }
+
+    func beginWindowActivation(workspaceID: UUID, ownerID: UUID, isSystemWorkspace: Bool) -> ActivationLease? {
+        guard isSystemWorkspace || !isOwnedByAnotherWindow(workspaceID: workspaceID, ownerID: ownerID),
+              let lease = beginActivation(workspaceID: workspaceID)
+        else { return nil }
+        if !isSystemWorkspace { activationOwnerIDByLeaseID[lease.id] = ownerID }
+        return lease
+    }
+
+    /// Nonvisual work does not reserve a window.
     func beginActivation(workspaceID: UUID) -> ActivationLease? {
         guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
               laneRetirementClaims[workspaceID] == nil
@@ -104,6 +127,7 @@ final class WorkspaceActivityCoordinator {
     func endActivation(_ lease: ActivationLease) {
         guard activationWorkspaceIDByLeaseID[lease.id] == lease.workspaceID else { return }
         activationWorkspaceIDByLeaseID.removeValue(forKey: lease.id)
+        activationOwnerIDByLeaseID.removeValue(forKey: lease.id)
     }
 
     func claimLaneRetirement(workspaceID: UUID) -> UUID? {

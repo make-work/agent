@@ -165,7 +165,8 @@ enum WindowSessionSnapshotBuilder {
             guard let entry = candidate.entry else { continue }
             entries.append(entry)
         }
-        entries.append(contentsOf: unclaimedRestoreEntries)
-        return WindowSessionSnapshot(version: version, windows: entries)
+        let liveIDs = Set(entries.compactMap(\.workspaceID))
+        entries.append(contentsOf: unclaimedRestoreEntries.filter { $0.workspaceID.map(liveIDs.contains) != true })
+        return WindowSessionSnapshot(version: version, windows: WindowRestoreCoordinator.uniqueRestoreEntries(entries))
     }
 }

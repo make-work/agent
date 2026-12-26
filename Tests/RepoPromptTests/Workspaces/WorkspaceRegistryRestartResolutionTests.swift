@@ -533,6 +533,7 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             let target1 = try XCTUnwrap(window1.workspaceManager.workspace(withID: workspace.id))
             let target2 = try XCTUnwrap(window2.workspaceManager.workspace(withID: workspace.id))
             _ = await window1.workspaceManager.switchWorkspace(to: target1, saveState: false, reason: "sharedRuntimeTest")
+            window2.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
             _ = await window2.workspaceManager.switchWorkspace(to: target2, saveState: false, reason: "sharedRuntimeTest")
 
             await window1.awaitWorkspaceRuntimeSyncForTesting()
@@ -569,6 +570,7 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 "SharedViewport.swift", .path, false, true, 10, 10, nil, [], [], 0, false, false, false, .visibleWorkspace
             )
             XCTAssertTrue((movedSearch.paths ?? []).isEmpty)
+            window1.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
             let returned = await window1.workspaceManager.switchWorkspace(to: target1, saveState: false)
             XCTAssertTrue(returned.didSwitch)
             XCTAssertTrue(window1.workspaceFileContextStore === window2.workspaceFileContextStore)
@@ -635,6 +637,7 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             for window in windows {
                 _ = await window.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: sequence)
                 let target = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id))
+                window.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = window !== windows.first
                 _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "sharedRanges")
                 await window.awaitWorkspaceRuntimeSyncForTesting()
                 // The window that moves a tab's ranges passes them on to the other registered windows.
@@ -730,11 +733,13 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             }
             try await open(project.id, in: first)
             try assertRangesKept(in: [first], "opening the project")
+            second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
             try await open(project.id, in: second)
             try assertRangesKept(in: [first, second], "opening a second window")
             try await open(other.id, in: first)
             let away = try XCTUnwrap(first.workspaceManager.composeTab(for: identity))
             XCTAssertEqual(Array(away.selection.slices.values), [ranges], "in the tab while another project is open")
+            first.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
             try await open(project.id, in: first)
             try assertRangesKept(in: [first, second], "switching away and back")
 

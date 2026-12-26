@@ -2652,6 +2652,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let uniquelyBound = { WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID) == 1 }
             XCTAssertTrue(uniquelyBound())
             try await withSecondRegisteredWindow { second in
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 var originalWorkspace = WorkspaceModel(
                     name: "Peer Original",
                     repoPaths: [fixture.root.path]
@@ -2717,6 +2718,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             }
             let endpoint = try await makeEndpoint(fixture.window.agentModeViewModel, tabID: tabID)
             try await withSecondRegisteredWindow { second in
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 var originalWorkspace = WorkspaceModel(
                     name: "Peer Original",
                     repoPaths: [fixture.root.path]
@@ -2980,6 +2982,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             )
             let endpoint = try await makeEndpoint(viewModel, tabID: parentTabID)
             try await withSecondRegisteredWindow { peer in
+                peer.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let copy = try XCTUnwrap(peer.workspaceManager.workspace(withID: fixture.workspaceID))
                 _ = await peer.workspaceManager.switchWorkspace(to: copy, saveState: false, reason: "retireChildTest")
                 var projected = peer.workspaceManager.workspaces

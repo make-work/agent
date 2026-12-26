@@ -582,6 +582,110 @@ import XCTest
             XCTAssertEqual(opens, 2)
         }
 
+        func testSimultaneousOpensGiveBackgroundProjectItsFirstWindowOnce() async throws {
+            let workspace = Fixture.model(id: Fixture.requestedID, name: "Background project")
+            try await Fixture.run(seeds: [workspace]) { f in
+                var open: ((MainWindowOpenIntent) -> Void)?
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: f.workspaceURL(for: workspace).deletingLastPathComponent().appendingPathComponent("windows.json"),
+                    openMainWindow: { open?($0) }
+                )
+                let routing = WindowRoutingService(windowStates: registry, networkMgr: .shared)
+                // A background operation protects the project from deletion without presenting it.
+                let activity = registry.workspaceActivityCoordinator
+                let lease = try XCTUnwrap(activity.beginActivation(workspaceID: workspace.id))
+                defer {
+                    activity.endActivation(lease)
+                    open = nil
+                    registry.setTerminatingForTesting(true)
+                    for window in registry.allWindows { registry.unregisterWindowState(window) }
+                }
+                var requests = 0
+                open = { intent in
+                    requests += 1
+                    registry.registerWindowState(f.makeWindow(intent: intent, registry: registry))
+                }
+                async let first = routing.openWorkspaceWindow(workspace)
+                async let second = routing.openWorkspaceWindow(workspace)
+                let (a, b) = try await (first, second)
+                XCTAssertTrue(a === b)
+                XCTAssertEqual(requests, 1)
+                XCTAssertEqual(registry.allWindows.map(\.windowID), [a.windowID])
+                XCTAssertEqual(a.workspaceManager.activeWorkspaceID, workspace.id)
+                a.beginClose()
+                registry.unregisterWindowState(a)
+                let reopened = try await routing.openWorkspaceWindow(workspace)
+                XCTAssertNotEqual(reopened.windowID, a.windowID)
+                XCTAssertEqual(reopened.workspaceManager.activeWorkspaceID, workspace.id)
+            }
+        }
+
+        func testWorkspaceOpenWaitsForRestoringOwnerWithoutDispatching() async throws {
+            let workspace = Fixture.model(id: Fixture.requestedID, name: "Restoring project")
+            try await Fixture.run(seeds: [workspace]) { f in
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: f.workspaceURL(for: workspace).deletingLastPathComponent().appendingPathComponent("windows.json"),
+                    openMainWindow: { _ in
+                        XCTFail("Unexpected second window")
+                        throw WindowOpenError.openerUnavailable
+                    }
+                )
+                let window = f.makeWindow(intent: .nativeRestored, registry: registry)
+                await window.joinDomainWorkspaceBridgeForTesting()
+                registry.registerWindowState(window)
+                defer {
+                    registry.setTerminatingForTesting(true)
+                    registry.unregisterWindowState(window)
+                }
+                window.applyWindowRestoreEntry(f.restoreEntry(for: workspace.id, window: window))
+                let waiting = Signal("workspace open waiting for restore")
+                registry.test_onWorkspaceLinkRestoreWaiterInstalled = { _ in waiting.fire() }
+                let routing = WindowRoutingService(windowStates: registry, networkMgr: .shared)
+                let task = Task { try await routing.openWorkspaceWindow(workspace) }
+                defer { task.cancel() }
+                try await f.wait(waiting)
+                await window.workspaceManager.awaitInitialized()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                let result = try await task.value
+                XCTAssertTrue(result === window)
+                XCTAssertTrue(window.isSettledShowingWorkspace(workspace.id))
+            }
+        }
+
+        func testFailedCancelledAndTimedOutWindowOpensReleaseDestination() async throws {
+            enum Failure: CaseIterable { case rejected, cancelled, timedOut }
+            let workspace = Fixture.model(id: UUID(), name: "Retry")
+            for failure in Failure.allCases {
+                let dispatched = Signal("workspace request dispatched")
+                weak var owner: WindowStatesManager?
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).json"),
+                    openMainWindow: { _ in
+                        XCTAssertEqual(owner?.workspaceNavigation.beginIfIdle(workspace.id), false)
+                        dispatched.fire()
+                        if failure == .rejected { throw WindowOpenError.openerUnavailable }
+                    },
+                    openMainWindowTimeout: failure == .timedOut ? .zero : .seconds(5)
+                )
+                owner = registry
+                let routing = WindowRoutingService(windowStates: registry, networkMgr: .shared)
+                let task = Task { try await routing.openWorkspaceWindow(workspace) }
+                if failure == .cancelled {
+                    try await AsyncTestWait.waitUntil("open requested") { dispatched.count == 1 }
+                    task.cancel()
+                }
+                do {
+                    _ = try await task.value
+                    XCTFail("Unexpected workspace open")
+                } catch {
+                    XCTAssertEqual(error is CancellationError, failure == .cancelled)
+                }
+                XCTAssertTrue(registry.workspaceNavigation.beginIfIdle(workspace.id))
+                registry.workspaceNavigation.end(workspace.id)
+            }
+        }
+
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {
             try await Fixture.run { f in
                 let window = f.makeWindow()
@@ -1354,6 +1458,7 @@ import XCTest
                 let second = f.makeWindow()
                 await second.workspaceManager.awaitInitialized()
                 try await f.awaitCaughtUpWithCatalogBaseline(second)
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let secondSwitched = await second.workspaceManager.requestWorkspaceSwitch(to: active, silent: true)
                 XCTAssertTrue(secondSwitched.didSwitch)
                 second.windowStatesManager = registry
@@ -1748,6 +1853,7 @@ import XCTest
             try await Fixture.run(seeds: [original, workspace]) { f in
                 let first = f.makeWindow()
                 let second = f.makeWindow()
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let registry = WindowStatesManager.makeForTesting(
                     windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("ambiguous-session-link-\(UUID()).json")
                 )
@@ -2482,6 +2588,7 @@ import XCTest
                     let peer = fixture.makeWindow()
                     await peer.workspaceManager.awaitInitialized()
                     try await fixture.awaitCaughtUpWithCatalogBaseline(peer)
+                    peer.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                     let switched = await peer.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                     XCTAssertTrue(switched.didSwitch)
                     let peerVM = peer.agentModeViewModel
@@ -2612,6 +2719,7 @@ import XCTest
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
                 try await fixture.withScopedRuntime {
                     let peer = fixture.makeWindow(), local = fixture.makeWindow()
+                    local.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                     for window in [peer, local] {
                         await window.workspaceManager.awaitInitialized()
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
@@ -2955,6 +3063,7 @@ import XCTest
                     let manager = WindowStatesManager.shared
                     let linksHost = manager.agentSessionLinksHost
                     let first = fixture.makeWindow(), latest = fixture.makeWindow()
+                    latest.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                     for window in [first, latest] {
                         await window.workspaceManager.awaitInitialized()
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
@@ -4094,15 +4203,20 @@ import XCTest
 
         func testWorkspaceColorsRestoreAcrossThirtyFiveWindows() async throws {
             let colors = WorkspaceColor.allCases.map { Optional($0.rawValue) } + [nil, "future-color"]
-            let coloredSeeds = colors.enumerated().map { index, color in
+            let coloredSeeds = (0 ..< 35).map { index in
+                let color = colors[index % colors.count]
                 let suffix = String(format: "%012d", index + 100)
                 let id = UUID(uuidString: "C0100000-0000-0000-0000-" + suffix)!
                 var model = Fixture.model(id: id, name: "Color fixture \(index)")
                 model.color = color
+                model.composeTabs = (0 ..< (index < 20 ? 9 : 8)).map { tab in
+                    ComposeTabState(name: "Chat \(tab)", activeAgentSessionID: UUID())
+                }
+                model.activeComposeTabID = model.composeTabs.first?.id
                 return model
             }
             let seeds = Fixture.standardSeeds.filter(\.isSystemWorkspace) + coloredSeeds
-            let targets = coloredSeeds + coloredSeeds + [coloredSeeds[0], coloredSeeds[6], coloredSeeds[13]]
+            let targets = coloredSeeds
             XCTAssertEqual(targets.count, 35)
             try await Fixture.run(seeds: seeds) { f in
                 let restores = targets.map { target in
@@ -4129,6 +4243,18 @@ import XCTest
                     XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: target.workspaceColor))
                     XCTAssertTrue(window.displayedWindowTitle.contains(target.name))
                 }
+                XCTAssertEqual(restores.reduce(0) { $0 + ($1.0.workspaceManager.activeWorkspace?.composeTabs.count ?? 0) }, 300)
+                let rows = restores.map { f.restoreEntry(for: $0.2.id, window: $0.0) }
+                let repeated = rows + Array(rows.prefix(7))
+                let start = ContinuousClock.now
+                let unique = WindowRestoreCoordinator.uniqueRestoreEntries(repeated)
+                XCTAssertEqual(unique.compactMap(\.workspaceID), targets.map(\.id))
+                for (window, _, current) in restores {
+                    for destination in targets {
+                        XCTAssertEqual(window.workspaceManager.isWorkspaceOccupied(destination), destination.id != current.id)
+                    }
+                }
+                XCTAssertLessThan(start.duration(to: .now), .seconds(1))
                 let (writer, _, edited) = try XCTUnwrap(restores.first)
                 let saved = Signal("workspace color saved")
                 let changes = NotificationCenter.default.publisher(for: .workspaceListDidChange)
@@ -4149,6 +4275,7 @@ import XCTest
                         try await f.wait(resolved)
                     }
                     XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: expected))
+                    XCTAssertEqual(window.workspaceManager.workspace(withID: edited.id)?.workspaceColor, .blue)
                 }
                 for target in coloredSeeds {
                     let document = try Data(contentsOf: f.workspaceURL(for: target))
@@ -9205,6 +9332,7 @@ import XCTest
                     tabID: tabs[0].id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
                 )
                 let second = fixture.makeWindow()
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 _ = try await openAardvark(in: second, fixture: fixture)
                 await second.promptManager.switchComposeTab(tabs[1].id)
                 _ = await second.agentModeViewModel.ensureSessionReady(
