@@ -61,7 +61,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
 
         @AgentSessionActor
         func testLiveSavesReuseOnlyUnchangedCompletedActivitiesAndPreserveBytes() async throws {
-            let session = AgentTabSession(tabID: UUID())
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             let workspaceID = UUID(), sessionID = UUID()
             session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
             var items = makeMultiTurnItems(turnCount: 80)
