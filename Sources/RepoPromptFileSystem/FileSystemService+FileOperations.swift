@@ -150,7 +150,7 @@ extension FileSystemService {
             }
             return (id, task)
         } catch {
-            inFlightMutations.removeValue(forKey: id)
+            finishMutationAuthority(id)
             throw error
         }
     }
