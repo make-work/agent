@@ -990,7 +990,9 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
                 if let instructionID {
                     _ = try await AgentMCPCanonicalSessionResolver.submitDetachedActiveInput(
                         writer: writer, host: host, command: command, text: text, workflow: nil,
-                        expectedInstructionID: instructionID, noteAppended: { rowID = $0 },
+                        // The background reply owns its text until delivery or withdrawal. The
+                        // tool timeout could otherwise settle the sink while the row is provisional.
+                        expectedInstructionID: instructionID, outcomeTimeout: nil, noteAppended: { rowID = $0 },
                         isTargetCurrent: isCurrent, revalidateTarget: revalidate
                     )
                 } else {
