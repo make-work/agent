@@ -1388,11 +1388,12 @@ extension AgentModeViewModel {
         guard !suppressesAgentSessionPersistence else { return }
         guard let tabID = currentTabID else { return }
         let requestID = UUID()
-        let inputs = w25_captureWorkspaceInputs()
-        workspaceSaveFlushTasks[requestID] = Task {
+        let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
+        let name = promptManager?.currentComposeTabs.first { $0.id == tabID }?.name
+            ?? workspace?.composeTabs.first { $0.id == tabID }?.name
+        workspaceSaveFlushTasks[requestID] = Task { [runtimeHost, isRestoringState] in
             defer { workspaceSaveFlushTasks.removeValue(forKey: requestID) }
-            await runtimeHost.w25_updateWorkspaceInputs(inputs)
-            await runtimeHost.w25_flushSave(tabID: tabID)
+            await runtimeHost.w25_flushSave(tabID: tabID, workspace: workspace, name: name, restoring: isRestoringState)
         }
     }
 }

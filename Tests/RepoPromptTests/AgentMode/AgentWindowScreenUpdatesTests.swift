@@ -844,6 +844,29 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(fixture.lastRowText).contains("2.20"))
     }
 
+    func testWorkspaceFlushCapturesOnlyTheCurrentWorkspaceAndTab() async throws {
+        let fixture = try await makeFixture()
+        let model = fixture.viewModel
+        var active = try XCTUnwrap(fixture.workspace.activeWorkspace)
+        // An unloaded tab exercises capture without starting a disk write.
+        let tabID = UUID()
+        model.test_currentTabIDOverride = tabID
+        model.test_setSuppressesAgentSessionPersistence(false)
+        active.composeTabs = (0 ..< 300).map { ComposeTabState(id: UUID(), name: "Other \($0)") }
+        active.composeTabs.append(ComposeTabState(id: tabID, name: "Target"))
+        fixture.workspace.workspaces = [active] + (0 ..< 34).map { WorkspaceModel(name: "Other \($0)", repoPaths: []) }
+        let host = model.runtimeHost
+        let before = await AgentSessionActor.run { host.w25Aux.workspaceInputs }
+        model.persistCurrentSession()
+        let flush = try XCTUnwrap(model.workspaceSaveFlushTasks.values.first)
+        await flush.value
+        let after = await AgentSessionActor.run { host.w25Aux.workspaceInputs }
+        XCTAssertEqual(after.tabNamesByID[tabID], "Target")
+        XCTAssertEqual(after.tabNamesByID.count, before.tabNamesByID.count + 1)
+        XCTAssertEqual(Set(after.workspacesByID.keys), Set(before.workspacesByID.keys).union([active.id]))
+        XCTAssertEqual(after.sessionNamesBySessionID, before.sessionNamesBySessionID)
+    }
+
     func testSidebarRowsAreComparedOnceAndReadersStillGetCurrentRows() async throws {
         let fixture = try await makeFixture()
         let viewModel = fixture.viewModel

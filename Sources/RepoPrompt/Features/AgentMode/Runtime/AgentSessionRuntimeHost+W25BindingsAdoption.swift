@@ -1288,7 +1288,17 @@ extension AgentSessionRuntimeHost {
         return stillAbsent
     }
 
-    func w25_flushSave(tabID: UUID) async {
+    func w25_flushSave(tabID: UUID, workspace: WorkspaceModel?, name: String?, restoring: Bool) async {
+        // A save has no authority to replace another workspace's metadata or the host's link census.
+        let aux = w25Aux
+        if let workspace, aux.workspaceInputs.activeWorkspaceID == nil || aux.workspaceInputs.activeWorkspaceID == workspace.id {
+            aux.workspaceInputs.activeWorkspace = workspace
+            aux.workspaceInputs.activeWorkspaceID = workspace.id
+            aux.workspaceInputs.workspacesByID[workspace.id] = workspace
+            aux.workspaceInputs.tabNamesByID[tabID] = name
+            aux.workspaceInputs.isRestoringState = restoring
+            aux.workspaceInputs.suppressesAgentSessionPersistence = false
+        }
         await scope.persistence.flushSave(for: tabID)
     }
 
