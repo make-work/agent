@@ -215,6 +215,9 @@ package struct AgentSession: Codable, Identifiable {
     /// Structured transcript source of truth. Compacted turns may retain only summary shells.
     package var transcript: AgentTranscript?
 
+    /// A queued payload must not extend the loaded chat's cache lifetime. Never encoded.
+    weak var storageCache: AgentToolResultPersistencePolicy.StorageCache?
+
     /// Optional lightweight item count for sessions where transcript/items are unloaded.
     package var itemCount: Int?
 

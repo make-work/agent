@@ -665,7 +665,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
     }
 
     /// In-memory change marker; never encoded or used for durable equality.
-    package var activityRevision = UUID()
+    package private(set) var activityRevision = UUID()
     /// Durable for compacted turns; rebuildable cache for full turns.
     public var collapsedSummary: AgentTranscriptGroupedHistorySummary?
     public var quietLocal: AgentTranscriptQuietLocalSpan?

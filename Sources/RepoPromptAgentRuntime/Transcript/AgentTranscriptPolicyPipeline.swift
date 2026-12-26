@@ -24,10 +24,13 @@ package enum AgentTranscriptPolicyPipeline {
     }
 
     /// Storage needs the sanitized transcript and its saved summaries. Only presentation needs rows and anchors.
-    package static func persistedTranscript(from transcript: AgentTranscript) -> AgentSanitizedTranscriptMetrics {
+    package static func persistedTranscript(
+        from transcript: AgentTranscript, cache: AgentToolResultPersistencePolicy.StorageCache? = nil
+    ) -> AgentSanitizedTranscriptMetrics {
         let compacted = AgentTranscriptCompactor.compact(transcript)
-        let truncated = AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(compacted)
-        let sanitized = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(truncated)
+        let sanitized = cache?.sanitize(compacted) ?? AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(
+            AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(compacted)
+        )
         return .init(
             transcript: AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(in: sanitized.transcript),
             sanitizedActivityCount: sanitized.sanitizedActivityCount,

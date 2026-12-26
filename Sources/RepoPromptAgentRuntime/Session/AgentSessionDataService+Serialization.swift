@@ -203,7 +203,7 @@ package extension AgentSessionDataService {
                 }
             }
             if let transcript = stored.transcript {
-                stored.transcript = AgentTranscriptIO.persistedTranscript(transcript)
+                stored.transcript = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript, cache: session.storageCache).transcript
             }
         }
         stored.items = []

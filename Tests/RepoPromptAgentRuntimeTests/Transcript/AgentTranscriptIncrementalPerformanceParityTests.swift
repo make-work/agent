@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
@@ -56,6 +57,60 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             XCTAssertEqual(try encoder.encode(saved), try encoder.encode(expected))
             _ = AgentTranscriptProjectionBuilder.build(from: saved)
             XCTAssertEqual(builds, 1, "Explicit presentation must still build the projection")
+        }
+
+        @AgentSessionActor
+        func testLiveSavesReuseOnlyUnchangedCompletedActivitiesAndPreserveBytes() async throws {
+            let session = AgentTabSession(tabID: UUID())
+            let workspaceID = UUID(), sessionID = UUID()
+            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+            var items = makeMultiTurnItems(turnCount: 80)
+            let image = AgentFileAttachment(source: .localFile(path: "/fixture/chart.png"))
+            items[items.count - 4].attachments = [image]
+            let longResult = #"{"content":"\#(String(repeating: "x", count: 81000))","display_path":"big.txt","total_lines":1,"first_line":1,"last_line":1}"#
+            for offset in [2, 18] {
+                let index = items.count - offset
+                items[index].toolResultJSON = longResult
+                items[index].text = longResult
+            }
+            var input = AgentTranscriptIO.importLegacyItems(items, terminalState: .completed)
+            let counts = AgentTranscriptProjectionBuilder.projectionCounts(for: input)
+            var payload = AgentSessionPayloadBuilder.makePayload(
+                session: session, sessionID: sessionID, workspaceID: workspaceID, name: "Storage",
+                snapshot: .init(transcript: input, projectionCounts: counts, canonicalVisibleRowCount: counts.canonicalVisibleRowCount, lastUserMessageAt: nil)
+            )
+            let service = AgentSessionDataService()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let initial = await service.sessionPreparedForStorage(payload, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: payload.itemCount)
+            XCTAssertTrue(initial.transcript?.turns.contains { $0.retentionTier != .full } == true)
+            XCTAssertEqual(initial.transcript?.turns.last?.request?.attachments, [image])
+            let repeatSave = AgentTranscriptPolicyPipeline.persistedTranscript(from: input, cache: payload.storageCache)
+            XCTAssertGreaterThan(repeatSave.reusedTurnCount, 1)
+            XCTAssertEqual(repeatSave.sanitizedActivityCount, 0)
+
+            // Same turn, activity IDs and item count. Only the last result changed.
+            let last = input.turns.count - 1
+            let index = try XCTUnwrap(input.turns[last].responseSpans[0].activities.firstIndex { $0.itemKind == .toolResult })
+            let failedResult = #"{"status":"failed","exit_code":1}"#
+            input.turns[last].responseSpans[0].activities[index].text = failedResult
+            input.turns[last].responseSpans[0].activities[index].toolExecution?.resultJSON = failedResult
+            input.turns[last].responseSpans[0].activities[index].toolExecution?.toolIsError = true
+            input.turns[last].responseSpans[0].activities[index].toolExecution?.status = .failed
+            payload.transcript = input
+            let edited = AgentTranscriptPolicyPipeline.persistedTranscript(from: input, cache: payload.storageCache)
+            XCTAssertEqual(edited.reusedTurnCount, repeatSave.reusedTurnCount - 1)
+            XCTAssertGreaterThan(edited.sanitizedActivityCount, 0)
+            XCTAssertLessThanOrEqual(edited.sanitizedActivityCount, 2)
+            var uncached = payload
+            uncached.storageCache = nil
+            let expected = await service.sessionPreparedForStorage(uncached, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: payload.itemCount)
+            let actual = await service.sessionPreparedForStorage(payload, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: payload.itemCount)
+            XCTAssertNotEqual(try encoder.encode(initial), try encoder.encode(expected))
+            XCTAssertEqual(try encoder.encode(actual), try encoder.encode(expected))
+            XCTAssertEqual(try encoder.encode(edited.transcript), try encoder.encode(XCTUnwrap(expected.transcript)))
+            session.installPersistentSessionBinding(nil)
+            XCTAssertNil(payload.storageCache)
         }
 
         func testPersistenceParsesEachRepeatedPayloadOnceBeyondFirstCacheWindow() throws {
