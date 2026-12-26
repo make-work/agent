@@ -74,7 +74,11 @@ var repoPromptAppDependencies: [Target.Dependency] = [
 
 var repoPromptAppSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug)),
-    .enableUpcomingFeature("BareSlashRegexLiterals")
+    .enableUpcomingFeature("BareSlashRegexLiterals"),
+    // Swift 5 mode only warns about code that runs on the wrong actor. The messages without a group
+    // are checked by Scripts/modularization_ci_build.py.
+    .treatWarning("ActorIsolatedCall", as: .error),
+    .treatWarning("ConformanceIsolation", as: .error)
 ]
 
 var repoPromptSettingsCoreSwiftSettings: [SwiftSetting] = [

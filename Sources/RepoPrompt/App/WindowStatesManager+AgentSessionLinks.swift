@@ -466,9 +466,6 @@ extension WindowStatesManager {
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         runID: UUID
     ) async -> Bool {
-        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
-              GlobalSettingsStore.sharedSessionSettings().allowsSelfWakeConfiguration()
-        else { return false }
         let resolution = await AgentSessionActor.run {
             canListSelfConfigureWakeOnSessionActor(for: endpoint, runID: runID)
         }

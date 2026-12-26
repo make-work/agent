@@ -90,11 +90,11 @@ enum WindowStateCompositionFactory {
     static func make(
         windowID: Int,
         sharedMCPService: MCPService,
-        windowRegistry: WindowStatesManager = .shared,
+        windowRegistry: WindowStatesManager? = nil,
         deferWindowTools: Bool = false,
         restoredToolsRequest: Bool? = nil,
         restoredToolsExplicitlyDisabled: Bool = false,
-        settingsStore: GlobalSettingsStore = .shared,
+        settingsStore: GlobalSettingsStore? = nil,
         domainRuntime: MCPDomainRuntime? = nil,
         contextBuilderProviderFactory: ContextBuilderAgentViewModel.ProviderFactory? = nil,
         keyManager injectedKeyManager: KeyManager? = nil,
@@ -110,6 +110,8 @@ enum WindowStateCompositionFactory {
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
         visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
     ) -> WindowStateComposition {
+        let windowRegistry = windowRegistry ?? .shared
+        let settingsStore = settingsStore ?? .shared
         WorkspaceContextStartupInstrumentation.install(AppWorkspaceStartupEventRecorder())
         WorkspaceExternalReadWorkHooks.install(AppWorkspaceExternalReadWorkRecorder())
         VCSAppIntegration.installHooks()

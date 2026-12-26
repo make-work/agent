@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 from modularization_ci_artifact import test_source_hashes
@@ -18,6 +19,7 @@ import hashlib
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / 'docs/migrations/build-modularization/build-ratchets.json'
+KNOWN_ISOLATION = ROOT / 'docs/migrations/build-modularization/known-isolation-warnings.txt'
 APP_WARNING = re.compile(r'(?:^|[/ ])(Sources/RepoPrompt/[^:\n]+\.swift):(\d+):(\d+): warning: (.+)')
 DURATION = re.compile(r'\b(\d+)ms\b')
 ANSI_CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
@@ -26,6 +28,8 @@ SOURCE_WARNING = re.compile(
 # Swift's diagnostic-group links are OSC 8 hyperlinks: ESC ] 8 ; ; url ST.
 ANSI_OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 TYPECHECK_TIMING = re.compile(r'took \d+ms to type-check')
+ISOLATION_WARNING = re.compile(
+    r'can ?not be (?:referenced|mutated|accessed|called) from|loses global actor|#(?:ActorIsolatedCall|ConformanceIsolation)\]')
 FIRST_PARTY_ROOTS = ('Sources/', 'Tests/', 'Packages/')
 
 
@@ -127,6 +131,30 @@ def write_timing_report(root: Path, durations: dict, baseline: dict, enforce: bo
     destination.write_text(json.dumps(report, sort_keys=True) + '\n', encoding='utf-8')
 
 
+def report_isolation_warnings(warnings: set[tuple[str, str, str, str]]) -> bool:
+    """True when Sources has an isolation warning that KNOWN_ISOLATION doesn't list.
+
+    Swift 5 mode only warns when code reaches another actor's state without waiting for it.
+    """
+    known = Counter(line for line in KNOWN_ISOLATION.read_text(encoding='utf-8').splitlines()
+                    if line and not line.startswith('#'))
+    found = Counter(f"{path}: {message.split('; this is an error')[0]}" for path, _, _, message in warnings
+                    if path.startswith('Sources/') and ISOLATION_WARNING.search(message))
+    for line in sorted((known - found).elements()):
+        print(f'known isolation warning not seen in this build; remove it if this was a full build: {line}', flush=True)
+    new = sorted((found - known).elements())
+    for line in new:
+        print(f'::error::new isolation warning: {line}', flush=True)
+    return bool(new)
+
+
+def check_log(log: Path) -> int:
+    """Check the isolation warnings in the saved output of a full build in this checkout."""
+    with log.open(encoding='utf-8', errors='replace') as lines:
+        warnings = {warning for line in lines if (warning := first_party_warning(line, ROOT))}
+    return 1 if report_isolation_warnings(warnings) else 0
+
+
 def main() -> int:
     invalidate_build_identity(ROOT)
     ratchets = json.loads(BASELINE.read_text(encoding='utf-8'))
@@ -158,6 +186,7 @@ def main() -> int:
     write_timing_report(ROOT, durations, baseline, enforce_timing, code, warnings, warning_budget)
     if code:
         return code
+    isolation_regressed = report_isolation_warnings(warnings)
     warnings_regressed = report_warning_ratchet(warnings, warning_budget)
     counts = timing_counts(durations)
     print(f'type-check ratchet: app bodies >=1000ms {counts["function_body"]}/{baseline["function_bodies_1000ms"]}; '
@@ -172,7 +201,7 @@ def main() -> int:
     if warnings_regressed and enforce_timing:
         print('warning ratchet regressed: fix the new first-party warnings '
               '(lower first_party_unique in build-ratchets.json after a verified cleanup)', file=sys.stderr)
-    if (regressed or warnings_regressed) and enforce_timing:
+    if isolation_regressed or ((regressed or warnings_regressed) and enforce_timing):
         return 1
     if regressed:
         print('::warning::type-check timing exceeds baseline (report-only on this run)', flush=True)
@@ -210,4 +239,4 @@ def main() -> int:
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(check_log(Path(sys.argv[1])) if len(sys.argv) > 1 else main())

@@ -113,7 +113,7 @@ package final class OracleBackgroundInvocationRegistry {
     package let availabilityChanges = PassthroughSubject<Owner, Never>()
 
     package static let activeLimit = 4
-    package static let inactiveSessionLimit = 64
+    package nonisolated static let inactiveSessionLimit = 64
     package static let inactiveProcessLimit = 256
 
     fileprivate struct SessionKey: Hashable {

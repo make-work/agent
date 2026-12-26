@@ -266,12 +266,12 @@ final class WorkspaceFilesViewModel: ObservableObject {
     init(
         alwaysReadableHomeDirectoryURL: URL? = nil,
         workspaceFileContextStore: WorkspaceFileContextStore,
-        settingsStore: GlobalSettingsStore = .shared,
+        settingsStore: GlobalSettingsStore? = nil,
         defaultApplicationOpener: DefaultApplicationOpener = .system,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
         self.restorePerfRecorder = restorePerfRecorder
-        self.settingsStore = settingsStore
+        self.settingsStore = settingsStore ?? .shared
         self.alwaysReadableHomeDirectoryURL = (alwaysReadableHomeDirectoryURL ?? FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL
         self.workspaceFileContextStore = workspaceFileContextStore
         fileStoreSubject = CurrentValueSubject(workspaceFileContextStore)

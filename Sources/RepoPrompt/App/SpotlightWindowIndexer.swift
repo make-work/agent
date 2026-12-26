@@ -1106,7 +1106,7 @@ protocol WindowStatesSpotlightObserving: AnyObject {
 
 @MainActor
 final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
-    static let flushDelay: TimeInterval = 0.2
+    nonisolated static let flushDelay: TimeInterval = 0.2
 
     private struct CatalogWindowState: Equatable {
         let activeWorkspaceID: UUID?

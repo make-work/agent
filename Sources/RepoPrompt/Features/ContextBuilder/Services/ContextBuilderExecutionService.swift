@@ -17,9 +17,10 @@ enum ContextBuilderExecutionService {
     /// including a follow-up answer, waits for it to end and tells the caller why, even if the
     /// request ignored the cancellation and finished.
     static func whileSwitchedOn<T: Sendable>(
-        settings: GlobalSettingsStore = .shared,
+        settings: GlobalSettingsStore? = nil,
         operation: @escaping @MainActor () async throws -> T
     ) async throws -> T {
+        let settings = settings ?? .shared
         if let refusal = settings.optionalFeatures().refusal(for: .contextBuilder) {
             throw MCPError.invalidRequest(refusal)
         }

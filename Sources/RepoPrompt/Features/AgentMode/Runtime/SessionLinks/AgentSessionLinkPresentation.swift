@@ -131,9 +131,9 @@ final class AgentSessionLinkPresentation: ObservableObject {
         let eligibleCountBySession: [UUID: Int]
     }
 
-    @Published private(set) var scopeSnapshot: ScopeSnapshot
-    @Published private(set) var confirmationSnapshot: ConfirmationSnapshot
-    @Published private(set) var linkSnapshot: LinkSnapshot
+    @Published private(set) var scopeSnapshot = ScopeSnapshot()
+    @Published private(set) var confirmationSnapshot = ConfirmationSnapshot()
+    @Published private(set) var linkSnapshot = LinkSnapshot()
     private(set) var sidebarOversightSnapshot: SidebarOversightSnapshot
     private var sidebarObserverIndex: SidebarObserverIndex?
     private nonisolated let sidebarOversightSnapshotLock: OSAllocatedUnfairLock<SidebarOversightSnapshot>
@@ -142,15 +142,7 @@ final class AgentSessionLinkPresentation: ObservableObject {
         sidebarOversightSnapshotLock.withLock { $0 }
     }
 
-    nonisolated init(
-        scopeSnapshot: ScopeSnapshot = ScopeSnapshot(),
-        confirmationSnapshot: ConfirmationSnapshot = ConfirmationSnapshot(),
-        linkSnapshot: LinkSnapshot = LinkSnapshot(),
-        sidebarOversightSnapshot: SidebarOversightSnapshot = SidebarOversightSnapshot()
-    ) {
-        _scopeSnapshot = Published(initialValue: scopeSnapshot)
-        _confirmationSnapshot = Published(initialValue: confirmationSnapshot)
-        _linkSnapshot = Published(initialValue: linkSnapshot)
+    nonisolated init(sidebarOversightSnapshot: SidebarOversightSnapshot = SidebarOversightSnapshot()) {
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
         sidebarOversightSnapshotLock = OSAllocatedUnfairLock(initialState: sidebarOversightSnapshot)
     }

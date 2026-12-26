@@ -702,13 +702,13 @@ extension AgentSessionRuntimeHost {
     func w25DiscardFreshFirstSendDestinationIfPossible(
         _ tabID: UUID, claim: AgentSessionComposerSubmitClaim,
         isPinned: Bool, wasPresented: Bool, hasCarrier: Bool,
-        closeCarrier: (@escaping () -> Bool) async -> Void, removeUncarriedSession: () async -> Void, focusSource: @Sendable (UUID) async -> Void
+        closeCarrier: (@escaping @Sendable () async -> Bool) async -> Void, removeUncarriedSession: () async -> Void, focusSource: @Sendable (UUID) async -> Void
     ) async {
         let sourceTabID = claim.attempt.sourceTabID
         guard claim.scope === scope, tabID != sourceTabID, let session = scope.sessions[tabID],
               claim.cancellation.destination == nil || claim.cancellation.destination === session
         else { return }
-        func ownsDiscard() -> Bool {
+        @AgentSessionActor @Sendable func ownsDiscard() -> Bool {
             claim.scope === scope && scope.sessions[tabID] === session && w25IsFreshFirstSendDestination(session)
                 && session.draftText.isEmpty && !isPinned
         }
@@ -776,7 +776,7 @@ extension AgentSessionRuntimeHost {
         let admitWorktree: @Sendable (UUID) async throws -> AgentSessionWorktreeRuntime.Admission
         let sessionName: @Sendable (UUID) async -> String
         let discardInfo: @Sendable (UUID) async -> (current: Bool, pinned: Bool, hasCarrier: Bool, wasPresented: Bool)
-        let closeCarrier: @Sendable (UUID, @escaping () -> Bool) async -> Void
+        let closeCarrier: @Sendable (UUID, @escaping @Sendable () async -> Bool) async -> Void
         let removeUncarriedSession: @Sendable (UUID) async -> Void
         let focusSource: @Sendable (UUID) async -> Void
     }

@@ -1387,12 +1387,14 @@ extension PromptViewModel {
     func closeComposeTab(
         _ id: UUID,
         deletionOrigin: AgentSessionDeletionOrigin = .current,
-        isMutationContextCurrent: (@MainActor () -> Bool)? = nil
+        isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
+        postPreflightAsyncValidation: (@Sendable () async -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
         await AgentSessionDeletionOrigin.currentTaskLocal.withValue(deletionOrigin) {
             await removeComposeTabs(
                 withIDs: [id],
-                isMutationContextCurrent: isMutationContextCurrent
+                isMutationContextCurrent: isMutationContextCurrent,
+                postPreflightAsyncValidation: postPreflightAsyncValidation
             )
         }
     }

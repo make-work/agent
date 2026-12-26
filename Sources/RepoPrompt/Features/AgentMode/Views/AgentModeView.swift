@@ -1204,7 +1204,7 @@ struct AgentSessionRestorationRecoveryView: View {
         observesTranscriptStore = true
         self.viewModel = viewModel
         self.onRemove = onRemove
-        _observedNotice = State(initialValue: session.restorationRecoveryNotice)
+        _observedNotice = State(initialValue: viewModel.ui.transcript.restorationRecoveryNotice(for: tabID))
     }
 
     private var displayedNotice: AgentSessionRestorationRecoveryNotice? {

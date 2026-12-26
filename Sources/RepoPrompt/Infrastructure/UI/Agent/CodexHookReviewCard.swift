@@ -34,12 +34,12 @@ struct CodexHookReviewCard: View {
 
     init(
         request: AgentCodexHookReviewRequest,
-        settingsInvalidationSource: GlobalSettingsStore = .shared,
+        settingsInvalidationSource: GlobalSettingsStore? = nil,
         isStrictModeEnabled: @escaping () -> Bool,
         onDecision: @escaping (AgentCodexHookReviewDecision) async throws -> Void
     ) {
         self.request = request
-        _settingsInvalidationSource = ObservedObject(wrappedValue: settingsInvalidationSource)
+        _settingsInvalidationSource = ObservedObject(wrappedValue: settingsInvalidationSource ?? .shared)
         self.isStrictModeEnabled = isStrictModeEnabled
         self.onDecision = onDecision
         _state = State(initialValue: CodexHookReviewCardState(interactionID: request.id))

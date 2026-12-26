@@ -668,7 +668,7 @@ public class APISettingsViewModel: ObservableObject {
         codexModelPollingService: CodexModelPollingService = .shared,
         cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
-        codexSessionFence: CodexManagedSessionFence = .shared,
+        codexSessionFence: CodexManagedSessionFence? = nil,
         codexExecutablePreflight: @escaping @MainActor @Sendable (CLIProcessLogCollector?) async -> CodexProviderHelpers.CodexExecutableResolution = { collector in
             await CodexProviderHelpers.preflightCodexExecutable(logCollector: collector)
         },
@@ -677,18 +677,18 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
-        featureSettings: GlobalSettingsStore = .shared
+        featureSettings: GlobalSettingsStore? = nil
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
-        self.featureSettings = featureSettings
+        self.featureSettings = featureSettings ?? .shared
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery
-        self.codexSessionFence = codexSessionFence
+        self.codexSessionFence = codexSessionFence ?? .shared
         self.codexExecutablePreflight = codexExecutablePreflight
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin

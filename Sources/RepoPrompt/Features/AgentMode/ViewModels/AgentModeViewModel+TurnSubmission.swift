@@ -194,13 +194,20 @@ extension AgentModeViewModel {
         )
     }
 
-    private func w25CloseCarrier(tabID: UUID, host: AgentSessionRuntimeHost, isCurrent: @escaping () -> Bool) async {
+    /// `isCurrent` asks the session on its own actor, last before the tab goes. The check on the main
+    /// actor covers what the user can still type or attach until then.
+    private func w25CloseCarrier(
+        tabID: UUID, host: AgentSessionRuntimeHost, isCurrent: @escaping @Sendable () async -> Bool
+    ) async {
         guard runtimeHost === host else { return }
         _ = await promptManager?.closeComposeTab(
             tabID, deletionOrigin: .automaticDiscard,
             isMutationContextCurrent: { [weak self] in
-                self?.runtimeHost === host && self?.workspaceManager?.composeTab(with: tabID)?.isPinned != true && isCurrent()
-            }
+                let draft = host.w25CachedDraftState(for: tabID)
+                return self?.runtimeHost === host && self?.workspaceManager?.composeTab(with: tabID)?.isPinned != true
+                    && draft.snapshot.text.isEmpty && draft.pendingAttachments.isEmpty && draft.pendingTaggedFiles.isEmpty
+            },
+            postPreflightAsyncValidation: isCurrent
         )
     }
 

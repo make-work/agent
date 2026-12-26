@@ -58,14 +58,14 @@ struct AgentRequestUserInputCard: View {
     init(
         request: AgentRequestUserInputRequest,
         allowsRememberedDecision: Bool = true,
-        pendingFocusStore: AgentRunInteractionUIStore = .inertFocusSource,
+        pendingFocusStore: AgentRunInteractionUIStore? = nil,
         pendingFocusTabID: UUID? = nil,
         onSubmit: @escaping (AgentRequestUserInputResponse) -> Void,
         onStop: @escaping () -> Void
     ) {
         self.request = request
         self.allowsRememberedDecision = allowsRememberedDecision
-        self.pendingFocusStore = pendingFocusStore
+        self.pendingFocusStore = pendingFocusStore ?? .inertFocusSource
         self.pendingFocusTabID = pendingFocusTabID
         self.onSubmit = onSubmit
         self.onStop = onStop

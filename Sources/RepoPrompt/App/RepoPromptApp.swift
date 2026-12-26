@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Logging
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
@@ -92,14 +93,15 @@ struct RepoPromptSwiftUIApp: App {
         // Start decoding the canonical MCP tool catalog early, off the main thread.
         MCPCanonicalToolSchemaCache.startPreparing()
 
-        AgentSessionDataServiceAppIntegration.installHooks()
+        AgentSessionDataServiceAppIntegration.installDataServiceHooks()
         AgentSessionDataService.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         AgentSessionDataService.shared.installPerfRecorder(AppAgentModePerfRecorder())
         AgentRunCoordinator.shared.installPerfRecorder(AppAgentModePerfRecorder())
         AIProviderFactory.installPerfRecorder(AppAgentModePerfRecorder())
-        AgentSessionDeletionRegistry.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
-        Task {
-            await AgentSessionLinkRuntimeBridge.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
+        Task { @AgentSessionActor in
+            AgentSessionDataServiceAppIntegration.installHooks()
+            AgentSessionDeletionRegistry.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
+            AgentSessionLinkRuntimeBridge.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         }
 
         ProcessDebugLogging.log(

@@ -39,7 +39,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #endif
     }
 
-    static let slashSkillSuggestionLimit = 6
+    nonisolated static let slashSkillSuggestionLimit = 6
 
     typealias CodexControllerFactory = (
         _ runID: UUID,
@@ -1483,7 +1483,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         applyEditsApprovalStore: ApplyEditsApprovalStore = .shared,
         clearConsumedAttachmentsAfterProviderConsumption: Bool = true,
         skillCatalog: AgentSkillCatalog? = nil,
-        modelRouterSettingsStore: GlobalSettingsStore = .shared,
+        modelRouterSettingsStore: GlobalSettingsStore? = nil,
         usesProductionAgentDefaultsAndModelPolling: Bool = true,
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
@@ -1501,7 +1501,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
         self.oracleViewModel = oracleViewModel
         self.applyEditsApprovalStore = applyEditsApprovalStore
-        self.modelRouterSettingsStore = modelRouterSettingsStore
+        self.modelRouterSettingsStore = modelRouterSettingsStore ?? .shared
         self.catalogDiagnosticsSink = catalogDiagnosticsSink
         self.restorePerfRecorder = restorePerfRecorder
         self.perfRecorder = perfRecorder
@@ -1566,7 +1566,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         ui.screenUpdates.shown
             .sink { [weak self] in self?.flushPendingUIRefresh() }
             .store(in: &cancellables)
-        modelRouterSettingsStore.objectWillChange
+        self.modelRouterSettingsStore.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in

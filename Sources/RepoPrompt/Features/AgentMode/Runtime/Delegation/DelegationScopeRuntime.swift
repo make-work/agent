@@ -1222,7 +1222,7 @@ final class DelegationScopeRuntime {
         return bound.count == 1 ? bound[0] : nil
     }
 
-    private func explicitPresentationWindow(tabID: UUID, sessionID: UUID) -> WindowState? {
+    func explicitPresentationWindow(tabID: UUID, sessionID: UUID) -> WindowState? {
         guard let presentation = Self.loadedPresentation(forTab: tabID, in: windows()),
               presentation.sessionID == sessionID
         else { return nil }

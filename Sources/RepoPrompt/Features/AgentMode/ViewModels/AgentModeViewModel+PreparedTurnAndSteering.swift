@@ -285,7 +285,6 @@ extension AgentModeViewModel {
         preparedTaggedInput: String? = nil,
         consumesComposerState: Bool = true,
         rowID: UUID? = nil,
-        mayStillSend: (@MainActor () -> Bool)? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
     ) async -> UserTurnSubmissionResult {
@@ -297,7 +296,7 @@ extension AgentModeViewModel {
             managedTurn: managedTurn, delegationDecisionBatch: delegationDecisionBatch, stopFence: stopFence,
             isLocalComposerInput: isLocalComposerInput, remoteInterviewFirst: remoteInterviewFirst, providerSwitchPreparation: providerSwitchPreparation,
             providerSwitchClaim: providerSwitchClaim, preparedTaggedInput: preparedTaggedInput, consumesComposerState: consumesComposerState,
-            rowID: rowID, mayStillSend: mayStillSend, scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission,
+            rowID: rowID, scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission,
             waitingInstructionReceipt: waitingInstructionReceipt,
             bridge: w25PreparedTurnBridge
         )

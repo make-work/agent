@@ -47,7 +47,7 @@ actor AntigravityRuntimeManager {
         download: @escaping @Sendable (URL) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(from: $0) },
         extractArchive: @escaping @Sendable (URL, URL) async throws -> Void = { try await AntigravityRuntimeManager.unzip($0, into: $1) }
     ) {
-        self.root = root ?? MCPFilesystemIdentity.current.applicationSupportRootURL(fileManager: fileManager)
+        self.root = root ?? MCPFilesystemIdentity.current.applicationSupportRootURL()
             .appendingPathComponent("Runtimes/antigravity", isDirectory: true)
         self.download = download
         self.extractArchive = extractArchive

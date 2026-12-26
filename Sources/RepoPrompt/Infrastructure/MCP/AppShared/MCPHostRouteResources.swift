@@ -11,13 +11,13 @@ import RepoPromptWorkspaceContext
 @AgentSessionActor
 protocol MCPDiscoveryRegistration: AnyObject {
     var policyID: UUID? { get }
-    var toolSupport: MCPRouteToolSupport { get }
+    var toolSupport: MCPRouteToolSupport { get async }
     func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool
     func blocksSettlement(of owner: ObjectIdentifier) -> Bool
     func validatedLookup() async throws -> WorkspaceLookupContext
     func execute(name: String, args: [String: Value], invocation: ToolInvocationContext) async throws -> Value
-    func didCommit(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt)
-    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool
+    func didCommit(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt) async
+    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) async -> Bool
 }
 
 /// Concrete route resources, independent of a server/presentation VM. DomainRoutingCoordinator
@@ -576,7 +576,7 @@ final class MCPHostRouteResources {
         connectionID: UUID,
         receipt: MCPRunRoutingCleanupReceipt
     ) async {
-        contextBuilderRuns[runID]?.didCommit(connectionID: connectionID, receipt: receipt)
+        await contextBuilderRuns[runID]?.didCommit(connectionID: connectionID, receipt: receipt)
     }
 
     func detachDiscoveryRun(
@@ -585,7 +585,7 @@ final class MCPHostRouteResources {
         close: MCPConnectionCloseContext,
         delivery: MCPResponseDeliverySnapshot?
     ) async -> Bool? {
-        contextBuilderRuns[runID]?.detach(connectionID: connectionID, close: close, delivery: delivery)
+        await contextBuilderRuns[runID]?.detach(connectionID: connectionID, close: close, delivery: delivery)
     }
 
     func canonicalHostWorkflowIsParented(
@@ -1103,11 +1103,11 @@ final class MCPHostRouteResources {
         return catalogRouteToolSupport ?? .none
     }
 
-    private func activeDiscoveryToolSupport(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt?) -> MCPRouteToolSupport {
+    private func activeDiscoveryToolSupport(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt?) async -> MCPRouteToolSupport {
         guard let receipt, receipt.routeOwner === self, !receipt.mappingOwnership.isConsumed,
               let registration = discoveryRun(.init(connectionID: connectionID, clientName: nil, windowID: identity.routeID)),
               registration.policyID == receipt.policyID else { return .none }
-        return registration.toolSupport
+        return await registration.toolSupport
     }
 
     nonisolated func hasActiveCatalog() async -> Bool {

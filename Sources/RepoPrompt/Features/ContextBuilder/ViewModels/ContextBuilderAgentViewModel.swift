@@ -54,7 +54,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         /// Opt-in, invocation-scoped counters for isolated tests and separately approved live diagnostics.
         /// No callbacks, provider substitution, path payloads, or routing/admission authority.
         @MainActor
-        final class StartupObservationForTesting: CustomStringConvertible {
+        final class StartupObservationForTesting: @MainActor CustomStringConvertible {
             let windowID: Int
             let workspaceID: UUID
             let tabID: UUID
@@ -635,7 +635,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         workspaceManager: WorkspaceManagerViewModel,
         mcpServer: MCPServerViewModel,
         oracleViewModel: OracleViewModel,
-        settingsManager: GlobalSettingsStore = .shared,
+        settingsManager: GlobalSettingsStore? = nil,
         providerFactory: ProviderFactory? = nil,
         codexModelPollingService: CodexModelPollingService = .shared,
         automaticModelPollingEnabled: Bool = true,
@@ -648,6 +648,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         self.workspaceManager = workspaceManager
         self.mcpServer = mcpServer
         self.oracleViewModel = oracleViewModel
+        let settingsManager = settingsManager ?? .shared
         self.settingsManager = settingsManager
         self.codexModelPollingService = codexModelPollingService
         self.automaticModelPollingEnabled = automaticModelPollingEnabled
