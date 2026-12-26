@@ -60,56 +60,20 @@ extension OracleViewModel {
     /// Edits a user message and resends the conversation from that point.
     /// If the message being edited is not the last user message, forks the chat.
     @MainActor
-    func editAndResendMessage(messageId: UUID, newContent: String) async {
-        guard !newContent.isEmpty else { return }
-        guard let session = currentSession,
-              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
-        let liveMessages = messageStore[session.id] ?? messages
+    func editAndResendMessage(messageId: UUID, newContent: String, in sessionID: UUID) async -> Bool {
+        guard !newContent.isEmpty, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+              !Task.isCancelled, currentSession?.id == sessionID, sessionSwitchInProgressID == nil, !isSessionStreaming(sessionID),
+              let history = messageStore[sessionID],
+              let index = history.firstIndex(where: { $0.id == messageId }), history[index].isUser else { return false }
 
-        // Find the message to edit
-        guard let messageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find message to edit")
-            return
+        if index > 0, index < history.count - 1 {
+            // Editing in the middle forks the prefix. Never fall back to the focused session.
+            guard let forkID = await forkChatSession(from: history[index - 1].id, in: sessionID) else { return false }
+            return await sendMessage(newContent, sessionID: forkID) != nil
         }
 
-        let messageToEdit = liveMessages[messageIndex]
-        guard messageToEdit.isUser else {
-            print("Error: Can only edit user messages")
-            return
-        }
-
-        // Check if there are messages after this one
-        let hasSubsequentMessages = messageIndex < liveMessages.count - 1
-        // A fork has its own conversation. An in-place edit needs this transcript to be idle.
-        if !hasSubsequentMessages || messageIndex == 0 {
-            guard OracleHistoryAdmission.shared.activeTurn(for: session.id) == nil else { return }
-        }
-
-        if hasSubsequentMessages {
-            if messageIndex == 0 {
-                // If editing the first message, just remove it and all subsequent messages
-                // No need to fork - we're essentially restarting the chat
-                let removedIds = messageStore[session.id]?.map(\.id) ?? []
-                withSessionMessages(session.id) { $0.removeAll() }
-                for id in removedIds {
-                    sessionIDByMessageId.removeValue(forKey: id)
-                }
-            } else {
-                // Fork to the message BEFORE the one we're editing
-                // This way the forked chat will end right before the message we want to replace
-                let previousMessageId = liveMessages[messageIndex - 1].id
-                await forkChatSession(from: previousMessageId)
-            }
-        } else {
-            // Just editing the last message - remove it so we can replace it
-            withSessionMessages(session.id) { msgs in
-                msgs.removeAll { $0.id == messageId }
-            }
-            sessionIDByMessageId.removeValue(forKey: messageId)
-        }
-
-        // Send the edited message (this creates a new user message and gets AI response)
-        await sendMessage(newContent)
+        guard OracleHistoryAdmission.shared.activeTurn(for: sessionID) == nil else { return false }
+        return await sendMessage(newContent, sessionID: sessionID, replacingUserMessageID: messageId) != nil
     }
 
     func validatedOverrideAIMessage(
@@ -194,7 +158,8 @@ extension OracleViewModel {
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil,
         backgroundJob: OracleBackgroundInvocationRegistry.Job? = nil,
         backgroundLaneIndex: Int = 0,
-        reservedTurn: OracleHistoryAdmission.Turn? = nil
+        reservedTurn: OracleHistoryAdmission.Turn? = nil,
+        replacingUserMessageID: UUID? = nil
     ) async -> UUID? {
         guard !newUserMessage.isEmpty, contextBuilderScope?.isLive != false else { return nil }
         _ = true
@@ -213,7 +178,8 @@ extension OracleViewModel {
         if backgroundJob == nil, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
         let admission = OracleHistoryAdmission.shared
         if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
-            guard incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
+            guard replacingUserMessageID == nil, incumbent.origin == .physical(ObjectIdentifier(self)),
+                  physicalOracleWork[incumbent.queryID] != nil else { return nil }
             if finalizingAIResponses.contains(incumbent.queryID) || activeQueryId(for: targetSessionID) != incumbent.queryID {
                 try? await waitForOracleTurnFinalization(incumbent.queryID)
             } else {
@@ -274,6 +240,16 @@ extension OracleViewModel {
         defer {
             if !publishedQuery, reservedTurn == nil { admission.finishTurn(turn) }
         }
+        // Do not truncate an edit until this turn is admitted. Replacing the first
+        // user message restarts the conversation, while the last replaces one row.
+        var replaceFrom: Int?
+        if let replacingUserMessageID {
+            guard contextBuilderScope == nil, currentSessionID == targetSessionID, sessionSwitchInProgressID == nil,
+                  let history = messageStore[targetSessionID],
+                  let index = history.firstIndex(where: { $0.id == replacingUserMessageID }),
+                  history[index].isUser, index == 0 || index == history.count - 1 else { return nil }
+            replaceFrom = index
+        }
         if overrideModel == nil {
             clearMCPSessionUIState(for: targetSessionID)
         }
@@ -286,6 +262,12 @@ extension OracleViewModel {
             fileAttachments: fileAttachments
         )
         withSessionMessages(targetSessionID) { msgs in
+            if let replaceFrom {
+                for old in msgs[replaceFrom...] where sessionIDByMessageId[old.id] == targetSessionID {
+                    sessionIDByMessageId.removeValue(forKey: old.id)
+                }
+                msgs.removeSubrange(replaceFrom...)
+            }
             msgs.append(userMessage)
         }
         registerMessage(userId, sessionID: targetSessionID)

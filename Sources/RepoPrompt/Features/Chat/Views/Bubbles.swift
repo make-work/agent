@@ -306,6 +306,7 @@ private struct MiniProgressRing: View {
 
 struct MessageBubble: View {
     let message: AIChatMessage
+    let sessionID: UUID?
     @ObservedObject var viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
@@ -318,6 +319,15 @@ struct MessageBubble: View {
     @State private var showingDeleteConfirmation = false
     @State private var isHoveringFork = false // Add state for fork button hover
     @State private var isHoveringEdit = false // Add state for edit button hover
+
+    private func submitEdit() {
+        guard let sessionID else { return }
+        Task {
+            if await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText, in: sessionID) {
+                isEditingMessage = false
+            }
+        }
+    }
 
     // Edit mode state
     @State private var isEditingMessage = false
@@ -367,10 +377,7 @@ struct MessageBubble: View {
 
                             Button("") {
                                 if !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Task {
-                                        await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                        isEditingMessage = false
-                                    }
+                                    submitEdit()
                                 }
                             }
                             .keyboardShortcut(.return, modifiers: .command)
@@ -392,10 +399,7 @@ struct MessageBubble: View {
                             .buttonStyle(CustomButtonStyle())
 
                             Button {
-                                Task {
-                                    await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                    isEditingMessage = false
-                                }
+                                submitEdit()
                             } label: {
                                 HStack(spacing: 4) {
                                     Text("Submit")
@@ -516,6 +520,7 @@ struct MessageBubble: View {
                     if actionPolicy.allowsMutatingActions {
                         ForkButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringFork: $isHoveringFork
                         )
@@ -568,13 +573,15 @@ struct MessageBubble: View {
 /// Add the new ForkButtonOverlay struct
 private struct ForkButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID?
     let viewModel: OracleViewModel
     @Binding var isHoveringFork: Bool
 
     var body: some View {
         Button(action: {
+            guard let sessionID else { return }
             Task {
-                await viewModel.forkChatSession(from: message.id)
+                await viewModel.forkChatSession(from: message.id, in: sessionID)
             }
         }) {
             Image(systemName: "arrow.triangle.branch") // Fork icon
