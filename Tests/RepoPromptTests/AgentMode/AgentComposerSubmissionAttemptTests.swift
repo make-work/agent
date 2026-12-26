@@ -1170,6 +1170,38 @@ private actor SlashSuggestionRuntime: NativeAgentRuntimeControlling {
 
 @MainActor
 final class WorkflowAvailabilityTests: XCTestCase {
+    func testIncompleteWorkflowReadsKeepFavoritesUntilACompleteScanConfirmsRemoval() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "WorkflowFavorites-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let id = UUID()
+        let favorite = "custom-\(id.uuidString)"
+        let key = "AgentWorkflowStore.featuredWorkflowIDs"
+        defaults.set([favorite], forKey: key)
+        defaults.set(3, forKey: "AgentWorkflowStore.featuredDefaultsVersion")
+
+        let store = AgentWorkflowStore(workflowsDirectoryURL: directory, userDefaults: defaults)
+        XCTAssertEqual(defaults.stringArray(forKey: key), [favorite])
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let original = directory.appendingPathComponent("workflow-\(id.uuidString).md")
+        try Data([0xFF, 0xFE, 0xFF]).write(to: original)
+        try Data("Other".utf8).write(to: directory.appendingPathComponent("other.md"))
+        store.refresh()
+        XCTAssertEqual(store.customWorkflows.count, 1)
+        let other = try XCTUnwrap(store.customWorkflows.first)
+        store.toggleFeatured(other)
+        XCTAssertEqual(defaults.stringArray(forKey: key), [favorite, other.id])
+
+        try Data("Recovered".utf8).write(to: original)
+        store.refresh()
+        XCTAssertEqual(store.featuredWorkflows.map(\.id), [favorite, other.id])
+        try FileManager.default.removeItem(at: original)
+        store.refresh()
+        XCTAssertEqual(defaults.stringArray(forKey: key), [other.id])
+    }
+
     func testUnavailableWorkflowPreservesManualSelectionAndDraft() async throws {
         let fixture = try await makeFixture(presented: false)
         let vm = fixture.viewModel
