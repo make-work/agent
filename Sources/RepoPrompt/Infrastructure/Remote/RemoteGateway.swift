@@ -2,7 +2,9 @@ import AppKit
 import Combine
 import Foundation
 import OSLog
+import RepoPromptAIContracts
 import RepoPromptAgentRuntime
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 import RepoPromptSettingsCore
@@ -95,6 +97,21 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var needsLiveStateRepublish = false
     private(set) var pairingExpiryTask: Task<Void, Never>?
     private var lastPublishedSnapshot: RemoteSnapshot?
+    private struct WindowInput: Equatable {
+        let window: ObjectIdentifier
+        let scope: UUID
+        let activeWorkspace: UUID?
+        let owner: AgentModeViewModel.SessionIndexOwner?
+        let workspaceRevision: UInt64
+        let indexRevision: UInt64
+        let availability: AgentModelCatalog.AvailabilityContext
+        let agents: [AgentProviderKind]
+        let codexModels: [CodexAppServerClient.RemoteModel]
+        let acpRevision: Int
+    }
+
+    private var lastWindowInputs: [WindowInput] = []
+    private var lastLiveInputs: [UUID: [UUID: AgentSessionRuntimeStore.RemotePollSession]] = [:]
     private var deferredIdleRefresh = false
     #if DEBUG
         private(set) var test_snapshotBuildCount = 0
@@ -269,6 +286,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         finishLivePublication()
         needsLiveStateRepublish = false
         lastPublishedSnapshot = nil
+        lastWindowInputs.removeAll()
+        lastLiveInputs.removeAll()
         deferredIdleRefresh = false
         irohGeneration &+= 1
         isStarting = false
@@ -642,7 +661,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     /// Only a phone reads snapshots and events, and each read refreshes first.
     private var mayDeferSnapshot: Bool {
-        irohDiagnostics.peers.isEmpty && pairingCode == nil
+        irohDiagnostics.peers.isEmpty
     }
 
     /// A peer can bootstrap or replay before the timer notices the connection.
@@ -682,6 +701,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             let stream = await AgentSessionRuntimeStore.shared.w25ObserveWriterRunStateChanges()
             for await _ in stream {
                 guard let self, isRunning else { break }
+                guard !mayDeferSnapshot else { continue }
                 let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
                 guard await RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: windows) else { continue }
                 scheduleDetachedObservationPublish()
@@ -692,7 +712,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         eventPollTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
-                let isIdle = mayDeferSnapshot && !availabilityController.preventsIdleSleepForActiveRun
+                let isIdle = mayDeferSnapshot && pairingCode == nil && !availabilityController.preventsIdleSleepForActiveRun
                 let pollIntervalNanoseconds: UInt64 = isIdle ? 3_000_000_000 : 1_000_000_000
                 try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
                 guard !Task.isCancelled else { return }
@@ -746,12 +766,40 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             deferredIdleRefresh = true
             return
         }
+        // Read the versions before building so changes during a suspended build are seen next pass.
+        // Do not keep the index itself alive across saves.
+        let inputs = windows.map { window in
+            let agent = window.agentModeViewModel
+            return WindowInput(
+                window: ObjectIdentifier(window), scope: agent.runtimeSessionStore.id,
+                activeWorkspace: window.workspaceManager.activeWorkspaceID, owner: agent.sessionIndexOwner,
+                workspaceRevision: window.workspaceManager.workspacePublicationRevision,
+                indexRevision: agent.sessionIndexStore.sessionIndexRevision,
+                availability: agent.agentAvailabilityContext, agents: agent.availableAgents,
+                codexModels: agent.codexDynamicModels, acpRevision: agent.acpDynamicModelRevision
+            )
+        }
+        let live = await AgentSessionRuntimeStore.shared.changedRemotePollSessions(
+            scopes: windows.map(\.agentModeViewModel.runtimeSessionStore), detached: detached, previous: lastLiveInputs
+        )
+        guard generation == irohGeneration, !Task.isCancelled else { return }
+        if let previous = lastPublishedSnapshot, !deferredIdleRefresh, baselineReaders.isEmpty,
+           previous.authorization == authorizationState, inputs == lastWindowInputs, live == nil {
+            // Workflow, provider defaults and tool permissions can change independently of any chat.
+            if windows.isEmpty, detached.isEmpty { return }
+            let catalog = await DesktopRemoteCatalogService(agentModes: windows.map(\.agentModeViewModel)).remoteCatalog()
+            guard generation == irohGeneration, !Task.isCancelled else { return }
+            if catalog.workflows == previous.workflowCatalog, catalog.agents == previous.agentCatalog,
+               catalog.metadata == previous.agentCatalogMetadata { return }
+        }
         #if DEBUG
             await test_beforeLiveSnapshot?()
         #endif
         let current = await snapshot()
         guard generation == irohGeneration, !Task.isCancelled else { return }
         guard let previous = lastPublishedSnapshot else {
+            lastWindowInputs = inputs
+            if let live { lastLiveInputs = live }
             lastPublishedSnapshot = current
             deferredIdleRefresh = false
             return
@@ -869,6 +917,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         }
 
         guard generation == irohGeneration, !Task.isCancelled else { return }
+        lastWindowInputs = inputs
+        if let live { lastLiveInputs = live }
         lastPublishedSnapshot = current
         deferredIdleRefresh = false
     }
@@ -945,6 +995,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         guard bypassRunningCheck || isRunning else {
             detachedSessionObservations.removeAll()
             return []
+        }
+        guard !mayDeferSnapshot else {
+            detachedSessionObservations.removeAll()
+            return detached
         }
         let activeIDs = Set(detached.map(\.ownerIdentity))
         detachedSessionObservations = detachedSessionObservations.filter { activeIDs.contains($0.key) }

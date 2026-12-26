@@ -274,9 +274,13 @@ extension AgentSessionRuntimeHost {
         for session: AgentTabSession,
         sessionID: UUID,
         workspaceID: UUID,
-        mcpRuntime: AgentSessionMCPRuntime
+        mcpRuntime: AgentSessionMCPRuntime,
+        includeTranscript: Bool = true
     ) -> RemoteLiveSessionSnapshot {
-        let liveState = w25CurrentLiveTranscriptStateSync(for: session)
+        // A poll compares revisions only. Never rebuild or retain a transcript for that check.
+        let liveState: (transcript: AgentTranscript, mutationRevision: UInt64) = includeTranscript
+            ? w25CurrentLiveTranscriptStateSync(for: session)
+            : (.empty, session.remoteTranscriptMutationRevision &+ UInt64(bitPattern: Int64(session.sourceItemsRevision)))
         return RemoteLiveSessionSnapshot(
             sessionID: sessionID,
             tabID: session.tabID,
@@ -1422,6 +1426,52 @@ extension AgentSessionRuntimeStore {
         case .conflicting:
             return false
         }
+    }
+
+    struct RemotePollSession: Equatable {
+        let state: RemoteLiveSessionSnapshot
+        let blocked: Bool
+        let switching: Bool
+        let binding: AgentPersistentSessionBindingIdentity?
+        let detachedName: String?
+        let detachedWorkspace: String?
+        let detachedRoot: String?
+        let detachedLastUsed: Date?
+        let ephemeral: Bool?
+        let supportsPresentation: Bool?
+        let detachedAvailability: AgentModelCatalog.AvailabilityContext?
+    }
+
+    func changedRemotePollSessions(
+        scopes: [Scope],
+        detached: [RemoteDetachedCanonicalHostResolver.ResolvedWriter],
+        previous: [UUID: [UUID: RemotePollSession]]
+    ) -> [UUID: [UUID: RemotePollSession]]? {
+        var result: [UUID: [UUID: RemotePollSession]] = [:]
+        func capture(_ session: AgentTabSession, in scope: Scope, writer: RemoteDetachedCanonicalHostResolver.ResolvedWriter? = nil) {
+            guard let id = session.activeAgentSessionID else { return }
+            result[scope.id, default: [:]][session.tabID] = RemotePollSession(
+                state: AgentSessionRuntimeHost.w25RemoteLiveSessionSnapshotSync(
+                    for: session, sessionID: id, workspaceID: writer?.workspaceID ?? scope.id,
+                    mcpRuntime: scope.mcp, includeTranscript: false
+                ),
+                blocked: AgentSessionRuntimeHost.w25HasBlockingInteraction(session),
+                switching: session.pendingHandoff.providerSwitchDelivery != nil,
+                binding: session.persistentSessionBindingIdentity,
+                detachedName: writer?.resolvedDisplayName,
+                detachedWorkspace: writer?.oversightWorkspaceName ?? writer?.workspaceMetadataName,
+                detachedRoot: writer?.oversightPrimaryRoot ?? writer?.workspaceMetadataPrimaryRoot,
+                detachedLastUsed: writer?.workspaceMetadataLastUsed,
+                ephemeral: writer?.workspaceMetadataIsEphemeral,
+                supportsPresentation: writer?.workspaceMetadataSupportsPresentation,
+                detachedAvailability: writer?.modelAvailability
+            )
+        }
+        for scope in scopes where result[scope.id] == nil {
+            for session in scope.sessions.values { capture(session, in: scope) }
+        }
+        for writer in detached { capture(writer.session, in: writer.host.scope, writer: writer) }
+        return result == previous ? nil : result
     }
 
     /// Whether a listed chat is running or waiting for input. Runs exist only in loaded chats,

@@ -1198,6 +1198,27 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertEqual(ended.sessions.first { $0.sessionID == fixture.entry.id }?.runState, .completed)
     }
 
+    func testConnectedPollSkipsUnchangedChatsAndNoticesTranscriptAndIndexChanges() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 30)
+        let gateway = fixture.gateway
+        await gateway.test_publishLiveStateChanges()
+        for _ in 0 ..< 5 { await gateway.test_publishLiveStateChanges() }
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+
+        let session = fixture.session
+        await AgentSessionActor.run { session.transcript = .empty }
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+
+        fixture.updateRunningEntry(in: 0) { $0.name = "Changed online" }
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
+        let events = await gateway.test_replayEvents(after: 0)
+        XCTAssertTrue(sessionNames(in: events).contains("Changed online"))
+    }
+
     func testChangeDuringActiveRunIsPublished() async throws {
         let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 4)
         let gateway = fixture.gateway
