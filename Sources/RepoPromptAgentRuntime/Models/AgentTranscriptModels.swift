@@ -1635,6 +1635,16 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
     /// Exact input to the estimate, available when built from a transcript.
     let transcriptCharacterCount: Int?
 
+    // A single checkpoint lets a streaming turn replace or remove its own tool results.
+    struct Prefix: Equatable {
+        var observedReadFiles: Set<String> = []
+        var latestWorkspaceContextItem: AgentChatItem?
+        var latestManageSelectionItem: AgentChatItem?
+        var characterCount = 0
+    }
+
+    var beforeFinalTurn: Prefix?
+
     package init(
         observedReadFiles: Set<String> = [],
         latestWorkspaceContextItem: AgentChatItem? = nil,

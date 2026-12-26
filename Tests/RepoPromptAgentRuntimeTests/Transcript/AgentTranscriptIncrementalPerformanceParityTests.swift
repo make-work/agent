@@ -207,7 +207,8 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                     from: updatedTranscript,
                     previousTranscript: previousTranscript,
                     previousSnapshot: previousAnalytics,
-                    selectedAgent: .claudeCode
+                    selectedAgent: .claudeCode,
+                    reusedTurnCount: lastTurnIdx
                 )
             )
             let fullAnalytics = AgentTranscriptAnalyticsBuilder.build(from: updatedTranscript, selectedAgent: .claudeCode)
@@ -311,6 +312,44 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         XCTAssertEqual(fast.workingProjection, fullWorking)
     }
 
+    func testAnalyticsRevisitsOnlyEditedToolTurnAndForgetsItsRemovedRead() throws {
+        let previous = AgentTranscriptIO.importLegacyItems(makeMultiTurnItems(turnCount: 60), terminalState: .running)
+        var visits = 0
+        let initial = AgentTranscriptAnalyticsBuilder.build(from: previous, selectedAgent: nil) { _ in visits += 1 }
+        XCTAssertEqual(visits, 60)
+        XCTAssertTrue(initial.observedReadFiles.contains("Sources/File59.swift"))
+        var current = previous
+        current.turns[59].responseSpans.removeAll()
+        visits = 0
+        let edited = try XCTUnwrap(AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+            from: current, previousTranscript: previous, previousSnapshot: initial,
+            selectedAgent: nil, reusedTurnCount: 59, visitRebuiltRequest: { _ in visits += 1 }
+        ))
+        XCTAssertEqual(visits, 1)
+        XCTAssertEqual(edited, AgentTranscriptAnalyticsBuilder.build(from: current, selectedAgent: nil))
+        XCTAssertFalse(edited.observedReadFiles.contains("Sources/File59.swift"))
+        XCTAssertTrue(edited.observedReadFiles.contains("Sources/File58.swift"))
+        visits = 0
+        let unchanged = AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+            from: current, previousTranscript: current, previousSnapshot: edited,
+            selectedAgent: nil, reusedTurnCount: 60, visitRebuiltRequest: { _ in visits += 1 }
+        )
+        XCTAssertEqual(unchanged, edited)
+        XCTAssertEqual(visits, 0)
+        var shorter = previous
+        shorter.turns.removeLast()
+        let appended = AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+            from: previous, previousTranscript: shorter,
+            previousSnapshot: AgentTranscriptAnalyticsBuilder.build(from: shorter, selectedAgent: nil),
+            selectedAgent: nil, reusedTurnCount: 59, visitRebuiltRequest: { _ in visits += 1 }
+        )
+        XCTAssertEqual(appended, initial)
+        XCTAssertEqual(visits, 1)
+        XCTAssertNil(AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+            from: current, previousTranscript: previous, previousSnapshot: initial, selectedAgent: nil, reusedTurnCount: 58
+        ))
+    }
+
     func testIncrementalAnalyticsPreservesCharacterRemaindersOnShortAppends() throws {
         let initialItems = [
             AgentChatItem.user("x", sequenceIndex: 0),
@@ -328,7 +367,8 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                 from: updatedTranscript,
                 previousTranscript: previousTranscript,
                 previousSnapshot: previousAnalytics,
-                selectedAgent: .claudeCode
+                selectedAgent: .claudeCode,
+                reusedTurnCount: 0
             ))
             XCTAssertEqual(incrementalAnalytics, fullAnalytics)
             let requestLength = initialItems[0].text.count
@@ -338,7 +378,8 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                 from: updatedTranscript,
                 previousTranscript: previousTranscript,
                 previousSnapshot: AgentTranscriptAnalyticsSnapshot(selectedAgent: .claudeCode),
-                selectedAgent: .claudeCode
+                selectedAgent: .claudeCode,
+                reusedTurnCount: 0
             ), "A reset snapshot does not have an exact character count")
             previousTranscript = updatedTranscript
             previousAnalytics = incrementalAnalytics
@@ -361,7 +402,8 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             from: updatedTranscript,
             previousTranscript: previousTranscript,
             previousSnapshot: previousAnalytics,
-            selectedAgent: .claudeCode
+            selectedAgent: .claudeCode,
+            reusedTurnCount: 0
         ))
         XCTAssertEqual(
             incrementalAnalytics,
