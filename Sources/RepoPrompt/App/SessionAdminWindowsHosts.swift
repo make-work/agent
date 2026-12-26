@@ -1305,10 +1305,8 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
               capture.runtimeWriterRejections[sessionID] == nil else { return [] }
         if let owner = capture.uniqueRuntimeOwners[sessionID] {
             return owner.location.entry?.worktreeBindingSummaries
-                ?? W25WindowSessionWorktreeCache.shared.worktreeSummaries(
-                    for: owner.location.window.agentModeViewModel,
-                    sessionID: sessionID
-                ) ?? []
+                ?? owner.location.window.agentModeViewModel.sessionIndexStore.w25_snapshot()
+                .ownerValidatedSessionIndex[sessionID]?.worktreeBindingSummaries ?? []
         }
         guard !capture.replicatedSessionIDs.contains(sessionID) else { return [] }
         return (capture.uniqueLocations[sessionID]?.entry
@@ -1387,9 +1385,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
             } else if !capture.replicatedSessionIDs.contains(sessionID) {
                 selectedWindow = capture.uniqueLocations[sessionID]?.window
                     ?? capture.metadata[sessionID]?.only?.window
-                selectedScopeID = selectedWindow.flatMap {
-                    W25WindowSessionWorktreeCache.shared.scopeID(for: $0.agentModeViewModel)
-                }
+                selectedScopeID = selectedWindow?.agentModeViewModel.w25_currentRuntimeScope.id
             } else {
                 selectedScopeID = nil
                 selectedWindow = nil
@@ -1407,7 +1403,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
         for observation in capture.metadata[sessionID, default: []] {
             if let selectedWindow, observation.window === selectedWindow { continue }
             if let selectedScopeID,
-               W25WindowSessionWorktreeCache.shared.scopeID(for: observation.window.agentModeViewModel) == selectedScopeID
+               observation.window.agentModeViewModel.w25_currentRuntimeScope.id == selectedScopeID
             {
                 continue
             }
