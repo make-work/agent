@@ -206,6 +206,7 @@ extension AgentModeViewModel {
                 let draft = host.w25CachedDraftState(for: tabID)
                 return self?.runtimeHost === host && self?.workspaceManager?.composeTab(with: tabID)?.isPinned != true
                     && draft.snapshot.text.isEmpty && draft.pendingAttachments.isEmpty && draft.pendingTaggedFiles.isEmpty
+                    && self?.pendingFileIntakesByTabID[tabID] == nil
             },
             postPreflightAsyncValidation: isCurrent
         )

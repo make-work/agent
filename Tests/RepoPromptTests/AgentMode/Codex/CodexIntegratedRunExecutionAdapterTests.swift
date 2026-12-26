@@ -504,19 +504,29 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        let cases: [(Bool, String?, String, Bool, Bool, Bool)] = [
-            (true, ownServer, "apply_edits", true, true, false),
-            (false, ownServer, "apply_edits", true, true, false),
-            (true, "computer-use", "apply_edits", true, true, false),
-            (true, "computer-use", "apply_edits", false, true, true),
-            (true, "computer-use", "apply_edits", false, false, false),
-            (false, "computer-use", "apply_edits", false, true, false),
-            (true, "computer-use", "mcp__OtherServer__apply_edits", false, true, false),
-            (true, "Not\(ownServer)", "mcp__\(ownServer)__apply_edits", false, true, false),
-            (true, nil, "apply_edits", false, true, false),
-            (true, ownServer, "mcp__OtherServer__apply_edits", false, true, false)
+        let settings = GlobalSettingsStore.shared
+        let wasEnabled = settings.codexComputerUseEnabled()
+        defer { settings.setCodexComputerUseEnabled(wasEnabled, commit: false) }
+        // No host owns these controllers, so the revocation it queues never reaches them.
+        enum Change { case none, revoked, off, offThenOn }
+        let cases: [(Bool, String?, String, Bool, Bool, Change)] = [
+            (true, ownServer, "apply_edits", true, true, .none),
+            (false, ownServer, "apply_edits", true, true, .none),
+            (true, "computer-use", "apply_edits", true, true, .none),
+            (true, "computer-use", "apply_edits", false, true, .revoked),
+            (true, "computer-use", "apply_edits", false, true, .off),
+            (true, "computer-use", "apply_edits", false, true, .offThenOn),
+            // A controller made after the setting came back approves again.
+            (true, "computer-use", "apply_edits", true, true, .none),
+            (true, "computer-use", "apply_edits", false, false, .none),
+            (false, "computer-use", "apply_edits", false, true, .none),
+            (true, "computer-use", "mcp__OtherServer__apply_edits", false, true, .none),
+            (true, "Not\(ownServer)", "mcp__\(ownServer)__apply_edits", false, true, .none),
+            (true, nil, "apply_edits", false, true, .none),
+            (true, ownServer, "mcp__OtherServer__apply_edits", false, true, .none)
         ]
-        for (enabled, server, tool, autoApproved, fullAccess, revoked) in cases {
+        for (enabled, server, tool, autoApproved, fullAccess, change) in cases {
+            settings.setCodexComputerUseEnabled(true, commit: false)
             let recorder = MCPApprovalWireRecorder()
             let environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
             let client = CodexAppServerClient(
@@ -535,7 +545,14 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: enabled, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            if revoked { controller.revokeComputerUseAutoApproval() }
+            switch change {
+            case .none: break
+            case .revoked: controller.revokeComputerUseAutoApproval()
+            case .off, .offThenOn:
+                settings.setCodexComputerUseEnabled(false, commit: false)
+                if change == .offThenOn { settings.setCodexComputerUseEnabled(true, commit: false) }
+                XCTAssertFalse(controller.computerUseAutoApprovalRevoked)
+            }
             var params: [String: CodexJSONValue] = ["toolName": .string(tool), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Approve app tool call?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])]
             if let server { params["serverName"] = .string(server) }
             await controller.test_handleServerRequest(receipt: .fixture(.int(42), generation: client.debugTransportGeneration(), clientID: client.instanceID), method: "mcpServer/elicitation/request", params: params)

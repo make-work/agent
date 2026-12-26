@@ -6,7 +6,8 @@ import RepoPromptAIContracts
 final class AgentProviderPreferenceSnapshotStore {
     typealias CodexMCPServerEntriesProvider = @Sendable () -> [MCPIntegrationHelper.CodexServerEntry]
 
-    let defaults: UserDefaults
+    /// `UserDefaults` is documented as thread-safe.
+    nonisolated(unsafe) let defaults: UserDefaults
     let securePermissions: AgentPermissionSecureStore?
 
     private let codexMCPServerEntriesProvider: CodexMCPServerEntriesProvider
@@ -191,7 +192,7 @@ final class AgentProviderPreferenceSnapshotStore {
         }
     }
 
-    static func writePermissionLevel(_ id: AgentProviderPermissionLevelID, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
+    nonisolated static func writePermissionLevel(_ id: AgentProviderPermissionLevelID, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
         switch id {
         case let .codex(level):
             CodexAgentToolPreferences.setPermissionLevel(level, defaults: defaults, secureStore: securePermissions)
@@ -241,13 +242,6 @@ final class AgentProviderPreferenceSnapshotStore {
         case let .agentModePromptDelivery(delivery):
             ClaudeAgentToolPreferences.setAgentModePromptDelivery(delivery, defaults: defaults)
         }
-    }
-
-    @discardableResult
-    func setPermissionLevel(_ id: AgentProviderPermissionLevelID) -> AgentProviderBindingID {
-        Self.writePermissionLevel(id, defaults: defaults, securePermissions: securePermissions)
-        bumpRevision(for: id.providerID)
-        return id.providerID
     }
 
     @discardableResult

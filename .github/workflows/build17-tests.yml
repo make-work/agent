@@ -90,6 +90,8 @@ jobs:
             echo "== mode $mode: exit status $code, $found violations, 3 expected"
             if [ $code = 0 ] && [ "$found" = 3 ]; then
               echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
+              # Every later step that loads the test bundle needs it, listing the tests included.
+              [ $mode = none ] || echo "SWIFT_IS_CURRENT_EXECUTOR_LEGACY_MODE_OVERRIDE=$mode" >> "$GITHUB_ENV"
               exit 0
             fi
           done

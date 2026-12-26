@@ -9482,6 +9482,50 @@ import XCTest
             }
         }
 
+        /// Both clicks take a permission away, so they must reach the chat they were made in.
+        func testPermissionClicksReachTheirChatAfterAWorkspaceSwitch() async throws {
+            let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+            defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+            let tab = ComposeTabState(name: "Left chat", activeAgentSessionID: UUID())
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: [tab])) { fixture in
+                let window = fixture.makeWindow()
+                let workspace = try await openAardvark(in: window, fixture: fixture, savingSessionsFor: [tab])
+                let vm = window.agentModeViewModel
+                let host = vm.runtimeHost
+                let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                await AgentSessionActor.run { session.selectedAgent = .codexExec }
+                XCTAssertNotNil(vm.modelSelectionOwner(for: tab.id))
+                vm.setAutoEditEnabled(true, tabID: tab.id)
+                try await AsyncTestWait.waitUntil("Auto-Edit is on") {
+                    await AgentSessionActor.run { session.autoEditEnabled }
+                }
+
+                let gate = AgentComposerTestGate()
+                vm.enqueueSettingChange { _ in _ = await gate.wait() }
+                vm.setAutoEditEnabled(false, tabID: tab.id)
+                // Storing the same level again counts as a change without altering the shared setting.
+                vm.setProviderPermissionLevel(.codex(CodexAgentToolPreferences.permissionLevel()))
+                let other = try XCTUnwrap(window.workspaceManager.workspace(withID: Fixture.requestedID))
+                let switched = await window.workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                XCTAssertTrue(adopted)
+                XCTAssertFalse(vm.runtimeHost === host)
+                await AgentSessionActor.run {
+                    XCTAssertTrue(session.autoEditEnabled)
+                    session.codexNeedsReconnect = false
+                }
+
+                await gate.release()
+                await vm.modelSelectionTask?.value
+                try await AsyncTestWait.waitUntil("Auto-Edit is off in the chat that was left") {
+                    await AgentSessionActor.run { !session.autoEditEnabled }
+                }
+                let reconnects = await AgentSessionActor.run { session.codexNeedsReconnect }
+                XCTAssertTrue(reconnects, "The chat must start its next turn with the new level")
+            }
+        }
+
         /// Text can return after a force-quit only if both files hold the chat it was typed in.
         func testNewSessionSavesItsUnsentTextAndItsTab() async throws {
             let tab = ComposeTabState(name: "Saved chat", activeAgentSessionID: UUID())

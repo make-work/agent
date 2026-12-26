@@ -131,6 +131,26 @@ import RepoPromptAgentRuntime
             XCTAssertEqual(second.autoEditEnabled, secondAutoEdit)
         }
 
+        /// A running request reads the stored level, so a withdrawn permission must not wait in the queue.
+        @AgentSessionActor
+        func testLowerPermissionLevelIsStoredWhileAnEarlierChangeIsHeld() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            let previous = ClaudeAgentToolPreferences.permissionLevel()
+            defer { ClaudeAgentToolPreferences.setPermissionLevel(previous) }
+            ClaudeAgentToolPreferences.setPermissionLevel(.fullAccess)
+            XCTAssertEqual(ClaudeAgentToolPreferences.permissionLevel(), .fullAccess)
+            let gate = AgentComposerTestGate()
+            await MainActor.run {
+                vm.enqueueSettingChange { _ in _ = await gate.wait() }
+                vm.setProviderPermissionLevel(.claude(.requireApproval))
+                XCTAssertEqual(ClaudeAgentToolPreferences.permissionLevel(), .requireApproval)
+            }
+            await gate.release()
+            await vm.modelSelectionTask?.value
+        }
+
         @AgentSessionActor
         func testComposerPickerPersistsOneProviderAndModelSelection() async throws {
             let fixture = try await AgentComposerTestFixture()
