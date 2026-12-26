@@ -101,7 +101,8 @@ extension AgentModeViewModel {
         ) {
             mcpSessionTargetDiscardAuthorityBySessionID[sessionID] = MCPSessionTargetDiscardAuthority(
                 authorityID: discardAuthorityID,
-                workspaceID: nil
+                workspaceID: nil,
+                coordinator: .shared
             )
         }
 

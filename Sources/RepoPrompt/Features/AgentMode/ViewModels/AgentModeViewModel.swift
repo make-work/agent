@@ -1246,7 +1246,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let lifecycleIdentity: AgentSessionLifecycleAuthority.Identity
     }
 
-    typealias MCPSessionTargetDiscardAuthority = AgentModeMCPSessionTargetDiscardAuthority
+    struct MCPSessionTargetDiscardAuthority {
+        let authorityID: UUID
+        let workspaceID: UUID?
+        let coordinator: WorkspaceAgentAdmissionCoordinator
+    }
 
     /// The registry, rather than an MCP request stack, owns recovery after durable admission.
     /// One outcome-driven retry handles transient settlement without polling; later explicit

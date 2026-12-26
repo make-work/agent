@@ -87,19 +87,6 @@ package struct AgentModeHandoffSourceWorktreeSnapshot: Equatable {
     }
 }
 
-package struct AgentModeMCPSessionTargetDiscardAuthority: Equatable {
-    package let authorityID: UUID
-    package let workspaceID: UUID?
-
-    package init(
-        authorityID: UUID,
-        workspaceID: UUID?
-    ) {
-        self.authorityID = authorityID
-        self.workspaceID = workspaceID
-    }
-}
-
 /// Pure FS-delta path relevance filter for workspace skill catalogs.
 package enum AgentSkillCatalogPathFilter {
     /// Returns `true` when `relativePath` could affect workspace skill discovery:
