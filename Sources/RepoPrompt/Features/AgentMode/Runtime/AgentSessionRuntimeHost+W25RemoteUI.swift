@@ -1160,7 +1160,7 @@ extension AgentSessionRuntimeStore {
     struct W25SpotlightSessionRequest {
         let sessionID: UUID
         let agreedTabID: UUID
-        let candidateScopeByWindowID: [Int: AgentSessionRuntimeStore.Scope]
+        var candidates: [Int: (scope: Scope, prepared: (any PreparedAgentSessionRuntimeRegistry)?)]
     }
 
     struct W25SpotlightSessionRuntimeFacts {
@@ -1168,6 +1168,7 @@ extension AgentSessionRuntimeStore {
         let writer: SpotlightSessionCaptureFacts.WriterState
         let uniqueWriterOwnerWindowID: Int?
         let allowsColdIndexingByWindowID: [Int: Bool]
+        var preparedWindowIDs: Set<Int> = []
     }
 
     static func w25SpotlightWriterState(
@@ -1209,8 +1210,10 @@ extension AgentSessionRuntimeStore {
             let resolution = resolveWriter(sessionID: sid)
             var ownerWindowID: Int?
             var allowsColdByWindowID: [Int: Bool] = [:]
-            for (windowID, scope) in req.candidateScopeByWindowID {
-                let local = scope.sessions[req.agreedTabID]
+            var preparedWindowIDs = Set<Int>()
+            for (windowID, candidate) in req.candidates {
+                if candidate.prepared?.hasPreparedRuntime(sid) == true { preparedWindowIDs.insert(windowID) }
+                let local = candidate.scope.sessions[req.agreedTabID]
                 if case let .unique(writer) = resolution, local === writer.session {
                     ownerWindowID = windowID
                 }
@@ -1224,7 +1227,8 @@ extension AgentSessionRuntimeStore {
                 isPermanentlyDeleted: false,
                 writer: Self.w25SpotlightWriterState(from: resolution),
                 uniqueWriterOwnerWindowID: ownerWindowID,
-                allowsColdIndexingByWindowID: allowsColdByWindowID
+                allowsColdIndexingByWindowID: allowsColdByWindowID,
+                preparedWindowIDs: preparedWindowIDs
             )
         }
         return results
@@ -1267,9 +1271,16 @@ extension AgentSessionRuntimeStore {
         return states
     }
 
-    func w25RetainedSessionIDs() async -> Set<UUID> {
-        let sessions = retainedExecutionHosts.flatMap(\.scope.sessions.values)
-        return Set(sessions.compactMap(\.activeAgentSessionID))
+    func w25ResolveOperatorPresenceCarriers(
+        for sessionIDs: Set<UUID>, includingRetained: Bool
+    ) -> [UUID: W25OperatorPresenceResolution] {
+        var ids = sessionIDs
+        if includingRetained {
+            for host in retainedExecutionHosts {
+                ids.formUnion(host.scope.sessions.values.compactMap(\.activeAgentSessionID))
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: ids.map { ($0, w25ResolveOperatorPresenceCarrier(sessionID: $0)) })
     }
 
     func w25UniqueWriterIdentity(for sessionID: UUID) async -> AgentSessionRuntimeStore.WriterIdentity? {
@@ -1295,7 +1306,7 @@ extension AgentSessionRuntimeStore {
         case gone
     }
 
-    func w25ResolveOperatorPresenceCarrier(sessionID: UUID) async -> W25OperatorPresenceResolution {
+    private func w25ResolveOperatorPresenceCarrier(sessionID: UUID) -> W25OperatorPresenceResolution {
         switch resolveWriter(sessionID: sessionID) {
         case .unavailable(.bindingTransition):
             return .suspended
