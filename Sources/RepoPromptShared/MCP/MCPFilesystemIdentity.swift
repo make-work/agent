@@ -182,16 +182,14 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         }
     }
 
-    public var claudeWrapperCommandName: String {
+    public var claudeWrapperCommandName: String? {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug):
             "claude-rpce-debug"
         case (.repoPromptCE, .release):
             "claude-rpce"
-        case (.minibrainAgent, .debug):
-            "claude-minibrain-agent-debug"
-        case (.minibrainAgent, .release):
-            "claude-minibrain-agent"
+        case (.minibrainAgent, _):
+            nil
         }
     }
 

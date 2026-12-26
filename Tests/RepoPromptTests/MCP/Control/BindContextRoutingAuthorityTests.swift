@@ -883,7 +883,9 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         func testOneOfTwoWindowsOnSameWorkspaceClosingMidCallInvalidatesOnlyClosingWindow() async throws {
             let sharedWorkspace = workspace(name: "Shared", root: "/tmp/repoprompt-shared-ws", contextID: UUID())
             let closing = try await makeWindow(activeWorkspace: sharedWorkspace)
-            let staying = try await makeWindow(activeWorkspace: sharedWorkspace)
+            let staying = makeWindowInstance()
+            staying.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
+            try await configureWindow(staying, activeWorkspace: sharedWorkspace)
             addTeardownBlock { @MainActor in
                 _ = await closing.mcpServer.setWindowToolsEnabled(false)
                 _ = await staying.mcpServer.setWindowToolsEnabled(false)

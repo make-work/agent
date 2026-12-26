@@ -23,7 +23,7 @@ struct MCPAgentOracleTool<Caller> {
     let sendChat: @MainActor @Sendable ([String: Value], OracleSendTabContext) async throws -> [String: Value]
     let unsupportedBackground: (String) -> Value
     let backgroundCaller: ([String: Value], ToolInvocationContext, String) async throws -> Caller?
-    let admitsStart: (Caller) -> Bool
+    let admitsStart: (Caller) async -> Bool
     let backgroundControl: ([String: Value], ToolInvocationContext, Bool) async throws -> Value
     let startBackground: ([String: Value], OracleSendTabContext, Caller, UUID, MCPToolPublicationHandoff?) async throws -> Value
     let busyContinuation: (String, Caller) async -> Value?
@@ -39,7 +39,7 @@ struct MCPAgentOracleTool<Caller> {
         let backgroundCaller: Caller?
         if background {
             guard invocationContext.metadata.invocationID != nil,
-                  let caller = try await self.backgroundCaller(args, invocationContext, askOracleToolName), admitsStart(caller)
+                  let caller = try await self.backgroundCaller(args, invocationContext, askOracleToolName), await admitsStart(caller)
             else { return unsupportedBackground("session") }
             backgroundCaller = caller
         } else { backgroundCaller = nil }

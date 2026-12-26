@@ -36,7 +36,7 @@ final class AgentRuntimeProviderService {
         workspacePath: String? = nil,
         modelParameterSelections: [ACPModelParameterSelection] = [],
         discoveryRegistration: MCPRunRoutingCleanupReceipt? = nil,
-        replacementRegistration: (@MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt)? = nil
+        replacementRegistration: (@AgentSessionActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt)? = nil
     ) -> HeadlessAgentProvider {
         if let feature = agent.optionalFeature,
            let refusal = GlobalSettingsStore.sharedOptionalFeatures().refusal(for: feature)

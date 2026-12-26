@@ -33,6 +33,7 @@ extension MCPTabProviders {
         ) -> HeadlessAgentProvider)? = nil
     ) async throws {
         try await settings.awaitInitialCLIAvailability()
+        let resources = await AppSavedAgentSessionExecution.liveProviderResources()
         self.init(
             isAvailable: { settings.oracleModelIsAvailable($0) },
             runtime: OracleHeadlessRuntime(aiQueriesService: settings.aiQueriesService),
@@ -40,7 +41,7 @@ extension MCPTabProviders {
                 await settings.validateCachedContextBuilderProvidersIfNeeded()
                 return settings.isContextBuilderProviderValidationComplete ? settings.contextBuilderRestorationAvailabilityContext : nil
             },
-            agents: .init(resources: .live(), settings: settings),
+            agents: .init(resources: resources, settings: settings),
             makeDiscovery: makeDiscovery
         )
     }
@@ -247,7 +248,7 @@ extension MCPBoundTab {
         case let .sessions(request):
             let content = content(resources)
             let workspace = try await content.workspace()
-            let tabID = request.inTab ? request.tabID ?? self.tabID : nil
+            let tabID = request.inTab ? request.tabID ?? tabID : nil
             if request.inTab, tabID == nil {
                 throw MCPError.invalidParams("scope=tab requires an active compose tab or an explicit context_id")
             }

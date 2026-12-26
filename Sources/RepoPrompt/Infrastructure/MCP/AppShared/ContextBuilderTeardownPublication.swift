@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-enum ContextBuilderTeardownPublicationOutcome: Equatable, Sendable {
+enum ContextBuilderTeardownPublicationOutcome: Equatable {
     case peerEOFDetached
     case detachedAfterResponseDeliveryDrained(reason: String)
     case detachedWithoutOrderlyPeerEOF(reason: String)
@@ -37,7 +37,7 @@ enum ContextBuilderTeardownPublicationOutcome: Equatable, Sendable {
 }
 
 final class ContextBuilderTeardownPublicationCoordinator: @unchecked Sendable {
-    struct Key: Hashable, Sendable {
+    struct Key: Hashable {
         let runID: UUID
         let connectionID: UUID
     }

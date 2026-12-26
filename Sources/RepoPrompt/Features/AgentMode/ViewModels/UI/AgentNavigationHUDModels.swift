@@ -142,8 +142,16 @@ enum AgentNavigationHUDSnapshotBuilder {
 @MainActor
 extension AgentModeViewModel {
     func agentNavigationHUDRunStateByTabID(for tabIDs: [UUID]) -> [UUID: AgentSessionRunState] {
-        Dictionary(uniqueKeysWithValues: tabIDs.compactMap { tabID in
-            sessions[tabID].map { (tabID, $0.runState) }
+        _ = sessionDirectory.flushPendingBatch()
+        let directoryEntries = w25DirectoryEntriesByTabIDForCurrentScope()
+        return Dictionary(uniqueKeysWithValues: tabIDs.compactMap { tabID in
+            if let entry = directoryEntries[tabID] {
+                return (tabID, entry.runState)
+            }
+            if let snapshot = ui.statusPills.cachedSessionSnapshot(for: tabID) {
+                return (tabID, snapshot.runState)
+            }
+            return nil
         })
     }
 }

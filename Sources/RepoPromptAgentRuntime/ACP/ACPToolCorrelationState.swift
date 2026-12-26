@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -12,7 +13,7 @@ package enum ACPToolObservationSource: Equatable {
 /// Tracks tracker vs. provider invocation IDs, tracker-to-provider aliases and sparse provider placeholders
 /// so duplicate tool cards are avoided without
 /// coupling correlation logic to `AgentModeViewModel` or UI presentation state.
-@MainActor
+@AgentSessionActor
 package final class ACPToolCorrelationState {
     private var trackerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
     private var providerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]

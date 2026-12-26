@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptVCS
 
 extension AgentSelfCompactOwner {
-    @MainActor
+    @AgentSessionActor
     func matchesLocalBinding(_ session: AgentTabSession) -> Bool {
         session.tabID == tabID
             && session.persistentSessionBindingIdentity?.sessionID == sessionID
@@ -16,7 +17,7 @@ extension AgentSelfCompactOwner {
 
 extension AgentSelfCompactState {
     /// A parked note belongs to its old incarnation, never to a rebound replacement tab.
-    @MainActor
+    @AgentSessionActor
     mutating func cancelStaleParkedNote(for session: AgentTabSession) -> Bool {
         guard let attempt = active, attempt.phase == .parked,
               let owner = attempt.owner, !owner.matchesLocalBinding(session)

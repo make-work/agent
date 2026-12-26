@@ -1,15 +1,16 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceContext
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentRunStartEndReasonTests: XCTestCase {
-    private func makeBoundSession() throws -> (AgentSessionLinkRunnerHarness, AgentTabSession) {
-        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
-        return try (harness, harness.makeBoundSession(agent: .claudeCode))
+    private func makeBoundSession() async throws -> (AgentSessionLinkRunnerHarness, AgentTabSession) {
+        let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        return try await (harness, harness.makeBoundSession(agent: .claudeCode))
     }
 
     func testEachRefusalReportsItsOwnReason() async throws {
@@ -20,7 +21,7 @@ final class AgentRunStartEndReasonTests: XCTestCase {
             ("stop during the workspace check", nil), ("stop during the input check", nil)
         ]
         for (change, reason) in expected {
-            let (harness, session) = try makeBoundSession()
+            let (harness, session) = try await makeBoundSession()
             let source = AgentSessionProviderInputRuntime.WorkspaceSource(
                 store: WorkspaceFileContextStore(), lookupSource: nil,
                 validation: .captured(isCurrent: { true }, validate: {
@@ -38,7 +39,7 @@ final class AgentRunStartEndReasonTests: XCTestCase {
                 },
                 inputSources: [source]
             ).retainingDispatchAuthority(AgentDispatchFence { change != "fence" }, observation: nil)
-            if change == "owner" { harness.host.runtimeSessionStore.replaceSessions([:]) }
+            if change == "owner" { harness.host.test_runtimeScope.replaceSessions([:]) }
             if change == "stop" { session.stopState.invalidateScheduledStarts() }
 
             let check = Task {
@@ -51,7 +52,7 @@ final class AgentRunStartEndReasonTests: XCTestCase {
     }
 
     func testPresenceAnnouncementEndsQuietly() async throws {
-        let (harness, session) = try makeBoundSession()
+        let (harness, session) = try await makeBoundSession()
         let launch = try AgentProviderLaunchInput(
             origin: harness.startCommand(for: session), workspace: harness.workspace, bindings: [],
             resourcesAreCurrent: { true }, validateResources: { false }
@@ -66,7 +67,7 @@ final class AgentRunStartEndReasonTests: XCTestCase {
 
     /// A wake waiting on the same chat must not hide why the user's own send was refused.
     func testOnlyTheAutoWakesOwnStartEndsQuietly() async throws {
-        let (harness, session) = try makeBoundSession()
+        let (harness, session) = try await makeBoundSession()
         let command = try harness.startCommand(for: session)
         session.oversight.pendingAutoWake = .init(
             wakeID: UUID(),
@@ -88,14 +89,14 @@ final class AgentRunStartEndReasonTests: XCTestCase {
         XCTAssertNil(wake)
     }
 
-    func testEveryReasonCanBeReadBackFromItsMessage() {
+    nonisolated func testEveryReasonCanBeReadBackFromItsMessage() {
         for reason in AgentRunStartEndReason.allCases {
             XCTAssertEqual(AgentRunStartEndReason(message: reason.message), reason)
         }
         XCTAssertNil(AgentRunStartEndReason(message: "Some other error"))
     }
 
-    func testLogLineCarriesTheReasonAndOnlyHashedIDs() {
+    nonisolated func testLogLineCarriesTheReasonAndOnlyHashedIDs() {
         let sessionID = UUID()
         let runID = UUID()
         let line = AgentSessionLinkCatalogDiagnostics.runStartEnded(

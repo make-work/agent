@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Runtime-only cancellation generation and binding-qualified managed-stop gate.
@@ -97,7 +98,7 @@ package struct AgentRunStopState {
 }
 
 package extension AgentRunStartStopFence {
-    @MainActor
+    @AgentSessionActor
     init(session: AgentTabSession) {
         self.init(
             binding: session.persistentSessionBindingIdentity,
@@ -107,7 +108,7 @@ package extension AgentRunStartStopFence {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     func permitsStart(of session: AgentTabSession) -> Bool {
         binding == session.persistentSessionBindingIdentity
             && cancellationGeneration == session.stopState.cancellationGeneration
@@ -116,7 +117,7 @@ package extension AgentRunStartStopFence {
 
     /// A committed domain publication is not permission to launch its successor on a
     /// rebound incarnation or after Stop. Scope/object admission is checked by the caller.
-    @MainActor
+    @AgentSessionActor
     func permitsTerminalSuccessor(
         of session: AgentTabSession,
         revision: AgentRunTerminalCommitRevision,
@@ -139,7 +140,7 @@ package extension AgentRunStartStopFence {
 
     /// A queued inbound send survives internal lifecycle cancellations; only an explicit
     /// Stop (or a rebind or in-flight managed Stop) withdraws it.
-    @MainActor
+    @AgentSessionActor
     func permitsQueuedDelivery(to session: AgentTabSession) -> Bool {
         binding == session.persistentSessionBindingIdentity
             && explicitStopGeneration == session.stopState.explicitStopGeneration
@@ -148,7 +149,7 @@ package extension AgentRunStartStopFence {
 }
 
 /// Exact-object claim installed synchronously after the management fence.
-@MainActor
+@AgentSessionActor
 package struct AgentRunCancellationAdmission {
     package enum Scope {
         case activeRun
@@ -166,7 +167,7 @@ package struct AgentRunCancellationAdmission {
     package let cancellationGeneration: UUID
     package let pendingStartFence: AgentRunStartStopFence?
     package var expectedComposerAttemptID: UUID?
-    package let validateAndClaim: @MainActor () -> Bool
+    package let validateAndClaim: @AgentSessionActor () -> Bool
 
     package init(
         scope: Scope,
@@ -177,7 +178,7 @@ package struct AgentRunCancellationAdmission {
         cancellationGeneration: UUID,
         pendingStartFence: AgentRunStartStopFence?,
         expectedComposerAttemptID: UUID? = nil,
-        validateAndClaim: @escaping @MainActor () -> Bool
+        validateAndClaim: @escaping @AgentSessionActor () -> Bool
     ) {
         self.scope = scope
         self.session = session
@@ -224,7 +225,7 @@ package struct AgentRunCancellationAdmission {
 }
 
 /// Causal observation of this cancellation's primary terminal commit, not a lifecycle re-read.
-@MainActor
+@AgentSessionActor
 package final class AgentRunCancellationOutcomeRecorder {
     package let expectedOwnership: AgentRunOwnership
     package let expectedRunID: UUID?

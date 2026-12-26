@@ -182,7 +182,7 @@ struct VersionPopupView: View {
         VStack(alignment: .leading, spacing: 15) { // Adjusted spacing
             // Header
             HStack {
-                Text("Welcome to Repo Prompt Version \(Changelog.currentVersionStringLabel)")
+                Text("Welcome to \(WindowTitleFormatter.defaultTitle) \(SparkleVersionDisplay.installedBuildLabel)")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .semibold)) // Slightly smaller title
                 Spacer()
                 Button { isPresented = false } label: {

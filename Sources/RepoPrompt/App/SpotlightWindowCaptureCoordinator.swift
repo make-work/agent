@@ -2,37 +2,37 @@ import Foundation
 
 // MARK: - Off-Main Capture & Session-Summary Boundary
 
-struct SpotlightWindowTabCaptureRequest: Sendable {
+struct SpotlightWindowTabCaptureRequest {
     let windowsToRefresh: Set<Int>
     let windowsToFullScan: Set<Int>
     let tabsToRefresh: [Int: Set<UUID>]
     let knownWindowSnapshotByWindowID: [Int: SpotlightRawWindowSnapshot]
 }
 
-struct SpotlightWindowTabCaptureResult: Sendable {
-    struct RefreshedWindowState: Equatable, Sendable {
+struct SpotlightWindowTabCaptureResult {
+    struct RefreshedWindowState: Equatable {
         let snapshot: SpotlightRawWindowSnapshot?
     }
 
-    struct TabEntry: Equatable, Sendable {
+    struct TabEntry: Equatable {
         let tabID: UUID
         let sessionID: UUID?
         let workspaceID: UUID
         let tabName: String
     }
 
-    struct SpecificTabResult: Equatable, Sendable {
+    struct SpecificTabResult: Equatable {
         let entry: TabEntry?
     }
 
-    struct WindowFullScan: Sendable {
+    struct WindowFullScan {
         let composeTabsDecodeWasLossy: Bool
         let workspaceMatchesSnapshot: Bool
         let totalTabCount: Int
         let boundTabs: [TabEntry]
     }
 
-    struct SpecificTabsScan: Sendable {
+    struct SpecificTabsScan {
         let fallbackFullScan: WindowFullScan?
         let tabEntriesByTabID: [UUID: SpecificTabResult]
     }
@@ -42,7 +42,7 @@ struct SpotlightWindowTabCaptureResult: Sendable {
     let specificScansByWindowID: [Int: SpecificTabsScan]
 }
 
-struct SpotlightSessionCaptureRequest: Sendable {
+struct SpotlightSessionCaptureRequest {
     let sessionID: UUID
     let agreedWorkspaceID: UUID
     let agreedTabID: UUID
@@ -50,8 +50,8 @@ struct SpotlightSessionCaptureRequest: Sendable {
     let activeWorkspaceWindowIDs: Set<Int>
 }
 
-struct SpotlightSessionCaptureFacts: Equatable, Sendable {
-    enum WriterState: Equatable, Sendable {
+struct SpotlightSessionCaptureFacts: Equatable {
+    enum WriterState: Equatable {
         case absent
         case unavailableUnscopedBinding
         case unavailableBindingTransition
@@ -65,7 +65,7 @@ struct SpotlightSessionCaptureFacts: Equatable, Sendable {
         )
     }
 
-    struct CandidateWindowFact: Equatable, Sendable {
+    struct CandidateWindowFact: Equatable {
         let hasValidUniqueCarrier: Bool
         let carrierTabName: String?
         let hasOwnerValidatedMetadata: Bool
@@ -188,7 +188,7 @@ final class SpotlightWorkerDispatchSerial: @unchecked Sendable {
 /// Lock-protected dirty queue and off-main 200 ms debounce timer shared between observer hooks
 /// and `SpotlightCaptureCoordinator`.
 final class SpotlightPendingDirtyQueue: @unchecked Sendable {
-    struct DrainedBatch: Sendable {
+    struct DrainedBatch {
         let windowsToRefresh: Set<Int>
         let windowsRemoved: Set<Int>
         let windowsToFullScan: Set<Int>

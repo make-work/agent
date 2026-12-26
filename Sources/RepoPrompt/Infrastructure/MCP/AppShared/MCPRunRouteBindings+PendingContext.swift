@@ -1,7 +1,7 @@
 import Foundation
 
 extension MCPRunRouteBindings {
-    struct PendingRunScopedContextStore: Sendable {
+    struct PendingRunScopedContextStore {
         private var storage: [String: [Int: [UUID: MCPTabContextSnapshot]]] = [:]
 
         var isEmpty: Bool {

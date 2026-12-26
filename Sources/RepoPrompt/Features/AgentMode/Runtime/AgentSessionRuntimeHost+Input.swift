@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -96,7 +97,7 @@ extension AgentSessionRuntimeHost {
         return runtime
     }
 
-    func makeCanonicalInputEnvironment() -> @MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
+    func makeCanonicalInputEnvironment() -> @AgentSessionActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
         { [weak self, modelRouterSettingsStore, tools = route.toolExecutionRuntime] session in
             guard let self else {
                 return .init(workspaceID: nil, resourcesAreCurrent: { false }, settings: modelRouterSettingsStore, tools: tools)

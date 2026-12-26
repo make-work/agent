@@ -67,6 +67,17 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
         return parent
     }
 
+    /// Counts depend on neither field, so this touches only the child's siblings. Returns false when
+    /// the child is not under its parent, which only a rebuild can settle.
+    package mutating func updateDetails(for id: UUID, parent: UUID?, name: String?, activity: Date) -> Bool {
+        guard let parent = liveSlots[id]?.parent ?? parent else { return true }
+        guard let offset = recordsByParent[parent]?.firstIndex(where: { $0.sessionID == id }) else { return false }
+        recordsByParent[parent]?[offset].name = name
+        recordsByParent[parent]?[offset].lastActivityAt = activity
+        childrenByParent[parent] = Self.summaries(recordsByParent[parent] ?? [])
+        return true
+    }
+
     package init() {}
 
     package init(persisted: [Record], index: [Record], live: [Record]) {

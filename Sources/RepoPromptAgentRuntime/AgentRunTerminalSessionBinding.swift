@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Exact-object-bound capabilities used by the terminal settlement spine.
@@ -9,77 +10,77 @@ import RepoPromptDomainRuntime
 /// capability surface and `AgentRunAttemptLifecycle`. Attachment finalization
 /// is expressed in provider-neutral domain command vocabulary; the bound app
 /// hook remains the attachment persistence authority that applies it.
-@MainActor
+@AgentSessionActor
 package struct AgentRunTerminalSessionBinding {
     package struct Hooks {
-        package var flushQuietToolObservations: (@MainActor () async -> Bool)?
+        package var flushQuietToolObservations: (@AgentSessionActor () async -> Bool)?
         package var quietToolObservationsAreComplete: AgentDispatchCondition = { true }
-        var sealQuietCheckIn: @MainActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in }
-        let flushPendingAssistantDelta: @MainActor () -> Void
-        let finalizeStreamingItems: @MainActor () -> Void
-        let finalizePendingToolCalls: @MainActor (AgentSessionRunState) -> Void
-        let finalizeNonCodexTurnUsage: @MainActor () -> Void
-        let cancelPendingInteractions: @MainActor (_ reviewReason: String) -> Void
-        let finalizeAttachments: @MainActor (UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
-        let setAgentRunInactive: @MainActor () -> Void
-        let prepareTerminalPublication: @MainActor () -> Void
-        let makeTerminalPublicationEnvelope: @MainActor (
+        var sealQuietCheckIn: @AgentSessionActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in }
+        let flushPendingAssistantDelta: @AgentSessionActor () -> Void
+        let finalizeStreamingItems: @AgentSessionActor () -> Void
+        let finalizePendingToolCalls: @AgentSessionActor (AgentSessionRunState) -> Void
+        let finalizeNonCodexTurnUsage: @AgentSessionActor () -> Void
+        let cancelPendingInteractions: @AgentSessionActor (_ reviewReason: String) -> Void
+        let finalizeAttachments: @AgentSessionActor (UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
+        let setAgentRunInactive: @AgentSessionActor () -> Void
+        let prepareTerminalPublication: @AgentSessionActor () -> Void
+        let makeTerminalPublicationEnvelope: @AgentSessionActor (
             AgentRunOwnership,
             AgentSessionRunState,
             UUID?,
             DomainAgentRunSnapshot.FailureReason?
         ) -> AgentRunTerminalPublicationEnvelope?
-        let updateBindings: @MainActor () -> Void
-        let notifyAgentTurnComplete: @MainActor () -> Void
+        let updateBindings: @AgentSessionActor () -> Void
+        let notifyAgentTurnComplete: @AgentSessionActor () -> Void
         /// Defaulted so bindings built by test doubles that predate failure notifications compile.
-        var notifyAgentTurnFailed: @MainActor (_ errorText: String?) -> Void = { _ in }
-        let scheduleSave: @MainActor () -> Void
-        let publishTerminalCommit: @MainActor (
+        var notifyAgentTurnFailed: @AgentSessionActor (_ errorText: String?) -> Void = { _ in }
+        let scheduleSave: @AgentSessionActor () -> Void
+        let publishTerminalCommit: @AgentSessionActor (
             AgentRunTerminalCommitRevision,
             AgentRunEpochTransitionKind?
         ) async -> AgentRunTerminalPublicationResult
         /// Domain publication can finish after a local rebind. Its committed result is not
         /// permission to consume or dispatch work on that different incarnation.
-        var permitsTerminalSuccessor: @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true }
+        var permitsTerminalSuccessor: @AgentSessionActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true }
         /// An already arriving provider turn can keep the accepted queue intact until it finishes.
-        package var deferQueuedFollowUp: @MainActor (AgentRunTerminalCommitRevision) -> Bool = { _ in false }
-        let startFollowUpRun: @MainActor (AgentRunPendingInstruction) -> Void
+        package var deferQueuedFollowUp: @AgentSessionActor (AgentRunTerminalCommitRevision) -> Bool = { _ in false }
+        let startFollowUpRun: @AgentSessionActor (AgentRunPendingInstruction) -> Void
         /// Post-publication, post-successor terminal observation; provider work must be deferred.
-        var onSelfCompactTerminalSettled: @MainActor (
+        var onSelfCompactTerminalSettled: @AgentSessionActor (
             AgentRunTerminalCommitRevision,
             AgentRunTerminalPublicationResult,
             @escaping AgentDispatchCondition
         ) -> Void = { _, _, _ in }
 
         package init(
-            flushQuietToolObservations: (@MainActor () async -> Bool)? = nil,
+            flushQuietToolObservations: (@AgentSessionActor () async -> Bool)? = nil,
             quietToolObservationsAreComplete: @escaping AgentDispatchCondition = { true },
-            sealQuietCheckIn: @escaping @MainActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in },
-            flushPendingAssistantDelta: @escaping @MainActor () -> Void,
-            finalizeStreamingItems: @escaping @MainActor () -> Void,
-            finalizePendingToolCalls: @escaping @MainActor (AgentSessionRunState) -> Void,
-            finalizeNonCodexTurnUsage: @escaping @MainActor () -> Void,
-            cancelPendingInteractions: @escaping @MainActor (_ reviewReason: String) -> Void,
-            finalizeAttachments: @escaping @MainActor (UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void,
-            setAgentRunInactive: @escaping @MainActor () -> Void,
-            prepareTerminalPublication: @escaping @MainActor () -> Void,
-            makeTerminalPublicationEnvelope: @escaping @MainActor (
+            sealQuietCheckIn: @escaping @AgentSessionActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in },
+            flushPendingAssistantDelta: @escaping @AgentSessionActor () -> Void,
+            finalizeStreamingItems: @escaping @AgentSessionActor () -> Void,
+            finalizePendingToolCalls: @escaping @AgentSessionActor (AgentSessionRunState) -> Void,
+            finalizeNonCodexTurnUsage: @escaping @AgentSessionActor () -> Void,
+            cancelPendingInteractions: @escaping @AgentSessionActor (_ reviewReason: String) -> Void,
+            finalizeAttachments: @escaping @AgentSessionActor (UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void,
+            setAgentRunInactive: @escaping @AgentSessionActor () -> Void,
+            prepareTerminalPublication: @escaping @AgentSessionActor () -> Void,
+            makeTerminalPublicationEnvelope: @escaping @AgentSessionActor (
                 AgentRunOwnership,
                 AgentSessionRunState,
                 UUID?,
                 DomainAgentRunSnapshot.FailureReason?
             ) -> AgentRunTerminalPublicationEnvelope?,
-            updateBindings: @escaping @MainActor () -> Void,
-            notifyAgentTurnComplete: @escaping @MainActor () -> Void,
-            notifyAgentTurnFailed: @escaping @MainActor (_ errorText: String?) -> Void = { _ in },
-            scheduleSave: @escaping @MainActor () -> Void,
-            publishTerminalCommit: @escaping @MainActor (
+            updateBindings: @escaping @AgentSessionActor () -> Void,
+            notifyAgentTurnComplete: @escaping @AgentSessionActor () -> Void,
+            notifyAgentTurnFailed: @escaping @AgentSessionActor (_ errorText: String?) -> Void = { _ in },
+            scheduleSave: @escaping @AgentSessionActor () -> Void,
+            publishTerminalCommit: @escaping @AgentSessionActor (
                 AgentRunTerminalCommitRevision,
                 AgentRunEpochTransitionKind?
             ) async -> AgentRunTerminalPublicationResult,
-            permitsTerminalSuccessor: @escaping @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true },
-            startFollowUpRun: @escaping @MainActor (AgentRunPendingInstruction) -> Void,
-            onSelfCompactTerminalSettled: @escaping @MainActor (
+            permitsTerminalSuccessor: @escaping @AgentSessionActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true },
+            startFollowUpRun: @escaping @AgentSessionActor (AgentRunPendingInstruction) -> Void,
+            onSelfCompactTerminalSettled: @escaping @AgentSessionActor (
                 AgentRunTerminalCommitRevision,
                 AgentRunTerminalPublicationResult,
                 @escaping AgentDispatchCondition
@@ -112,37 +113,37 @@ package struct AgentRunTerminalSessionBinding {
     let lifecycle: AgentRunAttemptLifecycle
     package var hooks: Hooks
 
-    private let ownershipValidator: @MainActor (AgentRunOwnership, UUID?) -> Bool
-    private let providerDrainGenerationProvider: @MainActor () -> UInt64
-    private let terminalTurnIDProvider: @MainActor () -> UUID?
-    private let queuedFollowUpProvider: @MainActor () -> AgentRunPendingInstruction?
-    private let followUpPendingSetter: @MainActor (Bool) -> Void
-    private let firstQueuedFollowUpRemover: @MainActor () -> AgentRunPendingInstruction?
+    private let ownershipValidator: @AgentSessionActor (AgentRunOwnership, UUID?) -> Bool
+    private let providerDrainGenerationProvider: @AgentSessionActor () -> UInt64
+    private let terminalTurnIDProvider: @AgentSessionActor () -> UUID?
+    private let queuedFollowUpProvider: @AgentSessionActor () -> AgentRunPendingInstruction?
+    private let followUpPendingSetter: @AgentSessionActor (Bool) -> Void
+    private let firstQueuedFollowUpRemover: @AgentSessionActor () -> AgentRunPendingInstruction?
     private let preservesStaleQueuedInput: AgentDispatchCondition
-    private let errorAppender: @MainActor (String) -> Void
-    private let activeStateFinisher: @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void
-    private let processRunIdentityRetainer: @MainActor (UUID, UUID) -> Void
-    private let sourceItemsRevisionProvider: @MainActor () -> Int
-    private let assistantDeltaFlushGenerationProvider: @MainActor () -> UInt64
-    private let latestFailureTextProvider: @MainActor () -> String?
+    private let errorAppender: @AgentSessionActor (String) -> Void
+    private let activeStateFinisher: @AgentSessionActor (AgentRunOwnership, AgentSessionRunState, String) -> Void
+    private let processRunIdentityRetainer: @AgentSessionActor (UUID, UUID) -> Void
+    private let sourceItemsRevisionProvider: @AgentSessionActor () -> Int
+    private let assistantDeltaFlushGenerationProvider: @AgentSessionActor () -> UInt64
+    private let latestFailureTextProvider: @AgentSessionActor () -> String?
 
     package init(
         tabID: UUID,
         lifecycle: AgentRunAttemptLifecycle,
         hooks: Hooks,
-        validatesOwnership: @escaping @MainActor (AgentRunOwnership, UUID?) -> Bool,
-        providerDrainGeneration: @escaping @MainActor () -> UInt64,
-        terminalTurnID: @escaping @MainActor () -> UUID?,
-        queuedFollowUp: @escaping @MainActor () -> AgentRunPendingInstruction?,
-        setFollowUpPending: @escaping @MainActor (Bool) -> Void,
-        removeFirstQueuedFollowUp: @escaping @MainActor () -> AgentRunPendingInstruction?,
+        validatesOwnership: @escaping @AgentSessionActor (AgentRunOwnership, UUID?) -> Bool,
+        providerDrainGeneration: @escaping @AgentSessionActor () -> UInt64,
+        terminalTurnID: @escaping @AgentSessionActor () -> UUID?,
+        queuedFollowUp: @escaping @AgentSessionActor () -> AgentRunPendingInstruction?,
+        setFollowUpPending: @escaping @AgentSessionActor (Bool) -> Void,
+        removeFirstQueuedFollowUp: @escaping @AgentSessionActor () -> AgentRunPendingInstruction?,
         preservesStaleQueuedInput: @escaping AgentDispatchCondition = { false },
-        appendError: @escaping @MainActor (String) -> Void,
-        finishActiveState: @escaping @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void,
-        retainProcessRunIdentity: @escaping @MainActor (UUID, UUID) -> Void,
-        sourceItemsRevision: @escaping @MainActor () -> Int,
-        assistantDeltaFlushGeneration: @escaping @MainActor () -> UInt64,
-        latestFailureText: @escaping @MainActor () -> String?
+        appendError: @escaping @AgentSessionActor (String) -> Void,
+        finishActiveState: @escaping @AgentSessionActor (AgentRunOwnership, AgentSessionRunState, String) -> Void,
+        retainProcessRunIdentity: @escaping @AgentSessionActor (UUID, UUID) -> Void,
+        sourceItemsRevision: @escaping @AgentSessionActor () -> Int,
+        assistantDeltaFlushGeneration: @escaping @AgentSessionActor () -> UInt64,
+        latestFailureText: @escaping @AgentSessionActor () -> String?
     ) {
         self.tabID = tabID
         self.lifecycle = lifecycle

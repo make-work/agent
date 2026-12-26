@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// Why a run ended before its first turn when nobody pressed Stop.
@@ -34,7 +35,7 @@ enum AgentRunStartEndReason: String, CaseIterable {
 
 /// Immutable paths captured for one admitted request. This does not elect a writer, refresh
 /// a workspace, or authorize a send; native owners retain their own Stop/attempt/controller fences.
-@MainActor
+@AgentSessionActor
 struct AgentProviderLaunchInput {
     typealias DispatchFence = AgentDispatchFence
 
@@ -44,8 +45,8 @@ struct AgentProviderLaunchInput {
     private let claude: String?
     private let workspace: AgentRunWorkspaceInput
     private let bindings: [AgentSessionWorktreeBinding]
-    private let resourcesAreCurrent: @MainActor () -> Bool
-    private let validateResources: (@MainActor () async -> Bool)?
+    private let resourcesAreCurrent: @AgentSessionActor () -> Bool
+    private let validateResources: (@AgentSessionActor () async -> Bool)?
     private(set) var dispatchObservation: AgentRunDispatchObservation?
     private(set) var dispatchFence: DispatchFence?
     /// The message this start would send. A start refused before its first turn gives it back.
@@ -58,8 +59,8 @@ struct AgentProviderLaunchInput {
     init(
         origin: AgentSessionRuntimeStore.Command,
         workspace: AgentRunWorkspaceInput, bindings: [AgentSessionWorktreeBinding],
-        resourcesAreCurrent: @escaping @MainActor () -> Bool,
-        validateResources: (@MainActor () async -> Bool)? = nil,
+        resourcesAreCurrent: @escaping @AgentSessionActor () -> Bool,
+        validateResources: (@AgentSessionActor () async -> Bool)? = nil,
         inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
     ) throws {
         self.origin = origin
@@ -87,6 +88,8 @@ struct AgentProviderLaunchInput {
 
     func validate(for session: AgentTabSession) async -> Bool {
         guard isCurrent(for: session) else { return false }
+        if let revalidate = dispatchFence?.revalidate, await !revalidate() { return false }
+        guard isCurrent(for: session) else { return false }
         if let validateResources, await !validateResources() { return false }
         guard isCurrent(for: session) else { return false }
         for source in inputSources {
@@ -102,6 +105,10 @@ struct AgentProviderLaunchInput {
         guard stopFence.permitsStart(of: session) else { return nil }
         if Task.isCancelled { return .taskCancelled }
         guard allowsStartup, dispatchFence?.isCurrent() != false else { return .sendWithdrawn }
+        if let revalidate = dispatchFence?.revalidate, await !revalidate() {
+            guard stopFence.permitsStart(of: session) else { return nil }
+            return .sendWithdrawn
+        }
         guard resourcesAreCurrent() else { return .hostResourcesChanged }
         if let validateResources {
             let isValid = await validateResources()

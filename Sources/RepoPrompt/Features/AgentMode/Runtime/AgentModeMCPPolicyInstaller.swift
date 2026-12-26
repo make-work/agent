@@ -1,7 +1,8 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
-@MainActor
+@AgentSessionActor
 enum AgentModeMCPPolicyInstaller {
     static let policyTTL: TimeInterval = 60
     static let policyReason = "agent-mode-run"

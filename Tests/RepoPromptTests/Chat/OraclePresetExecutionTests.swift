@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -263,9 +264,11 @@ final class OraclePresetExecutionTests: XCTestCase {
                     if let index = window.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) { window.workspaceManager.workspaces[index] = workspace }
                     await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "offline Oracle schema fixture")
                     let session = await window.agentModeViewModel.ensureSessionReady(tabID: fixture.contextA.tabID, reconnectActiveProviders: false)
-                    session.installRunID(runID)
-                    _ = session.beginRunAttempt(source: "schema fixture")
-                    session.runState = .running
+                    await AgentSessionActor.run {
+                        session.installRunID(runID)
+                        _ = session.beginRunAttempt(source: "schema fixture")
+                        session.runState = .running
+                    }
                     try await window.agentModeViewModel.mcpActivateControlContext(forTabID: fixture.contextA.tabID, sessionID: sessionID, originatingConnectionID: nil, startPending: true)
                     let clientName = "oracle-schema-agent-\(UUID().uuidString)"
                     let agentPolicy = MCPClientToolPolicyCatalog.classification(for: .agentModeGenericEngineer)

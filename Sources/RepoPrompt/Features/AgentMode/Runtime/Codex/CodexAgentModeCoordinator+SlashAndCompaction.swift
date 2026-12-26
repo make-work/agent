@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,7 +14,7 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     /// Explicit disarm revokes authority before retiring the physical operation.
     func revokeCodexComputerUse(session: AgentTabSession, reason: String) async {
@@ -423,11 +424,16 @@ extension CodexAgentModeCoordinator {
                 return .succeeded("Resumed Codex goal: \(Self.shortObjective(goal.objective))")
             case let .setObjective(objective):
                 let includeBuiltInCleanupGuidance = includeBuiltInWorkflowCleanupGuidance ?? featurePreferences().showBuiltInWorkflowCleanupGuidance
+                let routeToolSupport = routingOwner?.catalogRouteToolSupport ?? (routingOwner?.identity.kind == .independent ? .none : .unrestricted)
+                let housekeeping = await W25WorkflowAvailability.housekeeping(
+                    routeToolSupport: routeToolSupport,
+                    enabled: includeBuiltInCleanupGuidance
+                )
                 let composition: GoalObjectiveComposition
                 switch Self.composeGoalObjective(
                     rawObjective: objective,
                     selectedWorkflow: selectedWorkflow,
-                    housekeeping: (routingOwner?.catalogRouteToolSupport ?? (routingOwner?.identity.kind == .independent ? .none : .unrestricted)).workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
+                    housekeeping: housekeeping
                 ) {
                 case let .success(value):
                     composition = value

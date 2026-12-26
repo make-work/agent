@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 @testable import RepoPromptWorkspaceContext
@@ -7,7 +9,8 @@ import XCTest
 
 @MainActor
 final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
-    func testInheritedRestrictiveCodexSettingsRemainRestrictive() throws {
+    @AgentSessionActor
+    func testInheritedRestrictiveCodexSettingsRemainRestrictive() async throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -34,7 +37,8 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         XCTAssertFalse(profile.codexSuppressesThirdPartyMCPServers)
     }
 
-    func testCustomRestrictiveCodexOverrideWinsOverSafeManagedDefaults() throws {
+    @AgentSessionActor
+    func testCustomRestrictiveCodexOverrideWinsOverSafeManagedDefaults() async throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -65,7 +69,8 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         XCTAssertFalse(profile.codexSuppressesThirdPartyMCPServers)
     }
 
-    func testSubagentPolicyStorageFailureUsesCodexSafeManagedSnapshot() throws {
+    @AgentSessionActor
+    func testSubagentPolicyStorageFailureUsesCodexSafeManagedSnapshot() async throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -134,6 +139,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         )
     }
 
+    @AgentSessionActor
     private func makeBindingService(
         defaults: UserDefaults,
         secureStore: AgentPermissionSecureStore? = nil

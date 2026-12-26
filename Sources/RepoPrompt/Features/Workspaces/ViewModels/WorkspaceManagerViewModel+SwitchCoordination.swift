@@ -285,7 +285,7 @@ extension WorkspaceManagerViewModel {
             {
                 return .switched
             }
-            if let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: recoveryTarget.id) {
+            if let activationLease = beginWindowActivation(recoveryTarget) {
                 defer { workspaceActivityCoordinator.endActivation(activationLease) }
                 committedWorkspaceSwitchOperationID = nil
                 retargetWorkspaceSwitchOperation(
@@ -590,9 +590,9 @@ extension WorkspaceManagerViewModel {
                 .blocked("Cannot switch workspaces while refresh is in progress.")
             )
         }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: newWorkspace.id) else {
+        guard let activationLease = beginWindowActivation(newWorkspace) else {
             return userVisibleWorkspaceSwitchResult(
-                .blocked("Workspace \"\(newWorkspace.name)\" is being deleted and cannot be activated.")
+                .blocked(workspaceActivationBlockedMessage(newWorkspace))
             )
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
@@ -762,6 +762,32 @@ extension WorkspaceManagerViewModel {
             reason: reason,
             operationID: operationID
         )
+    }
+
+    func beginWindowActivation(_ workspace: WorkspaceModel) -> WorkspaceActivityCoordinator.ActivationLease? {
+        #if DEBUG
+            if allowsLegacyDuplicateWorkspaceForTesting {
+                return workspaceActivityCoordinator.beginActivation(workspaceID: workspace.id)
+            }
+        #endif
+        return workspaceActivityCoordinator.beginWindowActivation(
+            workspaceID: workspace.id, ownerID: instanceID, isSystemWorkspace: workspace.isSystemWorkspace
+        )
+    }
+
+    func isWorkspaceOccupied(_ workspace: WorkspaceModel) -> Bool {
+        #if DEBUG
+            if allowsLegacyDuplicateWorkspaceForTesting { return false }
+        #endif
+        return !workspace.isSystemWorkspace
+            && workspaceActivityCoordinator.isOwnedByAnotherWindow(workspaceID: workspace.id, ownerID: instanceID)
+    }
+
+    func workspaceActivationBlockedMessage(_ workspace: WorkspaceModel) -> String {
+        if isWorkspaceOccupied(workspace) {
+            return "Workspace \"\(workspace.name)\" is already open or opening in another window."
+        }
+        return "Workspace \"\(workspace.name)\" is being deleted and cannot be activated."
     }
 
     func userVisibleWorkspaceSwitchResult(
@@ -1289,8 +1315,12 @@ extension WorkspaceManagerViewModel {
         if isRefreshing {
             return .blocked("Cannot reload the active workspace while refresh is in progress.")
         }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: workspace.id) else {
-            return .blocked("Workspace \"\(workspace.name)\" is being deleted and cannot be reloaded.")
+        guard let activationLease = beginWindowActivation(workspace) else {
+            return .blocked(
+                isWorkspaceOccupied(workspace)
+                    ? workspaceActivationBlockedMessage(workspace)
+                    : "Workspace \"\(workspace.name)\" is being deleted and cannot be reloaded."
+            )
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
         #if DEBUG

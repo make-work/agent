@@ -21,7 +21,7 @@ package struct CodexHookTrustService {
         case unsupportedMethod
     }
 
-    private enum ShieldedWriteOutcome {
+    private enum ShieldedWriteOutcome: @unchecked Sendable {
         case response([String: Any])
         case recovered(CodexHookInventory)
         case failure(Error)

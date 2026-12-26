@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -679,7 +680,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     }
 
     @MainActor
-    func testCurrentLinklessPropsUseTheNewEndpointAfterRebind() throws {
+    func testCurrentLinklessPropsUseTheNewEndpointAfterRebind() async throws {
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         let viewModel = AgentModeViewModel(
             testWindowID: 27199,
@@ -688,20 +689,29 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("No provider dispatch expected") }
         )
         let tabID = UUID()
-        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel, tabID: tabID, name: "First oversight link"
         )
         defer { withExtendedLifetime(workspace) {} }
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .codexExec
-        session.hasLoadedPersistedState = true
+        let session = await viewModel.session(for: tabID)
+        await AgentSessionActor.run {
+            session.selectedAgent = .codexExec
+            session.hasLoadedPersistedState = true
+        }
         // This presentation test starts with restored content, not an unfinished first-save claim.
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let binding = await viewModel.test_installPersistentSessionBinding(
             sessionID: UUID(), on: session, updateWorkspaceMetadata: true
-        ))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        XCTAssertTrue(session.permitsBoundOperationAndSave)
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        )
+        _ = try XCTUnwrap(binding)
+        let permits = await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            return session.permitsBoundOperationAndSave
+        }
+        XCTAssertTrue(permits)
+        if let snapshot = await viewModel.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+            viewModel.w25_applyTabSessionSnapshot(snapshot)
+        }
+        let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         // Capture the props an open popover would retain, before any link publication exists.
         let captured = viewModel.currentMonitorPillProps()
         XCTAssertEqual(captured.endpoint, endpoint)
@@ -710,10 +720,17 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertTrue(captured.inbound.isEmpty)
         XCTAssertFalse(captured.isOverseer)
 
-        let generation = session.beginPersistentBindingTransition()
-        XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
-        session.finishPersistentBindingTransition(generation: generation)
-        let rebound = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        let duringTransition = await AgentSessionActor.run { () -> DomainAgentSessionLinkEndpointIdentity? in
+            let generation = session.beginPersistentBindingTransition()
+            let endpointDuringTransition = viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: tabID)
+            session.finishPersistentBindingTransition(generation: generation)
+            return endpointDuringTransition
+        }
+        XCTAssertNil(duringTransition)
+        if let snapshot = await viewModel.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+            viewModel.w25_applyTabSessionSnapshot(snapshot)
+        }
+        let rebound = try await AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         XCTAssertNotEqual(endpoint, rebound)
         XCTAssertEqual(viewModel.currentMonitorPillProps().endpoint, rebound)
     }

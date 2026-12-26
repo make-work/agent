@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -239,7 +240,7 @@ final class AgentNotificationActionEligibilityTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentPendingInteractionDescriptorTests: XCTestCase {
     private func makeApproval(id: UUID = UUID(), command: String? = "ls") -> AgentApprovalRequest {
         AgentApprovalRequest(
@@ -266,11 +267,11 @@ final class AgentPendingInteractionDescriptorTests: XCTestCase {
         ))
     }
 
-    func testNoPendingInteractionYieldsNil() {
+    func testNoPendingInteractionYieldsNil() async {
         XCTAssertNil(AgentPendingInteractionDescriptor.make(from: AgentTabSession(tabID: UUID())))
     }
 
-    func testPriorityMirrorsTheCardChain() {
+    func testPriorityMirrorsTheCardChain() async {
         let session = AgentTabSession(tabID: UUID())
         let approvalID = UUID()
         session.pendingAskUser = makeAskUser()
@@ -284,7 +285,7 @@ final class AgentPendingInteractionDescriptorTests: XCTestCase {
         XCTAssertEqual(AgentPendingInteractionDescriptor.make(from: session)?.kind, .askUser)
     }
 
-    func testApprovalCarriesExactCommand() throws {
+    func testApprovalCarriesExactCommand() async throws {
         let session = AgentTabSession(tabID: UUID())
         session.enqueuePendingApproval(makeApproval(command: "swift test "))
         let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: session))
@@ -292,7 +293,7 @@ final class AgentPendingInteractionDescriptorTests: XCTestCase {
         XCTAssertEqual(descriptor.approvalKind, .commandExecution)
     }
 
-    func testAskUserSingleQuestionShape() throws {
+    func testAskUserSingleQuestionShape() async throws {
         let session = AgentTabSession(tabID: UUID())
         session.pendingAskUser = makeAskUser(options: ["A", "B"])
         let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: session))
@@ -302,7 +303,7 @@ final class AgentPendingInteractionDescriptorTests: XCTestCase {
         XCTAssertEqual(descriptor.detail, "Proceed?")
     }
 
-    func testFingerprintIsStableAndContentSensitive() {
+    func testFingerprintIsStableAndContentSensitive() async {
         let id = UUID()
         let first = AgentPendingInteractionDescriptor(id: id, kind: .approval, title: "t", detail: "ls", command: "ls")
         let same = AgentPendingInteractionDescriptor(id: id, kind: .approval, title: "t", detail: "ls", command: "ls")

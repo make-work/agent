@@ -38,11 +38,11 @@ struct AgentOperatorPresencePill: View {
         fileprivate let isCurrent: @MainActor () -> Bool
 
         var status: String {
-            state.map { $0 == .here ? "Here" : "Away" } ?? "Off for this chat"
+            state.map { $0 == .here ? "Here" : "Away" } ?? "Not shared"
         }
 
         var systemImage: String {
-            state == .here ? "person.fill" : state == .away ? "person.slash" : "person"
+            state == .here ? "person.fill" : state == .away ? "moon.fill" : "person.slash"
         }
 
         func perform(_ action: (WindowOperatorPresence) -> Void) {
@@ -53,7 +53,6 @@ struct AgentOperatorPresencePill: View {
     @ObservedObject var presence: WindowOperatorPresence
     let tabID: UUID
     @State private var showPopover = false
-    @State private var feedback: String?
 
     var body: some View {
         if let shown = presentation(lookup: WindowOperatorPresence.lookup(windowID:)) {
@@ -63,7 +62,6 @@ struct AgentOperatorPresencePill: View {
                 .accessibilityValue(shown.status)
                 .popover(isPresented: $showPopover, arrowEdge: .top) { controls(shown).padding(12) }
                 .onChange(of: shown.target) { _, _ in showPopover = false }
-                .onChange(of: showPopover) { _, _ in feedback = nil }
         }
     }
 
@@ -77,57 +75,81 @@ struct AgentOperatorPresencePill: View {
     }
 
     private func controls(_ shown: Presentation) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(shown.status, systemImage: shown.systemImage).font(.headline)
+        VStack(alignment: .leading, spacing: 10) {
             if let state = shown.state {
-                if state == .here {
-                    TimelineView(.periodic(from: .now, by: 5)) { _ in
-                        Text(Self.countdown(presence.remaining)).font(.caption).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: shown.systemImage)
+                        .foregroundStyle(state == .here ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state == .here ? "This agent sees you as Here" : "This agent sees you as Away")
+                            .font(.headline)
+                        if state == .here {
+                            TimelineView(.periodic(from: .now, by: 5)) { _ in
+                                Text(Self.countdown(presence.remaining))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Sending a message here sets Here")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                Button(state == .here ? "Set Away" : "Set Here") { shown.perform { $0.setHere(state == .away) } }
-                Button("Set Here & Announce") { announce(.here, shown) }
-                Button("Set Away & Announce") { announce(.away, shown) }
+
+                let actionState: OperatorPresenceState = state == .here ? .away : .here
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        showPopover = false
+                        WindowStatesManager.shared.operatorPresenceIndex.performUIAction(actionState)
+                    } label: {
+                        HStack {
+                            Text(actionState == .away ? "I'm Away" : "I'm Back")
+                                .fontWeight(.medium)
+                            Spacer(minLength: 12)
+                            if let shortcut = OperatorPresenceShortcut.shortcut(for: actionState) {
+                                Text("\(shortcut)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.large)
+
+                    Text(
+                        actionState == .away
+                            ? "Marks all sharing chats Away without waking agents."
+                            : "Tells all sharing chats and brings them forward. Idle agents take a turn."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider()
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: shown.systemImage)
+                        .foregroundStyle(.secondary)
+                    Text("This agent can't see your presence")
+                        .font(.headline)
+                }
             }
-            Picker("This chat", selection: Binding(get: { presence.mode }, set: { mode in shown.perform { mode.map($0.setMode) } })) {
-                ForEach(OperatorPresencePreferences.Mode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag(Optional($0)) }
-            }
-            .pickerStyle(.segmented)
+
+            Toggle("Share my presence with this chat", isOn: Binding(
+                get: { shown.state != nil },
+                set: { share in shown.perform { $0.setSharing(share) } }
+            ))
+            .toggleStyle(.checkbox)
             .disabled(presence.mode == nil)
-            Text(shown.state == nil ? "This agent does not see your presence." : "This agent sees your presence.")
-                .font(.caption).foregroundStyle(.secondary)
-            Divider()
-            HStack {
-                Button("I'm Back") { announceEverywhere(.here) }.hoverTooltip("Set Here in every chat that shares your presence, and show them")
-                Button("I'm Away") { announceEverywhere(.away) }.hoverTooltip("Set Away in every chat that shares your presence")
-            }
-            if let feedback { Text(feedback).font(.caption).foregroundStyle(.secondary) }
         }
+        .frame(width: 280, alignment: .leading)
     }
 
     static func countdown(_ remaining: Duration?) -> String {
-        remaining.map { "Away in \(max(1, Int(($0 / .seconds(60)).rounded(.up)))) min" } ?? "Until you set Away"
-    }
-
-    private func announceEverywhere(_ state: OperatorPresenceState) {
-        let action = WindowStatesManager.shared.operatorPresenceIndex.perform(state)
-        Task { @MainActor in feedback = await action.value.summary(state) }
-    }
-
-    private func announce(_ state: OperatorPresenceState, _ shown: Presentation) {
-        shown.perform { presence in
-            let deliver = presence.beginAnnouncement(state)
-            Task { @MainActor in
-                let result = await deliver()
-                guard presence.target == shown.target else { return }
-                feedback = switch result {
-                case "started": "Announced"
-                case "busy": "Chat busy"
-                case "unconfirmed": "Announcement not confirmed"
-                default: "Announcement unavailable"
-                }
-            }
-        }
+        remaining.map { "Away after \(max(1, Int(($0 / .seconds(60)).rounded(.up)))) min without activity" }
+            ?? "Stays Here until you choose I'm Away"
     }
 }
 

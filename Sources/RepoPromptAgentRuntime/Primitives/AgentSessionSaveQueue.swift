@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 /// The persistence lifetime owns in-flight work, coalescing and drain waiters, not its
 /// optional presenter. Completion releases one admitted write and returns whether a
 /// subsequent write was requested; the owning runtime schedules that write after release.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionSaveQueue {
     package private(set) var inFlightSessionIDs: Set<UUID> = []
 

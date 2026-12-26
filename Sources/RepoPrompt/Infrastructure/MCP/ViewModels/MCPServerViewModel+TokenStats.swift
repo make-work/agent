@@ -11,7 +11,6 @@ extension MCPServerViewModel {
     ) -> ToolResultDTOs.TokenStats {
         ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens)
     }
-
 }
 
 extension MCPServerViewModel {

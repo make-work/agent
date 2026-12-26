@@ -110,7 +110,7 @@ enum WorkspaceAgentFreshAdmission {
         didRecover: (AgentAdmissionRecoveryOutcome) async -> Void = { _ in }
     ) async throws -> Result {
         let identity = claim.identity
-        let decision = lifecycleAuthority.decideDurableAdmission(
+        let decision = await lifecycleAuthority.decideDurableAdmission(
             receipt: receipt,
             targetWorkspaceID: identity.workspaceID,
             bindingStillCurrent: bindingStillCurrent,
@@ -121,11 +121,11 @@ enum WorkspaceAgentFreshAdmission {
             return .created(tab, receipt, claim)
         case let .localRollback(reason):
             await rollbackProjection()
-            claim.markComplete()
+            await claim.markComplete()
             if isCancelled { throw CancellationError() }
             return .rejected(receipt, reason)
         case let .recoverWorkspace(reason):
-            guard claim.beginWorkspaceRecovery() else {
+            guard await claim.beginWorkspaceRecovery() else {
                 // A displaced claim does not prove that the carrier was removed.
                 return .recoveryRequired(identity, receipt, reason, .ownershipChanged)
             }
@@ -134,12 +134,12 @@ enum WorkspaceAgentFreshAdmission {
             let requiresRecoveryEvidence: Bool
             switch outcome {
             case .recovered, .alreadyRecovered, .localOnly:
-                claim.markWorkspaceRecovered()
-                claim.markComplete()
+                await claim.markWorkspaceRecovered()
+                await claim.markComplete()
                 shouldRollbackProjection = true
                 requiresRecoveryEvidence = false
             case .ownershipChanged:
-                claim.markComplete()
+                await claim.markComplete()
                 shouldRollbackProjection = true
                 requiresRecoveryEvidence = true
             case .retryablePartial:

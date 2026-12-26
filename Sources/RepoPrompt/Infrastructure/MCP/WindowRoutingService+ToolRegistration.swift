@@ -573,93 +573,37 @@ extension WindowRoutingService {
                         throw MCPError.invalidParams("Missing required 'workspace' parameter (UUID or name) for 'switch' action.")
                     }
 
-                    // Check if we should open in a new window
                     let openInNewWindow = args["open_in_new_window"]?.boolValue ?? false
                     let includeHidden = args["include_hidden"]?.boolValue ?? false
-
-                    if openInNewWindow {
-                        // ═══════════════════════════════════════════════════════════════
-                        // OPEN IN NEW WINDOW MODE
-                        // ═══════════════════════════════════════════════════════════════
-
-                        // First, resolve the workspace model from disk (don't require an existing window)
-                        let targetWorkspace = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
-
-                        // Open a new window
-                        let newWindow: WindowState
-                        do {
-                            newWindow = try await routingService.openRoutingWindow()
-                        } catch let error as WindowOpenError {
-                            throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
-                        } catch {
-                            throw MCPError.internalError("Failed to open new window: \(error)")
+                    let explicitID = args["window_id"]?.intValue
+                    let preferred: WindowState? = if openInNewWindow {
+                        nil
+                    } else {
+                        try await routingService.resolveTargetWindow(windowID: explicitID)
+                    }
+                    let workspace = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
+                    let target = try await routingService.openWorkspaceWindow(workspace, preferred: preferred)
+                    let targetID = target.windowID
+                    let workspaceID = workspace.id
+                    let redirected = target !== preferred
+                    if redirected || Self.shouldBindConnectionAfterStandardWorkspaceSwitch(explicitWindowIDProvided: explicitID != nil) {
+                        guard let connectionID = invocationContext.connectionID else {
+                            throw MCPError.internalError("No active connection context")
                         }
-
-                        // Wait for the target's catalog projection before switching.
-                        await newWindow.awaitWorkspaceRoutingReadiness()
-                        try Task.checkCancellation()
-
-                        // Switch the new window to the target workspace
-                        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
-                        if !switchResult.didSwitch {
-                            throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
+                        _ = try await routingService.networkMgr.withValidatedWindowBinding(
+                            windowID: targetID, connectionID: connectionID,
+                            validateBeforeSave: {
+                                routingService.inventoryAllowsSavingMapping(windowID: targetID, expectedWorkspaceID: workspaceID)
+                            }
+                        ) {
+                            guard await target.isSettledShowingWorkspace(workspaceID) else {
+                                throw MCPError.invalidRequest("Workspace changed before the connection could be bound.")
+                            }
+                            return false
                         }
-
-                        // Bind this MCP connection to the new window
-                        let newWindowID = newWindow.windowID
-                        let targetWorkspaceID = targetWorkspace.id
-                        try await routingService.networkMgr.setActiveWindowForCurrentConnection(
-                            newWindowID,
-                            validateBeforeSave: {
-                                routingService.inventoryAllowsSavingMapping(
-                                    windowID: newWindowID,
-                                    expectedWorkspaceID: targetWorkspaceID
-                                )
-                            }
-                        )
-
-                        // Return success with the new window ID
-                        return ManageWorkspacesResponse(
-                            action: "switch",
-                            workspaces: nil,
-                            status: "ok",
-                            windowID: newWindow.windowID
-                        )
                     }
 
-                    // ═══════════════════════════════════════════════════════════════
-                    // STANDARD SWITCH MODE (switch existing window)
-                    // ═══════════════════════════════════════════════════════════════
-
-                    // Determine target window
-                    let targetWindowIDArg = args["window_id"]?.intValue
-                    let targetWindow = try await routingService.resolveTargetWindow(windowID: targetWindowIDArg)
-
-                    // Resolve the target workspace model using hidden-aware UUID-or-name logic.
-                    let targetModel = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
-
-                    await targetWindow.awaitWorkspaceRoutingReadiness(for: targetModel.id)
-                    try Task.checkCancellation()
-                    let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: targetModel, saveState: true)
-                    if !switchResult.didSwitch {
-                        throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
-                    }
-
-                    if Self.shouldBindConnectionAfterStandardWorkspaceSwitch(explicitWindowIDProvided: targetWindowIDArg != nil) {
-                        let targetWindowID = targetWindow.windowID
-                        let targetWorkspaceID = targetModel.id
-                        try await routingService.networkMgr.setActiveWindowForCurrentConnection(
-                            targetWindowID,
-                            validateBeforeSave: {
-                                routingService.inventoryAllowsSavingMapping(
-                                    windowID: targetWindowID,
-                                    expectedWorkspaceID: targetWorkspaceID
-                                )
-                            }
-                        )
-                    }
-
-                    return ManageWorkspacesResponse(action: "switch", workspaces: nil, status: "ok")
+                    return ManageWorkspacesResponse(action: "switch", workspaces: nil, status: "ok", windowID: redirected ? targetID : nil)
 
                 case "create":
                     // Create a new workspace

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -113,10 +114,14 @@ extension AgentSessionLinkExecutionRuntime {
         if AgentModelCatalog.TaskLabelKind(rawValue: modelID.lowercased()) != nil {
             do {
                 // Resolve a role once, before the final lease hop, just like agent_run.
-                let resolved = try AgentMCPSelectionResolver.resolve(
-                    modelID: modelID, availability: admittedAvailability, workspaceID: command.identity.workspaceID,
-                    roleSelectionProvider: roleSelectionProvider
-                )
+                let workspaceID = command.identity.workspaceID
+                let resolved = try await MainActor.run { () throws -> (agentRaw: String?, modelRaw: String?) in
+                    let selection = try AgentMCPSelectionResolver.resolve(
+                        modelID: modelID, availability: admittedAvailability, workspaceID: workspaceID,
+                        roleSelectionProvider: roleSelectionProvider
+                    )
+                    return (selection.agentRaw, selection.modelRaw)
+                }
                 guard let agent = resolved.agentRaw, let raw = resolved.modelRaw else {
                     return invalid("No available model for the requested role.", code: "model_role_unavailable")
                 }
@@ -159,8 +164,8 @@ extension AgentSessionLinkExecutionRuntime {
         candidate: AgentSessionLinkEndpointCandidate,
         command: AgentSessionRuntimeStore.Command,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        availability: @escaping @MainActor () -> AgentModelCatalog.AvailabilityContext?,
-        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        availability: @escaping @AgentSessionActor () -> AgentModelCatalog.AvailabilityContext?,
+        reauthorize: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         let session = command.writer.session
         switch agentSessionLinkModelReadiness(session) {
@@ -225,7 +230,7 @@ extension AgentSessionLinkExecutionRuntime {
     func delegationSetReasoningEffort(
         command: AgentSessionRuntimeStore.Command,
         effort: String,
-        isStillAuthorized: @MainActor () -> Bool
+        isStillAuthorized: @AgentSessionActor () -> Bool
     ) -> SessionAdminLifecycleOutcome {
         guard command.writer.scope === scope, command.isCurrent else {
             return .blocked("The target session has no current runtime writer.")

@@ -2,6 +2,7 @@
     import Foundation
     import MCP
     import RepoPromptACPProviders
+    import RepoPromptAgentProviderContracts
     import RepoPromptAgentRuntime
     import RepoPromptAIContracts
     import RepoPromptSettingsCore
@@ -10,10 +11,10 @@
 
     /// W0(a), not tool registration/certification. No tool receives a quiet exemption here.
     /// Candidate eligibility isolates correlation vetoes; it does not certify these ordinary tools.
-    @MainActor
+    @AgentSessionActor
     final class AgentQuietInvocationFeasibilityTests: XCTestCase {
-        private func fixture(_ agent: AgentProviderKind = .claudeCode, routine: Bool = true) -> (AgentSessionLinkRunnerHarness, AgentTabSession, AgentRunOwnership) {
-            let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        private func fixture(_ agent: AgentProviderKind = .claudeCode, routine: Bool = true) async -> (AgentSessionLinkRunnerHarness, AgentTabSession, AgentRunOwnership) {
+            let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
             let session = harness.makeSession(agent: agent)
             session.installRunID(UUID())
             session.runState = .running
@@ -22,9 +23,9 @@
             return (harness, session, owner)
         }
 
-        func testClaudeNilIDSignatureAndNameJoinsAdoptTheHostIDInOneRow() throws {
+        func testClaudeNilIDSignatureAndNameJoinsAdoptTheHostIDInOneRow() async throws {
             for argsJSON in [#"{"path":"a"}"#, #"{"path":"other"}"#] {
-                let (harness, session, _) = fixture()
+                let (harness, session, _) = await fixture()
                 _ = harness
                 let handler = ClaudeAgentToolTrackingHandler()
                 handler.handleClaudeProviderRepoPromptToolCall(invocationID: nil, toolName: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file", argsJSON: argsJSON, session: session)
@@ -38,9 +39,9 @@
             }
         }
 
-        func testClaudeProviderFirstAndTrackerFirstDifferentIdentitiesShareTheProviderRow() {
+        func testClaudeProviderFirstAndTrackerFirstDifferentIdentitiesShareTheProviderRow() async {
             for providerFirst in [true, false] {
-                let (harness, session, _) = fixture()
+                let (harness, session, _) = await fixture()
                 _ = harness
                 let handler = ClaudeAgentToolTrackingHandler()
                 let hostID = UUID()
@@ -57,8 +58,8 @@
             }
         }
 
-        func testClaudeAmbiguousNilIDRepresentationsKeepSeparateRows() {
-            let (harness, session, _) = fixture()
+        func testClaudeAmbiguousNilIDRepresentationsKeepSeparateRows() async {
+            let (harness, session, _) = await fixture()
             _ = harness
             let handler = ClaudeAgentToolTrackingHandler()
             // Separate provider slots can already exist before the tracker callback arrives.
@@ -69,8 +70,8 @@
             XCTAssertEqual(session.items.count, 2)
         }
 
-        func testClaudeTrackerOnlyHostIdentityIsPreservedByExactCompletion() throws {
-            let (harness, session, _) = fixture()
+        func testClaudeTrackerOnlyHostIdentityIsPreservedByExactCompletion() async throws {
+            let (harness, session, _) = await fixture()
             _ = harness
             let handler = ClaudeAgentToolTrackingHandler()
             let hostID = UUID()
@@ -84,7 +85,7 @@
 
         func testClaudeNativeErrorWithoutHostCompletionKeepsOrdinaryResultVisible() async throws {
             for routine in [false, true] {
-                let (harness, session, _) = fixture(routine: routine)
+                let (harness, session, _) = await fixture(routine: routine)
                 _ = harness
                 let handler = ClaudeAgentToolTrackingHandler()
                 try await handler.startTracking(runID: XCTUnwrap(session.runID), session: session, clientNameHint: nil)
@@ -107,8 +108,8 @@
 
         func testCodexHostIdentitySurvivesNativeEchoWhoseIngressStillVetoes() async {
             for exact in [true, false] {
-                let (harness, session, owner) = fixture(.codexExec)
-                let coordinator = harness.host.test_codexCoordinator
+                let (harness, session, owner) = await fixture(.codexExec)
+                let coordinator = await harness.host.test_codexCoordinator
                 let hostID: UUID? = exact ? UUID() : nil
                 coordinator.testSimulateRepoPromptToolCall(invocationID: hostID, toolName: "read_file", args: [:], session: session)
                 coordinator.testSimulateRepoPromptToolResult(invocationID: hostID, toolName: "read_file", args: [:], resultJSON: "{}", isError: false, session: session)
@@ -123,8 +124,8 @@
             }
         }
 
-        func testACPTrackerAndProviderObservationsShareOneRowWithoutWideningSupport() {
-            let (harness, session, owner) = fixture(.devin)
+        func testACPTrackerAndProviderObservationsShareOneRowWithoutWideningSupport() async {
+            let (harness, session, owner) = await fixture(.devin)
             let runner = ACPIntegratedAgentModeRunner(hooks: harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(), toolTrackingHooks: .noOp)
             XCTAssertFalse(AgentSessionLinkPrompts.supportsQuietCheckIn(.devin))
             XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner))

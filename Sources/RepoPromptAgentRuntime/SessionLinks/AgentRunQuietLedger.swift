@@ -4,7 +4,7 @@ import RepoPromptDomainRuntime
 
 /// Owned by one live source binding. The existing lifecycle facade remains the attempt authority;
 /// this value never looks up a session, repairs history, publishes, persists, or starts work.
-@MainActor
+@AgentSessionActor
 package struct AgentRunQuietLedger {
     package struct Seal: Equatable {
         package let ownership: AgentRunOwnership

@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentUnsentTextStoreTests: XCTestCase {
     private var folder: URL!
     private let workspaceID = UUID()
@@ -72,6 +73,26 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.drafts.unsentTextStore.discard(deleted, in: workspaceID)
         await window.save()
         XCTAssertEqual(try saved(), [:])
+    }
+
+    func testDeletingAChatRemovesTheTextThatWaitsForIt() async throws {
+        let deleted = UUID(), sibling = UUID()
+        let window = Window(.shared), store = AgentUnsentTextStore.shared
+        await open(window)?.value
+        store.keep("Gone", ofChat: deleted, in: workspaceID)
+        store.keep("Stays", ofChat: sibling, in: workspaceID)
+        await window.save()
+        XCTAssertEqual(try saved(), [deleted: ["Gone"], sibling: ["Stays"]])
+
+        let service = AgentSessionDataService()
+        await service.test_setWorkspaceRootOverride(folder.deletingLastPathComponent())
+        try await service.deleteAgentSession(id: deleted, for: workspace)
+        // A second window can still give its text back, before or after someone looks for it.
+        store.keep("Late", ofChat: deleted, in: workspaceID)
+        XCTAssertEqual(store.takeKept(ofChat: deleted, in: workspaceID), [])
+        store.keep("Later", ofChat: deleted, in: workspaceID)
+        await window.save()
+        XCTAssertEqual(try saved(), [sibling: ["Stays"]])
     }
 
     func testLeavingAWorkspaceKeepsTextTypedBeforeTheChatLoaded() async throws {
@@ -235,7 +256,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         next.drafts.takeUnsentText(for: first)
         XCTAssertEqual(first.draftText, message.text)
         XCTAssertEqual(first.pendingFileAttachments, [file])
-        XCTAssertEqual(first.items.filter { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }.count, 1)
+        XCTAssertEqual(first.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }), 1)
         XCTAssertFalse(first.hasDirectFollowUps)
         XCTAssertTrue(second.draftText.isEmpty)
         XCTAssertEqual(second.items.map(\.id), [delivered.id])
@@ -281,6 +302,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
             window.finishLoading(session)
             await load?.value
             XCTAssertEqual(session.draftText, "Queued")
+            await window.save() // No write may still use the folder when it is removed.
         }
     }
 
@@ -363,7 +385,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         try write([tabID: AgentQueuedDraft(text: "Unsent", attachments: files, tags: [], workflow: nil)])
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(tabID, isBound: true, isLoaded: false)
-        window.drafts.unsentTextStore.open(workspaceID) { @MainActor [weak self] in self?.location }
+        window.drafts.unsentTextStore.open(workspaceID) { @AgentSessionActor [weak self] in self?.location }
         await window.drafts.unsentTextStore.synchronize(workspaceID)
 
         let load = open(window)
@@ -712,13 +734,13 @@ final class AgentUnsentTextStoreTests: XCTestCase {
 
             let saved = try XCTUnwrap(payload(of: session).pendingComposerQueueRecovery)
             XCTAssertEqual(saved.map(\.text), accepted ? ["second"] : ["first", "second"])
-            XCTAssertEqual(session.items.filter { $0.id == row.id }.count, accepted ? 1 : 0)
+            XCTAssertEqual(session.items.count(where: { $0.id == row.id }), accepted ? 1 : 0)
             if !accepted { XCTAssertEqual(saved.first?.queuedID, row.id) }
         }
     }
 
     /// The failed turn hands its waiting messages back just after quitting began.
-    func testMessagesThatAFailedTurnReturnsWhileQuittingKeepTheirOrderAndFiles() async throws {
+    func testMessagesThatAFailedTurnReturnsWhileQuittingKeepTheirOrderAndFiles() async {
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(UUID(), isBound: true)
         await open(window)?.value
@@ -742,7 +764,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     // MARK: - Fixture
 
     /// Another window's composer for the same chat.
-    @MainActor
+    @AgentSessionActor
     private final class Pane: AgentPeerComposerInput {
         let id = UUID()
         let text: String
@@ -765,7 +787,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     /// One window. A new store and window on the same folder stand for a restarted app.
-    @MainActor
+    @AgentSessionActor
     private final class Window {
         let sessionStore = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope: AgentSessionRuntimeStore.Scope
@@ -813,7 +835,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     private func open(_ window: Window) -> Task<Void, Never>? {
-        window.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: { @MainActor [weak self] in self?.location })
+        window.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: { @AgentSessionActor [weak self] in self?.location })
     }
 
     @discardableResult
@@ -880,14 +902,15 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         return row
     }
 
-    private var location: WorkspaceSessionLocation? {
-        guard isSaved else { return nil }
-        return WorkspaceSessionLocation(
-            AgentSessionWorkspaceDescriptor(
-                id: workspaceID, name: "Example", customStoragePath: folder,
-                registeredDocumentURL: folder.appendingPathComponent("workspace.json")
-            ), root: folder.deletingLastPathComponent()
+    private var workspace: AgentSessionWorkspaceDescriptor {
+        AgentSessionWorkspaceDescriptor(
+            id: workspaceID, name: "Example", customStoragePath: folder,
+            registeredDocumentURL: folder.appendingPathComponent("workspace.json")
         )
+    }
+
+    private var location: WorkspaceSessionLocation? {
+        isSaved ? WorkspaceSessionLocation(workspace, root: folder.deletingLastPathComponent()) : nil
     }
 
     private var fileURL: URL {

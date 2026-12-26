@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -283,34 +284,49 @@ final class AgentSessionLanePolicyTests: XCTestCase {
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
         let tabID = try XCTUnwrap(activeWorkspace.activeComposeTabID)
         let viewModel = window.agentModeViewModel
+        await viewModel.test_ensureRuntimeBootstrapped()
         let session = await viewModel.ensureSessionReady(tabID: tabID)
         // MCP configuration now requires an admitted writer, not an unbound composer draft.
         let sessionID = UUID()
-        XCTAssertNil(viewModel.runtimeSessionStore.bindingRejection(sessionID, on: session))
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let bindingRejection = await AgentSessionActor.run {
+            viewModel.test_runtimeScope.bindingRejection(sessionID, on: session)
+        }
+        XCTAssertNil(bindingRejection)
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, compareAndSetInWorkspaceID: activeWorkspace.id
-        ))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        _ = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
+        )
+        _ = try XCTUnwrap(installedBinding)
+        await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        }
+        let runtimeCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+        _ = try XCTUnwrap(runtimeCommand)
         viewModel.test_setSuppressesAgentSessionPersistence(true)
-        session.isMCPOriginated = true
+        await AgentSessionActor.run {
+            session.isMCPOriginated = true
+        }
         for agent in AgentProviderKind.allCases where agent.usesClaudeNativeRuntime && agent != .claudeCode {
             try await viewModel.mcpConfigureSession(
                 tabID: tabID, agentRaw: agent.rawValue, modelRaw: "default", reasoningEffortRaw: "high"
             )
-            XCTAssertEqual(session.selectedAgent, agent)
-            XCTAssertEqual(session.selectedReasoningEffortRaw, "high", agent.rawValue)
+            let afterPinned = await AgentSessionActor.run { (session.selectedAgent, session.selectedReasoningEffortRaw) }
+            XCTAssertEqual(afterPinned.0, agent)
+            XCTAssertEqual(afterPinned.1, "high", agent.rawValue)
             try await viewModel.mcpConfigureSession(
                 tabID: tabID, agentRaw: agent.rawValue, modelRaw: "default", reasoningEffortRaw: nil
             )
-            XCTAssertNil(session.selectedReasoningEffortRaw, "Same-agent unpinned selection: \(agent.rawValue)")
-            session.selectedAgent = .codexExec
-            session.selectedReasoningEffortRaw = "xhigh"
+            let afterSameAgentClear = await AgentSessionActor.run { session.selectedReasoningEffortRaw }
+            XCTAssertNil(afterSameAgentClear, "Same-agent unpinned selection: \(agent.rawValue)")
+            await AgentSessionActor.run {
+                session.selectedAgent = .codexExec
+                session.selectedReasoningEffortRaw = "xhigh"
+            }
             try await viewModel.mcpConfigureSession(
                 tabID: tabID, agentRaw: agent.rawValue, modelRaw: "default", reasoningEffortRaw: nil
             )
-            XCTAssertEqual(session.selectedAgent, agent)
-            XCTAssertNil(session.selectedReasoningEffortRaw, "Inherited provider pin: \(agent.rawValue)")
+            let afterInheritedClear = await AgentSessionActor.run { (session.selectedAgent, session.selectedReasoningEffortRaw) }
+            XCTAssertEqual(afterInheritedClear.0, agent)
+            XCTAssertNil(afterInheritedClear.1, "Inherited provider pin: \(agent.rawValue)")
         }
     }
 
@@ -339,7 +355,7 @@ final class AgentSessionLanePolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testEveryRoleUsesItsEffectiveRoleDefaultAndMappedEffort() throws {
+    func testEveryRoleUsesItsEffectiveRoleDefaultAndMappedEffort() async throws {
         let registry = AgentModelCatalogRuntime.shared.acpRegistry
         registry.test_reset(providerID: .devin)
         registry.test_reset(providerID: .cursor)
@@ -392,17 +408,20 @@ final class AgentSessionLanePolicyTests: XCTestCase {
                 ), "\(scenario.name): no recommendation row should be synthesized")
             }
             if !scenario.admitted {
-                XCTAssertThrowsError(try AgentSessionLanePolicy.resolveRole(
-                    scenario.role.rawValue, availability: scenario.availability,
-                    workspaceID: workspaceID, settingsStore: settings
-                ), scenario.name) { error in
+                do {
+                    _ = try await AgentSessionLanePolicy.resolveRole(
+                        scenario.role.rawValue, availability: scenario.availability,
+                        workspaceID: workspaceID, settingsStore: settings
+                    )
+                    XCTFail("\(scenario.name): expected roleUnavailable")
+                } catch {
                     XCTAssertEqual(error as? AgentSessionLanePolicy.RoleResolutionError, .roleUnavailable, scenario.name)
                 }
                 continue
             }
             let selected: AgentSessionLanePolicy.RoleSelection
             do {
-                selected = try AgentSessionLanePolicy.resolveRole(
+                selected = try await AgentSessionLanePolicy.resolveRole(
                     scenario.role.rawValue,
                     availability: scenario.availability,
                     workspaceID: workspaceID,
@@ -421,7 +440,7 @@ final class AgentSessionLanePolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testFreshHandoffDestinationDoesNotInheritCreatorProvenance() throws {
+    func testFreshHandoffDestinationDoesNotInheritCreatorProvenance() async throws {
         let viewModel = AgentModeViewModel(
             testWindowID: 1,
             testWorkspacePath: FileManager.default.currentDirectoryPath,
@@ -432,16 +451,24 @@ final class AgentSessionLanePolicyTests: XCTestCase {
             mcpServerEnabler: { true }
         )
         let tabID = UUID()
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel, tabID: tabID, name: "Fresh handoff provenance"
         )
         defer { withExtendedLifetime(manager) {} }
-        let destination = viewModel.session(for: tabID)
-        _ = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(destination))
-        XCTAssertTrue(destination.qualifiedRestorationReadiness.isCreating)
-        destination.createdByOverseerSessionID = UUID()
+        let destination = await viewModel.session(for: tabID)
+        let boundSessionID = await viewModel.test_ensureSessionBoundToTab(destination)
+        _ = try XCTUnwrap(boundSessionID)
+        let isCreating = await AgentSessionActor.run { destination.qualifiedRestorationReadiness.isCreating }
+        XCTAssertTrue(isCreating)
+        await AgentSessionActor.run {
+            destination.createdByOverseerSessionID = UUID()
+        }
         viewModel.markSessionAsFreshlyCreated(destination)
-        XCTAssertNil(destination.createdByOverseerSessionID)
+        try await AsyncTestWait.waitUntil("markSessionAsFreshlyCreated clears creator provenance") {
+            await AgentSessionActor.run { destination.createdByOverseerSessionID == nil }
+        }
+        let clearedCreatorID = await AgentSessionActor.run { destination.createdByOverseerSessionID }
+        XCTAssertNil(clearedCreatorID)
         XCTAssertNil(AgentSession(id: UUID()).createdByOverseerSessionID)
     }
 
@@ -499,12 +526,26 @@ final class AgentSessionLanePolicyTests: XCTestCase {
                 window.workspaceManager.workspaces[workspaceIndex], syncPromptText: true
             )
             let viewModel = window.agentModeViewModel
+            await viewModel.test_ensureRuntimeBootstrapped()
             let source = await viewModel.ensureSessionReady(tabID: sourceTabID)
-            XCTAssertEqual(source.activeAgentSessionID, sourceSessionID)
-            let sourceToken = try XCTUnwrap(source.currentRestorationBindingToken)
-            XCTAssertEqual(source.qualifiedRestorationReadiness, .authoritative(sourceToken, .persistedPayloadApplied))
-            XCTAssertEqual(source.createdByOverseerSessionID, sourceCreatorID)
-            XCTAssertEqual(source.items.count, 2)
+            let sourceState = await AgentSessionActor.run {
+                (
+                    activeID: source.activeAgentSessionID,
+                    token: source.currentRestorationBindingToken,
+                    readiness: source.qualifiedRestorationReadiness,
+                    creatorID: source.createdByOverseerSessionID,
+                    itemCount: source.items.count,
+                    lastItemID: source.items.last?.id,
+                    agent: source.selectedAgent,
+                    modelRaw: source.selectedModelRaw,
+                    effortRaw: source.selectedReasoningEffortRaw
+                )
+            }
+            XCTAssertEqual(sourceState.activeID, sourceSessionID)
+            let sourceToken = try XCTUnwrap(sourceState.token)
+            XCTAssertEqual(sourceState.readiness, .authoritative(sourceToken, .persistedPayloadApplied))
+            XCTAssertEqual(sourceState.creatorID, sourceCreatorID)
+            XCTAssertEqual(sourceState.itemCount, 2)
             viewModel.setAgentModeActive(true)
             // The source may autosave during activation. Check all writes for the child,
             // regardless of which tab saves last.
@@ -513,15 +554,23 @@ final class AgentSessionLanePolicyTests: XCTestCase {
                 saves.append(session)
                 return root.appendingPathComponent("\(session.id).json")
             }
-            let cutoff = try XCTUnwrap(source.items.last?.id)
+            let cutoff = try XCTUnwrap(sourceState.lastItemID)
             let destinationTabID = try await viewModel.prepareHandoffToNewTab(
                 upToItemID: cutoff,
-                destinationAgent: source.selectedAgent,
-                destinationModelRaw: source.selectedModelRaw,
-                destinationReasoningEffortRaw: source.selectedReasoningEffortRaw
+                destinationAgent: sourceState.agent,
+                destinationModelRaw: sourceState.modelRaw,
+                destinationReasoningEffortRaw: sourceState.effortRaw
             )
-            let child = try XCTUnwrap(viewModel.sessions[destinationTabID])
-            let childID = try XCTUnwrap(child.activeAgentSessionID)
+            let childInfo = try await AgentSessionActor.run {
+                let child = try XCTUnwrap(viewModel.test_session(for: destinationTabID))
+                let childID = try XCTUnwrap(child.activeAgentSessionID)
+                return (
+                    childID: childID,
+                    childCreatorID: child.createdByOverseerSessionID,
+                    sourceCreatorID: source.createdByOverseerSessionID
+                )
+            }
+            let childID = childInfo.childID
             XCTAssertNotEqual(childID, sourceSessionID)
             let childSaves = saves.filter { $0.composeTabID == destinationTabID || $0.id == childID }
             XCTAssertFalse(childSaves.isEmpty)
@@ -530,8 +579,8 @@ final class AgentSessionLanePolicyTests: XCTestCase {
                 XCTAssertEqual(save.composeTabID, destinationTabID)
                 XCTAssertNil(save.createdByOverseerSessionID)
             }
-            XCTAssertNil(child.createdByOverseerSessionID)
-            XCTAssertEqual(source.createdByOverseerSessionID, sourceCreatorID)
+            XCTAssertNil(childInfo.childCreatorID)
+            XCTAssertEqual(childInfo.sourceCreatorID, sourceCreatorID)
         } catch {
             await cleanup()
             throw error
@@ -540,34 +589,43 @@ final class AgentSessionLanePolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testUnmappedOrUnusableRolesFailClosedWithoutSubstitution() {
+    func testUnmappedOrUnusableRolesFailClosedWithoutSubstitution() async {
         let availability = AgentModelCatalog.AvailabilityContext()
         let workspaceID = UUID()
         let badOverride = AgentModelsProfileRoleDefaultsStore(overrides: ["pair": "no-such-provider:model"])
-        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveRole(
-            "pair",
-            availability: availability,
-            workspaceID: workspaceID,
-            settingsStore: badOverride
-        )) { error in
+        do {
+            _ = try await AgentSessionLanePolicy.resolveRole(
+                "pair",
+                availability: availability,
+                workspaceID: workspaceID,
+                settingsStore: badOverride
+            )
+            XCTFail("Expected roleUnavailable for bad override")
+        } catch {
             XCTAssertEqual(error as? AgentSessionLanePolicy.RoleResolutionError, .roleUnavailable)
         }
-        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveRole(
-            "unrecognized",
-            availability: availability,
-            workspaceID: workspaceID
-        )) { error in
+        do {
+            _ = try await AgentSessionLanePolicy.resolveRole(
+                "unrecognized",
+                availability: availability,
+                workspaceID: workspaceID
+            )
+            XCTFail("Expected roleUnavailable for unrecognized role")
+        } catch {
             XCTAssertEqual(error as? AgentSessionLanePolicy.RoleResolutionError, .roleUnavailable)
         }
-        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveRole(
-            "pair",
-            availability: AgentModelCatalog.AvailabilityContext(
-                claudeCodeAvailable: false,
-                codexAvailable: false,
-                openCodeAvailable: false
-            ),
-            workspaceID: workspaceID
-        )) { error in
+        do {
+            _ = try await AgentSessionLanePolicy.resolveRole(
+                "pair",
+                availability: AgentModelCatalog.AvailabilityContext(
+                    claudeCodeAvailable: false,
+                    codexAvailable: false,
+                    openCodeAvailable: false
+                ),
+                workspaceID: workspaceID
+            )
+            XCTFail("Expected roleUnavailable when providers are unavailable")
+        } catch {
             XCTAssertEqual(error as? AgentSessionLanePolicy.RoleResolutionError, .roleUnavailable)
         }
     }

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,9 +8,9 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
+@AgentSessionActor
 extension MCPWorktreeToolProvider {
-    @MainActor
+    @AgentSessionActor
     private struct SessionResolution {
         let sessionID: UUID
         let isRoutedAgentMode: Bool
@@ -329,7 +330,11 @@ extension MCPWorktreeToolProvider {
         }
         let dependencies = try physicalDependencies()
         let metadata = await dependencies.context.captureRequestMetadata()
-        let resolved = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
+        let (resolved, localScope) = try await MainActor.run { () throws -> (MCPResolvedTabContextSnapshot, AgentSessionRuntimeStore.Scope) in
+            let resolved = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
+            let localScope = try dependencies.execution.requireTargetWindow().agentModeViewModel.runtimeSessionStore
+            return (resolved, localScope)
+        }
         let raw = trimmedString(args["session_id"])
         let explicitID = raw.flatMap(UUID.init(uuidString:))
         let sessionID = explicitID ?? resolved.snapshot.activeAgentSessionID
@@ -337,7 +342,7 @@ extension MCPWorktreeToolProvider {
         // the existing routed/plain-caller authorization and argument checks.
         let captured = Result { () throws -> (AgentSessionRuntimeStore.Command, ExecutionAdmission?) in
             guard let sessionID,
-                  let command = try dependencies.execution.requireTargetWindow().agentModeViewModel.runtimeCommand(sessionID: sessionID)
+                  let command = Self.localRuntimeCommand(sessionID: sessionID, localScope: localScope)
             else {
                 throw Self.chatUnavailable
             }

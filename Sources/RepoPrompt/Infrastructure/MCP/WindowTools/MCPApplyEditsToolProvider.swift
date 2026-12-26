@@ -53,6 +53,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             if case let .fileSystemServiceNotFoundWithContext(message) = error { return .invalidParams(message) }
             return .invalidParams(error.localizedDescription)
         }
+
         let selectCreated: (WorkspaceFileRecord?) async -> String?
     }
 

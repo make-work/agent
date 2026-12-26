@@ -1,11 +1,12 @@
 #if DEBUG
     import Foundation
+    import RepoPromptAgentProviderContracts
     import XCTest
     @_spi(TestSupport) @testable import RepoPromptApp
 
-    @MainActor
+    @AgentSessionActor
     final class AgentToolCorrelationIndexTests: XCTestCase {
-        func testIncrementalMutationAndFullReplacementKeepCorrelationIndexesAligned() throws {
+        func testIncrementalMutationAndFullReplacementKeepCorrelationIndexesAligned() async throws {
             let session = AgentModeViewModel.TabSession(tabID: UUID())
             let priorInvocationID = UUID()
             let activeInvocationID = UUID()
@@ -70,7 +71,7 @@
             session.testAssertSourceItemDerivedStateIsConsistent()
         }
 
-        func testActiveTurnPrefixRetentionPreservesToolCorrelationBoundary() {
+        func testActiveTurnPrefixRetentionPreservesToolCorrelationBoundary() async {
             let session = AgentModeViewModel.TabSession(tabID: UUID())
             let firstActiveInvocationID = UUID()
             let secondActiveInvocationID = UUID()
@@ -104,7 +105,7 @@
             session.testAssertSourceItemDerivedStateIsConsistent()
         }
 
-        func testRunningSteeringUserItemPreservesInFlightToolCorrelation() {
+        func testRunningSteeringUserItemPreservesInFlightToolCorrelation() async {
             let handler = ClaudeAgentToolTrackingHandler()
             let session = AgentModeViewModel.TabSession(tabID: UUID())
             let invocationID = UUID()

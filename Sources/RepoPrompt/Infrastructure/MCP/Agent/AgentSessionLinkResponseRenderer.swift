@@ -453,7 +453,7 @@ enum AgentSessionLinkResponseRenderer {
         }
         if let source = item.externalSource {
             payload["external_source"] = .string(source.rawValue)
-            payload["external_verified"] = .bool(false)
+            payload["external_verified"] = .bool(source.isVerified)
             if let context = item.externalContext {
                 payload["external_context"] = .string(context)
             }
@@ -583,17 +583,33 @@ enum AgentSessionLinkResponseRenderer {
         ])
     }
 
-    /// The transaction ran and refused. Nothing was appended, persisted, or dispatched.
+    /// Only link requests own a delivery key. Keep retry instructions on their wire responses.
+    /// A steer can also find a running session busy, so only a send reports a failed start.
     static func sendBlockedValue(
         _ failure: AgentSessionLinkSendFailure,
-        targetSessionID: UUID
+        targetSessionID: UUID,
+        isSteer: Bool = false
     ) -> Value {
+        let detail = switch failure {
+        case .targetBusy where !isSteer:
+            "The session could not start. The message was not delivered. You can send it again with the same idempotency_key."
+        case .targetBusy:
+            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
+        case .steerNotAccepted:
+            failure.message + " You can retry with the same idempotency_key."
+        case .persistenceIndeterminate:
+            "It is not clear whether the message was delivered. Check the session before trying again. This idempotency_key is spent."
+        case .steerUnconfirmed:
+            failure.message + " This idempotency_key is spent."
+        default:
+            failure.message
+        }
         var payload: [String: Value] = [
             "result": .string(failure.wireResult),
             "session_id": .string(targetSessionID.uuidString),
             "delivered": .bool(false),
             "retryable": .bool(failure.isRetryable),
-            "detail": .string(failure.message)
+            "detail": .string(detail)
         ]
         if let subreason = failure.subreason { payload["subreason"] = .string(subreason) }
         if failure.isDeliveryIndeterminate {

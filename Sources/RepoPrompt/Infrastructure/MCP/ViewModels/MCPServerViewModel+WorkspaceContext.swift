@@ -192,16 +192,15 @@ extension MCPServerViewModel {
             rootScope: lookupContext.rootScope
         )
         let selectionForCollections = selectionOverride ?? resolved?.snapshot.selection
-        let collections: SelectionReplyAssembler.SelectionCollections
-        if let selectionForCollections {
-            collections = await SelectionReplyAssembler.collect(
+        let collections: SelectionReplyAssembler.SelectionCollections = if let selectionForCollections {
+            await SelectionReplyAssembler.collect(
                 from: lookupContext.physicalizeSelection(selectionForCollections),
                 owner: self,
                 rootScope: lookupContext.rootScope,
                 lookupContext: lookupContext
             )
         } else {
-            collections = .empty
+            .empty
         }
 
         let evaluationSelection: StoredSelection? = if let selectionOverride {

@@ -134,6 +134,9 @@ package final class AgentSessionDirectory {
         package let isLaneArchiving: Bool
         package let isAwaitingWorkspaceAdoption: Bool
         package let isRetainedChild: Bool
+        /// The host presents this chat's open tab, so only its last presenter may repair that tab.
+        /// False for a chat running from its saved copy, which never writes the tab.
+        package let isRepairedByPresenter: Bool
         package let title: String?
         package let runState: AgentSessionRunState
         package let runningStatusText: String?
@@ -168,6 +171,7 @@ package final class AgentSessionDirectory {
             isLaneArchiving: Bool = false,
             isAwaitingWorkspaceAdoption: Bool = false,
             isRetainedChild: Bool = false,
+            isRepairedByPresenter: Bool = false,
             title: String? = nil,
             runState: AgentSessionRunState = .idle,
             runningStatusText: String? = nil,
@@ -201,6 +205,7 @@ package final class AgentSessionDirectory {
             self.isLaneArchiving = isLaneArchiving
             self.isAwaitingWorkspaceAdoption = isAwaitingWorkspaceAdoption
             self.isRetainedChild = isRetainedChild
+            self.isRepairedByPresenter = isRepairedByPresenter
             self.title = title
             self.runState = runState
             self.runningStatusText = runningStatusText
@@ -296,30 +301,52 @@ package final class AgentSessionDirectory {
     package struct Snapshot: Equatable, Sendable {
         package static let empty = Snapshot(revision: 0, entriesByKey: [:])
 
-        package let revision: UInt64
-        package let entriesByKey: [EntryKey: Entry]
-        private let keysByScopeID: [UUID: [EntryKey]]
-        private let keysBySessionID: [UUID: [EntryKey]]
-        private let keysByWorkspaceID: [UUID: [EntryKey]]
+        package fileprivate(set) var revision: UInt64
+        package private(set) var entriesByKey: [EntryKey: Entry]
+        fileprivate private(set) var keysByScopeID: [UUID: Set<EntryKey>]
+        private var keysBySessionID: [UUID: Set<EntryKey>]
+        private var keysByWorkspaceID: [UUID: Set<EntryKey>]
 
         package init(revision: UInt64, entriesByKey: [EntryKey: Entry]) {
             self.revision = revision
             self.entriesByKey = entriesByKey
-            var byScope: [UUID: [EntryKey]] = [:]
-            var bySession: [UUID: [EntryKey]] = [:]
-            var byWorkspace: [UUID: [EntryKey]] = [:]
+            var byScope: [UUID: Set<EntryKey>] = [:]
+            var bySession: [UUID: Set<EntryKey>] = [:]
+            var byWorkspace: [UUID: Set<EntryKey>] = [:]
             for (key, entry) in entriesByKey {
-                byScope[key.scopeID, default: []].append(key)
+                byScope[key.scopeID, default: []].insert(key)
                 if let sessionID = entry.sessionID {
-                    bySession[sessionID, default: []].append(key)
+                    bySession[sessionID, default: []].insert(key)
                 }
                 if let workspaceID = entry.workspaceID {
-                    byWorkspace[workspaceID, default: []].append(key)
+                    byWorkspace[workspaceID, default: []].insert(key)
                 }
             }
             keysByScopeID = byScope
             keysBySessionID = bySession
             keysByWorkspaceID = byWorkspace
+        }
+
+        /// Replaces or removes one entry and moves only its own index keys.
+        fileprivate mutating func set(_ entry: Entry?, for key: EntryKey) {
+            let previous = entriesByKey[key]
+            entriesByKey[key] = entry
+            Self.move(key, from: previous?.scopeID, to: entry?.scopeID, in: &keysByScopeID)
+            Self.move(key, from: previous?.sessionID, to: entry?.sessionID, in: &keysBySessionID)
+            Self.move(key, from: previous?.workspaceID, to: entry?.workspaceID, in: &keysByWorkspaceID)
+        }
+
+        private static func move(_ key: EntryKey, from old: UUID?, to new: UUID?, in index: inout [UUID: Set<EntryKey>]) {
+            guard old != new else { return }
+            if let old {
+                index[old]?.remove(key)
+                if index[old]?.isEmpty == true {
+                    index[old] = nil
+                }
+            }
+            if let new {
+                index[new, default: []].insert(key)
+            }
         }
 
         package static func == (lhs: Snapshot, rhs: Snapshot) -> Bool {
@@ -415,7 +442,7 @@ package final class AgentSessionDirectory {
 
     package typealias DrainScheduler = @Sendable (@escaping @Sendable () -> Void) -> Void
 
-    private struct PendingMailbox: Sendable {
+    private struct PendingMailbox {
         var fullReplacement: [EntryKey: Entry]?
         var upserts: [EntryKey: Entry] = [:]
         var removals: Set<EntryKey> = []
@@ -428,6 +455,9 @@ package final class AgentSessionDirectory {
     }
 
     package private(set) var snapshot = Snapshot.empty
+    #if DEBUG
+        package var test_entriesVisited = 0
+    #endif
 
     private var changeObservers: [UUID: AsyncStream<Change>.Continuation] = [:]
     private var snapshotObservers: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
@@ -579,8 +609,9 @@ package final class AgentSessionDirectory {
         for entry in entries {
             map[entry.key] = entry
         }
+        let snapshot = map
         let shouldSchedule = mailbox.withLock { state -> Bool in
-            state.fullReplacement = map
+            state.fullReplacement = snapshot
             state.upserts.removeAll(keepingCapacity: false)
             state.removals.removeAll(keepingCapacity: false)
             state.removedScopeIDs.removeAll(keepingCapacity: false)
@@ -626,24 +657,24 @@ package final class AgentSessionDirectory {
         }
         guard let pending else { return false }
 
-        let previousEntries = snapshot.entriesByKey
-        var nextEntries: [EntryKey: Entry]
+        // A nil value removes the entry. Later sources win: removals, then upserts.
+        var updates: [EntryKey: Entry?] = [:]
         if let replacement = pending.fullReplacement {
-            nextEntries = replacement
+            for key in snapshot.entriesByKey.keys {
+                updates.updateValue(nil, forKey: key)
+            }
+            updates.merge(replacement.mapValues(Optional.some)) { $1 }
         } else {
-            nextEntries = previousEntries
-            if !pending.removedScopeIDs.isEmpty {
-                nextEntries = nextEntries.filter { !pending.removedScopeIDs.contains($0.key.scopeID) }
+            for scopeID in pending.removedScopeIDs {
+                for key in snapshot.keysByScopeID[scopeID] ?? [] {
+                    updates.updateValue(nil, forKey: key)
+                }
             }
             for key in pending.removals {
-                nextEntries.removeValue(forKey: key)
+                updates.updateValue(nil, forKey: key)
             }
-            for (key, entry) in pending.upserts {
-                nextEntries[key] = entry
-            }
+            updates.merge(pending.upserts.mapValues(Optional.some)) { $1 }
         }
-
-        guard nextEntries != previousEntries else { return false }
 
         var changedSessionIDs: Set<UUID> = []
         var changedWorkspaceIDs: Set<UUID> = []
@@ -659,22 +690,26 @@ package final class AgentSessionDirectory {
             }
         }
 
-        for (key, oldEntry) in previousEntries {
-            if nextEntries[key] != oldEntry {
+        for (key, newEntry) in updates {
+            #if DEBUG
+                test_entriesVisited += 1
+            #endif
+            let oldEntry = snapshot.entriesByKey[key]
+            guard oldEntry != newEntry else { continue }
+            if let oldEntry {
                 record(oldEntry)
             }
-        }
-        for (key, newEntry) in nextEntries {
-            if previousEntries[key] != newEntry {
+            if let newEntry {
                 record(newEntry)
             }
+            snapshot.set(newEntry, for: key)
         }
-
-        let nextSnapshot = Snapshot(revision: snapshot.revision &+ 1, entriesByKey: nextEntries)
-        snapshot = nextSnapshot
+        // Every recorded entry names its scope, so no scope means nothing changed.
+        guard !changedScopeIDs.isEmpty else { return false }
+        snapshot.revision &+= 1
 
         let change = Change(
-            snapshot: nextSnapshot,
+            snapshot: snapshot,
             changedSessionIDs: changedSessionIDs,
             changedWorkspaceIDs: changedWorkspaceIDs,
             changedScopeIDs: changedScopeIDs
@@ -683,7 +718,7 @@ package final class AgentSessionDirectory {
             observer.yield(change)
         }
         for observer in snapshotObservers.values {
-            observer.yield(nextSnapshot)
+            observer.yield(snapshot)
         }
         return true
     }

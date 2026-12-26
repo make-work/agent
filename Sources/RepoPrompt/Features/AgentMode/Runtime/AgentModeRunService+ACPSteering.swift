@@ -212,7 +212,7 @@ extension AgentModeRunService {
                 let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
                 let writePhaseSignal = cancelFirst ? nil : ACPNonCancellingWritePhaseSignal()
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger, writePhaseSignal] in
-                    Task { @MainActor in
+                    Task { @AgentSessionActor in
                         consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                         writePhaseSignal?.runBeforeSlotRelease()
@@ -325,7 +325,7 @@ extension AgentModeRunService {
                         }
                         var taskContentRefused = false
                         var taskRefusalMessage: String?
-                        let taskSent = await self.submitActiveACPPromptIfSupported(
+                        let taskSent = await submitActiveACPPromptIfSupported(
                             session: session,
                             messageForRun: augmentedSteeringText.text,
                             attachments: promptFiles,
@@ -349,20 +349,20 @@ extension AgentModeRunService {
                             )
                             steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                             if !taskSent, !session.runState.isActive {
-                                let pendingForAttempt = self.removePendingACPSteeringInstructions(
+                                let pendingForAttempt = removePendingACPSteeringInstructions(
                                     from: session,
                                     where: { $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID }
                                 )
                                 if !pendingForAttempt.isEmpty {
                                     if session.runState == .completed, session.acpController != nil {
-                                        self.requeueACPSteeringAsFollowUp(
+                                        requeueACPSteeringAsFollowUp(
                                             pendingForAttempt, tabID: tabID, session: session,
                                             reason: "pending C after confirmed B completed",
                                             stopFence: flushStopFence
                                         )
                                     } else {
-                                        self.withdrawManagedACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
-                                        self.restoreLocalACPSteeringDrafts(pendingForAttempt, tabID: tabID, session: session, stopFence: flushStopFence)
+                                        withdrawManagedACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
+                                        restoreLocalACPSteeringDrafts(pendingForAttempt, tabID: tabID, session: session, stopFence: flushStopFence)
                                     }
                                 }
                             }
@@ -992,13 +992,13 @@ extension AgentModeRunService {
     }
 }
 
-private struct ACPActivePromptOutcome: Sendable {
+private struct ACPActivePromptOutcome {
     let sent: Bool
     let contentRefused: Bool
     let refusalMessage: String?
 }
 
-@MainActor
+@AgentSessionActor
 private final class ACPNonCancellingWritePhaseSignal {
     struct ConfirmedDelivery {
         weak var service: AgentModeRunService?

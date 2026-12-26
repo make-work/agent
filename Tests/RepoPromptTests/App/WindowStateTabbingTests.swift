@@ -3,6 +3,7 @@ import Combine
 import CoreSpotlight
 import KeyboardShortcuts
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -675,6 +676,33 @@ final class WindowOperatorPresenceTests: XCTestCase {
         return index
     }
 
+    #if DEBUG
+        func testQueuedPresenceRefreshFinishesOnceWhenQuitStarts() async throws {
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let index = try OperatorPresenceCoordinator(defaults: XCTUnwrap(UserDefaults(suiteName: suite)))
+            index.start(in: owner)
+            defer { index.stop() }
+            let presence = WindowOperatorPresence(index: index)
+            // Quit in the same turn, before the queued writer lookup can run.
+            presence.install(windowID: 1, pane: pane(UUID()))
+            owner.setTerminatingForTesting(true)
+            let refreshed = XCTestExpectation(description: "Queued presence refresh settled")
+            var refreshes = 0
+            let observation = presence.objectWillChange.sink {
+                refreshes += 1
+                if refreshes == 1 { refreshed.fulfill() }
+            }
+            defer { observation.cancel() }
+            let result = await XCTWaiter.fulfillment(of: [refreshed], timeout: 3)
+            XCTAssertEqual(result, .completed)
+            // A recursive refresh queues its successor before publishing to the pane.
+            await Task { @MainActor in }.value
+            XCTAssertEqual(refreshes, 1)
+        }
+    #endif
+
     func testSwitchingPresenceOffLeavesNoMonitorAndOnRestoresOne() throws {
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -708,16 +736,20 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertNil(AgentOperatorPresencePill(presence: presence, tabID: UUID()).presentation(lookup: lookup))
 
         let excluded = try XCTUnwrap(pill.presentation(lookup: lookup))
-        XCTAssertEqual(excluded.status, "Off for this chat")
+        XCTAssertEqual(excluded.status, "Not shared")
+        XCTAssertEqual(excluded.systemImage, "person.slash")
         excluded.perform { $0.setHere(true) }
         XCTAssertEqual(presence.state, "away")
         excluded.perform { $0.setMode(.on) }
         let shared = try XCTUnwrap(pill.presentation(lookup: lookup))
         XCTAssertEqual(shared.status, "Away")
+        XCTAssertEqual(shared.systemImage, "moon.fill")
         shared.perform { $0.setHere(true) }
-        XCTAssertEqual(pill.presentation(lookup: lookup)?.status, "Here")
-        XCTAssertEqual(AgentOperatorPresencePill.countdown(.seconds(61)), "Away in 2 min")
-        XCTAssertEqual(AgentOperatorPresencePill.countdown(nil), "Until you set Away")
+        let here = try XCTUnwrap(pill.presentation(lookup: lookup))
+        XCTAssertEqual(here.status, "Here")
+        XCTAssertEqual(here.systemImage, "person.fill")
+        XCTAssertEqual(AgentOperatorPresencePill.countdown(.seconds(61)), "Away after 2 min without activity")
+        XCTAssertEqual(AgentOperatorPresencePill.countdown(nil), "Stays Here until you choose I'm Away")
 
         displayed = nil
         XCTAssertNil(pill.presentation(lookup: lookup))
@@ -811,8 +843,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
         index: OperatorPresenceCoordinator, presence: WindowOperatorPresence, observer: UUID,
         authority: DomainAgentSessionLinkAuthority, link: DomainAgentSessionLinkReference
     ) {
-        let saved = AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
-        addTeardownBlock { @MainActor in AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
         let observer = UUID(), peer = UUID(), authority = makeAuthority()
         let index = try makeIndex(authority: authority), presence = WindowOperatorPresence(index: index)
         presence.install(windowID: 1, pane: pane(observer))
@@ -847,7 +879,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         shared.presence.clear()
     }
 
-    func testAReplacedWriterLeavesWindowListsBeforePresenceIsTold() throws {
+    func testAReplacedWriterLeavesWindowListsBeforePresenceIsTold() async throws {
         let store = AgentSessionRuntimeStore()
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
@@ -861,10 +893,15 @@ final class WindowOperatorPresenceTests: XCTestCase {
         presence.setHere(true)
         XCTAssertEqual(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "here")
 
-        let replacement = pane(session), scope = store.makeScope()
-        let writer = scope.makeSession(tabID: tabID)
-        writer.installPersistentSessionBinding(.init(tabID: tabID, sessionID: session, workspaceID: workspaceID))
-        scope.replaceSessions([tabID: writer])
+        let replacement = pane(session)
+        let tabID = tabID
+        let workspaceID = workspaceID
+        await AgentSessionActor.run {
+            let scope = store.makeScope()
+            let writer = scope.makeSession(tabID: tabID)
+            writer.installPersistentSessionBinding(.init(tabID: tabID, sessionID: session, workspaceID: workspaceID))
+            scope.replaceSessions([tabID: writer])
+        }
         XCTAssertNil(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID))
         presence.install(windowID: 1, pane: replacement)
         XCTAssertEqual(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "away", "A replacement starts Away")
@@ -1022,31 +1059,39 @@ final class WindowOperatorPresenceTests: XCTestCase {
         else { throw CocoaError(.featureUnsupported) }
         let reference = DomainAgentSessionLinkReference(linkID: link.grant.id, generation: link.grant.generation)
         let pair = AgentSessionOversightIntent(observerSessionID: observer, targetSessionID: peer, sourceScopeID: scope)
-        AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference[reference] = .init(
-            pair: pair, token: .init(storeProcessGeneration: workspaceID, pair: pair, pairRevision: revision),
-            assertionGeneration: revision, observerEndpoint: from, targetEndpoint: to
-        )
-        project(others + [reference], observer, index)
+        let workspaceID = workspaceID
+        await AgentSessionActor.run {
+            AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference[reference] = .init(
+                pair: pair, token: .init(storeProcessGeneration: workspaceID, pair: pair, pairRevision: revision),
+                assertionGeneration: revision, observerEndpoint: from, targetEndpoint: to
+            )
+        }
+        await project(others + [reference], observer, index)
         return reference
     }
 
-    private func project(_ references: [DomainAgentSessionLinkReference], _ observer: UUID, _ index: OperatorPresenceCoordinator) {
+    private func project(_ references: [DomainAgentSessionLinkReference], _ observer: UUID, _ index: OperatorPresenceCoordinator) async {
         guard let from = carriers[observer]?.endpoint else { return XCTFail("Missing writer") }
-        index.outboundLinksChanged(.init(sessionID: observer, outbound: references.compactMap { reference in
-            AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference[reference].map { .init(
-                linkID: reference.linkID, generation: reference.generation, targetSessionID: $0.targetEndpoint.sessionID,
-                targetEndpoint: $0.targetEndpoint, displayName: "Lane", providerDisplayName: nil, locationLabel: nil, status: .idle
-            ) }
-        }, inbound: [], recentNotices: [], canAddReason: nil), endpoint: from)
+        let entries = await AgentSessionActor.run {
+            references.compactMap { reference -> (DomainAgentSessionLinkReference, DomainAgentSessionLinkEndpointIdentity)? in
+                AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference[reference].map { (reference, $0.targetEndpoint) }
+            }
+        }
+        index.outboundLinksChanged(.init(sessionID: observer, outbound: entries.map { reference, targetEndpoint in .init(
+            linkID: reference.linkID, generation: reference.generation, targetSessionID: targetEndpoint.sessionID,
+            targetEndpoint: targetEndpoint, displayName: "Lane", providerDisplayName: nil, locationLabel: nil, status: .idle
+        ) }, inbound: [], recentNotices: [], canAddReason: nil), endpoint: from)
     }
 
-    private func approveScope(_ observer: UUID, over peer: UUID) throws -> UUID {
-        let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
-        let request = try scopes.requestScope(
-            requesterSessionID: observer, requesterTabID: nil, kind: .session(targetSessionID: peer),
-            capabilities: [.observe, .control, .restructure], guardrails: .init(), reason: "Presence", idempotencyKey: UUID().uuidString
-        ).get()
-        return try scopes.approve(requestID: request.id).get().id
+    private func approveScope(_ observer: UUID, over peer: UUID) async throws -> UUID {
+        try await AgentSessionActor.run {
+            let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
+            let request = try scopes.requestScope(
+                requesterSessionID: observer, requesterTabID: nil, kind: .session(targetSessionID: peer),
+                capabilities: [.observe, .control, .restructure], guardrails: .init(), reason: "Presence", idempotencyKey: UUID().uuidString
+            ).get()
+            return try scopes.approve(requestID: request.id).get().id
+        }
     }
 
     private func makeAuthority() -> DomainAgentSessionLinkAuthority {
@@ -1055,9 +1100,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
     func testScopeChangeWhileAwayRepublishesThePillBothWays() async throws {
         let observer = UUID(), peer = UUID()
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        let saved = bridge.bookkeepingByReference
-        defer { bridge.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
         let authority = makeAuthority()
         let index = try makeIndex(authority: authority)
         let presence = WindowOperatorPresence(index: index)
@@ -1070,7 +1114,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         let observation = presence.objectWillChange.sink { changes += 1 }
         defer { observation.cancel() }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Off for this chat"), (.overseersAndOptedIn, "Away")] {
+        for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Not shared"), (.overseersAndOptedIn, "Away")] {
             changes = 0
             defaults.set(scope.rawValue, forKey: OperatorPresencePreferences.scopeKey)
             XCTAssertEqual(presence.participates, scope == .overseersAndOptedIn, "The stored scope applies at once")
@@ -1120,9 +1164,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
     func testAParkedOverseerStaysHereOnlyForTheSameConsentedLink() async throws {
         enum Ending: CaseIterable { case resumed, consentRevoked, relinked, peerClosed }
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        let saved = bridge.bookkeepingByReference
-        defer { bridge.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         )
@@ -1137,20 +1180,28 @@ final class WindowOperatorPresenceTests: XCTestCase {
             let (here, lane) = (WindowOperatorPresence(index: index), WindowOperatorPresence(index: index))
             here.install(windowID: 1, pane: pane(observer))
             lane.install(windowID: 2, pane: pane(peer))
-            var scope = try approveScope(observer, over: peer)
-            defer { _ = bridge.delegationScopes.revoke(scopeID: scope) }
+            var scope = try await approveScope(observer, over: peer)
             let first = try await link(observer, to: peer, scope: scope, revision: 1, in: authority, index: index)
             try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in here.participates }
             here.setHere(true)
 
             // A window close parks the exact link, then revokes it.
-            let parked = try XCTUnwrap(bridge.bookkeepingByReference[first])
-            let coordinator = bridge.launchCoordinatorIfNeeded()
-            let token = try XCTUnwrap(parked.token)
-            coordinator.noteWindowClose(pair: parked.pair, token: token, assertedAt: 1, reference: first)
-            defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+            let parkedPair = try await AgentSessionActor.run {
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                let parked = try XCTUnwrap(bridge.bookkeepingByReference[first])
+                let coordinator = bridge.launchCoordinatorIfNeeded()
+                let token = try XCTUnwrap(parked.token)
+                coordinator.noteWindowClose(pair: parked.pair, token: token, assertedAt: 1, reference: first)
+                return parked.pair
+            }
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    AgentSessionLinkRuntimeBridge.shared.launchCoordinatorIfNeeded()
+                        .noteInteractiveTokenChange(pair: parkedPair, token: nil, assertedAt: nil)
+                }
+            }
             _ = await authority.revoke(linkID: first.linkID, generation: first.generation, reason: .windowClosed)
-            project([], observer, index)
+            await project([], observer, index)
             (proof, proofIsHeld, proofsRead) = ((ending != .peerClosed, 1), true, 0)
             lane.clear()
             await Task.yield()
@@ -1164,27 +1215,38 @@ final class WindowOperatorPresenceTests: XCTestCase {
             XCTAssertGreaterThan(redraws, 0, "\(label): the overseer's pill follows its hidden peer")
 
             if ending == .consentRevoked {
-                _ = bridge.delegationScopes.revoke(scopeID: scope)
+                let revokedScope = scope
+                await AgentSessionActor.run { _ = AgentSessionLinkRuntimeBridge.shared.delegationScopes.revoke(scopeID: revokedScope) }
                 XCTAssertFalse(here.participates, label)
-                XCTAssertEqual(here.state, "away", "\(label): withdrawn consent ends Here at once")
-                scope = try approveScope(observer, over: peer)
+                try await AsyncTestWait.waitUntil("\(label): withdrawn consent ends Here at once") { @MainActor in
+                    here.state == "away"
+                }
+                scope = try await approveScope(observer, over: peer)
+            }
+            let finalScope = scope
+            addTeardownBlock {
+                await AgentSessionActor.run { _ = AgentSessionLinkRuntimeBridge.shared.delegationScopes.revoke(scopeID: finalScope) }
             }
             // Between parking and resuming, an unrelated change must not end this Here.
-            coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil)
-            _ = try bridge.delegationScopes.revoke(scopeID: approveScope(UUID(), over: UUID()))
+            let unrelatedScope = try await approveScope(UUID(), over: UUID())
+            await AgentSessionActor.run {
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                bridge.launchCoordinatorIfNeeded().noteInteractiveTokenChange(pair: parkedPair, token: nil, assertedAt: nil)
+                _ = bridge.delegationScopes.revoke(scopeID: unrelatedScope)
+            }
             defaults.set([UUID().uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
             index.preferencesChanged()
             XCTAssertFalse(here.participates, label)
             _ = try await link(observer, to: peer, scope: scope, revision: ending == .resumed ? 1 : 2, in: authority, index: index)
             try await AsyncTestWait.waitUntil("the next grant is sampled") { @MainActor in here.participates }
             XCTAssertEqual(here.state, ending == .resumed ? "here" : "away", label)
+            await AgentSessionActor.run { _ = AgentSessionLinkRuntimeBridge.shared.delegationScopes.revoke(scopeID: finalScope) }
         }
     }
 
     func testLinksParkedOneAfterAnotherEachKeepHere() async throws {
-        let bridge = AgentSessionLinkRuntimeBridge.shared, coordinator = bridge.launchCoordinatorIfNeeded()
-        let saved = bridge.bookkeepingByReference
-        defer { bridge.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
         let observer = UUID(), a = UUID(), b = UUID()
         let authority = makeAuthority()
         let index = try makeIndex(authority: authority)
@@ -1201,11 +1263,21 @@ final class WindowOperatorPresenceTests: XCTestCase {
             redraws = 0
         }
         func park(_ reference: DomainAgentSessionLinkReference, leaving live: [DomainAgentSessionLinkReference]) async throws {
-            let link = try XCTUnwrap(bridge.bookkeepingByReference[reference])
-            try coordinator.noteWindowClose(pair: link.pair, token: XCTUnwrap(link.token), assertedAt: 1, reference: reference)
-            addTeardownBlock { @MainActor in coordinator.noteInteractiveTokenChange(pair: link.pair, token: nil, assertedAt: nil) }
+            let pair = try await AgentSessionActor.run {
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                let coordinator = bridge.launchCoordinatorIfNeeded()
+                let link = try XCTUnwrap(bridge.bookkeepingByReference[reference])
+                try coordinator.noteWindowClose(pair: link.pair, token: XCTUnwrap(link.token), assertedAt: 1, reference: reference)
+                return link.pair
+            }
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    AgentSessionLinkRuntimeBridge.shared.launchCoordinatorIfNeeded()
+                        .noteInteractiveTokenChange(pair: pair, token: nil, assertedAt: nil)
+                }
+            }
             _ = await authority.revoke(linkID: reference.linkID, generation: reference.generation, reason: .windowClosed)
-            project(live, observer, index)
+            await project(live, observer, index)
             try await sampled()
         }
         redraws = 0
@@ -1221,17 +1293,19 @@ final class WindowOperatorPresenceTests: XCTestCase {
         laneB.clear()
         try await waitForProofs(1)
         XCTAssertTrue(here.participates, "The first parked link still counts after the second one's tab closes")
-        let pair = try XCTUnwrap(bridge.bookkeepingByReference[first]).pair
-        coordinator.noteInteractiveTokenChange(pair: pair, token: nil, assertedAt: nil)
+        try await AgentSessionActor.run {
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            let pair = try XCTUnwrap(bridge.bookkeepingByReference[first]).pair
+            bridge.launchCoordinatorIfNeeded().noteInteractiveTokenChange(pair: pair, token: nil, assertedAt: nil)
+        }
         _ = try await link(observer, to: a, scope: nil, revision: 1, in: authority, index: index)
         try await AsyncTestWait.waitUntil("the first link resumes") { @MainActor in here.participates }
         XCTAssertEqual(here.state, "here")
     }
 
     func testOperatorPresenceClosedParkedPeerCannotCarryHereToALaterOptIn() async throws {
-        let bridge = AgentSessionLinkRuntimeBridge.shared, coordinator = bridge.launchCoordinatorIfNeeded()
-        let saved = bridge.bookkeepingByReference
-        defer { bridge.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
         let observer = UUID(), revoked = UUID(), closed = UUID()
         let authority = makeAuthority()
         let owner = WindowStatesManager.makeForTesting(
@@ -1243,15 +1317,24 @@ final class WindowOperatorPresenceTests: XCTestCase {
         here.install(windowID: 1, pane: pane(observer))
         lanes[0].install(windowID: 2, pane: pane(revoked))
         lanes[1].install(windowID: 3, pane: pane(closed))
-        let scope = try approveScope(observer, over: revoked)
+        let scope = try await approveScope(observer, over: revoked)
         let second = try await link(observer, to: closed, scope: nil, revision: 1, in: authority, index: index)
         try await AsyncTestWait.waitUntil("the first grant is sampled") { @MainActor in here.participates }
         let first = try await link(observer, to: revoked, scope: scope, revision: 1, in: authority, index: index, alongside: [second])
-        let parked = try XCTUnwrap(bridge.bookkeepingByReference[second])
-        try coordinator.noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: second)
-        defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+        let parkedPair = try await AgentSessionActor.run {
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            let parked = try XCTUnwrap(bridge.bookkeepingByReference[second])
+            try bridge.launchCoordinatorIfNeeded().noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: second)
+            return parked.pair
+        }
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.launchCoordinatorIfNeeded()
+                    .noteInteractiveTokenChange(pair: parkedPair, token: nil, assertedAt: nil)
+            }
+        }
         _ = await authority.revoke(linkID: second.linkID, generation: second.generation, reason: .windowClosed)
-        project([first], observer, index)
+        await project([first], observer, index)
         proof = (false, 1)
         lanes[1].clear()
         try await waitForProofs(1)
@@ -1260,7 +1343,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertEqual(here.state, "here")
 
         _ = await authority.revoke(linkID: first.linkID, generation: first.generation, reason: .userRequested)
-        _ = bridge.delegationScopes.revoke(scopeID: scope)
+        await AgentSessionActor.run { _ = AgentSessionLinkRuntimeBridge.shared.delegationScopes.revoke(scopeID: scope) }
         XCTAssertFalse(here.participates)
         here.setMode(.on)
         XCTAssertTrue(here.participates)
@@ -1269,9 +1352,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
     func testOperatorPresenceAnUnknownParkedPeerKeepsHereUntilItIsKnown() async throws {
         enum Unknown: CaseIterable { case suspended, unread }
-        let bridge = AgentSessionLinkRuntimeBridge.shared, coordinator = bridge.launchCoordinatorIfNeeded()
-        let saved = bridge.bookkeepingByReference
-        defer { bridge.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         for (unknown, closes) in Unknown.allCases.flatMap({ [($0, false), ($0, true)] }) {
             let label = "\(unknown), \(closes ? "closes" : "returns")"
@@ -1286,9 +1368,18 @@ final class WindowOperatorPresenceTests: XCTestCase {
             try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in here.participates }
             here.setHere(true)
 
-            let parked = try XCTUnwrap(bridge.bookkeepingByReference[reference])
-            try coordinator.noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: reference)
-            defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+            let parkedPair = try await AgentSessionActor.run {
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                let parked = try XCTUnwrap(bridge.bookkeepingByReference[reference])
+                try bridge.launchCoordinatorIfNeeded().noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: reference)
+                return parked.pair
+            }
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    AgentSessionLinkRuntimeBridge.shared.launchCoordinatorIfNeeded()
+                        .noteInteractiveTokenChange(pair: parkedPair, token: nil, assertedAt: nil)
+                }
+            }
             (proof, proofsRead) = (unknown == .unread ? nil : (true, 1), 0)
             if unknown == .suspended { suspended = [peer] }
             lane.clear()
@@ -1298,7 +1389,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
             var redraws = 0
             let observation = here.objectWillChange.sink { redraws += 1 }
             defer { observation.cancel() }
-            project([], observer, index)
+            await project([], observer, index)
             try await AsyncTestWait.waitUntil("the parked link is sampled") { @MainActor in redraws > 0 }
             defaults.set([UUID().uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
             index.preferencesChanged()
@@ -1315,6 +1406,10 @@ final class WindowOperatorPresenceTests: XCTestCase {
             here.setMode(.on)
             XCTAssertEqual(here.state, closes ? "away" : "here", label)
             isStashed = false
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.launchCoordinatorIfNeeded()
+                    .noteInteractiveTokenChange(pair: parkedPair, token: nil, assertedAt: nil)
+            }
         }
     }
 
@@ -1383,7 +1478,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
         // Away also stops a reveal that has shown its window but not yet activated it, and touches no window itself.
         (log, isHeld) = ([], true)
-        await index.perform(.here, on: [active]).value
+        _ = await index.perform(.here, on: [active]).value
         try await AsyncTestWait.waitUntil("the reveal is opening") { @MainActor in reopened.count == 2 }
         XCTAssertEqual(current?(), true)
         index.presentation = .init(
@@ -1453,7 +1548,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         )
         func back(_ sessions: Set<UUID>? = nil, until count: Int, whileHeld change: () -> Void = {}) async throws {
             (log, opened, isHeld) = ([], [], true)
-            await index.perform(.here, on: sessions).value
+            _ = await index.perform(.here, on: sessions).value
             try await AsyncTestWait.waitUntil("the first project is open") { @MainActor in opened.count == 1 }
             change()
             isHeld = false
@@ -1626,7 +1721,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
             index.refresh(hidden)
             if ending == "replaced" {
                 try choose(1)
-                try await AsyncTestWait.waitUntil("the newer result shows") { @MainActor in items().last?.title == "Away · 1 unavailable" }
+                try await AsyncTestWait.waitUntil("the newer result shows") { @MainActor in items().last?.title == "Away" }
             } else {
                 controller.stop()
             }
@@ -1635,8 +1730,68 @@ final class WindowOperatorPresenceTests: XCTestCase {
             for _ in 0 ..< 10 {
                 await Task.yield()
             }
-            XCTAssertEqual(items().last?.title, ending == "replaced" ? "Away · 1 unavailable" : "I'm Away", ending)
+            XCTAssertEqual(items().last?.title, ending == "replaced" ? "Away" : "I'm Away", ending)
         }
+    }
+
+    func testOperatorPresenceSharingCheckboxUsesAutoForDefaultAndOverrideOtherwise() async throws {
+        let regular = UUID(), observer = UUID(), peer = UUID()
+        let saved = await AgentSessionActor.run {
+            AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
+        }
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved
+            }
+        }
+        let authority = makeAuthority()
+        let index = try makeIndex(authority: authority)
+        let regularPresence = WindowOperatorPresence(index: index)
+        let observerPresence = WindowOperatorPresence(index: index)
+        defer {
+            regularPresence.clear()
+            observerPresence.clear()
+        }
+        regularPresence.install(windowID: 1, pane: pane(regular, tabID: UUID()))
+        observerPresence.install(windowID: 2, pane: pane(observer, tabID: UUID()))
+        _ = pane(peer, tabID: UUID())
+        _ = try await link(observer, to: peer, scope: UUID(), revision: 1, in: authority, index: index)
+        try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in observerPresence.participates }
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+
+        // Regular chat defaults to false under overseersAndOptedIn: checking saves .on, unchecking returns to .auto.
+        XCTAssertFalse(regularPresence.participates)
+        XCTAssertEqual(regularPresence.mode, .auto)
+        regularPresence.setSharing(true)
+        XCTAssertTrue(regularPresence.participates)
+        XCTAssertEqual(regularPresence.mode, .on)
+        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString], "on")
+        regularPresence.setSharing(false)
+        XCTAssertFalse(regularPresence.participates)
+        XCTAssertEqual(regularPresence.mode, .auto)
+        XCTAssertNil(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString])
+
+        // Overseer defaults to true under overseersAndOptedIn: unchecking saves .off, re-checking returns to .auto.
+        XCTAssertTrue(observerPresence.participates)
+        XCTAssertEqual(observerPresence.mode, .auto)
+        observerPresence.setSharing(false)
+        XCTAssertFalse(observerPresence.participates)
+        XCTAssertEqual(observerPresence.mode, .off)
+        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[observer.uuidString], "off")
+        observerPresence.setSharing(true)
+        XCTAssertTrue(observerPresence.participates)
+        XCTAssertEqual(observerPresence.mode, .auto)
+        XCTAssertNil(OperatorPresencePreferences.sessionModes(in: defaults)?[observer.uuidString])
+
+        // Because the overseer returned to .auto, changing global scope to optedInOnly disables it automatically.
+        defaults.set(OperatorPresencePreferences.Scope.optedInOnly.rawValue, forKey: OperatorPresencePreferences.scopeKey)
+        index.preferencesChanged()
+        XCTAssertFalse(observerPresence.participates)
+        observerPresence.setSharing(true)
+        XCTAssertEqual(observerPresence.mode, .on)
+        observerPresence.setSharing(false)
+        XCTAssertEqual(observerPresence.mode, .auto)
     }
 
     func testOperatorPresenceShortcutsYieldToAnyAssignment() throws {
@@ -2071,14 +2226,22 @@ private enum SpotlightTestHelpers {
         tab: ComposeTabState,
         sessionID: UUID,
         installMetadata: Bool = true
-    ) -> AgentTabSession {
+    ) async -> AgentTabSession {
         let vm = window.agentModeViewModel
-        let session = AgentTabSession(tabID: tab.id)
-        vm.test_installLiveSession(session)
-        _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        session.markCurrentBindingHydrated()
-        session.hasLoadedPersistedState = true
+        await vm.test_ensureRuntimeBootstrapped()
+        let session = await AgentSessionActor.run { AgentTabSession(tabID: tab.id) }
+        await vm.test_installLiveSession(session)
+        _ = await vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+        await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.markCurrentBindingHydrated()
+            session.hasLoadedPersistedState = true
+        }
+        let runtimeHost = vm.runtimeHost
+        _ = await AgentSessionActor.run {
+            runtimeHost.w25_refreshAllSnapshotCaches()
+        }
+        vm.w25_applyAllTabSessionSnapshots()
         if installMetadata {
             let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
             let entry = AgentSessionIndexEntry(
@@ -2210,7 +2373,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let deletionRegistry = AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
+        let deletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         let indexer = SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
@@ -2280,7 +2443,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let deletionRegistry = AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
+        let deletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         let indexer = SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
@@ -2337,7 +2500,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         XCTAssertEqual(remainingAgents, 0)
 
         if let targetWindow, let targetWorkspace, let targetStreamingTab, let targetStreamingSessionID {
-            _ = SpotlightTestHelpers.installLoadedWriter(
+            _ = await SpotlightTestHelpers.installLoadedWriter(
                 in: targetWindow,
                 workspace: targetWorkspace,
                 tab: targetStreamingTab,
@@ -2465,15 +2628,15 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         let registered = SpotlightTestHelpers.registerEligibleWindow(
             manager: manager, workspace: WorkspaceModel(name: "Core", repoPaths: [])
         )
-        func makeIndexer() -> SpotlightWindowIndexer {
-            SpotlightWindowIndexer(
+        func makeIndexer() async -> SpotlightWindowIndexer {
+            await SpotlightWindowIndexer(
                 windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
                 deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
             )
         }
-        let first = makeIndexer()
+        let first = await makeIndexer()
         first.start()
         await SpotlightTestHelpers.advanceAndDrain(indexer: first, scheduler: scheduler)
         XCTAssertEqual(adapter.liveItems.count, 1)
@@ -2482,7 +2645,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         adapter.holdAllOperations = true
         let removal = first.stop()
         let held = await adapter.waitForHeldOperation()
-        let second = makeIndexer()
+        let second = await makeIndexer()
         second.start(after: removal)
         await SpotlightTestHelpers.settleAsync()
         XCTAssertEqual(adapter.operations.count, 1, "The new indexer must not write while the old removal is under way")
@@ -2507,7 +2670,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let deletionRegistry = AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
+        let deletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         let indexer = SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
@@ -2546,7 +2709,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         XCTAssertEqual(Set(adapter.liveItems.keys), [firstWindowKey, secondWindowKey])
 
         // First window acquires idle loaded writer WITHOUT metadata -> stays suppressed (pending metadata).
-        let firstSession = SpotlightTestHelpers.installLoadedWriter(
+        let firstSession = await SpotlightTestHelpers.installLoadedWriter(
             in: first.state, workspace: workspace, tab: tab, sessionID: sessionID, installMetadata: false
         )
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
@@ -2595,8 +2758,8 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         XCTAssertNotNil(adapter.liveItems[rekeyedAgentKey])
 
         // Writer transfer from first window to second window moves the scene key.
-        _ = first.state.agentModeViewModel.test_installPersistentSessionBinding(sessionID: nil, on: firstSession)
-        _ = SpotlightTestHelpers.installLoadedWriter(
+        _ = await first.state.agentModeViewModel.test_installPersistentSessionBinding(sessionID: nil, on: firstSession)
+        _ = await SpotlightTestHelpers.installLoadedWriter(
             in: second.state, workspace: workspace, tab: tab, sessionID: sessionID, installMetadata: true
         )
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
@@ -2604,15 +2767,21 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         XCTAssertNotNil(adapter.liveItems[secondAgentKey])
 
         // Deletion attempt + rollback keeps item; deletion commit withdraws it immediately.
-        let attempt = try deletionRegistry.beginDurableDeletion(sessionID: sessionID)
+        let attempt = try await AgentSessionActor.run {
+            try deletionRegistry.beginDurableDeletion(sessionID: sessionID)
+        }
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         XCTAssertNotNil(adapter.liveItems[secondAgentKey])
 
-        deletionRegistry.didFailDurableDeletion(attempt)
+        await AgentSessionActor.run {
+            deletionRegistry.didFailDurableDeletion(attempt)
+        }
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         XCTAssertNotNil(adapter.liveItems[secondAgentKey])
 
-        let commitAttempt = try deletionRegistry.beginDurableDeletion(sessionID: sessionID)
+        let commitAttempt = try await AgentSessionActor.run {
+            try deletionRegistry.beginDurableDeletion(sessionID: sessionID)
+        }
         await deletionRegistry.didCommitDurableDeletion(commitAttempt)
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         XCTAssertNil(adapter.liveItems[secondAgentKey])
@@ -2629,7 +2798,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.finishLoading(entries: [])
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -2654,7 +2823,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             adapter.available = false
             let appNC = NotificationCenter()
             let wsNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -2765,7 +2934,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -2855,7 +3024,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
                 code: CSIndexError.Code.indexingUnsupported.rawValue
             )
             let appNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -2881,7 +3050,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let indexer = SpotlightWindowIndexer(
+        let indexer = await SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
             scheduler: scheduler,
@@ -2956,7 +3125,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
             let appNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -3039,7 +3208,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -3119,7 +3288,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
         let appNC = NotificationCenter()
-        let indexer = SpotlightWindowIndexer(
+        let indexer = await SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
             scheduler: scheduler,
@@ -3187,7 +3356,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let indexer = SpotlightWindowIndexer(
+        let indexer = await SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
             scheduler: scheduler,
@@ -3205,7 +3374,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         let entry = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
         let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: ws.id, activationEpoch: 1)
         entry.state.agentModeViewModel.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: ws)
-        _ = SpotlightTestHelpers.installLoadedWriter(
+        _ = await SpotlightTestHelpers.installLoadedWriter(
             in: entry.state, workspace: ws, tab: tab, sessionID: sessionID, installMetadata: false
         )
 
@@ -3266,7 +3435,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
             let appNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -3340,7 +3509,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -3391,7 +3560,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
@@ -3500,10 +3669,10 @@ private final class LockCounter: @unchecked Sendable {
 
 @MainActor
 final class SpotlightWindowRoutingTests: XCTestCase {
-    func testUserActivityValidationDeclinesForeignAndMalformed() {
+    func testUserActivityValidationDeclinesForeignAndMalformed() async {
         let manager = SpotlightTestHelpers.makeManager()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
             spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: NotificationCenter(),
@@ -3529,7 +3698,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         manager.restoreCoordinator.disable()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
         var staleHits: [SpotlightWindowItemID] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
             spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: NotificationCenter(),
@@ -3579,7 +3748,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         ) { _ in composerActivations += 1 }
         defer { NotificationCenter.default.removeObserver(activationObserver) }
 
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
             spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: NotificationCenter(),
@@ -3598,7 +3767,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let replicaScene = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
         let ownerScene = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
         ownerScene.state.promptManager.setActiveComposeTabID(tab1.id)
-        _ = SpotlightTestHelpers.installLoadedWriter(
+        _ = await SpotlightTestHelpers.installLoadedWriter(
             in: ownerScene.state, workspace: ws, tab: tab2, sessionID: session2, installMetadata: true
         )
 
@@ -3633,7 +3802,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
 
         let manager = SpotlightTestHelpers.makeManager()
         manager.restoreCoordinator.disable()
-        let deletionRegistry = AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
+        let deletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
         var staleHits: [SpotlightWindowItemID] = []
         var composerActivations = 0
@@ -3694,7 +3863,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         XCTAssertEqual(staleHits, [stashHit])
 
         // Deletion attempt blocks cold hydration without reconciling stale.
-        let attempt = try deletionRegistry.beginDurableDeletion(sessionID: coldSessionID)
+        let attempt = try await AgentSessionActor.run {
+            try deletionRegistry.beginDurableDeletion(sessionID: coldSessionID)
+        }
         let coldHit = SpotlightWindowItemID.agent(
             sceneID: scene.state.sceneID, workspaceID: ws.id, tabID: coldTab.id, sessionID: coldSessionID
         )
@@ -3704,7 +3875,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         XCTAssertEqual(staleHits, [stashHit])
 
         // Rollback allows cold open tab hydration!
-        deletionRegistry.didFailDurableDeletion(attempt)
+        await AgentSessionActor.run {
+            deletionRegistry.didFailDurableDeletion(attempt)
+        }
         let coldOutcome = await router.routeSpotlightItem(coldHit)
         XCTAssertEqual(coldOutcome, .revealed)
         XCTAssertEqual(revealed.count, 1)
@@ -3714,16 +3887,20 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         XCTAssertEqual(composerActivations, 0)
 
         // Competing bindingTransition refuses routing.
-        if let hydratedSession = scene.state.agentModeViewModel.sessions[coldTab.id] {
-            let gen = hydratedSession.beginPersistentBindingTransition()
+        let coldVM = scene.state.agentModeViewModel
+        let hydratedSession = await AgentSessionActor.run { coldVM.test_sessions[coldTab.id] }
+        if let hydratedSession {
+            let gen = await AgentSessionActor.run { hydratedSession.beginPersistentBindingTransition() }
             let competingOutcome = await router.routeSpotlightItem(coldHit)
             XCTAssertEqual(competingOutcome, .unavailable)
             XCTAssertEqual(revealed.count, 1)
-            hydratedSession.finishPersistentBindingTransition(generation: gen)
+            await AgentSessionActor.run { hydratedSession.finishPersistentBindingTransition(generation: gen) }
         }
 
         // Committed deletion reconciles stale.
-        let commitAttempt = try deletionRegistry.beginDurableDeletion(sessionID: coldSessionID)
+        let commitAttempt = try await AgentSessionActor.run {
+            try deletionRegistry.beginDurableDeletion(sessionID: coldSessionID)
+        }
         await deletionRegistry.didCommitDurableDeletion(commitAttempt)
         let deletedOutcome = await router.routeSpotlightItem(coldHit)
         XCTAssertEqual(deletedOutcome, .stale)
@@ -3735,7 +3912,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let manager = SpotlightTestHelpers.makeManager()
         let appNC = NotificationCenter()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
             spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: appNC,
@@ -3753,7 +3930,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let sceneA = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: wsA)
         let sceneB = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: wsB)
         sceneA.state.promptManager.setActiveComposeTabID(tab1.id)
-        _ = SpotlightTestHelpers.installLoadedWriter(
+        _ = await SpotlightTestHelpers.installLoadedWriter(
             in: sceneA.state, workspace: wsA, tab: tab2, sessionID: sessionID, installMetadata: true
         )
 
@@ -3806,7 +3983,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let appNC = NotificationCenter()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
         var simulatedUserFocus = false
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
             spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: appNC,
@@ -3916,6 +4093,8 @@ final class SpotlightWindowRoutingTests: XCTestCase {
             XCTAssertEqual(revealed.first?.windowID, sceneA.state.windowID)
             XCTAssertEqual(revealed.first?.tabID, tab2.id)
             XCTAssertEqual(sceneA.state.promptManager.activeComposeTabID, tab2.id)
+            // Sub-case 5 suspends on the loaded-agent tab-switch hook; exit early if cold hydration failed.
+            guard outcome == .revealed else { return }
         }
 
         // 5. Manual tab switch while loaded Spotlight agent is suspended before tab switch also cancels.
@@ -3982,7 +4161,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let manager = SpotlightTestHelpers.makeManager()
         let appNC = NotificationCenter()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
             spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: appNC,
@@ -4038,7 +4217,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         sceneA.state.promptManager.loadComposeTabsFromWorkspace(wsA)
         _ = await sceneA.state.workspaceManager.completeWorkspaceSwitchOperation(restoreOpID, originalResult: .switched)
         sceneA.state.applyCoherentWindowTitle()
-        _ = SpotlightTestHelpers.installLoadedWriter(
+        _ = await SpotlightTestHelpers.installLoadedWriter(
             in: sceneA.state, workspace: wsA, tab: tab2, sessionID: sessionID, installMetadata: true
         )
 
@@ -4074,10 +4253,21 @@ private final class OffMainSignalingSpotlightAdapter: SpotlightSearchableIndexAd
     private var _liveItems: [String: SpotlightSearchableItemPayload] = [:]
     private var _upsertSignal: DispatchSemaphore?
 
-    var operations: [Operation] { lock.withLock { _operations } }
-    var liveItems: [String: SpotlightSearchableItemPayload] { lock.withLock { _liveItems } }
-    func setUpsertSignal(_ semaphore: DispatchSemaphore?) { lock.withLock { _upsertSignal = semaphore } }
-    func isIndexingAvailable() -> Bool { true }
+    var operations: [Operation] {
+        lock.withLock { _operations }
+    }
+
+    var liveItems: [String: SpotlightSearchableItemPayload] {
+        lock.withLock { _liveItems }
+    }
+
+    func setUpsertSignal(_ semaphore: DispatchSemaphore?) {
+        lock.withLock { _upsertSignal = semaphore }
+    }
+
+    func isIndexingAvailable() -> Bool {
+        true
+    }
 
     func deleteSearchableItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
         lock.withLock {
@@ -4098,7 +4288,9 @@ private final class OffMainSignalingSpotlightAdapter: SpotlightSearchableIndexAd
     func indexSearchableItems(_ items: [SpotlightSearchableItemPayload]) async throws {
         let signal: DispatchSemaphore? = lock.withLock {
             _operations.append(.upsert(items))
-            for item in items { _liveItems[item.record.id.rawValue] = item }
+            for item in items {
+                _liveItems[item.record.id.rawValue] = item
+            }
             return _upsertSignal
         }
         signal?.signal()
@@ -4113,8 +4305,13 @@ private final class OffMainStubSpotlightCaptureSource: SpotlightCaptureSource, @
     private var _windowMainFlags: [Bool] = []
     private var _sessionMainFlags: [Bool] = []
 
-    var windowCaptureMainThreadFlags: [Bool] { lock.withLock { _windowMainFlags } }
-    var sessionCaptureMainThreadFlags: [Bool] { lock.withLock { _sessionMainFlags } }
+    var windowCaptureMainThreadFlags: [Bool] {
+        lock.withLock { _windowMainFlags }
+    }
+
+    var sessionCaptureMainThreadFlags: [Bool] {
+        lock.withLock { _sessionMainFlags }
+    }
 
     func configure(
         window: SpotlightRawWindowSnapshot?,
@@ -4183,6 +4380,7 @@ final class SpotlightOffMainTests: XCTestCase {
             )]
         )
 
+        let deletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         let (manager, indexer): (WindowStatesManager, SpotlightWindowIndexer) = await MainActor.run {
             let manager = WindowStatesManager.makeForTesting(
                 windowSessionFileURL: FileManager.default.temporaryDirectory
@@ -4194,7 +4392,7 @@ final class SpotlightOffMainTests: XCTestCase {
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: LiveSpotlightWindowScheduler(label: "test.repoprompt.spotlight.offmain"),
-                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: deletionRegistry,
                 notificationCenter: NotificationCenter(),
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: domain,
@@ -4266,10 +4464,11 @@ final class SpotlightOffMainTests: XCTestCase {
             manager.restoreCoordinator.disable()
             return manager
         }
+        let firstDeletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         let first = await MainActor.run {
             let indexer = SpotlightWindowIndexer(
                 windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
-                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: firstDeletionRegistry,
                 notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: domain, captureSource: captureSource
             )
@@ -4305,10 +4504,11 @@ final class SpotlightOffMainTests: XCTestCase {
         await first.test_drainWorker()
         XCTAssertEqual(adapter.operations.count, opCountAfterStop)
 
+        let secondDeletionRegistry = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
         let second = await MainActor.run {
             let indexer = SpotlightWindowIndexer(
                 windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
-                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: secondDeletionRegistry,
                 notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: domain, captureSource: captureSource
             )
@@ -4324,9 +4524,5 @@ final class SpotlightOffMainTests: XCTestCase {
         let cleanup = await MainActor.run { second.stop() }
         await cleanup.value
         await MainActor.run { manager.setTerminatingForTesting(true) }
-    }
-
-    func testLiveSpotlightCaptureRunsWithBlockedMainActor() throws {
-        throw XCTSkip("Skipped until W4 switches session actors off @MainActor")
     }
 }

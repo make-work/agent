@@ -1,4 +1,5 @@
 import CryptoKit
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -34,8 +35,8 @@ final class AgentSelfCompactStateTests: XCTestCase {
         XCTAssertFalse(AgentSelfCompactState().blocksManagedStop)
     }
 
-    @MainActor
-    func testRuntimeTeardownSettlesOrParksEveryWorkerOwnedHold() {
+    @AgentSessionActor
+    func testRuntimeTeardownSettlesOrParksEveryWorkerOwnedHold() async {
         for phase in [AgentSelfCompactAttempt.Phase.scheduled, .compactDispatchPending] {
             let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             session.selfCompactState = Self.holding(phase)

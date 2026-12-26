@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// The logical launch root supplied by the command's composition, not a later UI selection.
@@ -27,7 +28,7 @@ package struct AgentACPWorkspaceAdmission {
     private let sessionIdentity: ObjectIdentifier
     private let transitionGeneration: UInt64
 
-    @MainActor
+    @AgentSessionActor
     package init(input: AgentRunWorkspaceInput, ownership: AgentRunOwnership, session: AgentTabSession) {
         self.input = input
         self.ownership = ownership
@@ -36,7 +37,7 @@ package struct AgentACPWorkspaceAdmission {
         transitionGeneration = session.bindingTransitionGeneration
     }
 
-    @MainActor
+    @AgentSessionActor
     package func isCurrent(for session: AgentTabSession) -> Bool {
         ObjectIdentifier(session) == sessionIdentity
             && !session.bindingTransitionInProgress

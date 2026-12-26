@@ -1,13 +1,20 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class CodexNativeShutdownTests: XCTestCase {
+    @MainActor
+    private final class ManagedLogoutProbe {
+        let fence = CodexManagedSessionFence()
+        var originalAuth: CodexManagedSessionFence.Token?
+    }
+
     private enum Observation: Equatable {
         case phase(CodexNativeSessionController.ShutdownPhase)
         case handlerReleased
@@ -99,18 +106,23 @@ final class CodexNativeShutdownTests: XCTestCase {
 
     func testRetainedDetachedHostJoinsManagedLogoutWithoutFollowingSameRunSuccessor() async throws {
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+        let hookSettings = await MainActor.run { GlobalSettingsStore.shared }
         let coordinator = CodexAgentModeCoordinator(
             windowID: route.identity.routeID, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Logout cannot launch a controller") },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+            shouldManageCodexTooling: false, codexHookApprovalSettings: hookSettings
         )
-        let host = AgentSessionRuntimeHost(
-            route: route, codexCoordinator: coordinator,
-            claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in nil }),
-            providerResources: .live(), runRoutingCleaner: { _, _, _ in XCTFail("Logout must use the controller's exact receipt") },
-            runToolCanceller: { _, _ in 0 }
-        )
+        let claudeCoordinator = ClaudeAgentModeCoordinator(windowID: route.identity.routeID, workspacePathProvider: { _ in nil })
+        let host = await MainActor.run {
+            AgentSessionRuntimeHost(
+                route: route, codexCoordinator: coordinator,
+                claudeCoordinator: claudeCoordinator,
+                providerResources: .live(), runRoutingCleaner: { _, _, _ in XCTFail("Logout must use the controller's exact receipt") },
+                runToolCanceller: { _, _ in 0 }
+            )
+        }
+        host.finishBootstrapSetupIfNeeded()
         let session = host.scope.makeSession(tabID: UUID())
         host.scope.replaceSessions([session.tabID: session])
         session.selectedAgent = .codexExec
@@ -127,7 +139,7 @@ final class CodexNativeShutdownTests: XCTestCase {
         let draining = expectation(description: "logout reaches original controller drain")
         original.test_shutdownObserver = { if $0 == .waitingForEventDrain { draining.fulfill() } }
         host.scope.retainExecutableHost()
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             await handler.value
             await original.shutdown()
@@ -143,23 +155,29 @@ final class CodexNativeShutdownTests: XCTestCase {
             let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
             XCTAssertEqual(outcome, .released)
         }
-        let participants = WindowStatesManager.managedCodexLogoutParticipants(
-            presenters: [], retainedHosts: AgentSessionRuntimeStore.shared.retainedExecutionHosts.filter { $0 === host }
-        )
-        XCTAssertEqual(participants.count, 1)
-        XCTAssertTrue(participants.first === host)
-        let fence = CodexManagedSessionFence()
-        let originalAuth = try XCTUnwrap(fence.beginAuthenticationAttempt())
+        let retainedHosts = AgentSessionRuntimeStore.shared.retainedExecutionHosts.filter { $0 === host }
         let logoutCalls = OSAllocatedUnfairLock(initialState: 0)
-        let logout = CodexManagedLogoutCoordinator(fence: fence, logoutOperation: {
-            logoutCalls.withLock { $0 += 1 }
-            return .signedOut
-        })
-        let waiter = Task { await logout.stopSessionsAndSignOut(participants: participants) }
+        let probe = await MainActor.run { ManagedLogoutProbe() }
+        let waiter = try await MainActor.run {
+            let participants = WindowStatesManager.managedCodexLogoutParticipants(
+                presenters: [], retainedHosts: retainedHosts
+            )
+            XCTAssertEqual(participants.count, 1)
+            XCTAssertTrue(participants.first === host)
+            probe.originalAuth = try XCTUnwrap(probe.fence.beginAuthenticationAttempt())
+            let logout = CodexManagedLogoutCoordinator(fence: probe.fence, logoutOperation: {
+                logoutCalls.withLock { $0 += 1 }
+                return .signedOut
+            })
+            return Task { @MainActor in await logout.stopSessionsAndSignOut(participants: participants) }
+        }
         await fulfillment(of: [draining], timeout: 2)
         XCTAssertEqual(logoutCalls.withLock { $0 }, 0)
-        XCTAssertFalse(fence.allowsAuthenticationPublication(originalAuth))
-        XCTAssertNil(fence.beginAuthenticationAttempt())
+        try await MainActor.run {
+            let originalAuth = try XCTUnwrap(probe.originalAuth)
+            XCTAssertFalse(probe.fence.allowsAuthenticationPublication(originalAuth))
+            XCTAssertNil(probe.fence.beginAuthenticationAttempt())
+        }
         XCTAssertFalse(host.scope.isRetiring, "Provider logout is not whole-host retirement")
         // Same tab/run IDs do not make the replacement part of the original cleanup receipt.
         let replacement = host.scope.makeSession(tabID: session.tabID)
@@ -174,10 +192,13 @@ final class CodexNativeShutdownTests: XCTestCase {
         XCTAssertEqual(logoutCalls.withLock { $0 }, 1)
         XCTAssertTrue(replacement.codexController === successor)
         XCTAssertEqual(replacement.runID, runID)
-        XCTAssertFalse(fence.finishAuthentication(token: originalAuth), "A pre-logout credential response cannot authorize a retained host")
-        let authenticated = try XCTUnwrap(fence.beginAuthenticationAttempt())
-        XCTAssertTrue(fence.finishAuthentication(token: authenticated))
-        XCTAssertTrue(fence.allowsCodexSessionInstallation(authenticated))
+        try await MainActor.run {
+            let originalAuth = try XCTUnwrap(probe.originalAuth)
+            XCTAssertFalse(probe.fence.finishAuthentication(token: originalAuth), "A pre-logout credential response cannot authorize a retained host")
+            let authenticated = try XCTUnwrap(probe.fence.beginAuthenticationAttempt())
+            XCTAssertTrue(probe.fence.finishAuthentication(token: authenticated))
+            XCTAssertTrue(probe.fence.allowsCodexSessionInstallation(authenticated))
+        }
     }
 
     func testCoordinatorRetirementReceiptJoinsOriginalControllerNotTabSuccessor() async throws {
@@ -185,13 +206,14 @@ final class CodexNativeShutdownTests: XCTestCase {
         let runID = UUID()
         let client = "controller-cleanup-\(UUID().uuidString)"
         let manager = ServerNetworkManager.shared
+        let hookSettings = await MainActor.run { GlobalSettingsStore.shared }
         let coordinator = CodexAgentModeCoordinator(
             windowID: route.identity.routeID, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { _, _, _, _, _, _, _, _, _ in
                 preconditionFailure("Retirement must not create a controller")
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            shouldManageCodexTooling: true, codexHookApprovalSettings: GlobalSettingsStore.shared
+            shouldManageCodexTooling: true, codexHookApprovalSettings: hookSettings
         )
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .codexExec
@@ -361,7 +383,6 @@ final class CodexNativeShutdownTests: XCTestCase {
 }
 
 final class CodexOffMainActorPrepTests: XCTestCase {
-    @MainActor
     private final class StaticHookApprovalSettings: CodexHookApprovalSettingsProviding {
         func codexHookApprovalStrictModeEnabled(workspaceID _: UUID?) -> Bool {
             false
@@ -376,7 +397,7 @@ final class CodexOffMainActorPrepTests: XCTestCase {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 DispatchQueue.main.async {
                     continuation.resume()
-                    _ = releaseMain.wait(timeout: .now() + 10)
+                    XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
                 }
             }
             defer { releaseMain.signal() }
@@ -470,18 +491,14 @@ final class CodexOffMainActorPrepTests: XCTestCase {
         }
     }
 
-    /// Skipped until W4 switches CodexAgentModeCoordinator and AgentTabSession off @MainActor.
     func testCodexCoordinatorEventApplyAndShutdownWithMainBlocked() async throws {
-        try XCTSkipIf(
-            ProcessInfo.processInfo.environment["RPCE_W4_OFF_MAIN_SWITCH"] != "1",
-            "Skipped until W4 switches CodexAgentModeCoordinator and AgentTabSession to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
         try await runWithMainThreadBlocked {
             try await Self.exerciseCoordinatorLifecycleOffMain()
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func exerciseCoordinatorLifecycleOffMain() async throws {
         let session = AgentTabSession(tabID: UUID())
         let runID = UUID()

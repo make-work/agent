@@ -6,15 +6,43 @@ import RepoPromptDomainRuntime
 /// turn report was appended. The runtime can perform all accounting without constructing this VM.
 @MainActor
 extension AgentModeViewModel {
+    func ingestNonCodexTurnFinalization(
+        promptTokens: Int?,
+        completionTokens: Int?,
+        contextUsedTokens: Int?,
+        modelContextWindow: Int?,
+        tabID: UUID
+    ) async {
+        _ = await runtimeHost.w25IngestNonCodexTurnFinalization(
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            contextUsedTokens: contextUsedTokens,
+            modelContextWindow: modelContextWindow,
+            tabID: tabID
+        )
+    }
+
     func ingestNonCodexTurnFinalization(promptTokens: Int?, completionTokens: Int?, contextUsedTokens: Int?, modelContextWindow: Int?, session: TabSession) {
-        if usageRuntime.ingestNonCodexTurnFinalization(promptTokens: promptTokens, completionTokens: completionTokens, contextUsedTokens: contextUsedTokens, modelContextWindow: modelContextWindow, session: session) {
-            persistenceRuntime.scheduleSave(for: session)
+        let host = runtimeHost
+        Task {
+            _ = await host.w25IngestNonCodexTurnFinalization(
+                promptTokens: promptTokens,
+                completionTokens: completionTokens,
+                contextUsedTokens: contextUsedTokens,
+                modelContextWindow: modelContextWindow,
+                session: session
+            )
         }
     }
 
+    func startNonCodexTurnAccountingIfNeeded(forTabID tabID: UUID, initialMessage: String) async {
+        _ = await runtimeHost.w25StartNonCodexTurnAccountingIfNeeded(forTabID: tabID, initialMessage: initialMessage)
+    }
+
     func startNonCodexTurnAccountingIfNeeded(for session: TabSession, initialMessage: String) {
-        if usageRuntime.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: initialMessage) {
-            persistenceRuntime.scheduleSave(for: session)
+        let host = runtimeHost
+        Task {
+            _ = await host.w25StartNonCodexTurnAccountingIfNeeded(for: session, initialMessage: initialMessage)
         }
     }
 }

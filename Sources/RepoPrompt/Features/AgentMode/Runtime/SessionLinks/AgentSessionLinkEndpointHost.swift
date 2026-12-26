@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -76,7 +77,7 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         modelID _: String,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize _: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize _: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         .blocked(.endpointHost)
     }
@@ -99,9 +100,9 @@ final class AgentSessionLinkNotificationObserverToken: @unchecked Sendable {
 
 /// Retains one target-scoped observation. Teardown is always explicit: an implicit `deinit`
 /// hop would let a torn-down window's observation outlive the link it belongs to.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkObservationToken {
-    typealias CancelHandler = @MainActor () -> Void
+    typealias CancelHandler = @AgentSessionActor () -> Void
 
     private var cancel: CancelHandler?
 
@@ -150,19 +151,19 @@ struct AgentSessionLinkStatusProjection: Equatable {
 ///
 /// Every method must be side-effect free with respect to focus: resolving, snapshotting, and
 /// observing a target must never switch, activate, or focus its window.
-@MainActor
+@AgentSessionActor
 protocol PreparedAgentSessionRuntimeRegistry: AnyObject {
     func hasPreparedRuntime(_ sessionID: UUID) -> Bool
     func claimPreparedRuntimeVisit(_ sessionID: UUID) -> Bool
     func finishPreparedRuntimeVisit(_ sessionID: UUID)
     func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool) async -> Bool
-    func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @MainActor () async -> Void)
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @AgentSessionActor () async -> Void)
     func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID?
     func isRuntimeVisitIntentCurrent(_ sessionID: UUID, intent: UUID?) -> Bool
-    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void)
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @AgentSessionActor () async -> Void)
     func beginPreparedOversightPreparation(_ id: UUID)
     func endPreparedOversightPreparation(_ id: UUID)
-    func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool
+    func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @AgentSessionActor () -> Bool) async -> Bool
 }
 
 extension PreparedAgentSessionRuntimeRegistry {
@@ -174,14 +175,14 @@ extension PreparedAgentSessionRuntimeRegistry {
         true
     }
 
-    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void) {
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @AgentSessionActor () async -> Void) {
         queuePreparedRuntimeVisit(sessionID, resume: resume)
     }
 }
 
 /// Minimal presentation, sheet-window, prepared-runtime, and launch-restoration topology host.
 /// Separates window/UI ownership from runtime-store command execution (`AgentSessionLinkRuntimeHost`).
-@MainActor
+@AgentSessionActor
 protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
     func retryRetainedAgentHostDrain(warningID: String) async
 
@@ -195,7 +196,7 @@ protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
     func agentSessionLinkModelAvailability(windowID: Int) -> AgentModelCatalog.AvailabilityContext
 
     /// Fence workspace activation while an exact lane retirement may stash its binding.
-    func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID?
+    func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> UUID?
     func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID)
 
     func agentSessionLinkCreateLane(
@@ -214,7 +215,7 @@ protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
         sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
         workflow: AgentWorkflowDefinition?,
-        authorizesPublication: @escaping @MainActor () async -> Bool
+        authorizesPublication: @escaping @AgentSessionActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome
 
     /// `commit: false` runs the full non-mutating retirement preflight (required flush, stash
@@ -222,7 +223,7 @@ protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
     func agentSessionLinkRetireLane(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         commit: Bool,
-        isStillRetirable: @escaping @MainActor () -> Bool
+        isStillRetirable: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool
 
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool
@@ -252,7 +253,7 @@ protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
 
 /// Process-owned runtime command, query, and publication surface backed by `AgentSessionRuntimeStore`
 /// and `AgentSessionLinkExecutionRuntime` (independent of window presentation in production).
-@MainActor
+@AgentSessionActor
 protocol AgentSessionLinkRuntimeHost: AnyObject {
     /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
@@ -274,7 +275,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         modelID: String,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome
 
     /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.
@@ -416,7 +417,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     /// non-`@Published` readiness inputs that publish through an explicit revision counter.
     func agentSessionLinkInstallObservation(
         for candidate: AgentSessionLinkEndpointCandidate,
-        onChange: @escaping @MainActor () -> Void
+        onChange: @escaping @AgentSessionActor () -> Void
     ) -> AgentSessionLinkObservationToken?
 
     /// Publishes a refreshed Oversee projection to one exact endpoint incarnation.
@@ -539,7 +540,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome
 
     /// Runs the durable-before-dispatch native compaction transaction on the target's MainActor.
@@ -547,7 +548,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkCompactRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome
 
     // MARK: Management delegation
@@ -562,7 +563,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome
 
     /// Stops the exact selected run or pending start under a Manage lease.
@@ -570,9 +571,9 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkStopRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-        withdrawInbound: @escaping @MainActor () -> Bool,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        queueHasCommittedDrain: @escaping @AgentSessionActor () -> Bool,
+        withdrawInbound: @escaping @AgentSessionActor () -> Bool,
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome
 
     /// Redacted, observer-restricted view of one exact live target's current pending interaction.
@@ -597,12 +598,12 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     func agentSessionLinkRespondToPendingInteraction(
         for candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkInteractionResponseRequest,
-        authorize: @escaping @MainActor @Sendable () async -> Bool
+        authorize: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome
 }
 
 /// Composed host surface for `AgentSessionLinkRuntimeBridge` and test doubles.
-@MainActor
+@AgentSessionActor
 protocol AgentSessionLinkEndpointHost: AgentSessionLinkPresentationHost, AgentSessionLinkRuntimeHost {}
 
 /// Defaults for the launch-restoration surface.
@@ -628,7 +629,7 @@ extension AgentSessionLinkEndpointHost {
         await agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: endpoint.sessionID)
     }
 
-    func agentSessionLinkClaimLaneRetirement(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
+    func agentSessionLinkClaimLaneRetirement(endpoint _: DomainAgentSessionLinkEndpointIdentity) async -> UUID? {
         nil
     }
 
@@ -646,7 +647,7 @@ extension AgentSessionLinkEndpointHost {
         destinationWindowID: Int, workspaceID: UUID, creatorSessionID: UUID,
         sessionName: String?, selection: AgentSessionLanePolicy.RoleSelection,
         workflow: AgentWorkflowDefinition?,
-        authorizesPublication: @escaping @MainActor () async -> Bool
+        authorizesPublication: @escaping @AgentSessionActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard await authorizesPublication() else { throw AgentSessionLaneHostUnavailable.unavailable }
         return try await agentSessionLinkCreateLane(
@@ -657,7 +658,7 @@ extension AgentSessionLinkEndpointHost {
 
     func agentSessionLinkRetireLane(
         endpoint _: DomainAgentSessionLinkEndpointIdentity, commit _: Bool,
-        isStillRetirable _: @escaping @MainActor () -> Bool
+        isStillRetirable _: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool {
         false
     }
@@ -705,7 +706,7 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkCompactRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization _: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
         .blocked(.notSupported)
     }
@@ -731,7 +732,7 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkSendRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization _: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
         .blocked(.endpointInvalidated)
     }
@@ -740,9 +741,9 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkStopRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain _: @escaping @MainActor () -> Bool,
-        withdrawInbound _: @escaping @MainActor () -> Bool,
-        commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        queueHasCommittedDrain _: @escaping @AgentSessionActor () -> Bool,
+        withdrawInbound _: @escaping @AgentSessionActor () -> Bool,
+        commitAuthorization _: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome {
         .blocked(.endpointInvalidated)
     }
@@ -764,7 +765,7 @@ extension AgentSessionLinkEndpointHost {
     func agentSessionLinkRespondToPendingInteraction(
         for _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkInteractionResponseRequest,
-        authorize _: @escaping @MainActor @Sendable () async -> Bool
+        authorize _: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome {
         .unavailable
     }
@@ -904,12 +905,12 @@ extension AgentSessionLinkEndpointHost {
 /// row or grant is never removed. Ordinary user Add and launch restoration never carry one.
 ///
 /// Compared by identity so a delegated Add never joins another caller's establishment.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkDelegatedAddAuthorization: Hashable {
     let sourceScopeID: UUID?
-    private let isCurrentPredicate: @MainActor () -> Bool
+    private let isCurrentPredicate: @AgentSessionActor () -> Bool
 
-    init(sourceScopeID: UUID? = nil, isCurrent: @escaping @MainActor () -> Bool) {
+    init(sourceScopeID: UUID? = nil, isCurrent: @escaping @AgentSessionActor () -> Bool) {
         self.sourceScopeID = sourceScopeID
         isCurrentPredicate = isCurrent
     }

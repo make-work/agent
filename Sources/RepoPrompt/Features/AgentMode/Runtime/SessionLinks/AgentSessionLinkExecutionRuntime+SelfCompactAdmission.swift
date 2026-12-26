@@ -1,11 +1,12 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 extension AgentSelfMCPCallOrigin {
-    @MainActor
+    @AgentSessionActor
     func matchingSession(
         endpoint expectedEndpoint: DomainAgentSessionLinkEndpointIdentity,
         lookup: (UUID) -> AgentTabSession?,
@@ -265,7 +266,7 @@ extension AgentSessionLinkExecutionRuntime {
         origin: AgentSelfMCPCallOrigin,
         settings: GlobalSettingsStore,
         outbound: DomainAgentSessionLinkOutboundCommit?,
-        isRouteCurrent: @MainActor () -> Bool
+        isRouteCurrent: @AgentSessionActor () -> Bool
     ) async -> [String: Value]? {
         await agentSelfConfigureWake(
             patch: patch, origin: origin, settings: settings, outbound: outbound, isRouteCurrent: isRouteCurrent

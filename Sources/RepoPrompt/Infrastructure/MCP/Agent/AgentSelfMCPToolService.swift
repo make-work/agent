@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,7 +8,7 @@ import RepoPromptSettingsCore
 
 /// One self-only MCP surface. Caller authority comes exclusively from server-owned run routing and
 /// the immutable registration-time run attempt; tool arguments cannot name a target.
-@MainActor
+@AgentSessionActor
 struct AgentSelfMCPToolService {
     typealias RequestMetadata = MCPRequestMetadata
     typealias Endpoint = DomainAgentSessionLinkEndpointIdentity
@@ -21,19 +22,43 @@ struct AgentSelfMCPToolService {
         case unavailable
     }
 
-    let captureRequestMetadata: () async -> MCPRequestMetadata
-    let requireTargetWindow: () throws -> WindowState
+    let captureRequestMetadata: @Sendable () async -> MCPRequestMetadata
+    let requireTargetWindow: @MainActor @Sendable () throws -> WindowState
     let resolveObserverEndpoint: ObserverEndpointResolver
-    let captureCallOrigin: () -> AgentSelfMCPCallOrigin?
-    let readSelf: (WindowState, Endpoint, AgentSelfMCPCallOrigin) -> AgentSelfContextSnapshot?
-    let scheduleCompact: (WindowState, Endpoint, AgentSelfMCPCallOrigin, String, String) async -> Admission
-    var resolveWakeRoute: (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute? = { _, _ in nil }
-    let resolveLinkAuthority: () -> DomainAgentSessionLinkAuthority
-    var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSelf) }
+    let captureCallOrigin: @Sendable () -> AgentSelfMCPCallOrigin?
+    let readSelf: @Sendable (WindowState, Endpoint, AgentSelfMCPCallOrigin) async -> AgentSelfContextSnapshot?
+    let scheduleCompact: @Sendable (WindowState, Endpoint, AgentSelfMCPCallOrigin, String, String) async -> Admission
+    var resolveWakeRoute: @Sendable (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute?
+    let resolveLinkAuthority: @Sendable () -> DomainAgentSessionLinkAuthority
+    var isToolEnabled: @Sendable () async -> Bool
 
     #if DEBUG
-        var testBeforeWakeMutation: (() async -> Void)?
+        var testBeforeWakeMutation: (@Sendable () async -> Void)?
     #endif
+
+    nonisolated init(
+        captureRequestMetadata: @escaping @Sendable () async -> MCPRequestMetadata,
+        requireTargetWindow: @escaping @MainActor @Sendable () throws -> WindowState,
+        resolveObserverEndpoint: @escaping ObserverEndpointResolver,
+        captureCallOrigin: @escaping @Sendable () -> AgentSelfMCPCallOrigin?,
+        readSelf: @escaping @Sendable (WindowState, Endpoint, AgentSelfMCPCallOrigin) async -> AgentSelfContextSnapshot?,
+        scheduleCompact: @escaping @Sendable (WindowState, Endpoint, AgentSelfMCPCallOrigin, String, String) async -> Admission,
+        resolveWakeRoute: @escaping @Sendable (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute? = { _, _ in nil },
+        resolveLinkAuthority: @escaping @Sendable () -> DomainAgentSessionLinkAuthority,
+        isToolEnabled: @escaping @Sendable () async -> Bool = {
+            await MainActor.run { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSelf) }
+        }
+    ) {
+        self.captureRequestMetadata = captureRequestMetadata
+        self.requireTargetWindow = requireTargetWindow
+        self.resolveObserverEndpoint = resolveObserverEndpoint
+        self.captureCallOrigin = captureCallOrigin
+        self.readSelf = readSelf
+        self.scheduleCompact = scheduleCompact
+        self.resolveWakeRoute = resolveWakeRoute
+        self.resolveLinkAuthority = resolveLinkAuthority
+        self.isToolEnabled = isToolEnabled
+    }
 
     struct WakePatch: Equatable {
         let autoWake: Bool?
@@ -49,7 +74,7 @@ struct AgentSelfMCPToolService {
     struct WakeRoute {
         /// Runs the guarded runtime admission (`agentSelfConfigureWake`) for the bound caller origin
         /// and returns the changed wake fields, or `nil` when refused; must not fabricate results.
-        let apply: @MainActor (
+        let apply: @AgentSessionActor (
             _ patch: WakePatch,
             _ settings: GlobalSettingsStore,
             _ outbound: DomainAgentSessionLinkOutboundCommit?
@@ -111,8 +136,12 @@ struct AgentSelfMCPToolService {
         let denied: Value = .object([
             "result": .string("not_allowed"), "detail": .string("Wake settings are not available to this caller.")
         ])
-        let settings = settings ?? GlobalSettingsStore.shared
-        guard settings.allowsSelfWakeConfiguration(), let origin = captureCallOrigin() else { return denied }
+        let settings: GlobalSettingsStore = if let settings {
+            settings
+        } else {
+            await MainActor.run { GlobalSettingsStore.shared }
+        }
+        guard settings.sessionSettings().allowsSelfWakeConfiguration(), let origin = captureCallOrigin() else { return denied }
         guard let (autoWake, routine, keepAlive, keepAliveSeconds) = Self.parseWakePatch(args) else {
             throw MCPError.invalidParams(Self.invalidWakePatchDetail)
         }
@@ -138,7 +167,7 @@ struct AgentSelfMCPToolService {
     }
 
     struct LiveSelf {
-        let read: () -> AgentSelfContextSnapshot?
+        let read: () async -> AgentSelfContextSnapshot?
         let compact: (_ note: String, _ key: String) async -> Admission
     }
 
@@ -147,23 +176,24 @@ struct AgentSelfMCPToolService {
             // Capture the registration-time attempt before the first suspension.
             guard let origin = captureCallOrigin() else { throw Self.unavailableError }
             let metadata = await captureRequestMetadata()
-            let window = try requireTargetWindow()
-            guard !window.isClosing,
+            let window = try await requireTargetWindow()
+            let isClosing = await MainActor.run { window.isClosing }
+            guard !isClosing,
                   let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
                       metadata: metadata, targetWindow: window, resolveObserverEndpoint: resolveObserverEndpoint
                   ), endpoint == origin.endpoint, endpoint.hasResolvedPersistentBinding
             else { throw Self.unavailableError }
             return LiveSelf(
-                read: { readSelf(window, endpoint, origin) },
+                read: { await readSelf(window, endpoint, origin) },
                 compact: { await scheduleCompact(window, endpoint, origin, $0, $1) }
             )
         }
     }
 
     static func execute(
-        args: [String: Value], isEnabled: () -> Bool, resolveSelf: () async throws -> LiveSelf
+        args: [String: Value], isEnabled: () async -> Bool, resolveSelf: () async throws -> LiveSelf
     ) async throws -> Value {
-        guard isEnabled() else { throw MCPError.invalidParams("self_compact is disabled.") }
+        guard await isEnabled() else { throw MCPError.invalidParams("self_compact is disabled.") }
         guard let op = AgentMCPToolHelpers.normalizedString(args["op"])?.lowercased() else {
             throw MCPError.invalidParams("self_compact op is required: context or compact.")
         }
@@ -178,7 +208,7 @@ struct AgentSelfMCPToolService {
         let caller = try await resolveSelf()
         switch op {
         case "context":
-            guard let snapshot = caller.read() else { throw Self.unavailableError }
+            guard let snapshot = await caller.read() else { throw Self.unavailableError }
             return .object([
                 "result": .string("ok"),
                 "context": AgentSessionLinkResponseRenderer.contextLoadValue(snapshot.context),
@@ -188,7 +218,7 @@ struct AgentSelfMCPToolService {
             guard case let .string(note)? = args["note"] else {
                 throw MCPError.invalidParams("self_compact compact note is required as a string.")
             }
-            guard let snapshot = caller.read() else { throw Self.unavailableError }
+            guard let snapshot = await caller.read() else { throw Self.unavailableError }
             let bytes: Int
             switch AgentSessionSelfCompactNotePolicy.validation(of: note, maximum: nil) {
             case let .valid(byteCount): bytes = byteCount

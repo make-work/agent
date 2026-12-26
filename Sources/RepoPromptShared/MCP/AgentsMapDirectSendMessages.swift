@@ -718,7 +718,7 @@ public extension AgentsMapDirectSend {
                 guard keys == [.version, .status, .target, .interaction, .reason],
                       status != .ready, status != .revoked, status != .sent, status != .queued, status != .stopped,
                       (status == .waiting) == (interaction != nil),
-                      ((status != .waiting && status != .none) || (target != nil && reason == nil))
+                      (status != .waiting && status != .none) || (target != nil && reason == nil)
                 else {
                     throw ValidationError.invalidRequest
                 }

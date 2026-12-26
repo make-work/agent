@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -93,7 +94,7 @@ extension AgentSessionLinkExecutionRuntime {
         maxItems: Int,
         maxOutputBytes: Int,
         readerSessionID: UUID?,
-        sourceIsAvailable: @MainActor () -> Bool = { true }
+        sourceIsAvailable: @AgentSessionActor () -> Bool = { true }
     ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
         guard sourceIsAvailable(), !Task.isCancelled else { return .failure(.endpointInvalidated) }
         let identity: AgentSessionRuntimeStore.WriterIdentity

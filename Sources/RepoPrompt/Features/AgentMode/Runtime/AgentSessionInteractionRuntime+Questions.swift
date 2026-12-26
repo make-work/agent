@@ -1,9 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionInteractionRuntime {
     /// Admission/loading belongs to the caller's existing lifecycle authority. Once admitted,
     /// the exact scope and request remain alive until response, timeout or cancellation settles.
@@ -56,7 +57,7 @@ extension AgentSessionInteractionRuntime {
                 publishQuestionChange(session: session, wait: questionWaits[identity])
             }
         } onCancel: {
-            Task { @MainActor [self, session] in
+            Task { @AgentSessionActor [self, session] in
                 cancelAskUserInteraction(session: session, interactionID: interaction.id, waitID: waitID)
             }
         }
@@ -168,7 +169,7 @@ extension AgentSessionInteractionRuntime {
         let delay = session.askUserDeadline == nil
             ? max(0, timeoutSeconds)
             : max(0, startedAt.addingTimeInterval(timeoutSeconds).timeIntervalSinceNow)
-        session.askUserTimeoutTask = Task { @MainActor [weak self, weak session] in
+        session.askUserTimeoutTask = Task { @AgentSessionActor [weak self, weak session] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, let session else { return }
             expireAskUserTimeout(for: session, interactionID: interactionID, waitID: waitID, generation: generation)

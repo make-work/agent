@@ -1,7 +1,8 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkExecutionRuntime {
     func agentSessionLinkPendingInteraction(for candidate: AgentSessionLinkEndpointCandidate) -> AgentSessionLinkPendingInteractionInspection {
         guard let session = agentSessionLinkLiveSession(matching: candidate),
@@ -12,7 +13,7 @@ extension AgentSessionLinkExecutionRuntime {
     func agentSessionLinkRespondToPendingInteraction(
         for candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkInteractionResponseRequest,
-        authorize: @escaping @MainActor @Sendable () async -> Bool
+        authorize: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome {
         guard let command = admit(candidate),
               let interactions = scope?.installedInteractions else { return .unavailable }

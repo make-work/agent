@@ -301,18 +301,18 @@ final class AgentSessionActorTests: XCTestCase {
 
 // MARK: - Sendable Test Helpers
 
-private struct ExecutionContextSnapshot: Sendable {
+private struct ExecutionContextSnapshot {
     let onActor: Bool
     let onMainThread: Bool
 }
 
-private struct ExecutionSample: Sendable {
+private struct ExecutionSample {
     let index: Int
     let onActor: Bool
     let onMainThread: Bool
 }
 
-private struct AwaitIsolationTrace: Sendable {
+private struct AwaitIsolationTrace {
     let before: ExecutionContextSnapshot
     let duringGlobalHop: ExecutionContextSnapshot
     let afterGlobalHop: ExecutionContextSnapshot

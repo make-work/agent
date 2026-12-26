@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
 /// Kept explicitly separate from authoritative run/persistence/oversight state so `draftText`
 /// keystrokes never emit session-level change signals; attachment setters signal explicitly.
-@MainActor
+@AgentSessionActor
 package struct AgentTabSessionComposerState {
     package var hasDraft: Bool {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
@@ -32,10 +33,14 @@ package struct AgentTabSessionComposerState {
     package var draftText: String = "" {
         didSet {
             guard draftText != oldValue else { return }
+            if draftText.isEmpty { returnedToChatID = nil }
             updateRecoveredDraft()
             draftMutationGeneration &+= 1
         }
     }
+
+    /// The chat this draft came back to. Until it is sent or cleared, it stays with that chat, not with the tab.
+    package var returnedToChatID: UUID?
 
     package private(set) var draftMutationGeneration: UInt64 = 0
 
@@ -95,7 +100,7 @@ package struct AgentTabSessionComposerState {
     package var composerSubmissionToken = UUID()
 }
 
-@MainActor
+@AgentSessionActor
 package extension AgentTabSession {
     /// Draft text for input field.
     var draftText: String {

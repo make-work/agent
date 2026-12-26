@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import KeyboardShortcuts
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -561,7 +562,9 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             fixture.window.agentChatTitleClusterMenuActions().togglePin(target)
             XCTAssertEqual(fixture.tab(fixture.tabAID)?.isPinned, true)
 
-            fixture.sessionA.testInstallPersistentSessionBinding(sessionID: UUID())
+            await AgentSessionActor.run {
+                fixture.sessionA.testInstallPersistentSessionBinding(sessionID: UUID())
+            }
             XCTAssertFalse(fixture.window.agentChatTitleClusterMenuTargetIsValid(target))
             fixture.window.agentChatTitleClusterMenuActions().togglePin(target)
             XCTAssertEqual(fixture.tab(fixture.tabAID)?.isPinned, true)
@@ -571,8 +574,11 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
 
     func testCopySessionIDRejectsCaptureOnceAnotherConversationIsDisplayed() async throws {
         try await withFixture { fixture in
-            fixture.sessionA.selectedAgent = .claudeCode
-            XCTAssertTrue(fixture.sessionA.permitsBoundOperationAndSave)
+            let permitsSave = await AgentSessionActor.run {
+                fixture.sessionA.selectedAgent = .claudeCode
+                return fixture.sessionA.permitsBoundOperationAndSave
+            }
+            XCTAssertTrue(permitsSave)
             await awaitWindowTitleResolution(fixture.window)
             let capture = try XCTUnwrap(
                 fixture.window.agentChatTitleClusterMenuSnapshot()?.copySessionIDTarget,
@@ -691,40 +697,43 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                     fixture.viewModel.test_setCurrentTabIDOverride(nil)
                     await fixture.window.promptManager.switchComposeTab(fixture.tabBID)
                     XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.tabBID)
-                    let survivingSession = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabBID])
+                    let rawSurvivingSession = await AgentSessionActor.run { fixture.viewModel.test_session(for: fixture.tabBID) }
+                    let survivingSession = try XCTUnwrap(rawSurvivingSession)
                     _ = fixture.viewModel.updatePermissionBindingState(from: survivingSession, syncUI: false)
                     fixture.viewModel.test_flushPendingUIRefresh()
                     // Switching tabs can also leave Alpha's outgoing save in flight. Drain
                     // both writers before intentionally invalidating Alpha's ownership.
-                    let runtime = fixture.viewModel.persistenceRuntime
-                    for tabID in [fixture.tabBID, fixture.tabAID] {
-                        try await runtime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID).get()
-                    }
-                    XCTAssertNil(survivingSession.saveDebounceTask)
-                    XCTAssertFalse(try runtime.queue.hasPendingSave(sessionID: XCTUnwrap(survivingSession.activeAgentSessionID)))
                     let session = fixture.sessionA
-                    let peerScope = AgentSessionRuntimeStore.shared.makeScope()
-                    defer { peerScope.replaceSessions([:]) }
-                    switch ownership {
-                    case .conflicting:
-                        let replica = AgentTabSession(tabID: UUID())
-                        try replica.installPersistentSessionBinding(.init(
-                            tabID: replica.tabID, sessionID: fixture.sessionAID, workspaceID: fixture.workspaceID
-                        ))
-                        replica.recordRestorationAuthoritative(.persistedPayloadApplied)
-                        peerScope.replaceSessions([replica.tabID: replica])
-                    case .unscoped, .wrongWorkspace:
-                        try session.installPersistentSessionBinding(.init(
-                            tabID: session.tabID, sessionID: fixture.sessionAID,
-                            workspaceID: ownership == .unscoped ? nil : UUID()
-                        ))
-                        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                    }
-                    XCTAssertNil(session.saveDebounceTask)
-                    XCTAssertNil(session.saveDebounceRequestID)
-                    session.isDirty = dirty
-                    XCTAssertNil(session.persistedLoadTask)
-                    XCTAssertFalse(fixture.viewModel.persistenceRuntime.queue.hasPendingSave(sessionID: fixture.sessionAID))
+                    let peerScope = try await { @AgentSessionActor () async throws -> AgentSessionRuntimeStore.Scope in
+                        let runtime = fixture.viewModel.test_persistence
+                        for tabID in [fixture.tabBID, fixture.tabAID] {
+                            try await runtime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID).get()
+                        }
+                        XCTAssertNil(survivingSession.saveDebounceTask)
+                        XCTAssertFalse(try runtime.queue.hasPendingSave(sessionID: XCTUnwrap(survivingSession.activeAgentSessionID)))
+                        let peerScope = AgentSessionRuntimeStore.shared.makeScope()
+                        switch ownership {
+                        case .conflicting:
+                            let replica = AgentTabSession(tabID: UUID())
+                            replica.installPersistentSessionBinding(.init(
+                                tabID: replica.tabID, sessionID: fixture.sessionAID, workspaceID: fixture.workspaceID
+                            ))
+                            replica.recordRestorationAuthoritative(.persistedPayloadApplied)
+                            peerScope.replaceSessions([replica.tabID: replica])
+                        case .unscoped, .wrongWorkspace:
+                            session.installPersistentSessionBinding(.init(
+                                tabID: session.tabID, sessionID: fixture.sessionAID,
+                                workspaceID: ownership == .unscoped ? nil : UUID()
+                            ))
+                            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                        }
+                        XCTAssertNil(session.saveDebounceTask)
+                        XCTAssertNil(session.saveDebounceRequestID)
+                        session.isDirty = dirty
+                        XCTAssertNil(session.persistedLoadTask)
+                        XCTAssertFalse(runtime.queue.hasPendingSave(sessionID: fixture.sessionAID))
+                        return peerScope
+                    }()
                     var writes: [UUID] = []
                     fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] payload, _, _ in
                         writes.append(payload.id)
@@ -732,17 +741,23 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                     }
 
                     let report = await fixture.window.promptManager.closeComposeTabs(withIDs: [fixture.tabAID])
-                    withExtendedLifetime(peerScope) {}
+                    await AgentSessionActor.run {
+                        peerScope.replaceSessions([:])
+                    }
                     XCTAssertEqual(writes, [], "\(ownership), dirty=\(dirty)")
                     if dirty {
                         XCTAssertNotNil(fixture.tab(fixture.tabAID))
-                        XCTAssertTrue(fixture.viewModel.sessions[fixture.tabAID] === session)
-                        XCTAssertTrue(session.isDirty)
+                        let (stillInstalled, stillDirty) = await AgentSessionActor.run {
+                            (fixture.viewModel.test_session(for: fixture.tabAID) === session, session.isDirty)
+                        }
+                        XCTAssertTrue(stillInstalled)
+                        XCTAssertTrue(stillDirty)
                         XCTAssertEqual(report.rejections.first?.message, "The session does not have a unique runtime writer for this workspace.")
                     } else {
                         XCTAssertTrue(report.rejections.isEmpty, "\(report.rejections)")
                         XCTAssertNil(fixture.tab(fixture.tabAID))
-                        XCTAssertNil(fixture.viewModel.sessions[fixture.tabAID])
+                        let remainingSession = await AgentSessionActor.run { fixture.viewModel.test_session(for: fixture.tabAID) }
+                        XCTAssertNil(remainingSession)
                     }
                     XCTAssertNotNil(fixture.tab(fixture.tabBID))
                 }
@@ -755,24 +770,19 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         for pending in Pending.allCases {
             try await withFixture { fixture in
                 let session = fixture.sessionA
-                let runtime = fixture.viewModel.persistenceRuntime
-                try session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: fixture.sessionAID))
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                session.saveDebounceTask?.cancel()
-                session.saveDebounceTask = nil
-                session.saveDebounceRequestID = nil
-                session.isDirty = false
-                switch pending {
-                case .debounce: session.saveDebounceRequestID = UUID()
-                case .inFlight: XCTAssertTrue(runtime.queue.begin(sessionID: fixture.sessionAID))
-                case .followUp: runtime.queue.requestFollowUp(sessionID: fixture.sessionAID)
-                }
-                defer {
+                await AgentSessionActor.run {
+                    let runtime = fixture.viewModel.test_persistence
+                    session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: fixture.sessionAID))
+                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    session.saveDebounceTask?.cancel()
+                    session.saveDebounceTask = nil
                     session.saveDebounceRequestID = nil
-                    if runtime.queue.inFlightSessionIDs.contains(fixture.sessionAID) {
-                        _ = runtime.queue.finish(sessionID: fixture.sessionAID)
+                    session.isDirty = false
+                    switch pending {
+                    case .debounce: session.saveDebounceRequestID = UUID()
+                    case .inFlight: XCTAssertTrue(runtime.queue.begin(sessionID: fixture.sessionAID))
+                    case .followUp: runtime.queue.requestFollowUp(sessionID: fixture.sessionAID)
                     }
-                    runtime.queue.discardFollowUp(sessionID: fixture.sessionAID)
                 }
                 var writes = 0
                 fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] _, _, _ in
@@ -782,6 +792,14 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                 let decision = await fixture.viewModel.preflightComposeTabsRemoval(
                     [fixture.tabAID], reason: .close, workspaceID: fixture.workspaceID
                 )
+                await AgentSessionActor.run {
+                    let runtime = fixture.viewModel.test_persistence
+                    session.saveDebounceRequestID = nil
+                    if runtime.queue.inFlightSessionIDs.contains(fixture.sessionAID) {
+                        _ = runtime.queue.finish(sessionID: fixture.sessionAID)
+                    }
+                    runtime.queue.discardFollowUp(sessionID: fixture.sessionAID)
+                }
                 guard case let .abort(failure) = decision else { return XCTFail("Pending \(pending) must not bypass persistence") }
                 XCTAssertEqual(failure.message, "The session does not have a unique runtime writer for this workspace.")
                 XCTAssertEqual(writes, 0)
@@ -794,35 +812,40 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         for pendingSave in [false, true] {
             try await withFixture { fixture in
                 let ordered = [fixture.tabAID, fixture.tabBID].sorted { $0.uuidString < $1.uuidString }
-                let first = try XCTUnwrap(fixture.viewModel.sessions[ordered[0]])
-                let second = try XCTUnwrap(fixture.viewModel.sessions[ordered[1]])
-                let firstID = try XCTUnwrap(first.activeAgentSessionID)
-                for session in [first, second] {
-                    session.saveDebounceTask?.cancel()
-                    session.saveDebounceTask = nil
-                    session.saveDebounceRequestID = nil
+                let (first, second, secondID): (AgentTabSession, AgentTabSession, UUID?) = try await AgentSessionActor.run {
+                    let first = try XCTUnwrap(fixture.viewModel.test_session(for: ordered[0]))
+                    let second = try XCTUnwrap(fixture.viewModel.test_session(for: ordered[1]))
+                    let firstID = try XCTUnwrap(first.activeAgentSessionID)
+                    for session in [first, second] {
+                        session.saveDebounceTask?.cancel()
+                        session.saveDebounceTask = nil
+                        session.saveDebounceRequestID = nil
+                    }
+                    first.installPersistentSessionBinding(.init(tabID: first.tabID, sessionID: firstID))
+                    first.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    first.isDirty = false
+                    second.isDirty = true
+                    return (first, second, second.activeAgentSessionID)
                 }
-                try first.installPersistentSessionBinding(.init(tabID: first.tabID, sessionID: firstID))
-                first.recordRestorationAuthoritative(.persistedPayloadApplied)
-                first.isDirty = false
-                second.isDirty = true
-                defer { first.saveDebounceRequestID = nil }
                 var savedIDs: [UUID] = []
                 fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] payload, _, _ in
                     savedIDs.append(payload.id)
-                    if pendingSave {
-                        first.saveDebounceRequestID = UUID()
-                    } else {
-                        first.isDirty = true
+                    await AgentSessionActor.run {
+                        if pendingSave {
+                            first.saveDebounceRequestID = UUID()
+                        } else {
+                            first.isDirty = true
+                        }
                     }
                     return root
                 }
                 let decision = await fixture.viewModel.preflightComposeTabsRemoval(
                     Set(ordered), reason: .close, workspaceID: fixture.workspaceID
                 )
+                await AgentSessionActor.run { first.saveDebounceRequestID = nil }
                 guard case let .abort(failure) = decision else { return XCTFail("The no-write removal claim became stale") }
                 XCTAssertEqual(failure.message, "A target session changed after required persistence completed.")
-                XCTAssertEqual(savedIDs, [second.activeAgentSessionID].compactMap(\.self))
+                XCTAssertEqual(savedIDs, [secondID].compactMap(\.self))
                 XCTAssertNotNil(fixture.tab(first.tabID))
                 XCTAssertNotNil(fixture.tab(second.tabID))
             }
@@ -853,12 +876,14 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
 
     func testPostPreflightStashRefusalPreservesSessionTranscriptAndTab() async throws {
         try await withFixture { fixture in
-            fixture.sessionA.setItemsSilently([
-                .user("Keep this instruction", sequenceIndex: 0),
-                .assistant("Keep this answer", sequenceIndex: 1)
-            ], reason: .testOverride)
-            fixture.viewModel.refreshDerivedTranscriptState(for: fixture.sessionA)
-            let originalRows = fixture.sessionA.items.map(\.id)
+            let originalRows: [UUID] = await AgentSessionActor.run {
+                fixture.sessionA.setItemsSilently([
+                    .user("Keep this instruction", sequenceIndex: 0),
+                    .assistant("Keep this answer", sequenceIndex: 1)
+                ], reason: .testOverride)
+                fixture.viewModel.test_refreshDerivedTranscriptState(fixture.sessionA)
+                return fixture.sessionA.items.map(\.id)
+            }
             let preflight = fixture.window.promptManager.setComposeTabsRemovalPreflight { _, _, _ in .proceed }
             defer { fixture.window.promptManager.removeComposeTabsRemovalPreflight(preflight) }
 
@@ -870,8 +895,11 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
 
             XCTAssertFalse(report.rejections.isEmpty)
             XCTAssertNotNil(fixture.tab(fixture.tabAID))
-            XCTAssertEqual(fixture.sessionA.items.map(\.id), originalRows)
-            XCTAssertEqual(fixture.sessionA.items.count, 2)
+            let (afterRowIDs, afterCount) = await AgentSessionActor.run {
+                (fixture.sessionA.items.map(\.id), fixture.sessionA.items.count)
+            }
+            XCTAssertEqual(afterRowIDs, originalRows)
+            XCTAssertEqual(afterCount, 2)
             XCTAssertFalse(
                 fixture.window.workspaceManager.activeWorkspace?.stashedTabs
                     .contains(where: { $0.tab.id == fixture.tabAID }) == true
@@ -905,68 +933,81 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                 let store = DelegationScopeStore(fileURL: directory.appendingPathComponent("scopes.json"), backupsDirectoryURL: directory, mode: .enabled)
                 let scopeID = UUID()
                 let grant = DomainDelegationScopeGrant(id: scopeID, granteeSessionID: fixture.sessionAID, kind: .tree(rootSessionID: fixture.sessionAID), capabilities: [.observe], guardrails: .init(), origin: .user, grantedAt: Date())
-                let runtime = DelegationScopeRuntime(persistenceMode: .requiresStore, notifyCatalogChanged: { _ in })
+                let runtime = await AgentSessionActor.run {
+                    DelegationScopeRuntime(persistenceMode: .requiresStore, notifyCatalogChanged: { _ in })
+                }
                 await runtime.bootstrap(store: store)
                 XCTAssertEqual(store.record(operationID: UUID(), grants: [grant], revoked: []), .applied)
-                let registry = AgentSessionDeletionRegistry.shared
-                let previousObserver = registry.commitObserver
-                registry.commitObserver = { id, origin, removed in
-                    runtime.revokeAll(involving: id, origin: origin, fileRemoved: removed)
-                    await previousObserver?(id, origin, removed)
-                }
-                defer {
-                    registry.commitObserver = previousObserver
-                    runtime.freezeForTermination()
+                let previousObserver = await AgentSessionActor.run {
+                    let registry = AgentSessionDeletionRegistry.shared
+                    let previous = registry.commitObserver
+                    registry.commitObserver = { id, origin, removed in
+                        runtime.revokeAll(involving: id, origin: origin, fileRemoved: removed)
+                        await previous?(id, origin, removed)
+                    }
+                    return previous
                 }
                 var expectedOrigin: OverseerScopeEnding.DeletionOrigin = .unknown
                 var expectedInitiator = "unknown"
                 var actor: UUID?
-                switch entry {
-                case "titlebar":
-                    expectedOrigin = .userUI
-                    expectedInitiator = "user"
-                    let target = try XCTUnwrap(fixture.window.agentChatTitleClusterMenuSnapshot()?.target)
-                    await fixture.window.deleteAgentChatFromTitlebar(target: target)
-                case "sidebar":
-                    expectedOrigin = .userUI
-                    expectedInitiator = "user"
-                    await fixture.viewModel.performSidebarBulkAction(.delete, origin: .command, commandProgressPlacement: .row, targets: .init(workspaceID: fixture.workspaceID, activeDeleteTabIDs: [fixture.tabAID], archivedDeleteTargets: [], stashTabIDs: [], pinTabIDs: [], unpinTabIDs: []), promptManager: fixture.window.promptManager)
-                case "mcp_close", "agent_close":
-                    expectedOrigin = .mcpClient
-                    expectedInitiator = entry == "agent_close" ? "agent" : "mcp_client"
-                    let connection = UUID()
-                    if entry == "agent_close" {
-                        await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: connection)
-                        actor = fixture.viewModel.sessions[fixture.tabBID]?.activeAgentSessionID
-                        fixture.window.mcpServer.runRouteBindings.tabContextByConnectionID[connection] = .init(tabID: fixture.tabBID, windowID: fixture.window.windowID, workspaceID: fixture.workspaceID, promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [], tabName: "Beta", runID: UUID(), explicitlyBound: false)
+                let cleanupDeletionObserver: () async -> Void = {
+                    await AgentSessionActor.run {
+                        AgentSessionDeletionRegistry.shared.commitObserver = previousObserver
+                        runtime.freezeForTermination()
                     }
-                    defer { fixture.window.mcpServer.runRouteBindings.tabContextByConnectionID.removeValue(forKey: connection) }
-                    let service = WindowRoutingService(windowStates: .shared, networkMgr: .shared)
-                    await service.prepareDomainTools()
-                    let tools = await service.tools
-                    let tool = try XCTUnwrap(tools.first { $0.name == "manage_workspaces" })
-                    let invocation = ToolInvocationContext.trustedLocal(toolName: "manage_workspaces", metadata: .init(connectionID: connection, clientName: "deletion-origin-test", windowID: fixture.window.windowID, runPurpose: entry == "agent_close" ? .agentModeRun : nil))
-                    do {
-                        _ = try await MCPInvocationContextBridge.withInvocation(invocation) {
-                            try await tool(["action": .string("close_tab"), "window_id": .int(fixture.window.windowID), "tab": .string(fixture.tabAID.uuidString), "allow_active": .bool(true)])
-                        }
-                    } catch {
-                        await ServerNetworkManager.shared.setRunPurpose(.unknown, for: connection)
-                        throw error
-                    }
-                    await ServerNetworkManager.shared.setRunPurpose(.unknown, for: connection)
-                case "mcp_cleanup":
-                    fixture.sessionA.isMCPOriginated = true
-                    expectedOrigin = .mcpClient
-                    expectedInitiator = "mcp_client"
-                    let connection = UUID()
-                    let service = AgentManageMCPToolService(toolName: MCPWindowToolName.agentManage, captureRequestMetadata: { .init(connectionID: connection, clientName: "external-cleanup", windowID: fixture.window.windowID) }, requireTargetWindow: { fixture.window }, resolveSpawnSourceTabID: { _ in nil }, resolveSpawnParentSessionID: { _, _ in nil }, bindCurrentRequestToTab: { _, _ in })
-                    let result = try await service.execute(args: ["op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionAID.uuidString)])])
-                    XCTAssertEqual(result.objectValue?["deleted_count"], .int(1), "\(result)")
-                default:
-                    await fixture.window.promptManager.closeComposeTab(fixture.tabAID)
                 }
-                await runtime.flushPersistence()
+                do {
+                    switch entry {
+                    case "titlebar":
+                        expectedOrigin = .userUI
+                        expectedInitiator = "user"
+                        let target = try XCTUnwrap(fixture.window.agentChatTitleClusterMenuSnapshot()?.target)
+                        await fixture.window.deleteAgentChatFromTitlebar(target: target)
+                    case "sidebar":
+                        expectedOrigin = .userUI
+                        expectedInitiator = "user"
+                        await fixture.viewModel.performSidebarBulkAction(.delete, origin: .command, commandProgressPlacement: .row, targets: .init(workspaceID: fixture.workspaceID, activeDeleteTabIDs: [fixture.tabAID], archivedDeleteTargets: [], stashTabIDs: [], pinTabIDs: [], unpinTabIDs: []), promptManager: fixture.window.promptManager)
+                    case "mcp_close", "agent_close":
+                        expectedOrigin = .mcpClient
+                        expectedInitiator = entry == "agent_close" ? "agent" : "mcp_client"
+                        let connection = UUID()
+                        if entry == "agent_close" {
+                            await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: connection)
+                            actor = await AgentSessionActor.run { fixture.viewModel.test_session(for: fixture.tabBID)?.activeAgentSessionID }
+                            fixture.window.mcpServer.runRouteBindings.tabContextByConnectionID[connection] = .init(tabID: fixture.tabBID, windowID: fixture.window.windowID, workspaceID: fixture.workspaceID, promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [], tabName: "Beta", runID: UUID(), explicitlyBound: false)
+                        }
+                        defer { fixture.window.mcpServer.runRouteBindings.tabContextByConnectionID.removeValue(forKey: connection) }
+                        let service = WindowRoutingService(windowStates: .shared, networkMgr: .shared)
+                        await service.prepareDomainTools()
+                        let tools = await service.tools
+                        let tool = try XCTUnwrap(tools.first { $0.name == "manage_workspaces" })
+                        let invocation = ToolInvocationContext.trustedLocal(toolName: "manage_workspaces", metadata: .init(connectionID: connection, clientName: "deletion-origin-test", windowID: fixture.window.windowID, runPurpose: entry == "agent_close" ? .agentModeRun : nil))
+                        do {
+                            _ = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                                try await tool(["action": .string("close_tab"), "window_id": .int(fixture.window.windowID), "tab": .string(fixture.tabAID.uuidString), "allow_active": .bool(true)])
+                            }
+                        } catch {
+                            await ServerNetworkManager.shared.setRunPurpose(.unknown, for: connection)
+                            throw error
+                        }
+                        await ServerNetworkManager.shared.setRunPurpose(.unknown, for: connection)
+                    case "mcp_cleanup":
+                        await AgentSessionActor.run { fixture.sessionA.isMCPOriginated = true }
+                        expectedOrigin = .mcpClient
+                        expectedInitiator = "mcp_client"
+                        let connection = UUID()
+                        let service = AgentManageMCPToolService(toolName: MCPWindowToolName.agentManage, captureRequestMetadata: { .init(connectionID: connection, clientName: "external-cleanup", windowID: fixture.window.windowID) }, requireTargetWindow: { fixture.window }, resolveSpawnSourceTabID: { _ in nil }, resolveSpawnParentSessionID: { _, _ in nil }, bindCurrentRequestToTab: { _, _ in })
+                        let result = try await service.execute(args: ["op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionAID.uuidString)])])
+                        XCTAssertEqual(result.objectValue?["deleted_count"], .int(1), "\(result)")
+                    default:
+                        await fixture.window.promptManager.closeComposeTab(fixture.tabAID)
+                    }
+                    await runtime.flushPersistence()
+                    await cleanupDeletionObserver()
+                } catch {
+                    await cleanupDeletionObserver()
+                    throw error
+                }
                 _ = store.loadForLaunch()
                 let ending = try XCTUnwrap(store.endedScopes[scopeID]?.ending, entry)
                 XCTAssertEqual(ending.deletionOrigin, expectedOrigin, entry)
@@ -979,15 +1020,18 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
 
     func testKeyboardCloseStashesWithoutEndingScopeOrDeletingSession() async throws {
         try await withFixture { fixture in
-            let registry = AgentSessionDeletionRegistry.shared
-            let previous = registry.commitObserver
             var deleted: [UUID] = []
-            registry.commitObserver = { id, origin, removed in
-                deleted.append(id)
-                await previous?(id, origin, removed)
+            let previous = await AgentSessionActor.run {
+                let registry = AgentSessionDeletionRegistry.shared
+                let previous = registry.commitObserver
+                registry.commitObserver = { id, origin, removed in
+                    await MainActor.run { deleted.append(id) }
+                    await previous?(id, origin, removed)
+                }
+                return previous
             }
-            defer { registry.commitObserver = previous }
             await fixture.window.closeActiveComposeTabFromShortcut()?.value
+            await AgentSessionActor.run { AgentSessionDeletionRegistry.shared.commitObserver = previous }
             XCTAssertNil(fixture.tab(fixture.tabAID))
             XCTAssertTrue(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.contains { $0.tab.id == fixture.tabAID } == true)
             XCTAssertFalse(deleted.contains(fixture.sessionAID), "Keyboard close archives; it must not invent a scope ending")
@@ -1000,9 +1044,9 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             let creation = await window.promptManager.createBlankComposeTab(
                 schedulesWorkspaceSave: false,
                 onAgentDraftCreated: { tab in
-                    let draft = fixture.viewModel.makeSession(for: tab.id)
-                    draft.initializeUnboundConversation(isForegroundDraft: true)
-                    fixture.viewModel.installRuntimeSession(draft)
+                    let draft = await fixture.viewModel.makeSession(for: tab.id)
+                    await fixture.viewModel.runtimeHost.w25InitializeUnboundForegroundDraftSync(draft)
+                    await fixture.viewModel.installRuntimeSessionAsync(draft)
                     return true
                 }
             )
@@ -1060,7 +1104,9 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                 forTabID: draftTab.id,
                 inWorkspaceID: fixture.workspaceID
             ))
-            fixture.viewModel.sessions[draftTab.id]?.testInstallPersistentSessionBinding(sessionID: boundSessionID)
+            await AgentSessionActor.run {
+                fixture.viewModel.test_session(for: draftTab.id)?.testInstallPersistentSessionBinding(sessionID: boundSessionID)
+            }
             XCTAssertFalse(window.agentChatTitleClusterMenuTargetIsValid(snapshot.target))
             window.toggleAgentChatPinFromTitlebar(target: snapshot.target)
             XCTAssertEqual(fixture.tab(draftTab.id)?.isPinned, true, "Stale draft target must not toggle pin after binding")
@@ -1136,9 +1182,12 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             let sessionA = await viewModel.ensureSessionReady(tabID: tabAID)
             let sessionB = await viewModel.ensureSessionReady(tabID: tabBID)
             for (session, sessionID) in [(sessionA, sessionAID), (sessionB, sessionBID)] {
-                XCTAssertEqual(session.activeAgentSessionID, sessionID)
-                XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertNil(session.operationAdmissionFailureMessage)
+                let (activeID, isAuth, failureMessage) = await AgentSessionActor.run {
+                    (session.activeAgentSessionID, session.qualifiedRestorationReadiness.isAuthoritative, session.operationAdmissionFailureMessage)
+                }
+                XCTAssertEqual(activeID, sessionID)
+                XCTAssertTrue(isAuth)
+                XCTAssertNil(failureMessage)
             }
             viewModel.setAgentModeActive(true)
             viewModel.test_setCurrentTabIDOverride(tabAID)
@@ -1727,7 +1776,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
         let link = try await makeSettledOverseerLink(fixture)
-        var facts: (overseer: Bool, owner: UUID?, endpoint: UUID?)?
+        var facts: (overseer: Bool, owner: UUID?)?
         let overseerTitle = link.overseerTitle
 
         await link.revokeAll()
@@ -1777,16 +1826,17 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let link = try await makeSettledOverseerLink(fixture)
 
         await viewModel.handleWorkspaceSwitch(nil)
-        var facts: (overseer: Bool, owner: UUID?, endpoint: UUID?)?
+        var facts: (overseer: Bool, owner: UUID?)?
         var selection: UUID?
         let title = await resolveTitle(window) {
             facts = link.roleFacts()
             selection = window.promptManager.activeComposeTabID
         }
+        let endpointWorkspaceID = await link.endpointWorkspaceID()
         XCTAssertEqual(window.workspaceManager.activeWorkspaceID, link.workspace.id, "precondition: still shown")
         XCTAssertEqual(selection, link.observerTabID, "precondition: owned selection")
         XCTAssertEqual(facts?.overseer, true, "precondition: projection still resolves")
-        XCTAssertEqual(facts?.endpoint, link.workspace.id, "precondition: endpoint still resolves")
+        XCTAssertEqual(endpointWorkspaceID, link.workspace.id, "precondition: endpoint still resolves")
         XCTAssertNil(facts?.owner, "precondition: no current runtime owner")
         XCTAssertEqual(title, "\(link.workspace.name) — Observer")
     }
@@ -1797,7 +1847,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let overseerTitle: String
         let add: @MainActor () async throws -> Void
         let revokeAll: @MainActor () async -> Void
-        let roleFacts: @MainActor () -> (overseer: Bool, owner: UUID?, endpoint: UUID?)
+        let roleFacts: @MainActor () -> (overseer: Bool, owner: UUID?)
+        let endpointWorkspaceID: @MainActor () async -> UUID?
     }
 
     /// Settles a workspace whose selected Observer tab oversees its Target tab through the real
@@ -1805,7 +1856,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
     private func makeSettledOverseerLink(_ fixture: Fixture) async throws -> SettledOverseerLink {
         let window = fixture.window
         let viewModel = window.agentModeViewModel
-        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let bridge = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared }
         let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
         let root = fixture.rootURL.appendingPathComponent("role")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1833,10 +1884,14 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(window.promptManager.activeComposeTabID, observerTab.id)
         for (tab, sessionID) in [(observerTab, observerSessionID), (targetTab, targetSessionID)] {
             let session = await viewModel.ensureSessionReady(tabID: tab.id)
-            XCTAssertEqual(session.activeAgentSessionID, sessionID)
-            XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
-            XCTAssertNil(session.operationAdmissionFailureMessage)
+            let (activeID, isAuth, failureMessage) = await AgentSessionActor.run {
+                (session.activeAgentSessionID, session.qualifiedRestorationReadiness.isAuthoritative, session.operationAdmissionFailureMessage)
+            }
+            XCTAssertEqual(activeID, sessionID)
+            XCTAssertTrue(isAuth)
+            XCTAssertNil(failureMessage)
         }
+        await viewModel.test_ensureRuntimeBootstrapped()
         let revokeAll: @MainActor () async -> Void = {
             for item in await authority.links(forObserver: observerSessionID).items {
                 await bridge.revokeLink(linkID: item.linkID, generation: item.generation)
@@ -1852,20 +1907,25 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             guard case .added = outcome else { return XCTFail("link not added: \(outcome)") }
             await bridge.test_settleProjections()
         }
-        let roleFacts: @MainActor () -> (overseer: Bool, owner: UUID?, endpoint: UUID?) = {
+        let roleFacts: @MainActor () -> (overseer: Bool, owner: UUID?) = {
             (
                 viewModel.agentSessionLinkIsOverseer(tabID: observerTab.id),
-                viewModel.currentPaneOwner?.workspaceID,
-                viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: observerTab.id)?.workspaceID
+                viewModel.currentPaneOwner?.workspaceID
             )
+        }
+        let endpointWorkspaceID: @MainActor () async -> UUID? = {
+            await AgentSessionActor.run {
+                viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: observerTab.id)?.workspaceID
+            }
         }
 
         try await add()
-        var facts: (overseer: Bool, owner: UUID?, endpoint: UUID?)?
+        var facts: (overseer: Bool, owner: UUID?)?
         let overseerTitle = await awaitWindowTitleResolution(window) { facts = roleFacts() }
+        let endpointID = await endpointWorkspaceID()
         XCTAssertEqual(facts?.overseer, true)
         XCTAssertEqual(facts?.owner, overseen.id)
-        XCTAssertEqual(facts?.endpoint, overseen.id)
+        XCTAssertEqual(endpointID, overseen.id)
         XCTAssertEqual(overseerTitle, WindowTitleFormatter.overseerPrefix + "\(overseen.name) — Observer")
         return SettledOverseerLink(
             workspace: overseen,
@@ -1873,7 +1933,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             overseerTitle: overseerTitle,
             add: add,
             revokeAll: revokeAll,
-            roleFacts: roleFacts
+            roleFacts: roleFacts,
+            endpointWorkspaceID: endpointWorkspaceID
         )
     }
 
@@ -1968,7 +2029,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             break
         }
         XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
-        _ = window.agentModeViewModel.session(for: tab.id)
+        _ = await window.agentModeViewModel.session(for: tab.id)
         window.agentModeViewModel.setAgentModeActive(true)
         window.agentModeViewModel.test_setCurrentTabIDOverride(tab.id)
         window.setAgentTitlebarAccessoryVisible(true, onNewSession: {})

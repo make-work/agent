@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -26,23 +27,29 @@ import XCTest
 /// (delayed disablement), and a queued successor implies an active run that never publishes
 /// (fallback ownership). Terminal wiring itself stays covered black-box by
 /// `testActiveRunDefersRepairUntilWinningTerminalCommit`.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     private var retained: [AgentModeViewModel] = []
     private var retainedWorkspaceManagers: [WorkspaceManagerViewModel] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
+        let viewModels = retained
+        let workspaceManagers = retainedWorkspaceManagers
         retained.removeAll()
         retainedWorkspaceManagers.removeAll()
-        super.tearDown()
+        await MainActor.run {
+            _ = viewModels
+            _ = workspaceManagers
+        }
+        try await super.tearDown()
     }
 
-    func testFallbackResetSettlesOnlyItsUnattemptedWake() throws {
+    func testFallbackResetSettlesOnlyItsUnattemptedWake() async throws {
         for periodic in [false, true] {
             for ownsWake in [false, true] {
                 for acquired in [false, true] {
-                    let fixture = try makeFixture()
-                    let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+                    let fixture = try await makeFixture()
+                    let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(fixture.viewModel, tabID: fixture.tabID)
                     let wakeID = UUID()
                     fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
                         wakeID: wakeID, observerEndpoint: endpoint, queueEpoch: Self.queueEpoch,
@@ -58,18 +65,18 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
                         session: fixture.session, dispatchID: .autoWake(wakeID: ownsWake ? wakeID : UUID())
                     )
                     fixture.session.codexFallbackQueue = [entry]
-                    fixture.viewModel.test_codexCoordinator.handleMCPControlReset(for: fixture.session, reason: "test reset")
+                    fixture.viewModel.test_runtimeHost.codexCoordinator.handleMCPControlReset(for: fixture.session, reason: "test reset")
                     XCTAssertTrue(fixture.session.codexFallbackQueue.isEmpty)
                     XCTAssertEqual(fixture.session.oversight.pendingAutoWake == nil, ownsWake && !acquired)
-                    fixture.viewModel.test_codexCoordinator.handleMCPControlReset(for: fixture.session, reason: "repeat reset")
+                    fixture.viewModel.test_runtimeHost.codexCoordinator.handleMCPControlReset(for: fixture.session, reason: "repeat reset")
                     XCTAssertEqual(fixture.session.oversight.pendingAutoWake == nil, ownsWake && !acquired)
                 }
             }
         }
     }
 
-    func testTurnRuntimeOwnerBridgesQueueWritesWithoutDuplicateObservation() throws {
-        let fixture = try makeFixture()
+    func testTurnRuntimeOwnerBridgesQueueWritesWithoutDuplicateObservation() async throws {
+        let fixture = try await makeFixture()
         let session = fixture.session
         let runtime = session.codexTurnState
         let entry = Self.fallbackQueueEntry(controller: fixture.controller, session: session)
@@ -113,8 +120,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         XCTAssertTrue(session.codexDispatchSerialGate === runtime.dispatchSerialGate)
     }
 
-    func testControllerReplacementKeepsTurnOwnerButInvalidatesControllerIdentity() throws {
-        let fixture = try makeFixture()
+    func testControllerReplacementKeepsTurnOwnerButInvalidatesControllerIdentity() async throws {
+        let fixture = try await makeFixture()
         let session = fixture.session
         let runtime = session.codexTurnState
         let generation = session.codexControllerGeneration
@@ -155,7 +162,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         let retry = Task<Void, Never> {}
         runtime.fallbackPumpTask = pump
         runtime.fallbackSuccessorRetryTask = retry
-        fixture.viewModel.test_codexCoordinator.handleMCPControlReset(for: session, reason: "turn owner test")
+        fixture.viewModel.test_runtimeHost.codexCoordinator.handleMCPControlReset(for: session, reason: "turn owner test")
         XCTAssertTrue(runtime.fallbackQueue.isEmpty)
         XCTAssertTrue(pump.isCancelled)
         XCTAssertTrue(retry.isCancelled)
@@ -166,7 +173,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         XCTAssertNil(runtime.pendingSteerLifecycleReconciliation)
     }
 
-    func testRetainedTurnRuntimeOwnerDoesNotRetainPresentationSession() throws {
+    func testRetainedTurnRuntimeOwnerDoesNotRetainPresentationSession() async throws {
         var session: AgentTabSession? = AgentTabSession(tabID: UUID())
         weak var weakSession = session
         let runtime = try XCTUnwrap(session?.codexTurnState)
@@ -178,9 +185,9 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
 
     // MARK: - Repair
 
-    func testSurfaceEvidenceHandlesSameNameDowngradeWithdrawalAndUnknownWithoutPhantomReadiness() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+    func testSurfaceEvidenceHandlesSameNameDowngradeWithdrawalAndUnknownWithoutPhantomReadiness() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(fixture.viewModel, tabID: fixture.tabID)
         let runID = try XCTUnwrap(fixture.session.runID)
         let route = AgentSessionLinkRunCatalogRouteToken(runID: runID, observerEndpoint: endpoint, connectionID: UUID(), routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1)
         let full = Data("full definition".utf8)
@@ -200,8 +207,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// The whole contract in one pass: an idle Codex observer behind a false/live-outbound catalog
     /// admits its wake independently of discovery; one exact projection still retires the idle
     /// stale client while preserving the unchanged passive snapshot for a cold restart.
-    func testExactFalseLiveOutboundProjectionRepairsIdleCodexAndColdBootstrapsSamePassiveSnapshot() throws {
-        let fixture = try makeFixture()
+    func testExactFalseLiveOutboundProjectionRepairsIdleCodexAndColdBootstrapsSamePassiveSnapshot() async throws {
+        let fixture = try await makeFixture()
         try publishInventory(fixture)
         try publishLane(fixture, queueRevision: 7)
         XCTAssertEqual(
@@ -240,7 +247,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// A run that is still active never has its provider retired underneath it. The cycle is opened
     /// at projection time and spent by the winning terminal commit.
     func testActiveRunDefersRepairUntilWinningTerminalCommit() async throws {
-        let fixture = try makeFixture(runService: true)
+        let fixture = try await makeFixture(runService: true)
         beginActiveTurn(fixture)
         let sourceGeneration = fixture.session.codexControllerGeneration
 
@@ -254,7 +261,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         XCTAssertNotNil(fixture.session.codexController, "no retirement while the run owns the provider")
         XCTAssertNotNil(fixture.session.runID)
 
-        await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+        await fixture.viewModel.test_runtimeHost.codexCoordinator.test_handleCodexNativeEvent(
             .turnCompleted(turnID: Self.turnID, status: .completed),
             session: fixture.session
         )
@@ -276,7 +283,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// The sibling case, where that reconnect left no controller at all, is covered by
     /// `testUnrelatedReconnectThatLeftNoControllerRetiresTheStrandedRunAndColdRedrives`.
     func testUnrelatedReconnectWithLiveSuccessorControllerSpendsCycleWithoutSecondReplacement() async throws {
-        let fixture = try makeFixture(runService: true)
+        let fixture = try await makeFixture(runService: true)
         beginActiveTurn(fixture)
         let sourceGeneration = fixture.session.codexControllerGeneration
 
@@ -288,7 +295,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         XCTAssertNotEqual(fixture.session.codexControllerGeneration, sourceGeneration)
 
         let runIDBeforeTerminal = fixture.session.runID
-        await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+        await fixture.viewModel.test_runtimeHost.codexCoordinator.test_handleCodexNativeEvent(
             .turnCompleted(turnID: Self.turnID, status: .completed),
             session: fixture.session
         )
@@ -310,8 +317,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// provider. Nothing will publish a healed catalog for that run, so the repair finishes what the
     /// cycle was for — retire the run identity, close the cycle, cold-redrive — without a second
     /// controller replacement.
-    func testUnrelatedReconnectThatLeftNoControllerRetiresTheStrandedRunAndColdRedrives() throws {
-        let fixture = try makeFixture()
+    func testUnrelatedReconnectThatLeftNoControllerRetiresTheStrandedRunAndColdRedrives() async throws {
+        let fixture = try await makeFixture()
         try publishInventory(fixture)
         try publishLane(fixture, queueRevision: 9)
         // Deferred at open so the cycle is still pending when the unrelated reconnect lands.
@@ -333,7 +340,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         // The reconciler cannot re-enter without a controller, so the winning terminal commit is the
         // path that reaches this state. This is the exact call `finalizeCodexRun.postCommit` makes.
         fixture.session.runState = .completed
-        fixture.viewModel.test_codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
+        fixture.viewModel.test_runtimeHost.codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
             for: fixture.session
         )
 
@@ -355,8 +362,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// A terminal commit that has staged its revision but not finished publishing still owns the run,
     /// so the repair must not pull the provider out from under it. The barrier's own `postCommit`
     /// runs on the safe side of that phase.
-    func testTerminalCommitInProgressDefersRepairUntilSafeReconciliation() throws {
-        let fixture = try makeFixture()
+    func testTerminalCommitInProgressDefersRepairUntilSafeReconciliation() async throws {
+        let fixture = try await makeFixture()
         fixture.session.runLifecycle.beginTerminalCommit()
         let sourceGeneration = fixture.session.codexControllerGeneration
 
@@ -381,8 +388,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// Fallback ownership is what makes the terminal call site safe without a `providerSuccessor`
     /// wrapper: an accepted or retryable successor *is* the queue head, and abandoning it would drop
     /// the user's queued text. Once ownership is gone the still-pending cycle is spent exactly once.
-    func testFallbackOwnershipRefusesTheRepairUntilTheSuccessorQueueIsGone() throws {
-        let fixture = try makeFixture()
+    func testFallbackOwnershipRefusesTheRepairUntilTheSuccessorQueueIsGone() async throws {
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         let sourceGeneration = fixture.session.codexControllerGeneration
         try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: false)
@@ -392,7 +399,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         fixture.session.codexFallbackQueue = [
             Self.fallbackQueueEntry(controller: fixture.controller, session: fixture.session)
         ]
-        fixture.viewModel.test_codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
+        fixture.viewModel.test_runtimeHost.codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
             for: fixture.session
         )
         XCTAssertNotNil(fixture.session.codexController, "a queued successor must not be abandoned")
@@ -408,14 +415,14 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
             runID: fixture.session.runID,
             runAttemptID: UUID()
         )
-        fixture.viewModel.test_codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
+        fixture.viewModel.test_runtimeHost.codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
             for: fixture.session
         )
         XCTAssertNotNil(fixture.session.codexController, "a hook-gate owner is fallback ownership too")
         XCTAssertEqual(fixture.session.codexSessionLinkCatalogRepairCycle?.observedControllerGeneration, sourceGeneration)
 
         fixture.session.codexFallbackHookGateOwnerBlocker = nil
-        fixture.viewModel.test_codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
+        fixture.viewModel.test_runtimeHost.codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
             for: fixture.session
         )
         XCTAssertNil(fixture.session.codexController, "released ownership spends the cycle once")
@@ -424,8 +431,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     }
 
     /// Generation comparison — not projection revision or value equality — is the loop bound.
-    func testRepeatedHigherRevisionFalseProjectionsNeverReopenOrRepeatTheReplacement() throws {
-        let fixture = try makeFixture()
+    func testRepeatedHigherRevisionFalseProjectionsNeverReopenOrRepeatTheReplacement() async throws {
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         let sourceGeneration = fixture.session.codexControllerGeneration
         let originalController = try XCTUnwrap(fixture.session.codexController)
@@ -452,8 +459,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// The three projection/provider exits exercised together here. The other two cycle closes —
     /// delayed tool disablement and stranded-run recovery — happen at the repair entrypoint and have
     /// their own tests.
-    func testCurrentTrueProjectionOutboundLossAndProviderSwitchCloseTheCycle() throws {
-        let fixture = try makeFixture()
+    func testCurrentTrueProjectionOutboundLossAndProviderSwitchCloseTheCycle() async throws {
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
 
         try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: false)
@@ -479,7 +486,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
 
         try publishCatalogProjection(fixture, revision: 6, hasAgentSessionLink: false)
         XCTAssertNotNil(fixture.session.codexSessionLinkCatalogRepairCycle?.observedControllerGeneration)
-        fixture.viewModel.test_codexCoordinator.handleProviderSwitch(
+        fixture.viewModel.test_runtimeHost.codexCoordinator.handleProviderSwitch(
             from: .codexExec,
             to: .openCode,
             session: fixture.session
@@ -492,8 +499,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
 
     /// An unknown catalog observation is not evidence that the mismatch healed, so it neither opens
     /// nor closes a cycle.
-    func testUnknownCatalogPresenceNeitherOpensNorClosesTheCycle() throws {
-        let fixture = try makeFixture()
+    func testUnknownCatalogPresenceNeitherOpensNorClosesTheCycle() async throws {
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
 
         try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: nil)
@@ -515,12 +522,15 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// Disablement is a reason not to repair, never a reason to reconnect: with the tool off the
     /// returned catalog is truthfully absent because the user asked for that.
     func testDisabledSessionLinkToolDoesNotOpenTheCycle() async throws {
-        let store = ToolAvailabilityStore.shared
+        let (store, isEnabled) = await MainActor.run {
+            let store = ToolAvailabilityStore.shared
+            return (store, store.isEnabled(MCPWindowToolName.agentSessionLink))
+        }
         try XCTSkipUnless(
-            store.isEnabled(MCPWindowToolName.agentSessionLink),
+            isEnabled,
             "this suite asserts the disable transition from the enabled default"
         )
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         // The store is process-global and persisted, so the enabled state is restored synchronously
         // on every path before this test returns — an asynchronous restore would leak the disabled
         // toggle into whatever runs next.
@@ -543,12 +553,15 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     /// A deferred cycle can reach a terminal commit long after the user turned the tool off, and
     /// that never justifies a reconnect.
     func testToolDisabledAfterTheCycleOpenedClosesItWithoutReconnecting() async throws {
-        let store = ToolAvailabilityStore.shared
+        let (store, isEnabled) = await MainActor.run {
+            let store = ToolAvailabilityStore.shared
+            return (store, store.isEnabled(MCPWindowToolName.agentSessionLink))
+        }
         try XCTSkipUnless(
-            store.isEnabled(MCPWindowToolName.agentSessionLink),
+            isEnabled,
             "this suite asserts the disable transition from the enabled default"
         )
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         let sourceGeneration = fixture.session.codexControllerGeneration
         try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: false)
@@ -557,7 +570,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         // Restored synchronously before any assertion can fail out of this test.
         await store.toggle(MCPWindowToolName.agentSessionLink, enabled: false)
         fixture.session.runState = .completed
-        fixture.viewModel.test_codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
+        fixture.viewModel.test_runtimeHost.codexCoordinator.codexRepairSessionLinkCatalogIfQuiescent(
             for: fixture.session
         )
         await store.toggle(MCPWindowToolName.agentSessionLink, enabled: true)
@@ -572,9 +585,9 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
 
     /// An Auto-wake that may already own a physical call must not have its provider retired
     /// underneath it. The pending cycle survives and is spent by the next reconciliation.
-    func testAutoWakeTransportBoundaryDefersRepairThenSpendsTheCycleOnce() throws {
-        let fixture = try makeFixture()
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+    func testAutoWakeTransportBoundaryDefersRepairThenSpendsTheCycleOnce() async throws {
+        let fixture = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -606,8 +619,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     }
 
     /// A non-Codex observer is out of scope entirely: this repair is Codex-only by contract.
-    func testNonCodexObserverNeverOpensTheCycle() throws {
-        let fixture = try makeFixture()
+    func testNonCodexObserverNeverOpensTheCycle() async throws {
+        let fixture = try await makeFixture()
         fixture.session.selectedAgent = .openCode
 
         try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: false)
@@ -620,8 +633,8 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     // MARK: - Production diagnostics contract
 
     #if DEBUG
-        func testCatalogDiagnosticsReportOpenAndTerminalSpendWithoutRawIdentifiers() throws {
-            let fixture = try makeFixture()
+        func testCatalogDiagnosticsReportOpenAndTerminalSpendWithoutRawIdentifiers() async throws {
+            let fixture = try await makeFixture()
             let runID = try XCTUnwrap(fixture.session.runID)
             AgentSessionLinkCatalogDiagnostics.beginCaptureForTesting()
             do {
@@ -654,10 +667,10 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
             }
         }
 
-        func testCatalogDiagnosticsDistinguishDuplicateStaleAndClose() throws {
-            let fixture = try makeFixture()
+        func testCatalogDiagnosticsDistinguishDuplicateStaleAndClose() async throws {
+            let fixture = try await makeFixture()
             fixture.session.runState = .running
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+            let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
                 fixture.viewModel,
                 tabID: fixture.tabID
             )
@@ -668,7 +681,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
                     revision: 2,
                     hasAgentSessionLink: false
                 )
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
+                fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
                 try publishCatalogProjection(fixture, revision: 1, hasAgentSessionLink: false)
                 try publishCatalogProjection(fixture, revision: 3, hasAgentSessionLink: true)
             } catch {
@@ -690,7 +703,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
             )
         }
 
-        func testCatalogDiagnosticsUseClosedPresenceAndOutcomeVocabulary() {
+        func testCatalogDiagnosticsUseClosedPresenceAndOutcomeVocabulary() async {
             let runID = UUID()
             let tabID = UUID()
             let connectionID = UUID()
@@ -740,29 +753,32 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     private static let turnID = "turn"
     private static let queueEpoch = UUID(uuidString: "0000000F-0000-0000-0000-000000007701")!
 
-    private func makeFixture(runService: Bool = false) throws -> Fixture {
+    private func makeFixture(runService: Bool = false) async throws -> Fixture {
         let tabID = UUID()
         let controller = LifecycleNoopCodexController(recorder: LifecycleRecorder())
-        let viewModel = AgentModeViewModel(
-            testWindowID: 1,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in controller },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true },
-            testCatalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink()
-        )
-        retained.append(viewModel)
-        if runService {
-            viewModel.test_initializeRunService()
-        }
-        retainedWorkspaceManagers.append(
-            AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let (viewModel, workspaceManager): (AgentModeViewModel, WorkspaceManagerViewModel) = await MainActor.run {
+            let viewModel = AgentModeViewModel(
+                testWindowID: 1,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in controller },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true },
+                testCatalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink()
+            )
+            let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
                 on: viewModel,
                 tabID: tabID,
                 name: "Codex catalog repair"
             )
-        )
-        let session = viewModel.session(for: tabID)
+            return (viewModel, workspaceManager)
+        }
+        retained.append(viewModel)
+        retainedWorkspaceManagers.append(workspaceManager)
+        await viewModel.test_ensureRuntimeBootstrapped()
+        if runService {
+            await viewModel.test_initializeRunService()
+        }
+        let session = await viewModel.session(for: tabID)
         session.selectedAgent = .codexExec
         session.hasLoadedPersistedState = true
         session.oversight.autoWakeOnUpdates = true
@@ -778,8 +794,9 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
             reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
             memoriesEnabled: CodexMemories.isEnabled
         )
+        let boundSessionID = await viewModel.test_ensureSessionBoundToTab(session)
         let sessionID = try XCTUnwrap(
-            viewModel.test_ensureSessionBoundToTab(session),
+            boundSessionID,
             "expected a durable persistent binding"
         )
         return Fixture(
@@ -816,7 +833,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         hasAgentSessionLink: Bool?,
         hasActiveOutboundLink: Bool? = true
     ) throws -> AgentSessionLinkRunCatalogProjection {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
@@ -835,16 +852,16 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
             hasAnyActiveLink: hasActiveOutboundLink,
             hasActiveOutboundLink: hasActiveOutboundLink
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
         return projection
     }
 
     private func publishInventory(_ fixture: Fixture) throws {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPromptInventory(
             AgentSessionLinkPromptInventory(
                 observerSessionID: fixture.sessionID,
                 linkSetRevision: 1,
@@ -862,11 +879,11 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
     }
 
     private func publishLane(_ fixture: Fixture, queueRevision: UInt64) throws {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(
+        fixture.viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(
             Self.laneSnapshot(observerEndpoint: endpoint, queueRevision: queueRevision),
             to: endpoint
         )

@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 
 /// Configurable `AgentSessionLinkEndpointHost` test double shared across oversight lifecycle,
 /// persistence transaction, launch coordinator, and presentation-refresh suites.
-@MainActor
+@AgentSessionActor
 final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
     var candidates: [AgentSessionLinkEndpointCandidate] = [] {
@@ -182,7 +183,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
 
     func agentSessionLinkInstallObservation(
         for _: AgentSessionLinkEndpointCandidate,
-        onChange _: @escaping @MainActor () -> Void
+        onChange _: @escaping @AgentSessionActor () -> Void
     ) -> AgentSessionLinkObservationToken? {
         AgentSessionLinkObservationToken {}
     }
@@ -287,7 +288,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkSendRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization _: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
         providerTaskRequests += 1
         return sendBlockedOutcome
@@ -313,7 +314,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkCompactRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization _: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
         compactBlockedOutcome
     }

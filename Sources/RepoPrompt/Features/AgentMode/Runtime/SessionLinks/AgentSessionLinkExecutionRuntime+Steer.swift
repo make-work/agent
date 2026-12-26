@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -17,19 +18,19 @@ extension AgentSessionLinkExecutionRuntime {
     /// exact activation/root/route generation check; the legacy adapter pins its workspace owner.
     struct ManagedInputEnvironment {
         let workspaceID: UUID?
-        let resourcesAreCurrent: @MainActor () -> Bool
+        let resourcesAreCurrent: @AgentSessionActor () -> Bool
         let externalInputFence: AgentProviderLaunchInput.DispatchFence?
         let settings: GlobalSettingsStore
         let tools: MCPToolExecutionRuntime
-        let validateResources: @MainActor (AgentSessionRuntimeStore.Command?) async -> Bool
-        let captureProviderLaunchInput: @MainActor (AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput?
+        let validateResources: @AgentSessionActor (AgentSessionRuntimeStore.Command?) async -> Bool
+        let captureProviderLaunchInput: @AgentSessionActor (AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput?
 
         init(
-            workspaceID: UUID?, resourcesAreCurrent: @escaping @MainActor () -> Bool,
+            workspaceID: UUID?, resourcesAreCurrent: @escaping @AgentSessionActor () -> Bool,
             settings: GlobalSettingsStore, tools: MCPToolExecutionRuntime,
             externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
-            validateResources: (@MainActor (AgentSessionRuntimeStore.Command?) async -> Bool)? = nil,
-            captureProviderLaunchInput: @escaping @MainActor (AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput? = { _ in nil }
+            validateResources: (@AgentSessionActor (AgentSessionRuntimeStore.Command?) async -> Bool)? = nil,
+            captureProviderLaunchInput: @escaping @AgentSessionActor (AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput? = { _ in nil }
         ) {
             self.workspaceID = workspaceID
             self.resourcesAreCurrent = resourcesAreCurrent
@@ -42,8 +43,8 @@ extension AgentSessionLinkExecutionRuntime {
             self.captureProviderLaunchInput = captureProviderLaunchInput
         }
 
-        @MainActor
-        func requiring(_ routeIsCurrent: @escaping @MainActor () -> Bool, revalidating revalidate: (@MainActor () async -> Bool)? = nil) -> Self {
+        @AgentSessionActor
+        func requiring(_ routeIsCurrent: @escaping @AgentSessionActor () -> Bool, revalidating revalidate: (@AgentSessionActor () async -> Bool)? = nil) -> Self {
             Self(
                 workspaceID: workspaceID,
                 resourcesAreCurrent: { resourcesAreCurrent() && routeIsCurrent() },

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -157,7 +158,7 @@ package enum ACPExecutionPolicy {
         return String(describing: error)
     }
 
-    @MainActor
+    @AgentSessionActor
     package static func executeTransientOperation(
         _ operation: () async throws -> ACPTransientOperationResult
     ) async -> ACPTransientExecutionClassification {
@@ -218,7 +219,7 @@ package enum ACPExecutionPolicy {
 
     /// Configuration calls can suspend on provider RPCs. Re-check ownership before and after
     /// every step so an attempt superseded during one response cannot continue with later writes.
-    @MainActor
+    @AgentSessionActor
     package static func performConfigurationSequenceIfCurrent(
         isCurrent: () -> Bool,
         operations: [() async throws -> Void]

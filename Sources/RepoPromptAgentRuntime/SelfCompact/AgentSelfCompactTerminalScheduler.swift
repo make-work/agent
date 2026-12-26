@@ -1,37 +1,38 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Owns only the origin turn's terminal boundary and native-command start. Completion and note
 /// delivery are deliberately separate stages. A restored attempt never constructs this worker.
-@MainActor
+@AgentSessionActor
 package final class AgentSelfCompactTerminalScheduler {
-    package typealias Dispatch = @MainActor (
+    package typealias Dispatch = @AgentSessionActor (
         _ requestID: UUID,
         _ support: AgentSessionLinkCompactSupport,
-        _ stillAdmissible: @escaping @MainActor () -> Bool,
-        _ physicalStartIsSafe: @escaping @MainActor () -> Bool
+        _ stillAdmissible: @escaping @AgentSessionActor () -> Bool,
+        _ physicalStartIsSafe: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool
 
-    private let load: @MainActor () -> AgentSelfCompactState
-    private let store: @MainActor (AgentSelfCompactState) -> Void
-    private let isCurrentOwner: @MainActor (AgentSelfCompactOwner) -> Bool
-    private let hasActiveTools: @MainActor (UUID) -> Bool
-    private let support: @MainActor () async -> AgentSessionLinkCompactSupport
+    private let load: @AgentSessionActor () -> AgentSelfCompactState
+    private let store: @AgentSessionActor (AgentSelfCompactState) -> Void
+    private let isCurrentOwner: @AgentSessionActor (AgentSelfCompactOwner) -> Bool
+    private let hasActiveTools: @AgentSessionActor (UUID) -> Bool
+    private let support: @AgentSessionActor () async -> AgentSessionLinkCompactSupport
     private let dispatch: Dispatch
-    private let sleep: @MainActor (Duration) async -> Void
+    private let sleep: @AgentSessionActor (Duration) async -> Void
     private let maximumDrainPolls: Int
-    private let now: @MainActor () -> ContinuousClock.Instant
+    private let now: @AgentSessionActor () -> ContinuousClock.Instant
 
     package init(
-        load: @escaping @MainActor () -> AgentSelfCompactState,
-        store: @escaping @MainActor (AgentSelfCompactState) -> Void,
-        isCurrentOwner: @escaping @MainActor (AgentSelfCompactOwner) -> Bool,
-        hasActiveTools: @escaping @MainActor (UUID) -> Bool,
-        support: @escaping @MainActor () async -> AgentSessionLinkCompactSupport,
+        load: @escaping @AgentSessionActor () -> AgentSelfCompactState,
+        store: @escaping @AgentSessionActor (AgentSelfCompactState) -> Void,
+        isCurrentOwner: @escaping @AgentSessionActor (AgentSelfCompactOwner) -> Bool,
+        hasActiveTools: @escaping @AgentSessionActor (UUID) -> Bool,
+        support: @escaping @AgentSessionActor () async -> AgentSessionLinkCompactSupport,
         dispatch: @escaping Dispatch,
         maximumDrainPolls: Int = 600,
-        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
-        sleep: @escaping @MainActor (Duration) async -> Void = { duration in
+        now: @escaping @AgentSessionActor () -> ContinuousClock.Instant = { .now },
+        sleep: @escaping @AgentSessionActor (Duration) async -> Void = { duration in
             try? await Task.sleep(for: duration)
         }
     ) {
@@ -56,7 +57,7 @@ package final class AgentSelfCompactTerminalScheduler {
         publication: AgentRunTerminalPublicationResult,
         successorClaimed: Bool,
         verifiedOverflowOrigin: Bool = false,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) -> Task<Void, Never>? {
         var state = load()
         guard let attempt = state.active,
@@ -114,7 +115,7 @@ package final class AgentSelfCompactTerminalScheduler {
     private func run(
         requestID: UUID,
         owner: AgentSelfCompactOwner,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) async {
         let deadline = now().advanced(by: .milliseconds(100 * maximumDrainPolls))
         var polls = 0
@@ -169,7 +170,7 @@ package final class AgentSelfCompactTerminalScheduler {
         // scheduler (and thus the session) through the session's own provider fence.
         let toolsAreActive = hasActiveTools
         let clockNow = now
-        let physicalStartIsSafe: @MainActor () -> Bool = {
+        let physicalStartIsSafe: @AgentSessionActor () -> Bool = {
             clockNow() < deadline && teardownSettled() && !toolsAreActive(owner.runID)
         }
         let didStart = await dispatch(requestID, admittedSupport, { [self] in

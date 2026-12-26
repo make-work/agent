@@ -461,7 +461,7 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
 
 /// Issue #506: an unknown Claude window must not act as a 200K ceiling, and a user-set
 /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is the effective denominator.
-@MainActor
+@AgentSessionActor
 final class ClaudeContextWindowResolutionTests: XCTestCase {
     private func makeEstimator() -> ClaudeContextUsageEstimator {
         ClaudeContextUsageEstimator(tokenEstimator: { _ in 0 }, contextUsageBuilder: { usage, window in
@@ -477,18 +477,22 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         return session
     }
 
-    private func makeViewModel() -> AgentModeViewModel {
-        AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Context-window tests must not start a Codex session")
-            }
-        )
+    private func makeViewModel() async -> AgentModeViewModel {
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Context-window tests must not start a Codex session")
+                }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        return viewModel
     }
 
     // MARK: - Unknown windows
 
-    func testUnknownWindowKeepsReadingsAboveTwoHundredThousand() {
+    func testUnknownWindowKeepsReadingsAboveTwoHundredThousand() async {
         let estimator = makeEstimator()
         let session = makeSession(model: "claude-unlisted-model")
 
@@ -501,7 +505,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 260_000)
     }
 
-    func testKnownWindowStillRejectsImpossibleReadings() {
+    func testKnownWindowStillRejectsImpossibleReadings() async {
         let estimator = makeEstimator()
         let session = makeSession(model: "claude-unlisted-model")
         _ = estimator.ingestUsageSignal(promptTokens: nil, completionTokens: nil, contextUsedTokens: 150_000, modelContextWindow: 200_000, session: session)
@@ -509,7 +513,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 150_000)
     }
 
-    func testRestoredRowsAboveTwoHundredThousandSurviveAnUnknownWindow() {
+    func testRestoredRowsAboveTwoHundredThousandSurviveAnUnknownWindow() async {
         let rows = [AgentTokenUsagePersist(runID: nil, turnID: nil, promptTokens: 0, completionTokens: 0, contextUsedTokens: 350_000)]
         let restored = AgentSessionUsageRuntime.contextUsageFromClaudeProviderTokens(rows, modelContextWindow: nil)
         XCTAssertEqual(restored?.lastTotalTokens, 350_000)
@@ -523,7 +527,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
 
     // MARK: - Auto-compact window
 
-    func testAutoCompactWindowIsTheDenominatorBeforeAndAfterTheFirstResponse() {
+    func testAutoCompactWindowIsTheDenominatorBeforeAndAfterTheFirstResponse() async {
         let estimator = makeEstimator()
         let session = makeSession(autoCompactWindow: 400_000)
 
@@ -537,7 +541,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 120_000)
     }
 
-    func testAutoCompactWindowNeverRejectsReadings() {
+    func testAutoCompactWindowNeverRejectsReadings() async {
         let estimator = makeEstimator()
         let session = makeSession(autoCompactWindow: 400_000)
         _ = estimator.ingestUsageSignal(promptTokens: nil, completionTokens: nil, contextUsedTokens: 450_000, modelContextWindow: nil, session: session)
@@ -547,14 +551,14 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 460_000)
     }
 
-    func testAutoCompactWindowAboveTheModelWindowUsesTheModelWindow() {
+    func testAutoCompactWindowAboveTheModelWindowUsesTheModelWindow() async {
         let estimator = makeEstimator()
         let session = makeSession(model: "sonnet", autoCompactWindow: 1_000_000)
         _ = estimator.ingestUsageSignal(promptTokens: nil, completionTokens: nil, contextUsedTokens: nil, modelContextWindow: nil, session: session)
         XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 200_000)
     }
 
-    func testRestoredUncappedWindowIsCappedOnTheNextReport() {
+    func testRestoredUncappedWindowIsCappedOnTheNextReport() async {
         let estimator = makeEstimator()
         let session = makeSession()
         session.codexContextUsage = AgentContextUsage(modelContextWindow: 1_000_000, lastTotalTokens: 90000, totalTotalTokens: 90000)
@@ -564,7 +568,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 90000)
     }
 
-    func testAutoCompactWindowAppliesOnlyWhileAClaudeNativeProviderIsSelected() {
+    func testAutoCompactWindowAppliesOnlyWhileAClaudeNativeProviderIsSelected() async {
         let session = makeSession(autoCompactWindow: 400_000)
         XCTAssertEqual(session.activeClaudeAutoCompactWindowTokens, 400_000)
         session.selectedAgent = .claudeCodeGLM
@@ -577,10 +581,10 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertNil(session.activeClaudeAutoCompactWindowTokens)
     }
 
-    func testCappedReportedWindowKeepsTheWindowVouch() {
-        let viewModel = makeViewModel()
+    func testCappedReportedWindowKeepsTheWindowVouch() async {
+        let viewModel = await makeViewModel()
         let session = makeSession(autoCompactWindow: 400_000)
-        XCTAssertTrue(viewModel.usageRuntime.ingestNonCodexUsageReport(
+        XCTAssertTrue(viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 150_000,
             modelContextWindow: 1_000_000, session: session
         ))
@@ -591,6 +595,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
 
     // MARK: - Presentation
 
+    @MainActor
     func testSidebarLeavesUnknownWindowsUnknown() {
         for (agent, model) in [
             (AgentProviderKind.claudeCode, "claude-unlisted-model"),
@@ -618,7 +623,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
 /// Follow-up to #1594 (issue #506): the auto-compact cap sizes the displayed window only. The model's
 /// own capacity is kept separately, bounds every reading, and the window is recomputed from it on
 /// each runtime init without touching usage provenance.
-@MainActor
+@AgentSessionActor
 final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
     private func makeEstimator() -> ClaudeContextUsageEstimator {
         ClaudeContextUsageEstimator(tokenEstimator: { _ in 0 }, contextUsageBuilder: { usage, window in
@@ -648,7 +653,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
 
     // MARK: - Cap changes recompute from the model's capacity
 
-    func testRaisingTheCapRecomputesFromTheModelCapacity() {
+    func testRaisingTheCapRecomputesFromTheModelCapacity() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: 400_000)
         completeCappedTurn(estimator, session)
@@ -660,7 +665,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 600_000)
     }
 
-    func testRemovingTheCapRestoresTheModelWindowAndItsCeiling() {
+    func testRemovingTheCapRestoresTheModelWindowAndItsCeiling() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: 400_000)
         completeCappedTurn(estimator, session)
@@ -674,7 +679,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
 
     // MARK: - The model's capacity, never the cap, bounds readings
 
-    func testACapKeepsTheModelCapacityAsTheCeiling() {
+    func testACapKeepsTheModelCapacityAsTheCeiling() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: 400_000)
         completeCappedTurn(estimator, session)
@@ -688,7 +693,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 400_000)
     }
 
-    func testRejectedOccupancyDoesNotFallBackToThePromptCount() {
+    func testRejectedOccupancyDoesNotFallBackToThePromptCount() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: 400_000)
         completeCappedTurn(estimator, session)
@@ -702,7 +707,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 430_000)
     }
 
-    func testCapacitySurvivesCompactionAndRebuild() {
+    func testCapacitySurvivesCompactionAndRebuild() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: 400_000)
         completeCappedTurn(estimator, session, used: 390_000)
@@ -722,7 +727,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
 
     // MARK: - Identity
 
-    func testCapacityIsScopedToTheProviderAndModel() {
+    func testCapacityIsScopedToTheProviderAndModel() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: nil)
         _ = estimator.ingestTurnFinalizationSignal(contextUsedTokens: nil, modelContextWindow: 1_000_000, session: session)
@@ -742,25 +747,33 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertNil(session.identityValidContextWindowCapacity, "Another provider's capacity is not this provider's")
     }
 
-    private func sidebarWindow(_ session: AgentTabSession) -> Int? {
-        var snapshot = AgentRuntimeSidebarViewModel.ContextSnapshot(selectedAgent: session.selectedAgent, selectedModelRaw: session.selectedModelRaw)
-        snapshot.contextWindowTokens = session.codexContextUsage?.modelContextWindow
-        return snapshot.effectiveContextWindowTokens
+    private func sidebarWindow(_ session: AgentTabSession) async -> Int? {
+        let agent = session.selectedAgent
+        let modelRaw = session.selectedModelRaw
+        let contextWindowTokens = session.codexContextUsage?.modelContextWindow
+        return await MainActor.run {
+            var snapshot = AgentRuntimeSidebarViewModel.ContextSnapshot(selectedAgent: agent, selectedModelRaw: modelRaw)
+            snapshot.contextWindowTokens = contextWindowTokens
+            return snapshot.effectiveContextWindowTokens
+        }
     }
 
-    func testModelAndProviderSwitchesRecomputeTheWindowBeforeAnyUsageEvent() {
+    func testModelAndProviderSwitchesRecomputeTheWindowBeforeAnyUsageEvent() async {
         let estimator = makeEstimator()
         let session = makeSession(model: "claude-fable-5", cap: 400_000)
         completeCappedTurn(estimator, session, used: 150_000)
-        XCTAssertEqual(sidebarWindow(session), 400_000)
+        let initialWindow = await sidebarWindow(session)
+        XCTAssertEqual(initialWindow, 400_000)
 
         // A 1M model capped at 400K switches to a 200K model: 150K is 75% of it, not 38% of 400K.
         session.selectedModelRaw = "sonnet"
-        XCTAssertEqual(sidebarWindow(session), 200_000)
+        let sonnetWindow = await sidebarWindow(session)
+        XCTAssertEqual(sonnetWindow, 200_000)
         XCTAssertEqual(session.contextUsageSnapshot?.window, 200_000)
 
         session.selectedModelRaw = "claude-fable-5"
-        XCTAssertEqual(sidebarWindow(session), 400_000, "The model's stored capacity applies again")
+        let fableWindow = await sidebarWindow(session)
+        XCTAssertEqual(fableWindow, 400_000, "The model's stored capacity applies again")
 
         session.selectedAgent = .kimiCode
         XCTAssertEqual(
@@ -770,7 +783,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         )
     }
 
-    func testFinalizationRejectsStreamedOccupancyAboveANewlyReportedCapacity() {
+    func testFinalizationRejectsStreamedOccupancyAboveANewlyReportedCapacity() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: nil)
         // Turn 1 streams 1.2M while the capacity is still unknown.
@@ -784,7 +797,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertNil(session.codexContextUsage?.totalTotalTokens)
     }
 
-    func testAnEffortOnlySwitchKeepsTheCapacity() {
+    func testAnEffortOnlySwitchKeepsTheCapacity() async {
         let estimator = makeEstimator()
         let session = makeSession(model: "claude-unlisted-model:high", cap: nil)
         _ = estimator.ingestTurnFinalizationSignal(contextUsedTokens: nil, modelContextWindow: 1_000_000, session: session)
@@ -796,7 +809,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertNil(session.identityValidContextWindowCapacity)
     }
 
-    func testANonPositiveStoredCapacityIsNotACapacity() {
+    func testANonPositiveStoredCapacityIsNotACapacity() async {
         let session = makeSession(cap: nil)
         session.contextWindowCapacity = AgentContextWindowCapacity(
             tokens: 0,
@@ -808,7 +821,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
 
     /// Records saved before capacities were stored have none: their window and ceiling stay unknown
     /// until the next turn reports the model window, and that turn's readings are not bounded.
-    func testPreCapacityRecordsLoseTheirWindowAndCeilingForOneTurn() {
+    func testPreCapacityRecordsLoseTheirWindowAndCeilingForOneTurn() async {
         let estimator = makeEstimator()
         let session = makeSession(cap: nil)
         session.codexContextUsage = AgentContextUsage(modelContextWindow: 1_000_000, lastTotalTokens: 90000, totalTotalTokens: 90000)
@@ -823,7 +836,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 95000, "The reported window bounds later readings")
     }
 
-    func testCapacityRoundTripsAndLegacyRecordsDecodeWithoutIt() throws {
+    func testCapacityRoundTripsAndLegacyRecordsDecodeWithoutIt() async throws {
         let capacity = AgentContextWindowCapacity(tokens: 1_000_000, agentRaw: "claudeCode", modelRaw: "claude-fable-5")
         let session = AgentSession(id: UUID(), name: "Capacity", items: [], codexContextWindow: 400_000, contextWindowCapacity: capacity)
         let data = try JSONEncoder().encode(session)
@@ -869,11 +882,11 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
     // MARK: - Runtime init
 
     func testEveryRuntimeInitReappliesTheCapAfterClearChat() async throws {
-        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
         let session = harness.makeSession(agent: .claudeCode)
         session.selectedModelRaw = "claude-fable-5"
-        harness.host.test_installLiveSession(session)
-        let runner = try ClaudeIntegratedAgentModeRunner(claudeCoordinator: harness.host.claudeCoordinator, hooks: XCTUnwrap(harness.hooks), terminalCommitBarrier: AgentRunTerminalCommitBarrier())
+        await harness.host.test_installLiveSession(session)
+        let runner = try ClaudeIntegratedAgentModeRunner(claudeCoordinator: harness.host.test_runtimeHost.claudeCoordinator, hooks: XCTUnwrap(harness.hooks), terminalCommitBarrier: AgentRunTerminalCommitBarrier())
         func consumeInit(cap: Int?) async {
             let runID = UUID()
             session.installRunID(runID)
@@ -887,7 +900,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         await consumeInit(cap: 400_000)
         XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 400_000)
 
-        harness.host.clearChat(tabID: session.tabID)
+        await harness.host.clearChatAsync(tabID: session.tabID)
         XCTAssertNil(session.claudeAutoCompactWindowTokens, "Clear Chat tears down the process the cap described")
         XCTAssertNil(session.codexContextUsage)
 
@@ -897,13 +910,16 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 400_000)
     }
 
-    func testRepeatedRuntimeInitsKeepUsageProvenanceAndCreateNoVouch() {
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Context-window tests must not start a Codex session") }
-        )
+    func testRepeatedRuntimeInitsKeepUsageProvenanceAndCreateNoVouch() async {
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Context-window tests must not start a Codex session") }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
         let session = makeSession(cap: nil)
-        let estimator = viewModel.usageRuntime.claudeContextUsageEstimator
+        let estimator = viewModel.test_usage.claudeContextUsageEstimator
         _ = estimator.ingestTurnFinalizationSignal(contextUsedTokens: 90000, modelContextWindow: 1_000_000, session: session)
         estimator.ingestSystemSignal("Context compacted", session: session)
         let before = session.contextUsageSnapshot
@@ -911,7 +927,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertNil(session.vouchedContextWindow)
 
         for _ in 0 ..< 2 {
-            viewModel.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: 400_000), session: session)
+            viewModel.test_runtimeHost.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: 400_000), session: session)
             XCTAssertEqual(session.contextUsageSnapshot?.window, 400_000)
             XCTAssertEqual(session.contextUsageSnapshot?.source, before?.source)
             XCTAssertEqual(session.contextUsageSnapshot?.confidence, before?.confidence)
@@ -920,7 +936,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
             XCTAssertNil(session.codexContextUsage?.lastTotalTokens)
             XCTAssertNil(session.vouchedContextWindow, "A recomputed window is not a provider report")
         }
-        XCTAssertFalse(viewModel.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: 400_000), session: session), "An unchanged cap changes nothing")
+        XCTAssertFalse(viewModel.test_runtimeHost.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: 400_000), session: session), "An unchanged cap changes nothing")
     }
 }
 
@@ -938,9 +954,12 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let window = WindowState()
             WindowStatesManager.shared.registerWindowState(window)
-            defer {
-                for session in window.agentModeViewModel.sessions.values {
-                    session.saveDebounceTask?.cancel()
+            addTeardownBlock { @MainActor in
+                let sessions = Array(window.agentModeViewModel.sessions.values)
+                await AgentSessionActor.run {
+                    for session in sessions {
+                        session.saveDebounceTask?.cancel()
+                    }
                 }
                 WindowStatesManager.shared.unregisterWindowState(window)
                 GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
@@ -974,25 +993,35 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
                 _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: window.workspaceManager.workspaces[index])
                 return id
             }
-            func sidebarWindow(_ session: AgentTabSession) -> Int? {
-                var snapshot = AgentRuntimeSidebarViewModel.ContextSnapshot(selectedAgent: session.selectedAgent, selectedModelRaw: session.selectedModelRaw)
-                snapshot.contextWindowTokens = session.codexContextUsage?.modelContextWindow
+            func sidebarWindow(agent: AgentProviderKind, modelRaw: String, contextWindowTokens: Int?) -> Int? {
+                var snapshot = AgentRuntimeSidebarViewModel.ContextSnapshot(selectedAgent: agent, selectedModelRaw: modelRaw)
+                snapshot.contextWindowTokens = contextWindowTokens
                 return snapshot.effectiveContextWindowTokens
             }
 
             // Legacy: a 180K reading taken under a 150K cap on a 200K model.
             let legacyID = try await save([AgentTokenUsagePersist(promptTokens: 180_000, completionTokens: 10, contextUsedTokens: 180_000)], capacity: nil)
-            let initial = viewModel.session(for: tabID)
-            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: legacyID, on: initial, updateWorkspaceMetadata: true))
-            initial.hasLoadedPersistedState = false
+            let initial = await viewModel.session(for: tabID)
+            let installedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: legacyID, on: initial, updateWorkspaceMetadata: true)
+            _ = try XCTUnwrap(installedBinding)
+            await AgentSessionActor.run {
+                initial.hasLoadedPersistedState = false
+            }
             let legacy = await viewModel.ensureSessionReady(tabID: tabID)
-            XCTAssertEqual(legacy.selectedModelRaw, model)
-            XCTAssertNil(legacy.contextWindowCapacity)
-            XCTAssertEqual(legacy.codexContextUsage?.lastTotalTokens, 180_000, "The legacy cap is not a ceiling")
-            XCTAssertEqual(legacy.codexContextUsage?.modelContextWindow, 150_000, "It stays as historical display data")
-            viewModel.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: nil), session: legacy)
-            XCTAssertNil(legacy.codexContextUsage?.modelContextWindow, "An uncapped process does not keep the legacy cap")
-            XCTAssertEqual(sidebarWindow(legacy), 200_000, "The sidebar falls back to the model's catalog window")
+            let legacyState = await AgentSessionActor.run {
+                XCTAssertEqual(legacy.selectedModelRaw, model)
+                XCTAssertNil(legacy.contextWindowCapacity)
+                XCTAssertEqual(legacy.codexContextUsage?.lastTotalTokens, 180_000, "The legacy cap is not a ceiling")
+                XCTAssertEqual(legacy.codexContextUsage?.modelContextWindow, 150_000, "It stays as historical display data")
+                viewModel.test_runtimeHost.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: nil), session: legacy)
+                XCTAssertNil(legacy.codexContextUsage?.modelContextWindow, "An uncapped process does not keep the legacy cap")
+                return (legacy.selectedAgent, legacy.selectedModelRaw, legacy.codexContextUsage?.modelContextWindow)
+            }
+            XCTAssertEqual(
+                sidebarWindow(agent: legacyState.0, modelRaw: legacyState.1, contextWindowTokens: legacyState.2),
+                200_000,
+                "The sidebar falls back to the model's catalog window"
+            )
 
             // Current: the stored capacity bounds restored rows, and each init re-derives the window.
             let capacity = AgentContextWindowCapacity(tokens: 200_000, agentRaw: AgentProviderKind.claudeCode.rawValue, modelRaw: AgentContextWindowCapacity.modelKey(forRaw: model))
@@ -1003,13 +1032,15 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
             let routed = await viewModel.activateRoutedAgentSession(tabID: tabID, sessionID: currentID, workspace: window.workspaceManager.workspaces[index])
             XCTAssertEqual(routed, .ready)
             let current = try XCTUnwrap(viewModel.sessions[tabID])
-            XCTAssertEqual(current.contextWindowCapacity, capacity)
-            XCTAssertEqual(current.selectedModelRaw, model)
-            XCTAssertEqual(current.codexContextUsage?.lastTotalTokens, 190_000, "An impossible restored row is rejected")
-            viewModel.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: 160_000), session: current)
-            XCTAssertEqual(current.codexContextUsage?.modelContextWindow, 160_000)
-            viewModel.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: nil), session: current)
-            XCTAssertEqual(current.codexContextUsage?.modelContextWindow, 200_000)
+            await AgentSessionActor.run {
+                XCTAssertEqual(current.contextWindowCapacity, capacity)
+                XCTAssertEqual(current.selectedModelRaw, model)
+                XCTAssertEqual(current.codexContextUsage?.lastTotalTokens, 190_000, "An impossible restored row is rejected")
+                viewModel.test_runtimeHost.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: 160_000), session: current)
+                XCTAssertEqual(current.codexContextUsage?.modelContextWindow, 160_000)
+                viewModel.test_runtimeHost.claudeCoordinator.observeRuntimeInit(.init(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: nil, autoCompactWindowTokens: nil), session: current)
+                XCTAssertEqual(current.codexContextUsage?.modelContextWindow, 200_000)
+            }
         }
     }
 #endif

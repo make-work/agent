@@ -1,12 +1,13 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
 extension MCPHostRouteResources {
-    typealias IndependentOriginCapture = @MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?
-    typealias IndependentWaitInputCapture = @MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput
+    typealias IndependentOriginCapture = @AgentSessionActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?
+    typealias IndependentWaitInputCapture = @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput
 
     /// The existing catalog consumes this binder for both route kinds. Only explicitly migrated
     /// capabilities may execute independently; unmigrated tools remain physical-window only.
@@ -106,10 +107,10 @@ extension MCPHostRouteResources {
         _ context: ToolInvocationContext, isServed: Bool, requiresBoundFileContext: Bool,
         captureOrigin: IndependentOriginCapture?,
         captureWaitInput: IndependentWaitInputCapture?
-    ) throws -> InvocationOrigin {
+    ) async throws -> InvocationOrigin {
         let name = context.toolName
         let discovery = discoveryRun(context.metadata)
-        if let discovery, !discovery.toolSupport.supports(toolName: name) {
+        if let discovery, await !discovery.toolSupport.supports(toolName: name) {
             throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery")
         }
         guard discovery != nil || isServed else {

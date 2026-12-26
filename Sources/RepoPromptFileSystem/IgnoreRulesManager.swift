@@ -277,7 +277,7 @@ package actor IgnoreRulesManager {
             directory.appendPathComponent(component, isDirectory: true)
             relativeDirectory = relativeDirectory.isEmpty ? component : relativeDirectory + "/" + component
         }
-        guard directory == loadedRoot else { throw IgnoreRulePolicyResolutionError.ambiguousGitTopology }
+        guard directory.path == loadedRoot.path else { throw IgnoreRulePolicyResolutionError.ambiguousGitTopology }
         return ResolvedIgnoreRules(
             rules: rules,
             globalIgnoreDefaultsDigest: Self.catalogGlobalIgnoreDigest(for: globalIgnoreContent, respectGitignore: respectGitignore),

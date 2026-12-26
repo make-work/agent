@@ -52,14 +52,15 @@ final class RemoteWorkspacePresentationController {
         }
 
         try requireAccess()
+        let workspaceID = request.workspaceID
+        guard await manager.beginWorkspaceOpen(workspaceID) else { throw CancellationError() }
+        defer { manager.workspaceNavigation.end(workspaceID) }
         guard !isChanging else {
             throw RemoteAgentControlServiceError.commandRejected("The Mac is already changing workspaces. Try again in a moment.")
         }
         isChanging = true
         defer { isChanging = false }
 
-        let workspaceID = request.workspaceID
-        await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
         await manager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: workspaceID)
         try requireAccess()
         let windows = manager.allWindows.filter { !$0.isClosing }
@@ -76,6 +77,7 @@ final class RemoteWorkspacePresentationController {
         let showing = Self.windows(showing: workspaceID, in: manager)
         if request.isOpen {
             if !showing.isEmpty {
+                guard showing.contains(where: { $0.isSettledShowingWorkspace(workspaceID) }) else { throw activeWorkError }
                 if source == .picker, voiceWindow?.workspaceID == workspaceID { voiceWindow = nil }
                 return
             }

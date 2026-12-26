@@ -448,7 +448,9 @@ extension WorkspaceManagerViewModel {
         if AgentMonitorLocationLabelFormatter.label(worktreeLabel: nil, workspaceName: previousName)
             != AgentMonitorLocationLabelFormatter.label(worktreeLabel: nil, workspaceName: name)
         {
-            AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspaceID)
+            Task {
+                await AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspaceID)
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -11,12 +12,12 @@ extension AgentSessionProviderInputRuntime {
         var failures: [ExplicitFileFailure] = []
         /// Runtime-composed input retains the exact command/resource proof through provider awaits.
         /// Legacy/local assembly has no additional resource receipt beyond its existing fences.
-        var dispatchIsCurrent: @MainActor () -> Bool = { true }
-        var validateResources: (@MainActor () async -> Bool)?
+        var dispatchIsCurrent: @AgentSessionActor () -> Bool = { true }
+        var validateResources: (@AgentSessionActor () async -> Bool)?
         var providerLaunchInput: AgentProviderLaunchInput?
     }
 
-    struct ExplicitFileFailure: Equatable, Sendable {
+    struct ExplicitFileFailure: Equatable {
         let attachment: AgentTaggedFileAttachment
         let reason: String
 
@@ -26,7 +27,7 @@ extension AgentSessionProviderInputRuntime {
     }
 
     /// Immutable input preparation. Reading files has no composer or transcript side effects.
-    struct TaggedFileAugmentation: Sendable {
+    struct TaggedFileAugmentation {
         let text: String
         let includedPaths: [String]
         let failures: [ExplicitFileFailure]

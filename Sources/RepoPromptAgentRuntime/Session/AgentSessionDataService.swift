@@ -60,7 +60,7 @@ package actor AgentSessionDataService {
         restorePerfRecorderSlot.snapshot()
     }
 
-    package static func defaultWorkspaceRootURL() -> URL {
+    package nonisolated static func defaultWorkspaceRootURL() -> URL {
         AppProfileLocations.current.workspaceRoot
     }
 

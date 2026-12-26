@@ -67,31 +67,28 @@ extension AgentWorkflowAvailability.SessionPolicy {
 }
 
 extension MCPRouteToolSupport {
-    @MainActor
     func workflowHousekeeping(enabled: Bool) -> RepoPromptWorkflowPrompts.Housekeeping {
         AgentWorkflowAvailability.housekeeping(
             routeToolSupport: self,
-            disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,
+            disabledToolNames: ToolAvailability.disabledToolsSnapshot(),
             enabled: enabled && ServerNetworkManager.shared.toolsGloballyEnabled
         )
     }
 }
 
 extension AgentWorkflowAvailability {
-    @MainActor
     static func require(_ workflow: AgentWorkflowDefinition?, routeToolSupport: MCPRouteToolSupport, sessionPolicy: SessionPolicy = .init()) throws {
         if case let .unavailable(reason) = current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy) {
             throw reason
         }
     }
 
-    @MainActor
     static func current(_ workflow: AgentWorkflowDefinition?, routeToolSupport: MCPRouteToolSupport = MCPIndependentHostCapabilities.independentRouteToolSupport, sessionPolicy: SessionPolicy = .init()) -> Self {
         evaluate(
             workflow?.builtInWorkflow,
             routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
-            disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,
-            features: GlobalSettingsStore.shared.optionalFeatures(),
+            disabledToolNames: ToolAvailability.disabledToolsSnapshot(),
+            features: GlobalSettingsStore.sharedOptionalFeatures(),
             isMCPEnabled: ServerNetworkManager.shared.toolsGloballyEnabled
         )
     }

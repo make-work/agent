@@ -1,4 +1,5 @@
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -17,8 +18,8 @@ final class OpenCodeRunRequestPinPropagationTests: XCTestCase {
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
     }
 
-    @MainActor
-    func testRunRequestCarriesEffortPinForNonCursorACPProvider() throws {
+    @AgentSessionActor
+    func testRunRequestCarriesEffortPinForNonCursorACPProvider() async throws {
         let modelRaw = "ollama-cloud/glm-5.3"
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .openCode
@@ -48,8 +49,8 @@ final class OpenCodeRunRequestPinPropagationTests: XCTestCase {
         XCTAssertEqual(thinking.first?.providerID, .openCode)
     }
 
-    @MainActor
-    func testCapturedInputDoesNotFollowSessionReconfiguration() throws {
+    @AgentSessionActor
+    func testCapturedInputDoesNotFollowSessionReconfiguration() async throws {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .openCode
         session.selectedModelRaw = "ollama-cloud/glm-5.3"
@@ -78,8 +79,8 @@ final class OpenCodeRunRequestPinPropagationTests: XCTestCase {
     }
 
     /// The companion half: a pin persisted for a different model must not leak onto this run.
-    @MainActor
-    func testRunRequestDropsPinBelongingToAnotherModel() throws {
+    @AgentSessionActor
+    func testRunRequestDropsPinBelongingToAnotherModel() async throws {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .openCode
         session.selectedModelRaw = "ollama-cloud/glm-5.3"

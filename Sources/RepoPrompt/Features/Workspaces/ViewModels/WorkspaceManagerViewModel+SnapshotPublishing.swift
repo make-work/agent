@@ -638,9 +638,12 @@ extension WorkspaceManagerViewModel {
             let outcome = await authority.store.replaceWorkingAgentCarrier(
                 document: document, workspaceRevision: snapshot.revisions.workingRevision,
                 origin: origin, operationID: UUID(), validatesOrigin: {
-                    await MainActor.run {
-                        clearing.allSatisfy { AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0) }
+                    for sessionID in clearing {
+                        if await !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID) {
+                            return false
+                        }
                     }
+                    return true
                 }
             )
             if outcome.errorCode == .stateConflict, outcome.diagnostic == "workspace_revision_mismatch" { continue }

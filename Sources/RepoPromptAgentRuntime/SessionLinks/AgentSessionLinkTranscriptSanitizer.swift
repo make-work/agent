@@ -38,15 +38,22 @@ package enum AgentSessionLinkTranscriptCrossSessionOrigin: String, CaseIterable,
     case otherSession = "other_session"
 }
 
-/// Identity-free provenance for unverified external input; never a caller-supplied label.
+/// Identity-free provenance for external input; never a caller-supplied label. Only a message sent
+/// through the trusted connected Agents Map connection is verified.
 package enum AgentSessionLinkTranscriptExternalSource: String, Equatable {
     case localClient = "local_client"
     case mcpClient = "mcp_client"
     case externalClient = "external_client"
+    case agentsMap = "agents_map"
+
+    package var isVerified: Bool {
+        self == .agentsMap
+    }
 
     package init(origin: AgentExternalInputMetadata.Origin) {
         switch origin {
-        case .externalClient, .agentsMap, .connectedAgentsMap: self = .localClient
+        case .connectedAgentsMap: self = .agentsMap
+        case .externalClient, .agentsMap: self = .localClient
         case .mcpResident: self = .mcpClient
         case .unknownExternal: self = .externalClient
         }
@@ -126,7 +133,8 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
         cost += attachmentNote?.utf8.count ?? 0
         cost += crossSessionOrigin?.rawValue.utf8.count ?? 0
         if let externalSource {
-            cost += #", "external_source":"", "external_verified":false"#.utf8.count + externalSource.rawValue.utf8.count
+            cost += (#", "external_source":"", "external_verified":"# + (externalSource.isVerified ? "true" : "false")).utf8.count
+                + externalSource.rawValue.utf8.count
         }
         cost += externalContextUTF8Cost
         return cost

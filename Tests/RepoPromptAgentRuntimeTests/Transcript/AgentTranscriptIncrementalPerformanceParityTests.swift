@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import XCTest
@@ -37,6 +38,26 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
     }
 
     #if DEBUG
+        func testSavingTranscriptSkipsDisplayProjectionAndPreservesStoredBytes() throws {
+            let input = AgentTranscriptIO.importLegacyItems(makeMultiTurnItems(turnCount: 8), terminalState: .completed)
+            let truncated = AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(AgentTranscriptCompactor.compact(input))
+            let sanitized = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistence(truncated)
+            let expected = AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(in: sanitized)
+            let thread = Thread.current
+            var builds = 0
+            AgentTranscriptDebugInstrumentation.configure(.init(projectionBuildHandler: { _ in
+                if Thread.current === thread { builds += 1 }
+            }))
+            defer { AgentTranscriptDebugInstrumentation.reset() }
+            let saved = AgentTranscriptIO.persistedTranscript(input)
+            XCTAssertEqual(builds, 0)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            XCTAssertEqual(try encoder.encode(saved), try encoder.encode(expected))
+            _ = AgentTranscriptProjectionBuilder.build(from: saved)
+            XCTAssertEqual(builds, 1, "Explicit presentation must still build the projection")
+        }
+
         func testPersistenceParsesEachRepeatedPayloadOnceBeyondFirstCacheWindow() throws {
             let context = AgentToolResultProcessingContext(cachesToolExecutions: false)
             let count = AgentToolResultProcessingContext.maxCachedJSONEntryCount * 2 + 1
@@ -371,8 +392,8 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             }
         }
 
-        @MainActor
-        func testRefreshingLongTranscriptDoesNotParseFinishedBashResultsAgain() {
+        @AgentSessionActor
+        func testRefreshingLongTranscriptDoesNotParseFinishedBashResultsAgain() async {
             let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             var items = [AgentChatItem.user("Run many commands", sequenceIndex: 0)]
             for index in 1 ... 400 {
@@ -395,8 +416,8 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         }
     #endif
 
-    @MainActor
-    func testAppendAssistantTextFastPathMatchesMutateItemSemantics() {
+    @AgentSessionActor
+    func testAppendAssistantTextFastPathMatchesMutateItemSemantics() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var assistant = AgentChatItem.assistant("Hello", sequenceIndex: 0)
         assistant.isStreaming = true

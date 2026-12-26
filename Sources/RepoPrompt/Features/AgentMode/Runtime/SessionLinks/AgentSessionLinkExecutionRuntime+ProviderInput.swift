@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
@@ -6,8 +7,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// Host composition supplies concrete resource snapshots and labels, not an implementation of
     /// augmentation or recovery. The returned hooks retain this scope's existing input/handoff owners.
     func makeProviderInputHooks(
-        environmentForSession: @escaping @MainActor (AgentTabSession) -> ManagedInputEnvironment,
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String
+        environmentForSession: @escaping @AgentSessionActor (AgentTabSession) -> ManagedInputEnvironment,
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String
     ) -> AgentModeRunService.ProviderInputAssemblyHooks {
         .init(
             buildHeadlessAgentMessage: { [self] session, text, _, attachments in
@@ -47,17 +48,17 @@ extension AgentSessionLinkExecutionRuntime {
     func prepareProviderMessage(
         _ text: String, session: AgentTabSession, attachments: [AgentFileAttachment],
         taggedFiles: [AgentTaggedFileAttachment], skipsSlashExpansion: Bool,
-        environment: ManagedInputEnvironment, isCurrent: @escaping @MainActor () -> Bool
+        environment: ManagedInputEnvironment, isCurrent: @escaping @AgentSessionActor () -> Bool
     ) async -> AgentSessionProviderInputRuntime.ProviderMessage {
         guard commands.isAvailable(), let owner = scope, let command = try? owner.admit(session: session) else {
             return .init(text: text, dispatchIsCurrent: { false })
         }
         var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-        let resources: @MainActor () -> Bool = {
+        let resources: @AgentSessionActor () -> Bool = {
             self.commands.isAvailable() && command.isCurrent && environment.workspaceID == command.identity.workspaceID
                 && environment.resourcesAreCurrent() && (capturedWorkspace?.isCurrent() ?? true) && !Task.isCancelled
         }
-        let admission: @MainActor () -> Bool = { resources() && isCurrent() }
+        let admission: @AgentSessionActor () -> Bool = { resources() && isCurrent() }
         guard admission() else { return .init(text: text, dispatchIsCurrent: { false }) }
         var failures: [AgentSessionProviderInputRuntime.ExplicitFileFailure] = []
         let prepared: String
@@ -115,22 +116,28 @@ extension AgentSessionLinkExecutionRuntime {
         if let workspaceID = session.persistentSessionBindingIdentity?.workspaceID {
             guard command != nil, environment.workspaceID == workspaceID else { return .refused }
         }
-        if owner.handoff.canReuseRecovery(for: session) { return .unchanged }
-        owner.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
-        let cutoff = session.items.last(where: { $0.kind != .thinking })?.id
-        let transcript: AgentTranscript = if !session.transcript.turns.isEmpty { session.transcript }
-        else {
-            AgentTranscriptIO.buildTranscript(
-                from: session.items, nextSequenceIndex: (session.items.map(\.sequenceIndex).max() ?? -1) + 1,
-                policy: .canonical, compact: false
-            )
+        let relocating = session.pendingSelfWorktreeRelocation?.phase == .applying
+        if owner.handoff.canReuseRecovery(for: session) {
+            // An older payload cannot vouch for the turn that requested the move.
+            return relocating ? .refused : .unchanged
         }
-        let valid = cutoff.map { AgentTranscriptIO.isValidHandoffExportCutoffRowID($0, in: transcript) } ?? true
+        // Recovery takes the whole current snapshot. Its last raw item may be hidden from
+        // handoff export and is not a user-selected fork boundary.
+        guard let transcript = owner.handoff.resolvedHandoffSourceTranscript(for: session, upToItemID: nil) else { return .refused }
+        let transcriptXML: String
+        if relocating {
+            guard let xml = AgentTranscriptIO.buildRelocationTranscriptXML(
+                from: transcript, latestUser: session.items.last(where: { $0.kind == .user })
+            ) else { return .refused }
+            transcriptXML = xml
+        } else {
+            transcriptXML = AgentTranscriptIO.buildForkTranscriptXML(from: transcript)
+        }
         guard let preparation = owner.handoff.prepareRecovery(
             for: session, sourceTabName: AgentSessionRestoreSupport.normalizedSessionTitle(sourceTitle),
-            transcriptXML: AgentTranscriptIO.buildForkTranscriptXML(from: valid ? transcript : .empty, upToRowID: valid ? cutoff : nil)
+            transcriptXML: transcriptXML
         ) else { return .refused }
-        let recoveryIsCurrent: @MainActor () -> Bool = {
+        let recoveryIsCurrent: @AgentSessionActor () -> Bool = {
             self.commands.isAvailable() && !Task.isCancelled && (command?.isCurrent ?? membership.permitsBindingPreparation)
                 && environment.resourcesAreCurrent()
         }

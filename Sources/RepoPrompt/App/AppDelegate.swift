@@ -43,6 +43,21 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             remoteGatewayController?.stop()
         }),
         .spotlight: .init(start: { [unowned self] in startSpotlight() }, stop: { [unowned self] in stopSpotlight() }),
+        .agentsMapLiveState: .init(start: { [unowned self] in
+            guard !AppLaunchConfiguration.current.suppressesNonessentialLaunchSideEffects else { return }
+            let manager = WindowStatesManager.shared
+            let writer = agentsMapLiveStateProjection ?? AgentsMapLiveStateProjection { [weak manager] in
+                await manager?.captureAgentsMapLiveStateContent()
+            }
+            agentsMapLiveStateProjection = writer
+            agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak writer] in
+                writer?.markDirty()
+            }
+            writer.start()
+        }, stop: { [unowned self] in
+            agentsMapLiveStateObservations.removeAll()
+            agentsMapLiveStateProjection?.stop()
+        }),
         .operatorPresence: .init(start: { [unowned self] in
             WindowStatesManager.shared.operatorPresenceIndex.start(in: .shared)
             operatorPresenceMenu.start()
@@ -259,18 +274,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         startGlobalMCPServiceRegistration()
         optionalFeatures.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
-            let manager = WindowStatesManager.shared
-            let liveStateProjection = AgentsMapLiveStateProjection(
-                appEpoch: AppDomainRuntimeComposition.appEpoch
-            ) { [weak manager] in
-                await manager?.captureAgentsMapLiveStateContent()
-            }
-            agentsMapLiveStateProjection = liveStateProjection
-            agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak liveStateProjection] in
-                liveStateProjection?.markDirty()
-            }
-            liveStateProjection.start()
-
             // Request notification authorization
             Task {
                 await NotificationService.shared.requestAuthorization()
@@ -394,6 +397,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         operatorPresenceMenu.stop()
+        WindowStatesManager.shared.operatorPresenceIndex.stop()
         // Synchronous lock-backed oversight freeze, before any async teardown can run: quitting
         // closes every window, and an unfrozen bridge would treat that cascade as ordinary
         // lifecycle and delete exactly the saved oversight the next launch is supposed to restore.
@@ -418,9 +422,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Scope authority was frozen synchronously above. Await its pending row saves, not a
         // final snapshot or clean-shutdown seal. Only acknowledged commits restore continuity.
         guard !Task.isCancelled else { return }
-        let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
+        let scopes = await AgentSessionLinkRuntimeBridge.shared.delegationScopes
         if await !(scopes.settleForTermination(timeout: 2)) {
-            print("Overseer continuity unsettled at the two-second quit deadline: \(scopes.persistenceStatusMessage ?? "unacknowledged transactions remain")")
+            let status = await scopes.persistenceStatusMessage ?? "unacknowledged transactions remain"
+            print("Overseer continuity unsettled at the two-second quit deadline: \(status)")
         }
 
         // 3) Shut down agent processes and MCP tools on the main actor WITHOUT blocking.
@@ -445,6 +450,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         WindowStatesManager.shared.signalTermination()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         operatorPresenceMenu.stop()
+        WindowStatesManager.shared.operatorPresenceIndex.stop()
         ProcessTermination.beginAppTerminationFastPath()
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
@@ -540,7 +546,7 @@ final class OperatorPresenceMenuController: NSObject {
     }
 
     private func perform(_ state: OperatorPresenceState) {
-        let action = index.perform(state)
+        let action = index.performUIAction(state)
         lastChoice += 1
         Task { [choice = lastChoice] in
             let result = await action.value.summary(state)

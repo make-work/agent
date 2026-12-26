@@ -17,7 +17,17 @@ struct UpdateMenu: Commands {
     @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
-        CommandGroup(after: .appInfo) {
+        CommandGroup(replacing: .appInfo) {
+            Button("About \(WindowTitleFormatter.defaultTitle)") {
+                NSApp.orderFrontStandardAboutPanel(options: [
+                    // AppKit can add "Version" to its version fields, so show the build with the name.
+                    .applicationName: "\(WindowTitleFormatter.defaultTitle) \(SparkleVersionDisplay.installedBuildLabel)",
+                    .applicationVersion: "",
+                    .version: ""
+                ])
+            }
+            Divider()
+
             if let availableUpdate = sparkleManager.availableUpdate {
                 Button(shortcutDisplay.title(availableUpdate.menuInstallTitle, for: .checkForUpdates)) {
                     sparkleManager.installUpdate()

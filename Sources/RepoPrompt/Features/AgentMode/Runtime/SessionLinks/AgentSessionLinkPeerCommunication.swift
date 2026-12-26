@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -196,7 +197,7 @@ struct AgentSessionLinkBookkeepingStore: Sequence {
 
 /// Cohesive owner for bidirectional peer discovery (`list view=peers`), peer messaging
 /// (`op=message`), communication-lane prompt/reducer projection, and synchronous handoff proofs.
-@MainActor
+@AgentSessionActor
 enum AgentSessionLinkPeerCommunication {
     struct SurfaceStamp: Equatable {
         let revision: UInt64
@@ -226,7 +227,7 @@ enum AgentSessionLinkPeerCommunication {
 
     /// One-shot host restoration census reused across all restored references in a single lookup or
     /// refresh pass so checking N restored grants performs at most one window-discovery census.
-    @MainActor
+    @AgentSessionActor
     struct RestorationCensus {
         let isFrozen: Bool
         let coverage: AgentSessionDormantCoverage?
@@ -503,19 +504,19 @@ enum AgentSessionLinkPeerCommunication {
         /// Test hook invoked inside `resolveCommunicationAfterProjectionAwait` right after the
         /// requery snapshot returns so tests can deterministically inject concurrent edits or
         /// peer enqueues inside the requery branch.
-        static var test_duringProjectionCommunicationRequery: (@MainActor () async -> Void)?
+        static var test_duringProjectionCommunicationRequery: (@AgentSessionActor () async -> Void)?
         /// Test hook invoked inside `sendPeerMessage` right after `authority.communicationProof`
         /// returns so tests can hold a live proof issued at revision `r` across concurrent edits.
-        static var test_afterSendPeerMessageProof: (@MainActor (DomainAgentSessionCommunicationProof) async -> Void)?
+        static var test_afterSendPeerMessageProof: (@AgentSessionActor (DomainAgentSessionCommunicationProof) async -> Void)?
         /// Test hook invoked inside `activateRestoredMessages` after prompt holds are acquired
         /// and right before `authority.commitPairEdit(edit)` runs.
-        static var test_beforeRestoredMessagesCommit: (@MainActor () async -> Void)?
+        static var test_beforeRestoredMessagesCommit: (@AgentSessionActor () async -> Void)?
         /// Test hook invoked inside `ensureScopedLinkConsent` right before installing capability
         /// elevation so concurrent authorization coalescing can be tested deterministically.
-        static var test_beforeScopedConsentElevationInstall: (@MainActor () async -> Void)?
+        static var test_beforeScopedConsentElevationInstall: (@AgentSessionActor () async -> Void)?
         /// Test hook invoked synchronously when a concurrent caller joins an in-flight
         /// `ensureScopedLinkConsent` setup task.
-        static var test_onScopedConsentInstallJoin: (@MainActor () -> Void)?
+        static var test_onScopedConsentInstallJoin: (@AgentSessionActor () -> Void)?
         /// Counts individual restored-reference gate checks across sends/projections for O(1) tests.
         static var test_restoredBlockedCheckVisits = 0
     #endif
@@ -721,11 +722,11 @@ enum AgentSessionLinkPeerCommunication {
             #endif
             return await inFlight.value
         }
-        let task = Task<Bool, Never> { @MainActor [weak bridge] in
+        let task = Task<Bool, Never> { @AgentSessionActor [weak bridge] in
             defer { scopedConsentInstallTaskByBridge.removeValue(forKey: key) }
             guard let bridge, !bridge.isFrozenForTermination else { return false }
             bridge.delegationScopes.liveScopesDidChange = { [weak bridge] in
-                Task { @MainActor [weak bridge] in
+                Task { @AgentSessionActor [weak bridge] in
                     guard let bridge, !bridge.isFrozenForTermination else { return }
                     // Includes the existing expiry timer; peer reads never repair stale consent.
                     _ = await bridge.authority.refreshCommunicationConsent()
@@ -733,7 +734,7 @@ enum AgentSessionLinkPeerCommunication {
                 }
             }
             bridge.delegationScopes.scopesDidInvalidate = { [weak bridge] ids in
-                Task { @MainActor [weak bridge] in
+                Task { @AgentSessionActor [weak bridge] in
                     guard let bridge, !bridge.isFrozenForTermination else { return }
                     let captured = bridge.bookkeepingByReference
                     let notices = await bridge.authority.revokeLinks(sourceScopeIDs: ids)
@@ -843,7 +844,7 @@ enum AgentSessionLinkPeerCommunication {
             }
         }
         guard state.task == nil else { return }
-        state.task = Task { @MainActor [weak bridge] in
+        state.task = Task { @AgentSessionActor [weak bridge] in
             defer {
                 state.task = nil
                 if state.pendingInvalidateByEndpoint.isEmpty
@@ -1352,7 +1353,7 @@ enum AgentSessionLinkPeerCommunication {
         senderEndpoint: DomainAgentSessionLinkEndpointIdentity,
         destinationSessionID: UUID,
         message: String,
-        originIsCurrent: @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
+        originIsCurrent: @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
     ) async -> PeerMessageDisposition {
         guard !bridge.isFrozenForTermination else { return .shuttingDown }
         guard senderEndpoint.sessionID != destinationSessionID, let host = bridge.host else { return .unavailable }

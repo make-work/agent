@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -31,7 +32,7 @@ extension AgentSessionLinkExecutionRuntime {
     struct ProviderInputRouteWait {
         let timeout: TimeInterval
         let isSteering: Bool
-        let isCurrent: @MainActor () -> Bool
+        let isCurrent: @AgentSessionActor () -> Bool
     }
 
     private static let providerInputRouteWaitSlice: TimeInterval = 0.25
@@ -399,8 +400,18 @@ extension AgentSessionLinkExecutionRuntime {
 
         record(.accepted)
         let becameReady = projection.isReady && !(existing?.runID == projection.runID && existing?.isReady == true)
+        let meaningfulStateChanged = existing.map {
+            $0.isReady != projection.isReady
+                || $0.runID != projection.runID
+                || $0.routeToken != projection.routeToken
+                || $0.hasAgentSessionLink != projection.hasAgentSessionLink
+                || $0.hasAnyActiveLink != projection.hasAnyActiveLink
+                || $0.hasActiveOutboundLink != projection.hasActiveOutboundLink
+                || $0.expectedSurface != projection.expectedSurface
+                || $0.returnedSurface != projection.returnedSurface
+        } ?? true
         agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
-        if projection.isReady {
+        if projection.isReady, meaningfulStateChanged {
             requestUIRefresh(tabID: endpoint.tabID, urgent: true)
         }
         if becameReady,
@@ -478,9 +489,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// rechecked. Scope-only administration discovery remains independent of oversight.
     func agentSessionLinkCatalogRepairIsEnabled(for session: TabSession) -> Bool {
         guard commands.isAvailable() else { return false }
-        let availability = ToolAvailabilityStore.shared
-        if availability.isEnabled(MCPWindowToolName.agentSessionLink) { return true }
-        guard availability.isEnabled(MCPWindowToolName.sessionAdmin),
+        if W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.agentSessionLink) { return true }
+        guard W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.sessionAdmin),
               let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
               let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
               projection.runID == session.runID else { return false }
@@ -524,7 +534,9 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
         // The dashboard's pending-updates section is derived from this queue, and a receipt changes
         // it without changing any link row, so no projection publication is guaranteed.
-        requestUIRefresh(tabID: endpoint.tabID)
+        if let session = sessions[endpoint.tabID] {
+            scope?.presentation.oversightBindingChanged(session)
+        }
     }
 
     /// Fences one exact incarnation's prompt inventory and retracts its published value.
@@ -1351,7 +1363,7 @@ extension AgentSessionLinkExecutionRuntime {
               let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
               let title = scope?.executableHost?.workspaceActivation?.executionSessionTitle(for: endpoint),
               ComposeTabState.isDefaultName(title),
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.setStatus),
               let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
               let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
               projection.hasUnchangedOffer, projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Host-neutral inputs and receipts for the bridge's process-local lane transaction.
@@ -72,7 +73,7 @@ struct AgentSessionLaneAdmissionFailure: Error, Equatable {
         self.retainedAdmission = retainedAdmission
     }
 
-    @MainActor
+    @AgentSessionActor
     init?(result: WorkspaceAgentFreshAdmission.Result) {
         let receipt: AgentAdmissionPersistenceReceipt
         let reason: AgentSessionLifecycleAuthority.RejectionReason

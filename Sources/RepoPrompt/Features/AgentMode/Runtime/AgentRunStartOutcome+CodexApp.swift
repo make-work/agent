@@ -1,7 +1,8 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
-@MainActor
+@AgentSessionActor
 extension AgentRunStartOutcomeRecorder {
     /// Maps the Codex native send outcome onto the provider-neutral vocabulary. A durably queued
     /// fallback counts as started: the message is committed to the provider pipeline.

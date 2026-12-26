@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - Persistence presentation
 
@@ -64,7 +65,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination else { return }
         requestCandidatePresentationRefresh()
         if !bookkeepingByReference.isEmpty {
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 guard let self else { return }
                 await refreshCommunicationEligibility(for: Set(knownRelationshipEndpoints.map(\.sessionID)))
             }
@@ -100,7 +101,7 @@ extension AgentSessionLinkRuntimeBridge {
                     uniqueKeysWithValues: extraIDs.map { ($0, nil) }
                 )
                 let extraSample = authority.communicationReadiness.sample(extraChanges)
-                Task { @MainActor [weak self] in
+                Task { @AgentSessionActor [weak self] in
                     let touched = await self?.authority.applyCommunicationReadiness(extraSample) ?? []
                     if !touched.isEmpty { await self?.refreshCommunicationProjection(for: touched) }
                 }
@@ -114,7 +115,7 @@ extension AgentSessionLinkRuntimeBridge {
                 toolDisabled ? Dictionary(uniqueKeysWithValues: ids.map { ($0, nil) }) : communicationEligibility(for: ids)
             )
         }
-        Task { @MainActor [weak self] in
+        Task { @AgentSessionActor [weak self] in
             await self?.auditObserverEligibility(sample, sessionID: sessionID)
         }
     }
@@ -298,7 +299,7 @@ extension AgentSessionLinkRuntimeBridge {
     private func awaitRegisteredTransactions(deadline: Date) async -> Bool {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { return false }
-        let timeout = Task { @MainActor [weak self] in
+        let timeout = Task { @AgentSessionActor [weak self] in
             do {
                 try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             } catch {
@@ -328,14 +329,14 @@ extension AgentSessionLinkRuntimeBridge {
     /// - Returns: `false` when the deadline elapsed before the phase completed.
     private func withinDeadline(
         _ deadline: Date,
-        _ operation: @escaping @MainActor () async -> Void
+        _ operation: @escaping @AgentSessionActor () async -> Void
     ) async -> Bool {
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { return false }
         var timeout: Task<Void, Never>?
         let completed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let gate = TransactionSettlementGate(continuation)
-            timeout = Task { @MainActor in
+            timeout = Task { @AgentSessionActor in
                 do {
                     try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
                 } catch {
@@ -343,7 +344,7 @@ extension AgentSessionLinkRuntimeBridge {
                 }
                 gate.finish(false)
             }
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 await operation()
                 gate.finish(true)
             }
@@ -648,12 +649,12 @@ extension AgentSessionLinkRuntimeBridge {
     /// intent the user just reasserted.
     func withPairRetirementLane<T: Sendable>(
         _ pair: AgentSessionOversightIntent,
-        operation: @escaping @MainActor () async -> T
+        operation: @escaping @AgentSessionActor () async -> T
     ) async -> T {
         await awaitPairRetirement(pair)
         launchDemandIDs.removeValue(forKey: pair.messagesKey)
         let id = UUID()
-        let work = Task { @MainActor [weak self] in
+        let work = Task { @AgentSessionActor [weak self] in
             let value = await operation()
             self?.releasePairRetirementLane(pair, id: id)
             return value
@@ -662,7 +663,7 @@ extension AgentSessionLinkRuntimeBridge {
         // observe an unlaned window between the lane's creation and its registration.
         pairRetirementBarriers[pair.messagesKey] = PairRetirementLane(
             id: id,
-            task: Task { @MainActor in _ = await work.value }
+            task: Task { @AgentSessionActor in _ = await work.value }
         )
         return await work.value
     }
@@ -680,7 +681,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// the gap before the first relationship becomes active.
     func withPairEstablishmentLane<T: Sendable>(
         _ pair: AgentSessionOversightIntent,
-        operation: @escaping @MainActor () async -> T
+        operation: @escaping @AgentSessionActor () async -> T
     ) async -> T {
         while let lane = pairEstablishmentBarriers[pair.messagesKey] {
             #if DEBUG
@@ -693,14 +694,14 @@ extension AgentSessionLinkRuntimeBridge {
             }
         }
         let id = UUID()
-        let work = Task { @MainActor [weak self] in
+        let work = Task { @AgentSessionActor [weak self] in
             let value = await operation()
             self?.releasePairEstablishmentLane(pair, id: id)
             return value
         }
         pairEstablishmentBarriers[pair.messagesKey] = PairEstablishmentLane(
             id: id,
-            task: Task { @MainActor in _ = await work.value }
+            task: Task { @AgentSessionActor in _ = await work.value }
         )
         return await work.value
     }
@@ -752,7 +753,7 @@ extension AgentSessionLinkRuntimeBridge {
             }
             return result
         }
-        let task = Task { @MainActor [weak self] in
+        let task = Task { @AgentSessionActor [weak self] in
             guard let self else {
                 return EstablishmentResult(outcome: .rejected(message: Self.unavailableMessage))
             }

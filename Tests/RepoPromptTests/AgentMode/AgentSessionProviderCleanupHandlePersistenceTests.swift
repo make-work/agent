@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -93,9 +94,9 @@ final class AgentSessionProviderCleanupHandlePersistenceTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionProviderCleanupHandlePersistenceTests {
-    func testLegacyDoesNotEmitAnAccountEnvelopeAndRetainsCleanup() throws {
+    func testLegacyDoesNotEmitAnAccountEnvelopeAndRetainsCleanup() async throws {
         let session = AgentSession(
             id: UUID(),
             name: "Legacy",
@@ -110,7 +111,7 @@ extension AgentSessionProviderCleanupHandlePersistenceTests {
         XCTAssertNotNil(restored.resolvedProviderCleanupHandle)
     }
 
-    func testPinnedAndDetachedRoundTripAndBlockProviderOperations() throws {
+    func testPinnedAndDetachedRoundTripAndBlockProviderOperations() async throws {
         let profileID = SubscriptionProfileID(backend: .codex, uuid: UUID())
         for binding in [
             AgentSessionSubscriptionBinding.pinned(profileID: profileID, identityEpoch: UUID()), .detached

@@ -6,9 +6,8 @@ import RepoPromptVCS
 
 /// Formats binding metadata without checking checkout availability.
 enum AgentWorktreeLabelFormatter {
-    @MainActor
     static func label(for summary: AgentSessionWorktreeBindingSummary) -> String {
-        let identity = GlobalSettingsStore.shared.resolvedWorktreeVisualIdentity(
+        let identity = GlobalSettingsStore.sharedSessionSettings().resolvedWorktreeVisualIdentity(
             repositoryID: summary.repositoryID, worktreeID: summary.worktreeID, fallbackLabel: summary.visualLabel
         )
         return displayLabel(rawLabel(for: summary, resolvedIdentity: identity))

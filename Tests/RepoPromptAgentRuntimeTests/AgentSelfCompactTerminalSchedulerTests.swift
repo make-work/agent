@@ -1,10 +1,11 @@
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
-    @MainActor private final class BindGate {
+    @AgentSessionActor private final class BindGate {
         private var entered = false
         private var enteredWaiter: CheckedContinuation<Void, Never>?
         private var releaseWaiter: CheckedContinuation<Void, Never>?
@@ -27,7 +28,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         }
     }
 
-    @MainActor private final class Fake {
+    @AgentSessionActor private final class Fake {
         var state = AgentSelfCompactState()
         var endpointIsCurrent = true
         var teardownIsSettled = true
@@ -189,7 +190,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         let fake = Fake()
         fake.arm()
         var instant = ContinuousClock.now
-        var captured: (@MainActor () -> Bool)?
+        var captured: (@AgentSessionActor () -> Bool)?
         let scheduler = AgentSelfCompactTerminalScheduler(
             load: { fake.state }, store: { fake.state = $0 }, isCurrentOwner: { _ in true },
             hasActiveTools: { _ in !fake.toolsAreDrained }, support: { .claudeCode },
@@ -380,7 +381,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
             isCurrentOwner: { _ in true },
             dispatchNote: { _, _ in false }
         )
-        let bindAfterPreparation = Task { @MainActor in
+        let bindAfterPreparation = Task { @AgentSessionActor in
             await gate.wait()
             return completion.bindCompact(
                 .init(requestID: requestID, stage: .compact),

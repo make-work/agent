@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionInteractionRuntime {
     static func allowsApprovalAmendment(for request: AgentApprovalRequest, session: AgentTabSession) -> Bool {
         guard request.supportsExecpolicyAmendment else { return false }

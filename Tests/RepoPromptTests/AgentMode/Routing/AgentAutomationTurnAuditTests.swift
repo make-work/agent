@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -97,8 +98,8 @@ final class AgentAutomationTurnAuditTests: XCTestCase {
         XCTAssertEqual(audit.acceptedEffortRaw, "medium")
     }
 
-    @MainActor
-    func testRemovingRejectedOptimisticUserTurnRemovesOnlyItsAudit() {
+    @AgentSessionActor
+    func testRemovingRejectedOptimisticUserTurnRemovesOnlyItsAudit() async {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         let rejected = AgentChatItem.user("rejected", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(rejected)

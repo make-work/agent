@@ -16,7 +16,7 @@ final class CodexManagedSessionFence: ObservableObject {
 
     static let shared = CodexManagedSessionFence()
 
-    static let blockedMessage = "Codex is signing out. Your draft was preserved; sign in again before sending it."
+    nonisolated static let blockedMessage = "Codex is signing out. Your draft was preserved; sign in again before sending it."
 
     @Published private(set) var isFenced = false
     @Published private(set) var isLogoutInProgress = false
@@ -88,12 +88,16 @@ final class CodexManagedLogoutCoordinator {
     typealias AdditionalTeardown = @MainActor @Sendable () async -> Void
     typealias FailedLogoutRecovery = @MainActor @Sendable () async -> Void
 
-    static let shared = CodexManagedLogoutCoordinator(
-        fence: .shared,
-        logoutOperation: {
-            await CodexManagedAuthRecoveryService.shared.logoutManagedAccount()
-        }
-    )
+    static let shared: CodexManagedLogoutCoordinator = makeShared()
+
+    private static func makeShared() -> CodexManagedLogoutCoordinator {
+        CodexManagedLogoutCoordinator(
+            fence: .shared,
+            logoutOperation: {
+                await CodexManagedAuthRecoveryService.shared.logoutManagedAccount()
+            }
+        )
+    }
 
     private struct InFlightLogout {
         let id: UUID

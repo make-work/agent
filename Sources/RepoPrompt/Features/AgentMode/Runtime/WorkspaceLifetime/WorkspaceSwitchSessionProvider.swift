@@ -46,7 +46,7 @@ struct WorkspaceSwitchSessionCleanupTarget {
 /// The VM calls `scheduleBackgroundCleanup(targets:reason:)` and the provider
 /// runs the cleanup as a detached task, calling back into the VM for
 /// MCP-specific teardown via the delegate protocol.
-@MainActor
+@AgentSessionActor
 protocol WorkspaceSwitchSessionProviderDelegate: AnyObject {
     /// Teardown MCP control for a discarded session (cancels observation,
     /// clears mcpControlContext, etc.). The session is already detached
@@ -67,7 +67,7 @@ protocol WorkspaceSwitchSessionProviderDelegate: AnyObject {
     ) async
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentModeWorkspaceSwitchCleanupProvider {
     weak var delegate: WorkspaceSwitchSessionProviderDelegate?
 

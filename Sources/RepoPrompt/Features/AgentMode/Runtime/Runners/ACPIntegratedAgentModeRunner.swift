@@ -1,16 +1,17 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 final class ACPIntegratedAgentModeRunner {
-    typealias SessionCallback<Input, Output> = @MainActor (Input) -> Output
-    typealias AsyncSessionCallback<Input, Output> = @MainActor (Input) async -> Output
-    typealias SessionAction = @MainActor () -> Void
+    typealias SessionCallback<Input, Output> = @AgentSessionActor (Input) -> Output
+    typealias AsyncSessionCallback<Input, Output> = @AgentSessionActor (Input) async -> Output
+    typealias SessionAction = @AgentSessionActor () -> Void
     typealias ModelSnapshotResolver = @Sendable (ACPProviderID) -> ACPDiscoveredSessionModels?
 
     let antigravityPermission: SessionCallback<AgentProviderPermissionProfile, AgentProviderRuntimePermissionBinding>
@@ -39,7 +40,7 @@ final class ACPIntegratedAgentModeRunner {
     let toolTrackingState = ToolTrackingState()
     /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
     var onACPSteeringAttemptReady: SessionCallback<AgentTabSession, Void>?
-    var onACPSteeringTerminalCut: (@MainActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
+    var onACPSteeringTerminalCut: (@AgentSessionActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
 
     func log(_ message: String, runID: UUID) {
         guard debugLoggingEnabled else { return }
@@ -120,8 +121,9 @@ final class ACPIntegratedAgentModeRunner {
         defer {
             // Without a task or resource handoff nobody can finish this observation. Don't
             // let the service infer acceptance from a successor's active run after validation.
-            if !candidateTransferred, let startOutcome, startOutcome.dispatchObservation != nil, !startOutcome.hasRecordedOutcome {
-                startOutcome.recordStartFailure(message: nil)
+            if !candidateTransferred, let startOutcome, let observation = startOutcome.dispatchObservation {
+                if providerControlCommand == nil { observation.confirmNotAttempted() }
+                if !startOutcome.hasRecordedOutcome { startOutcome.recordStartFailure(message: nil) }
             }
             if !candidateTransferred, startOutcome?.returnsUnsentMessage != true,
                origin.writer.session === session, origin.writer.ownsPersistentClaim
@@ -309,6 +311,7 @@ final class ACPIntegratedAgentModeRunner {
                     providerControlCommand: nil,
                     receipt: receipt, providerLaunchInput: providerLaunchInput,
                     makeLease: makeLease,
+                    opening: opening,
                     startOutcome: startOutcome,
                     localComposerCandidate: localComposerCandidate
                 )
@@ -343,6 +346,7 @@ final class ACPIntegratedAgentModeRunner {
         // Construction owns this not-yet-acquired lease and any uninstalled controller. Losing
         // the writer does not authorize terminal publication or attachment mutation on a new claim.
         let abandon: (String?) async -> Void = { [self] errorText in
+            startOutcome?.dispatchObservation?.confirmNotAttempted()
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 let returned = await settleBeforeProviderSend(
@@ -507,7 +511,7 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID?,
         initialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?,
         allowsDispatch: (() -> Bool)? = nil,
-        operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
+        operation: @escaping @AgentSessionActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
     ) -> Task<Void, Never> {
         initialDelivery?.install()
         return Task { [weak self, weak session] in
@@ -556,6 +560,7 @@ final class ACPIntegratedAgentModeRunner {
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
         makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease,
+        opening: AgentRunOpeningInput? = nil,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         localComposerCandidate: UUID? = nil
     ) {
@@ -608,6 +613,7 @@ final class ACPIntegratedAgentModeRunner {
                 attachmentReservationID: attachmentReservationID,
                 providerControlCommand: providerControlCommand,
                 leaseDisposition: leaseDisposition,
+                opening: opening,
                 startOutcome: startOutcome,
                 localComposerCandidate: localComposerCandidate
             )
@@ -759,8 +765,8 @@ final class ACPIntegratedAgentModeRunner {
         batchID: UUID = UUID(),
         ledger: AgentACPSteeringAttemptLedger? = nil,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
-        inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        inputResourcesAreCurrent validateCurrentInput: @escaping @AgentSessionActor () -> Bool = { true },
+        validateInputResources: (@AgentSessionActor () async -> Bool)? = nil,
         onContentRefusal: SessionCallback<String?, Void> = { _ in }
     ) async -> Bool {
         func inputResourcesAreCurrent() -> Bool {
@@ -1273,7 +1279,7 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
+                let permitsLaunch: (@AgentSessionActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
                     { [self, session] in
                         session.acpController === controller &&
                             antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
@@ -1420,7 +1426,8 @@ final class ACPIntegratedAgentModeRunner {
             runID: runID,
             runAttemptID: runAttemptID,
             controller: controller,
-            attachmentReservationID: attachmentReservationID
+            attachmentReservationID: attachmentReservationID,
+            opening: phase == .setup ? opening : nil
         )
     }
 
@@ -1441,6 +1448,7 @@ final class ACPIntegratedAgentModeRunner {
         attachmentReservationID: UUID?,
         providerControlCommand: AgentProviderControlCommand? = nil,
         leaseDisposition: ProviderControlLeaseDisposition? = nil,
+        opening: AgentRunOpeningInput? = nil,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         localComposerCandidate: UUID? = nil
     ) async {
@@ -1616,7 +1624,8 @@ final class ACPIntegratedAgentModeRunner {
             runID: runID,
             runAttemptID: runAttemptID,
             controller: controller,
-            attachmentReservationID: attachmentReservationID
+            attachmentReservationID: attachmentReservationID,
+            opening: phase == .setup ? opening : nil
         )
     }
 }

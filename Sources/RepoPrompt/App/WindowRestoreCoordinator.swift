@@ -158,6 +158,7 @@ final class WindowRestoreCoordinator {
     var onDispatchStateChange: (() -> Void)?
 
     var openWindow: OpenWindow?
+    var retireDuplicateWindow: ((Int) -> Void)?
     var onDispatchDeadline: (() -> Void)?
     var applyEntry: ApplyEntry?
     /// Whether the SwiftUI window-opening action is installed yet (it arrives with the first window).
@@ -329,6 +330,8 @@ final class WindowRestoreCoordinator {
             return .ordinary
         }
         if phase == .loading { return .wait }
+        // A discarded saved key is positive evidence even after the normal grace period.
+        if let key, discardedSceneIDs.contains(key) { return .retire }
         if !startupSettled, !nativeLaunch, phase == .opening, key == nil, !launchWindowClaimed { return .launch }
         if let key, originalKeys.contains(key), let i = sceneIndex[key] {
             switch slots[i].state {
@@ -558,6 +561,36 @@ final class WindowRestoreCoordinator {
 
     /// Saved entries of a launch that opens none of them, minus those the user has opened since.
     private(set) var heldEntries: [WindowSessionEntry] = []
+    private(set) var discardedSceneIDs = Set<UUID>()
+
+    /// A legacy row without a UUID can only be identified after catalog resolution.
+    /// Keep each winner in snapshot order, even when a later, minimized row wins.
+    nonisolated static func uniqueRestoreEntries(_ entries: [WindowSessionEntry]) -> [WindowSessionEntry] {
+        var winners: [UUID: Int] = [:]
+        var affectedGroups = Set<Int>()
+        for (index, entry) in entries.enumerated() {
+            guard let id = entry.workspaceID else { continue }
+            guard let prior = winners[id] else {
+                winners[id] = index
+                continue
+            }
+            let replace = preferredEntryIndex(in: [entries[prior], entry], preferVisible: false) == 1
+            if let group = entries[replace ? prior : index].tabGroup { affectedGroups.insert(group) }
+            if replace { winners[id] = index }
+        }
+        var result = entries.enumerated().compactMap { index, entry in
+            entry.workspaceID.map { winners[$0] == index } == false ? nil : entry
+        }
+        if !affectedGroups.isEmpty {
+            let counts = result.compactMap(\.tabGroup).reduce(into: [Int: Int]()) { $0[$1, default: 0] += 1 }
+            for index in result.indices {
+                guard let group = result[index].tabGroup, affectedGroups.contains(group), counts[group] == 1 else { continue }
+                result[index].tabGroup = nil
+                result[index].isSelectedTab = nil
+            }
+        }
+        return result
+    }
 
     /// Entries currently waiting to be opened, held, or preserved after failure, in snapshot order.
     /// Used both to reserve saved `workspaceInstanceNumber`s and to preserve unopened entries on disk.
@@ -608,7 +641,7 @@ final class WindowRestoreCoordinator {
 
     /// Prefer a visible launch window when reopening the whole session. The single-window
     /// policy still selects the last active workspace even if it was minimized.
-    static func preferredEntryIndex(in entries: [WindowSessionEntry], preferVisible: Bool = true) -> Int? {
+    nonisolated static func preferredEntryIndex(in entries: [WindowSessionEntry], preferVisible: Bool = true) -> Int? {
         let hasVisibleWindow = preferVisible && entries.contains { $0.isMiniaturized != true }
         var firstEligible: Int?
         var focused: Int?
@@ -676,7 +709,7 @@ final class WindowRestoreCoordinator {
     func holdEntries(_ loaded: [WindowSessionEntry]) {
         // Live groups count up from 0 in every capture. Negative numbers cannot merge with them.
         var groups: [Int: Int] = [:]
-        heldEntries = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }.map { saved in
+        heldEntries = Self.uniqueRestoreEntries(loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }).map { saved in
             guard let group = saved.tabGroup else { return saved }
             let heldGroup = groups[group] ?? -(groups.count + 1)
             groups[group] = heldGroup
@@ -686,14 +719,15 @@ final class WindowRestoreCoordinator {
         }
     }
 
-    /// A live window now records this workspace, so it replaces one held entry: the lowest-numbered,
-    /// so the first window opened is not numbered around it.
+    /// A live presentation supersedes any unopened copy, even if a previous scene
+    /// failed and arrives only after the live window has closed again.
     func releaseHeldEntry(workspaceID: UUID) {
-        let matching = heldEntries.indices.filter { heldEntries[$0].workspaceID == workspaceID }
-        guard let index = matching.min(by: {
-            (heldEntries[$0].workspaceInstanceNumber ?? .max) < (heldEntries[$1].workspaceInstanceNumber ?? .max)
-        }) else { return }
-        heldEntries.remove(at: index)
+        heldEntries.removeAll { $0.workspaceID == workspaceID }
+        for index in slots.indices where slots[index].entry.workspaceID == workspaceID && slots[index].state == .failed {
+            discardedSceneIDs.insert(slots[index].id)
+            blockedKeys.remove(slots[index].id)
+            slots[index].state = .closedByUser
+        }
     }
 
     func finishLoading(
@@ -707,6 +741,12 @@ final class WindowRestoreCoordinator {
             earlyScenes.removeAll()
             closedEarlyScenes.removeAll()
         }
+        let savedRows = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
+        let eligible = Self.uniqueRestoreEntries(savedRows)
+        discardedSceneIDs = Set(savedRows.compactMap(\.sceneID)).subtracting(eligible.compactMap(\.sceneID))
+        for key in discardedSceneIDs {
+            if let id = earlyScenes[key] { retireDuplicateWindow?(id) }
+        }
         guard policy.restoresSavedWindows else {
             persistenceGate.finishRestoreSessionLoad(pendingEntryCount: 0)
             pendingLaunchWindowID = nil
@@ -717,7 +757,6 @@ final class WindowRestoreCoordinator {
         // (on any number of launches) is retried and preserved until the user closes its window.
         // Legacy system-workspace ("Default") entries from pre-refactor snapshots are skipped so
         // empty chooser windows do not allocate restore slots.
-        let eligible = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
         guard let preferredIndex = Self.preferredEntryIndex(in: eligible, preferVisible: policy == .allSavedWindows) else {
             slots = []
             preferredSlotID = nil
@@ -730,12 +769,12 @@ final class WindowRestoreCoordinator {
         switch policy {
         case .allSavedWindows:
             // Never guess which of two corrupt rows owns a returning scene.
-            let counts = eligible.compactMap(\.sceneID).reduce(into: [UUID: Int]()) { $0[$1, default: 0] += 1 }
-            originalKeys = Set(counts.compactMap { $0.value == 1 ? $0.key : nil })
-            identityCounts["savedRows"] = eligible.count
+            let counts = savedRows.compactMap(\.sceneID).reduce(into: [UUID: Int]()) { $0[$1, default: 0] += 1 }
+            originalKeys = Set(eligible.compactMap(\.sceneID).filter { counts[$0] == 1 })
+            identityCounts["savedRows"] = savedRows.count
             identityCounts["savedNonNil"] = counts.values.reduce(0, +)
             identityCounts["savedUnique"] = originalKeys.count
-            identityCounts["savedDuplicateRows"] = counts.values.reduce(0, +) - originalKeys.count
+            identityCounts["savedDuplicateRows"] = counts.values.filter { $0 > 1 }.reduce(0, +)
             waitingForKeyedScenes = waitingForKeyedScenes && !originalKeys.isEmpty
             slots = eligible.enumerated().map { offset, entry in
                 let id = entry.sceneID.flatMap { counts[$0] == 1 ? $0 : nil } ?? UUID()
@@ -948,12 +987,14 @@ final class WindowRestoreCoordinator {
     /// only unfinished groups in snapshot order. Respect the live placement of
     /// windows the user has since moved out of an unfinished group.
     func interruptedSnapshot(
-        candidates: [WindowSessionCaptureCandidate],
+        candidates allCandidates: [WindowSessionCaptureCandidate],
         excluding closed: Set<Int>,
         tabHosts: [Int: Int],
         settledLeftovers: [WindowSessionEntry]? = nil
     ) -> WindowSessionSnapshot {
-        let live = Dictionary(uniqueKeysWithValues: candidates.filter { !closed.contains($0.windowID) }.map { ($0.windowID, $0) })
+        let candidates = WindowSessionCaptureCandidate.surviving(allCandidates, excluding: closed)
+        let live = Dictionary(uniqueKeysWithValues: candidates.map { ($0.windowID, $0) })
+        let liveIDs = Set(live.values.compactMap { $0.entry?.workspaceID })
         var pendingGroups = Set<Int>()
         var anchors = tabHosts
         for slot in slots {
@@ -977,7 +1018,7 @@ final class WindowRestoreCoordinator {
         var destination: [Int: Int] = [:]
         for group in pendingGroups.sorted() {
             let host = anchors[group].flatMap { live[$0]?.entry }
-            destination[group] = host?.tabGroup ?? (candidates.count + destination.count)
+            destination[group] = host?.tabGroup ?? (allCandidates.count + destination.count)
         }
 
         // Keep missing slots in place, but fill the positions of attached tabs
@@ -996,7 +1037,7 @@ final class WindowRestoreCoordinator {
             switch slot.state {
             case .closedByUser: return nil
             case .awaitingWindow, .opening, .failed:
-                guard settledLeftovers == nil else { return nil }
+                guard settledLeftovers == nil, entry.workspaceID.map(liveIDs.contains) != true else { return nil }
                 if slot.state == .failed, !blockedKeys.contains(slot.id) {
                     entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
                     entry.lastFocused = false
@@ -1045,8 +1086,8 @@ final class WindowRestoreCoordinator {
                 entries[index].isSelectedTab = index == selected
             }
         }
-        entries.append(contentsOf: settledLeftovers ?? [])
-        return WindowSessionSnapshot(version: WindowSessionSnapshotBuilder.currentVersion, windows: entries)
+        entries.append(contentsOf: (settledLeftovers ?? []).filter { $0.workspaceID.map(liveIDs.contains) != true })
+        return WindowSessionSnapshot(version: WindowSessionSnapshotBuilder.currentVersion, windows: Self.uniqueRestoreEntries(entries))
     }
 
     func shouldPersistNow(reason: String) -> Bool {

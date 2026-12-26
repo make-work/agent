@@ -1,0 +1,84 @@
+# Isolation warnings in Sources that a full build may still print. A new entry needs a reason: fix the code instead.
+# One line per place, without line numbers. Remove a line once its warning is gone.
+
+# Set in an initialiser, before any other thread can see the object.
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'releaseExecutionRoute' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'claudeControllerFactory' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'pendingActiveAgentRunWaitDrain' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'runRoutingCleaner' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'runToolCanceller' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'releaseExecutionRoute' can not be mutated from the main actor
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'runRoutingCleaner' can not be mutated from the main actor
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'runToolCanceller' can not be mutated from the main actor
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'claudeControllerFactory' can not be mutated from the main actor
+Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift: global actor 'AgentSessionActor'-isolated property 'pendingActiveAgentRunWaitDrain' can not be mutated from the main actor
+Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'workspacePathProvider' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'claudeControllerFactory' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'toolEndedCount' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'hasActiveMCPTools' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'hasActiveChildAgentRunWaits' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'runtimeWorkspacePathsProvider' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'codexControllerFactory' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'codexCapabilitiesForLaunch' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'computerUseRuntimeUnavailableMessage' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'computerUseRuntimePreflight' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'computerUseRuntimeUnavailableMessage' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'computerUseRuntimePreflight' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'computerUseCompanionReady' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'computerUseReservedEntryExists' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'connectionPolicyInstaller' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'routeOwnerValidator' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'activeToolQuery' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'activeAgentRunWaitQuery' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'activeAgentRunWaitDrain' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'featurePreferencesProvider' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'preferenceDefaults' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSelfMCPToolService.swift: global actor 'AgentSessionActor'-isolated property 'resolveObserverEndpoint' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'canonicalCommand' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'resolveSpawnParentSessionID' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'resolveObserverEndpoint' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'hasManageGrant' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'canonicalCommand' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'resolveSpawnParentSessionID' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'resolveObserverEndpoint' can not be mutated from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'hasManageGrant' can not be mutated from a nonisolated context
+
+# Reads a constant, a `let` or a shared instance. Changing state behind it is awaited or locked.
+Sources/RepoPrompt/App/AppDeepLinkRouter.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/AppDeepLinkRouter.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/AppDelegate.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/AppDelegate.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/DebugStateContinuity.swift: global actor 'AgentSessionActor'-isolated class property 'filename' can not be referenced from a nonisolated context
+Sources/RepoPrompt/App/OperatorPresence.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/SessionAdminWindowsHosts.swift: global actor 'AgentSessionActor'-isolated static property 'savedTargetPreparation' can not be referenced from a nonisolated context
+Sources/RepoPrompt/App/SessionAdminWindowsHosts.swift: global actor 'AgentSessionActor'-isolated static property 'savedTargetPreparation' can not be referenced from a nonisolated context
+Sources/RepoPrompt/App/SpotlightWindowIndexer.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/SpotlightWindowIndexer.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/WindowStateManager.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/WindowStateManager.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/App/WindowStatesManager+AgentSessionLinks.swift: global actor 'AgentSessionActor'-isolated static property 'agentHostRecoveryWarningPrefix' can not be referenced from the main actor
+Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ComposerUI.swift: global actor 'AgentSessionActor'-isolated class property 'loadingAdmissionFailureMessage' can not be referenced from the main actor
+Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+TranscriptRestoration.swift: global actor 'AgentSessionActor'-isolated class property 'loadingAdmissionFailureMessage' can not be referenced from the main actor
+Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel.swift: global actor 'AgentSessionActor'-isolated property 'runToolCanceller' can not be referenced from the main actor
+Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/Features/AgentMode/Views/AgentModeChatDetailView+TranscriptRendering.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/Features/AgentMode/Views/Components/DelegationApprovalCards.swift: global actor 'AgentSessionActor'-isolated static property 'autoApproveAllRequestsKey' can not be referenced from the main actor
+Sources/RepoPrompt/Features/Chat/Services/OracleBackgroundControl.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor
+Sources/RepoPrompt/Features/Settings/Views/AgentPermissionsSettingsView.swift: global actor 'AgentSessionActor'-isolated static property 'autoApproveAllRequestsKey' can not be referenced from the main actor
+Sources/RepoPrompt/Infrastructure/MCP/Agent/SessionAdminMCPToolService.swift: global actor 'AgentSessionActor'-isolated static property 'maxReasonUTF8Bytes' can not be referenced from a nonisolated context
+Sources/RepoPrompt/Infrastructure/MCP/Agent/SessionAdminMCPToolService.swift: global actor 'AgentSessionActor'-isolated static property 'maxReasonUTF8Bytes' can not be referenced from a nonisolated context
+
+# The converted function is only called on its own actor.
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: converting function value of type '@AgentSessionActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths' to '(AgentTabSession) throws -> CodexRuntimeWorkspacePaths' loses global actor 'AgentSessionActor'
+Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: converting function value of type '@AgentSessionActor (Bool) -> CodexCapabilitySettings' to '(Bool) -> CodexCapabilitySettings' loses global actor 'AgentSessionActor'
+Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+DraftsAttachments.swift: converting function value of type '@MainActor () -> Bool' to '() -> Bool' loses global actor 'MainActor'
+Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+PreparedTurnAndSteering.swift: converting function value of type '@MainActor () -> Bool' to '() -> Bool' loses global actor 'MainActor'
+
+# Reads user defaults, which are safe from any thread.
+Sources/RepoPrompt/Features/AgentMode/Views/Components/DelegationApprovalCards.swift: global actor 'AgentSessionActor'-isolated static property 'autoApproveAllRequestsDefault' can not be referenced from the main actor
+Sources/RepoPrompt/Features/Settings/Views/AgentPermissionsSettingsView.swift: global actor 'AgentSessionActor'-isolated static property 'autoApproveAllRequestsDefault' can not be referenced from the main actor
+
+# Cleanup in `deinit`, when nothing else holds the object.
+Sources/RepoPromptClaudeProvider/ClaudeNativeProcessSessionController.swift: actor-isolated instance method 'performSynchronousDeinitCleanup()' can not be referenced from a nonisolated context
+Sources/RepoPromptCodexProvider/CodexAppServerClient.swift: actor-isolated instance method 'emergencyTerminateTransportForDeinit()' can not be referenced from a nonisolated context
+Sources/RepoPromptFileSystem/FileSystemService.swift: actor-isolated instance method 'stopFSEventStream(expectedGeneration:)' can not be referenced from a nonisolated context

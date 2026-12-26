@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -160,9 +161,9 @@ extension AgentSessionComposerSubmitRuntime {
     /// producer then uses only that writer, the Stop fence and its immutable provider payload.
     func acceptCanonicalInput(
         _ request: CanonicalInputRequest, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
-        rejectedPresentation: (@MainActor (String) -> Void)? = nil,
-        afterAttachmentRestartStop: (@MainActor () async -> Void)? = nil,
-        attachmentRestartFinished: (@MainActor () -> Void)? = nil
+        rejectedPresentation: (@AgentSessionActor (String) -> Void)? = nil,
+        afterAttachmentRestartStop: (@AgentSessionActor () async -> Void)? = nil,
+        attachmentRestartFinished: (@AgentSessionActor () -> Void)? = nil
     ) -> CanonicalInputAdmission {
         let owner = claim.scope
         let stale = Self.staleTargetMessage
@@ -328,7 +329,7 @@ extension AgentSessionComposerSubmitRuntime {
 
     /// The exact command and user input admitted to this publication. The transcript revision
     /// qualifies rollback. Forward dispatch checks the submitted row and the writer directly.
-    @MainActor
+    @AgentSessionActor
     struct CanonicalPublication {
         let attemptID: UUID
         let command: AgentSessionRuntimeStore.Command
@@ -542,7 +543,7 @@ extension AgentSessionComposerSubmitRuntime {
     private func enqueueCanonicalAttachmentRestart(
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
         stop: AgentRunStartStopFence, receipt: AgentSessionMessageDelivery.Receipt,
-        service: AgentModeRunService, afterStop: (@MainActor () async -> Void)?, finished: (@MainActor () -> Void)?
+        service: AgentModeRunService, afterStop: (@AgentSessionActor () async -> Void)?, finished: (@AgentSessionActor () -> Void)?
     ) {
         let command = turn.publication.command
         let session = command.writer.session
@@ -635,7 +636,7 @@ extension AgentSessionComposerSubmitRuntime {
 
     private func restoreUnsentInput(
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim,
-        message: String, rejectedPresentation: (@MainActor (String) -> Void)?, restoreAfterStreaming: Bool = false
+        message: String, rejectedPresentation: (@AgentSessionActor (String) -> Void)?, restoreAfterStreaming: Bool = false
     ) -> Bool {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.

@@ -182,29 +182,25 @@ final class AppDeepLinkRouter {
     func routeLoadedAgentSession(sessionID: UUID) async {
         cancelSpotlightNavigation()
         await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: { sessionID in
-            self.windowStatesManager.agentSessionLinkCandidates(
+            await self.windowStatesManager.agentSessionLinkCandidates(
                 forSessionIDs: [sessionID], includeLocation: false
             )[sessionID] ?? []
         }, isAvailable: { candidate in
-            guard let window = self.windowStatesManager.allWindows.first(where: {
-                $0.windowID == candidate.windowID && !$0.isClosing
-            }), window.workspaceManager.isInitialized,
-            let workspace = window.workspaceManager.activeWorkspace,
-            workspace.id == candidate.workspaceID else { return false }
+            guard let window = self.window(presenting: candidate.windowID, workspaceID: candidate.workspaceID),
+                  window.workspaceManager.isInitialized,
+                  let workspace = window.workspaceManager.activeWorkspace else { return false }
             return workspace.composeTabs.contains {
                 $0.id == candidate.tabID && $0.activeAgentSessionID == sessionID
             }
         }, prepareNavigation: { route in
-            guard let window = self.windowStatesManager.allWindows.first(where: {
-                $0.windowID == route.windowID && !$0.isClosing
-            }), self.isReady(window) else { return }
+            guard let window = self.window(presenting: route.windowID, workspaceID: route.workspaceID),
+                  self.isReady(window) else { return }
             if window.promptManager.activeComposeTabID != route.tabID {
                 await window.promptManager.switchComposeTab(route.tabID)
             }
         }, navigate: { route in
-            guard let window = self.windowStatesManager.allWindows.first(where: {
-                $0.windowID == route.windowID && !$0.isClosing
-            }), window.promptManager.activeComposeTabID == route.tabID else { return }
+            guard let window = self.window(presenting: route.windowID, workspaceID: route.workspaceID),
+                  window.promptManager.activeComposeTabID == route.tabID else { return }
             let background = MCPBackgroundModeCoordinator.shared
             Self.revealLoadedSession(
                 minimized: window.nsWindow?.isMiniaturized == true,
@@ -213,6 +209,18 @@ final class AppDeepLinkRouter {
                 restore: background.restore, focus: window.focusWindowIfPossible
             )
         })
+    }
+
+    /// A live chat names the host it runs on, whose number differs from the ID of the window showing it.
+    private static func presents(_ window: WindowState, routeID: Int?) -> Bool {
+        window.agentModeViewModel.runtimeHost.route.identity.routeID == routeID
+    }
+
+    /// A window keeps its old host until its next project is ready, so the host alone can name two windows.
+    private func window(presenting routeID: Int?, workspaceID: UUID) -> WindowState? {
+        windowStatesManager.allWindows.first {
+            !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID && Self.presents($0, routeID: routeID)
+        }
     }
 
     static func revealLoadedSession(
@@ -225,16 +233,16 @@ final class AppDeepLinkRouter {
 
     static func routeLoadedAgentSession(
         sessionID: UUID,
-        resolve: (UUID) -> [AgentSessionLinkEndpointCandidate],
-        isAvailable: (AgentSessionLinkEndpointCandidate) -> Bool,
+        resolve: (UUID) async -> [AgentSessionLinkEndpointCandidate],
+        isAvailable: (AgentSessionLinkEndpointCandidate) async -> Bool,
         prepareNavigation: (AgentSessionDeepLinkRoute) async -> Void = { _ in },
-        navigate: (AgentSessionDeepLinkRoute) -> Void
+        navigate: (AgentSessionDeepLinkRoute) async -> Void
     ) async {
-        let matches = resolve(sessionID)
+        let matches = await resolve(sessionID)
         guard matches.count == 1, let candidate = matches.first, candidate.sessionID == sessionID,
               !candidate.isClosing, !candidate.isDeletionInProgress,
               candidate.eligibilityInput.hasLoadedPersistedState, !candidate.bindingTransitionInProgress,
-              isAvailable(candidate) else { return }
+              await isAvailable(candidate) else { return }
         let route = AgentSessionDeepLinkRoute(
             windowID: candidate.windowID, workspaceID: candidate.workspaceID,
             tabID: candidate.tabID, sessionID: sessionID
@@ -242,7 +250,7 @@ final class AppDeepLinkRouter {
         await prepareNavigation(route)
         // Switching tabs suspends. Never let an older badge click restore a binding replaced
         // during that suspension; the final check and focus have no intervening actor hop.
-        let refreshed = resolve(sessionID)
+        let refreshed = await resolve(sessionID)
         guard refreshed.count == 1, let current = refreshed.first,
               current.windowID == candidate.windowID, current.workspaceID == candidate.workspaceID,
               current.tabID == candidate.tabID, current.sessionID == candidate.sessionID,
@@ -251,8 +259,8 @@ final class AppDeepLinkRouter {
               current.restorationReadiness == candidate.restorationReadiness,
               !current.isClosing, !current.isDeletionInProgress,
               current.eligibilityInput.hasLoadedPersistedState, !current.bindingTransitionInProgress,
-              isAvailable(current) else { return }
-        navigate(route)
+              await isAvailable(current) else { return }
+        await navigate(route)
     }
 
     private func routeLegacyURL(_ url: URL, preferredWindow: WindowState?) async {
@@ -462,14 +470,14 @@ final class AppDeepLinkRouter {
     /// Only narrow a saved carrier to a window after checking the live writer and exact tab evidence.
     private func claimLink(
         workspace: WorkspaceModel, windowID: Int?, tabID: UUID?, sessionID: UUID?
-    ) -> LinkClaim {
+    ) async -> LinkClaim {
         let id = workspace.id
         let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
         let active = windows.filter { $0.workspaceManager.activeWorkspaceID == id }
         if let sessionID {
-            let census = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true)
-            guard census.agrees(sessionID: sessionID, workspaceID: id) else { return .refused }
-            if let owner = census.presenter(sessionID: sessionID, workspaceID: id) {
+            let evidence = await AgentSessionCarrierResolver.judge(windows: windows, sessionID: sessionID, workspaceID: id)
+            guard evidence.agrees else { return .refused }
+            if let owner = evidence.presenter {
                 guard tabID == nil || owner.location.tab.id == tabID else { return .refused }
                 return .selected(owner.location.window)
             }
@@ -519,18 +527,20 @@ final class AppDeepLinkRouter {
             eligible(window) && window.workspaceManager.activeWorkspaceID == id
                 && window.workspaceManager.activeWorkspace?.composeTabsDecodeWasLossy == false
         }
-        func carriers(includeWriters: Bool = true) -> AgentSessionCarrierResolver.Snapshot {
-            AgentSessionCarrierResolver.capture(
+        func carriers(
+            tabID: UUID? = nil, includeWriters: Bool = true
+        ) async -> (census: AgentSessionCarrierResolver.Snapshot, agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
+            await AgentSessionCarrierResolver.judge(
                 windows: windowStatesManager.allWindows.filter { !$0.isClosing },
-                sessionIDs: [sessionID], includeRuntimeOwners: includeWriters
+                sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters
             )
         }
-        func live(_ sessionID: UUID) -> [AgentSessionLinkEndpointCandidate] {
-            let census = carriers()
-            guard census.agrees(sessionID: sessionID, workspaceID: id) else { return [] }
+        func live(_ sessionID: UUID) async -> [AgentSessionLinkEndpointCandidate] {
+            let evidence = await carriers()
+            guard evidence.agrees else { return [] }
             // Two presentations can agree about one runtime. Only the current
             // writer can receive a focus request, never a stale window hint.
-            if let owner = census.presenter(sessionID: sessionID, workspaceID: id) {
+            if let owner = evidence.presenter {
                 let viewModel = owner.location.window.agentModeViewModel
                 let candidates = viewModel.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)
                 return (candidates[sessionID] ?? []).filter { $0.tabID == owner.location.tab.id }
@@ -539,13 +549,7 @@ final class AppDeepLinkRouter {
                 $0.agentModeViewModel.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)[sessionID] ?? []
             }
         }
-        func hasOpenCarrier(tabID: UUID, presenter: WindowState? = nil) -> Bool {
-            // During hydration the destination itself can have a pending writer.
-            // Keep checking the global placement while the runtime fences its commit.
-            let census = carriers(includeWriters: presenter != nil)
-            guard census.agrees(sessionID: sessionID, workspaceID: id) else { return false }
-            let owner = census.presenter(sessionID: sessionID, workspaceID: id, tabID: tabID)
-            let allowsReplicas = presenter != nil && owner?.location.window === presenter
+        func hasPhysicalOpenCarrier(tabID: UUID, allowsReplicas: Bool) -> Bool {
             var count = 0
             func matches(_ tab: ComposeTabState) -> Bool {
                 tab.id == tabID || tab.activeAgentSessionID == sessionID
@@ -563,6 +567,14 @@ final class AppDeepLinkRouter {
             }
             return count == 1 || (allowsReplicas && count > 1)
         }
+        func hasOpenCarrier(tabID: UUID, presenter: WindowState? = nil) async -> Bool {
+            // During hydration the destination itself can have a pending writer.
+            // Keep checking the global placement while the runtime fences its commit.
+            let evidence = await carriers(tabID: tabID, includeWriters: presenter != nil)
+            guard evidence.agrees else { return false }
+            let allowsReplicas = presenter != nil && evidence.presenter?.location.window === presenter
+            return hasPhysicalOpenCarrier(tabID: tabID, allowsReplicas: allowsReplicas)
+        }
         func raise(_ window: WindowState) {
             if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == window.windowID {
                 trace.mark(.backgroundRestore)
@@ -578,20 +590,25 @@ final class AppDeepLinkRouter {
             trace.beforeWaiting(.revealBeforeWaiting)
             outcome = .revealReturned
         }
-        func focus(_ window: WindowState, tabID: UUID, isRaised: Bool = false) {
+        func focus(_ window: WindowState, tabID: UUID, isRaised: Bool = false) async {
             guard showing(window), window.promptManager.activeComposeTabID == tabID,
-                  window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
+                  await window.agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tabID) == sessionID else { return }
             if !isRaised { raise(window) }
             if route.interactionID != nil, showing(window), window.promptManager.activeComposeTabID == tabID,
-               window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
+               await window.agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tabID) == sessionID
             {
                 window.agentModeViewModel.notificationAttention.revealRequests.send(tabID)
             }
         }
         func navigateExact(_ window: WindowState, tabID: UUID) async {
-            if window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+            let hasPrepared: Bool = if let prepared = window.agentModeViewModel.preparedSessionRuntimes {
+                await prepared.hasPreparedRuntime(sessionID)
+            } else {
+                false
+            }
+            if hasPrepared {
                 // The chat runs outside this window. A route that names its tab can show it or take it over.
-                guard showing(window), hasOpenCarrier(tabID: tabID),
+                guard showing(window), await hasOpenCarrier(tabID: tabID),
                       let workspace = window.workspaceManager.activeWorkspace else { return }
                 let result = await window.routeToAgentSession(
                     .init(workspaceID: id, tabID: tabID, sessionID: sessionID, interactionID: route.interactionID),
@@ -609,28 +626,47 @@ final class AppDeepLinkRouter {
                       tabID, sessionID: sessionID, workspaceID: id, workspaceLink: true, trace: trace,
                       lookupIsCurrent: {
                           guard showing(window), let current = window.workspaceManager.activeWorkspace,
-                                AgentSavedSessionTargetLoader.sameStorage(original, current) else { return false }
-                          return hasOpenCarrier(tabID: tabID)
-                              && window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
+                                AgentSessionRuntimeHost.w25SameWorkspaceStorage(original, current),
+                                hasPhysicalOpenCarrier(tabID: tabID, allowsReplicas: false)
+                          else { return false }
+                          let foreignClaim = AgentSessionRuntimeStore.shared.directory.entries(forSessionID: sessionID)
+                              .contains { $0.scopeID != window.agentModeViewModel.runtimeSessionStore.id || $0.workspaceID != id }
+                          return !foreignClaim
+                      },
+                      lookupIsCurrentAsync: {
+                          guard showing(window), let current = window.workspaceManager.activeWorkspace,
+                                AgentSessionRuntimeHost.w25SameWorkspaceStorage(original, current) else { return false }
+                          let hasPreparedNow: Bool = if let prepared = window.agentModeViewModel.preparedSessionRuntimes {
+                              await prepared.hasPreparedRuntime(sessionID)
+                          } else {
+                              false
+                          }
+                          return await hasOpenCarrier(tabID: tabID) && !hasPreparedNow
                       }
                   ) == .routed else { return }
-            let final = live(sessionID)
+            let final = await live(sessionID)
+            let finalAgrees = await carriers().agrees
+            let finalOpenCarrier = await hasOpenCarrier(tabID: tabID, presenter: window)
+            let finalState = await window.agentModeViewModel.runtimeHost.w25SessionHydrationState(forTabID: tabID)
+            let deletionInProgress = await AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
             let directReady = showing(window) && window.promptManager.activeComposeTabID == tabID
-                && carriers().agrees(sessionID: sessionID, workspaceID: id) && hasOpenCarrier(tabID: tabID, presenter: window)
-                && window.agentModeViewModel.sessions[tabID].map {
-                    $0.activeAgentSessionID == sessionID && $0.hasLoadedPersistedState && !$0.bindingTransitionInProgress
-                } == true && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
-            guard directReady || (final.count == 1 && final.first?.windowID == window.windowID && final.first?.tabID == tabID
-                && final.first?.eligibilityInput.hasLoadedPersistedState == true && final.first?.bindingTransitionInProgress == false
-                && final.first?.isDeletionInProgress == false) else { return }
-            focus(window, tabID: tabID)
+                && finalAgrees && finalOpenCarrier
+                && finalState.map {
+                    $0.activeSessionID == sessionID && $0.hasLoadedPersistedState && !$0.bindingTransitionInProgress
+                } == true && !deletionInProgress
+            guard directReady || (
+                final.count == 1 && Self.presents(window, routeID: final.first?.windowID) && final.first?.tabID == tabID
+                    && final.first?.eligibilityInput.hasLoadedPersistedState == true && final.first?.bindingTransitionInProgress == false
+                    && final.first?.isDeletionInProgress == false
+            ) else { return }
+            await focus(window, tabID: tabID)
         }
         /// When only one window has this chat in an open tab, act like a click on that tab: raise the
         /// window and show the tab loading, instead of reading the chat before anything changes.
         func openUnloadedTab() async -> Bool {
-            guard available(), let (window, tabID) = unloadedOpenTab(workspaceID: id, sessionID: sessionID) else { return false }
+            guard available(), let (window, tabID) = await unloadedOpenTab(workspaceID: id, sessionID: sessionID) else { return false }
             let vm = window.agentModeViewModel
-            if vm.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+            if let prepared = vm.preparedSessionRuntimes, await prepared.hasPreparedRuntime(sessionID) {
                 await navigateExact(window, tabID: tabID)
                 return true
             }
@@ -643,8 +679,9 @@ final class AppDeepLinkRouter {
             }
             let session = await vm.ensureSessionReady(tabID: tabID, expectedWorkspaceID: id)
             guard showing(window), window.promptManager.activeComposeTabID == tabID else { return true }
-            if session.activeAgentSessionID == sessionID, session.hasLoadedPersistedState, session.permitsBoundOperationAndSave {
-                focus(window, tabID: tabID, isRaised: true)
+            let hydrationState = await vm.runtimeHost.w25SessionHydrationState(for: session)
+            if hydrationState.activeSessionID == sessionID, hydrationState.hasLoadedPersistedState, hydrationState.permitsBoundOperationAndSave {
+                await focus(window, tabID: tabID, isRaised: true)
             } else if vm.ui.sharedSession.current == nil {
                 window.workspaceManager.setPendingWorkspaceSwitchBlockedNotice(.init(
                     title: "Couldn\u{2019}t Open Chat",
@@ -654,28 +691,32 @@ final class AppDeepLinkRouter {
             return true
         }
         func navigateLive() async -> Bool {
-            guard available(), carriers().agrees(sessionID: sessionID, workspaceID: id) else { return true }
+            guard available() else { return true }
+            guard await carriers().agrees else { return true }
             trace.mark(.matchStart)
-            let matches = live(sessionID)
+            let matches = await live(sessionID)
             trace.mark(.matchEnd)
             guard !matches.isEmpty else { return false }
             guard matches.count == 1, let match = matches.first,
-                  let window = windowStatesManager.allWindows.first(where: { $0.windowID == match.windowID }) else { return true }
+                  let window = self.window(presenting: match.windowID, workspaceID: id) else { return true }
             guard showing(window), !match.isDeletionInProgress, !match.bindingTransitionInProgress,
-                  isReady(window), showing(window), hasOpenCarrier(tabID: match.tabID, presenter: match.eligibilityInput.hasLoadedPersistedState ? window : nil) else { return true }
+                  isReady(window), showing(window),
+                  await hasOpenCarrier(tabID: match.tabID, presenter: match.eligibilityInput.hasLoadedPersistedState ? window : nil)
+            else { return true }
             if !match.eligibilityInput.hasLoadedPersistedState {
                 // A restored but unhydrated tab is already the exact carrier; do not redirect it.
                 await navigateExact(window, tabID: match.tabID)
                 return true
             }
             await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: live, isAvailable: {
-                $0.windowID == window.windowID && $0.workspaceID == id && showing(window) && hasOpenCarrier(tabID: match.tabID, presenter: window)
+                guard Self.presents(window, routeID: $0.windowID), $0.workspaceID == id, showing(window) else { return false }
+                return await hasOpenCarrier(tabID: match.tabID, presenter: window)
             }, prepareNavigation: { target in
                 if window.promptManager.activeComposeTabID != target.tabID {
                     await window.promptManager.switchComposeTab(target.tabID, trace: trace)
                 }
             }, navigate: { target in
-                focus(window, tabID: target.tabID)
+                await focus(window, tabID: target.tabID)
             })
             return true
         }
@@ -703,8 +744,9 @@ final class AppDeepLinkRouter {
         if showingWindows.count == 1, let sole = showingWindows.first, isReady(sole),
            let active = sole.workspaceManager.activeWorkspace, !active.composeTabsDecodeWasLossy,
            let stash = active.stashedTabs.first(where: { $0.tab.activeAgentSessionID == sessionID }),
-           active.stashedTabs.count(where: { $0.id == stash.id }) == 1, hasOpenCarrier(tabID: stash.tab.id),
-           !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+           active.stashedTabs.count(where: { $0.id == stash.id }) == 1,
+           await hasOpenCarrier(tabID: stash.tab.id),
+           await !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
         {
             await navigateExact(sole, tabID: stash.tab.id)
             return
@@ -716,7 +758,7 @@ final class AppDeepLinkRouter {
             sessionID: sessionID, workspaces: [workspace],
             readRecord: { try await AgentSessionDataService.shared.metadataRecordForSessionID($0, for: $1) },
             currentMetadata: { _ in nil }, currentWorkspace: { _ in workspace },
-            isAvailable: available, isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
+            isAvailable: { !Task.isCancelled }, isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
         )
         trace.mark(.savedLookupEnd)
         guard available() else { return }
@@ -726,7 +768,7 @@ final class AppDeepLinkRouter {
               Self.matchesSavedCarrier(target, in: current), available() else { return }
         if await navigateLive() { return }
 
-        let claim = claimLink(workspace: current, windowID: route.windowID, tabID: target.tab.id, sessionID: sessionID)
+        let claim = await claimLink(workspace: current, windowID: route.windowID, tabID: target.tab.id, sessionID: sessionID)
         if case .refused = claim { return }
         if case let .selected(window) = claim {
             guard available(), let latest = await canonicalWorkspace(), Self.matchesSavedCarrier(target, in: latest), showing(window) else { return }
@@ -744,7 +786,7 @@ final class AppDeepLinkRouter {
         if let existing = matchingWindow() {
             window = existing
         } else {
-            guard case .absent = claim, !windowStatesManager.allWindows.contains(where: showing) else { return }
+            guard case .absent = claim, windowStatesManager.findWindowState(showing: id) == nil else { return }
             // A catalog match is not permission to replace the workspace in an existing scene.
             trace.mark(.openStart)
             guard let opened = try? await windowStatesManager.openNewMainWindow(matchingRestoreWorkspaceID: id) else { return }
@@ -763,8 +805,8 @@ final class AppDeepLinkRouter {
             } else {
                 guard opened.workspaceManager.activeWorkspace == nil,
                       let latest = await canonicalWorkspace(), eligible(opened),
-                      Self.matchesSavedCarrier(target, in: latest),
-                      carriers().agrees(sessionID: sessionID, workspaceID: id),
+                      Self.matchesSavedCarrier(target, in: latest) else { return }
+                guard await carriers().agrees,
                       opened.workspaceManager.activeWorkspace == nil,
                       !windowStatesManager.allWindows.contains(where: showing) else { return }
                 trace.mark(.switchStart)
@@ -785,7 +827,7 @@ final class AppDeepLinkRouter {
     }
 
     /// The one open tab, in the one window showing the project, that names a chat this window has not loaded.
-    private func unloadedOpenTab(workspaceID: UUID, sessionID: UUID) -> (window: WindowState, tabID: UUID)? {
+    private func unloadedOpenTab(workspaceID: UUID, sessionID: UUID) async -> (window: WindowState, tabID: UUID)? {
         let open = windowStatesManager.allWindows.filter { !$0.isClosing }
         let windows = open.filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
         guard windows.count == 1, let window = windows.first, isReady(window), !window.hasUnfinishedRestoreExecution else { return nil }
@@ -793,24 +835,23 @@ final class AppDeepLinkRouter {
         guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
               let workspace = manager.activeWorkspace, !workspace.composeTabsDecodeWasLossy,
               let tabID = workspace.composeTabs.first(where: { $0.activeAgentSessionID == sessionID })?.id,
-              (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).count(where: { $0.id == tabID || $0.activeAgentSessionID == sessionID }) == 1,
-              AgentSessionCarrierResolver.capture(windows: open, sessionIDs: [sessionID], includeRuntimeOwners: true)
-              .agrees(sessionID: sessionID, workspaceID: workspaceID),
-              !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) else { return nil }
-        if vm.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+              (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).count(where: { $0.id == tabID || $0.activeAgentSessionID == sessionID }) == 1 else { return nil }
+        guard await AgentSessionCarrierResolver.judge(windows: open, sessionID: sessionID, workspaceID: workspaceID).agrees,
+              await !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) else { return nil }
+        if let prepared = vm.preparedSessionRuntimes, await prepared.hasPreparedRuntime(sessionID) {
             // The live chat must belong to this tab. Otherwise the slower routes check its saved file.
             return AgentWindowSessionProjection.canPresent(vm, tabID: tabID, expectedSessionID: sessionID) ? (window, tabID) : nil
         }
-        if let session = vm.sessions[tabID] {
+        if let state = await vm.runtimeHost.w25SessionHydrationState(forTabID: tabID) {
             // Only the slower routes retry an interrupted load.
-            guard session.activeAgentSessionID == sessionID, !session.hasLoadedPersistedState, !session.bindingTransitionInProgress,
-                  !session.qualifiedRestorationReadiness.isInterrupted else { return nil }
+            guard state.activeSessionID == sessionID, !state.hasLoadedPersistedState, !state.bindingTransitionInProgress,
+                  !state.isInterruptedRestoration else { return nil }
         }
         return (window, tabID)
     }
 
-    private static func matchesSavedCarrier(_ target: AgentSavedSessionTargetLoader.Target, in workspace: WorkspaceModel) -> Bool {
-        guard !workspace.composeTabsDecodeWasLossy, AgentSavedSessionTargetLoader.sameStorage(target.workspace, workspace),
+    private nonisolated static func matchesSavedCarrier(_ target: AgentSavedSessionTargetLoader.Target, in workspace: WorkspaceModel) -> Bool {
+        guard !workspace.composeTabsDecodeWasLossy, AgentSessionRuntimeHost.w25SameWorkspaceStorage(target.workspace, workspace),
               let tab = target.carrier(in: workspace) else { return false }
         if let stash = target.stashedTabID, workspace.stashedTabs.count(where: { $0.id == stash }) != 1 { return false }
         return tab.activeAgentSessionID == target.tab.activeAgentSessionID
@@ -835,19 +876,37 @@ final class AppDeepLinkRouter {
         guard let session = route.sessionID, target.promptManager.activeComposeTabID == tab, manager.activeWorkspace?.activeComposeTabID == tab,
               vm.isAgentSessionDisplayed(tabID: tab, sessionID: session), vm.isActiveTranscriptPresentationHydrated(for: tab),
               vm.activeSessionLoadInProgressTabID != tab, !vm.isAwaitingWorkspaceAdoption,
-              vm.preparedSessionRuntimes?.hasPreparedRuntime(session) != true,
+              vm.ui.sharedSession.current == nil, vm.ui.sharedSession.unavailableTabID != tab,
               let carrier = manager.uniqueSessionCarrier(tabID: tab), carrier.workspaceID == id,
               carrier.stashedTabID == nil, carrier.tab.activeAgentSessionID == session,
               manager.sessionCarriers(sessionIDs: [session]).count == 1,
               vm.ownerValidatedSessionIndex[session]?.tabID == tab,
-              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: id, sessionID: session),
-              writer.session === vm.sessions[tab], let query = writer.query(), query.commandRejection == nil,
-              writer.session.hasLoadedPersistedState, vm.ui.composer.props.currentTabID == tab,
-              let submit = vm.ui.composer.props.submitTarget, submit.tabID == tab, submit.expectedWriterIdentity == writer.identity,
-              submit.expectedSourceTabSessionIdentity == ObjectIdentifier(writer.session),
-              vm.activeTranscriptPresentation.hydratedPersistentBinding == writer.session.persistentSessionBindingIdentity,
-              vm.activeTranscriptPresentation.hydratedBindingTransitionGeneration == writer.session.bindingTransitionGeneration
+              let composerSnapshot = vm.composerSessionSnapshot(for: tab),
+              composerSnapshot.isOwnedByCurrentViewModel,
+              !composerSnapshot.bindingTransitionInProgress,
+              composerSnapshot.operationAdmissionFailureMessage == nil,
+              vm.ui.composer.props.currentTabID == tab,
+              let submit = vm.ui.composer.props.submitTarget, submit.tabID == tab,
+              submit.expectedSourceAgentSessionID == session,
+              submit.expectedWriterIdentity?.scopeID == vm.runtimeSessionStore.id,
+              submit.expectedWriterIdentity?.workspaceID == id,
+              let hydratedBinding = vm.activeTranscriptPresentation.hydratedPersistentBinding,
+              hydratedBinding == submit.expectedPersistentBindingIdentity,
+              vm.activeTranscriptPresentation.hydratedBindingTransitionGeneration == submit.expectedBindingTransitionGeneration
         else { return nil }
+        let directory = AgentSessionRuntimeStore.shared.directory
+        if let entry = directory.uniqueEntry(forSessionID: session, workspaceID: id) {
+            guard entry.scopeID == vm.runtimeSessionStore.id,
+                  entry.tabID == tab,
+                  entry.hasLoadedPersistedState,
+                  entry.incarnationID == submit.expectedWriterIdentity?.incarnationID,
+                  entry.bindingTransitionGeneration == submit.expectedBindingTransitionGeneration
+            else { return nil }
+        } else if directory.entries(forSessionID: session).contains(where: {
+            $0.scopeID != vm.runtimeSessionStore.id || $0.isConflicting
+        }) {
+            return nil
+        }
         return target
     }
 
@@ -922,7 +981,7 @@ final class AppDeepLinkRouter {
     ) async {
         // A link that names one unloaded chat exactly must not wait here for that chat before it raises the window.
         if revealed == nil, let sourceURL, let sessionID = route.sessionID, windowStatesManager.hasLinkDestination,
-           let tab = unloadedOpenTab(workspaceID: route.workspaceID, sessionID: sessionID), tab.tabID == route.tabID,
+           let tab = await unloadedOpenTab(workspaceID: route.workspaceID, sessionID: sessionID), tab.tabID == route.tabID,
            let components = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false),
            let lookup = AgentSessionLookupDeepLinkRoute(components, opensWorkspace: true)
         {
@@ -964,22 +1023,21 @@ final class AppDeepLinkRouter {
             }
         }
         func isShowing(_ window: WindowState) -> Bool {
-            !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
-                && window.workspaceManager.activeWorkspaceSwitch == nil && window.workspaceManager.activeWorkspaceID == id
+            window.isSettledShowingWorkspace(id)
         }
-        func matchingWindow() -> WindowState? {
-            guard let window = matchingWorkspaceWindow(), presence == nil || displaysRoute(window) else { return nil }
+        func matchingWindow() async -> WindowState? {
+            guard let window = await matchingWorkspaceWindow(), presence == nil || displaysRoute(window) else { return nil }
             return window
         }
-        func matchingWorkspaceWindow() -> WindowState? {
+        func matchingWorkspaceWindow() async -> WindowState? {
             trace.mark(.matchStart)
             defer { trace.mark(.matchEnd) }
             guard !windowStatesManager.isLoadingWindowRestoreSnapshot else { return nil }
             if let sessionID = route.sessionID, let tabID = route.tabID {
-                let census = AgentSessionCarrierResolver.capture(
-                    windows: windowStatesManager.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                let evidence = await AgentSessionCarrierResolver.judge(
+                    windows: windowStatesManager.allWindows, sessionID: sessionID, workspaceID: id, tabID: tabID
                 )
-                if let owner = census.presenter(sessionID: sessionID, workspaceID: id, tabID: tabID),
+                if let owner = evidence.presenter,
                    isShowing(owner.location.window), !owner.location.window.hasUnfinishedRestoreExecution
                 {
                     return owner.location.window
@@ -1017,7 +1075,7 @@ final class AppDeepLinkRouter {
             outcome = .immediateDone
             guard let tab = route.tabID else { return }
             guard Self.displayedWorkspace(route, windows: windowStatesManager.allWindows) === revealed,
-                  !revealed.promptManager.isSwitchingComposeTab, matchingWindow() === revealed
+                  !revealed.promptManager.isSwitchingComposeTab, await matchingWindow() === revealed
             else {
                 outcome = .stale
                 return
@@ -1027,13 +1085,13 @@ final class AppDeepLinkRouter {
             return
         }
         guard let workspace = await resolve() else { return }
-        claim = claimLink(workspace: workspace, windowID: nil, tabID: route.tabID, sessionID: route.sessionID)
+        claim = await claimLink(workspace: workspace, windowID: nil, tabID: route.tabID, sessionID: route.sessionID)
         if case .refused = claim { return }
         if case .selected = claim, await resolve() == nil { return }
         // A window opened only for this presence reveal, until it has shown the chat.
         var unshown: WindowState?
         await Self.routeWorkspaceTarget(resolve: { workspace }, matchingWindow: matchingWindow, open: { (workspace: WorkspaceModel) -> WindowState? in
-            guard case .absent = claim, !isTaken() else { return nil }
+            guard case .absent = claim, windowStatesManager.findWindowState(showing: id) == nil else { return nil }
             trace.mark(.openStart)
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
                 matchingRestoreWorkspaceID: id, admitDispatch: isCurrent
@@ -1047,7 +1105,7 @@ final class AppDeepLinkRouter {
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             trace.mark(.restoreEnd)
             guard isCurrent(), !opened.isClosing, windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
-            if let existing = matchingWindow() {
+            if let existing = await matchingWindow() {
                 claimed = existing === opened
                 return existing
             }
@@ -1138,14 +1196,14 @@ final class AppDeepLinkRouter {
     }
 
     static func routeWorkspaceTarget<Workspace, Window>(
-        resolve: () async -> Workspace?, matchingWindow: () -> Window?,
+        resolve: () async -> Workspace?, matchingWindow: () async -> Window?,
         waitForRestore: () async -> Bool = { false },
         open: (Workspace) async -> Window?, show: (Window) async -> Void
     ) async {
         guard let workspace = await resolve(), !Task.isCancelled else { return }
-        var existing = matchingWindow()
+        var existing = await matchingWindow()
         if existing == nil, await waitForRestore() {
-            existing = matchingWindow()
+            existing = await matchingWindow()
         }
         guard !Task.isCancelled else { return }
         if let existing {
@@ -1183,19 +1241,17 @@ final class AppDeepLinkRouter {
                   ), workspace.id == route.workspaceID, workspace.consolidatedIntoWorkspaceID == nil else { return nil }
             return workspace
         }
-        return await Self.routeAgentSessionTarget(route, candidates: { () -> [AgentSessionCandidate<WindowState>] in
+        return await Self.routeAgentSessionTarget(route, candidates: { () async -> [AgentSessionCandidate<WindowState>] in
             guard !self.windowStatesManager.isTerminating else { return [] }
             let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }
             // A notification's window is a hint. Resolve the exact live binding
             // before focusing or switching anything, including after a catalog await.
             if let sessionID = route.sessionID {
-                let evidence = AgentSessionCarrierResolver.capture(
-                    windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                let evidence = await AgentSessionCarrierResolver.judge(
+                    windows: windows, sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
                 )
-                guard evidence.agrees(sessionID: sessionID, workspaceID: route.workspaceID) else { return [] }
-                if let owner = evidence.presenter(
-                    sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
-                ) {
+                guard evidence.agrees else { return [] }
+                if let owner = evidence.presenter {
                     let window = owner.location.window
                     let manager = window.workspaceManager
                     guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
@@ -1237,11 +1293,11 @@ final class AppDeepLinkRouter {
 
     static func routeAgentSessionTarget<Window>(
         _ route: AgentSessionDeepLinkRoute,
-        candidates: () -> [AgentSessionCandidate<Window>],
+        candidates: () async -> [AgentSessionCandidate<Window>],
         resolveWorkspace: () async -> WorkspaceModel?,
         navigate: (Window, WorkspaceModel) async -> AgentSessionRouteResult
     ) async -> AgentSessionRouteResult {
-        var snapshot = candidates()
+        var snapshot = await candidates()
         var readWorkspace = false
         var workspace: WorkspaceModel?
         while !Task.isCancelled {
@@ -1275,7 +1331,7 @@ final class AppDeepLinkRouter {
             }
             workspace = await resolveWorkspace()
             readWorkspace = true
-            snapshot = candidates()
+            snapshot = await candidates()
         }
         return .workspaceUnavailable
     }
@@ -1466,11 +1522,11 @@ final class AppDeepLinkRouter {
         generation: UInt64
     ) async -> SpotlightRouteOutcome {
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
-        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
         }
-        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
             return .blockedByDeletion
         }
 
@@ -1483,11 +1539,11 @@ final class AppDeepLinkRouter {
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
         attachSpotlightWorkspaceSwitchObservers(for: generation)
-        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
         }
-        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
             return .blockedByDeletion
         }
 
@@ -1507,13 +1563,11 @@ final class AppDeepLinkRouter {
         }
 
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let census = AgentSessionCarrierResolver.capture(
-            windows: liveWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: true
+        let evidence = await AgentSessionCarrierResolver.judge(
+            windows: liveWindows, sessionID: sessionID, workspaceID: workspaceID
         )
 
-        if let presenter = census.presenter(sessionID: sessionID, workspaceID: workspaceID) {
+        if let presenter = evidence.presenter {
             // Writer lives in a different scene or tab: this hit is stale and must not reveal anything.
             guard presenter.location.window === targetWindow,
                   presenter.location.window.sceneID == sceneID,
@@ -1535,61 +1589,38 @@ final class AppDeepLinkRouter {
         }
 
         // Empty live presenter: verify uncontested open binding + writer absence or own unhydrated runtime.
-        let physical = AgentSessionCarrierResolver.capture(
-            windows: liveWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: false
+        let physical = await AgentSessionCarrierResolver.judge(
+            windows: liveWindows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
         )
-        guard physical.agrees(sessionID: sessionID, workspaceID: workspaceID),
-              !physical.replicatedSessionIDs.contains(sessionID),
-              physical.rows.count == 1,
-              physical.rows[0].window === targetWindow,
-              physical.rows[0].tab.id == tabID,
-              physical.rows[0].stashedTabID == nil
+        guard physical.agrees,
+              !physical.census.replicatedSessionIDs.contains(sessionID),
+              physical.census.rows.count == 1,
+              physical.census.rows[0].window === targetWindow,
+              physical.census.rows[0].tab.id == tabID,
+              physical.census.rows[0].stashedTabID == nil
         else {
             return .ambiguous
         }
 
-        guard !windowStatesManager.hasPreparedRuntime(sessionID),
-              targetWindow.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
-        else {
-            return .unavailable
-        }
+        let hasManagerPrepared = await windowStatesManager.hasPreparedRuntime(sessionID)
+        let hasWindowPrepared = if let prepared = targetWindow.agentModeViewModel.preparedSessionRuntimes {
+            await prepared.hasPreparedRuntime(sessionID)
+        } else { false }
+        guard !hasManagerPrepared, !hasWindowPrepared else { return .unavailable }
 
-        switch windowStatesManager.agentRuntimeStore.resolveWriter(sessionID: sessionID) {
-        case .unavailable(.absent):
-            if let existing = targetWindow.agentModeViewModel.sessions[tabID] {
-                guard !existing.bindingTransitionInProgress,
-                      !existing.hasLoadedPersistedState,
-                      existing.activeAgentSessionID == nil || existing.activeAgentSessionID == sessionID
-                else { return .unavailable }
-            }
-        case let .unique(writer):
-            guard writer.identity.workspaceID == workspaceID,
-                  writer.session.tabID == tabID,
-                  targetWindow.agentModeViewModel.sessions[tabID] === writer.session,
-                  !writer.session.hasLoadedPersistedState
-            else {
-                if targetWindow.agentModeViewModel.sessions[tabID] !== writer.session {
-                    reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
-                    return .stale
-                }
-                return .unavailable
-            }
-        case .unavailable(.unscopedBinding):
-            guard let local = targetWindow.agentModeViewModel.sessions[tabID],
-                  local.activeAgentSessionID == sessionID,
-                  !local.hasLoadedPersistedState,
-                  !local.bindingTransitionInProgress,
-                  !liveWindows.contains(where: {
-                      $0 !== targetWindow && !$0.agentModeViewModel.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty
-                  })
-            else { return .unavailable }
-        case .unavailable(.bindingTransition):
-            // A competing hydration is already in progress before our route started.
-            return .unavailable
-        case .conflicting:
-            return .ambiguous
+        switch await windowStatesManager.agentRuntimeStore.w25EvaluateSpotlightPreHydration(
+            sessionID: sessionID,
+            workspaceID: workspaceID,
+            tabID: tabID,
+            targetScope: targetWindow.agentModeViewModel.runtimeSessionStore,
+            otherScopes: liveWindows.filter { $0 !== targetWindow }.map(\.agentModeViewModel.runtimeSessionStore)
+        ) {
+        case .proceed: break
+        case .stale:
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        case .unavailable: return .unavailable
+        case .ambiguous: return .ambiguous
         }
 
         #if DEBUG
@@ -1606,46 +1637,40 @@ final class AppDeepLinkRouter {
             focusIntent: .preservesLiveText,
             lookupIsCurrent: { [weak self, weak targetWindow] in
                 guard let self, let targetWindow else { return false }
-                return isSpotlightHydrationCurrent(
-                    generation: generation,
-                    targetWindow: targetWindow,
-                    originalWorkspace: originalWorkspace,
-                    sceneID: sceneID,
-                    workspaceID: workspaceID,
-                    tabID: tabID,
-                    sessionID: sessionID
+                return isSpotlightHydrationCurrentSync(
+                    generation: generation, targetWindow: targetWindow, originalWorkspace: originalWorkspace,
+                    sceneID: sceneID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
+                )
+            },
+            lookupIsCurrentAsync: { [weak self, weak targetWindow] in
+                guard let self, let targetWindow else { return false }
+                return await isSpotlightHydrationCurrent(
+                    generation: generation, targetWindow: targetWindow, originalWorkspace: originalWorkspace,
+                    sceneID: sceneID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
                 )
             }
         )
 
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
-        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
         }
-        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
             return .blockedByDeletion
         }
 
+        let currentActiveSessionID = await targetWindow.agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tabID)
+        let hasExactBinding = hasExactOpenSpotlightBinding(
+            in: targetWindow, sceneID: sceneID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
+        )
         guard routeResult == .routed,
               eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
-              hasExactOpenSpotlightBinding(
-                  in: targetWindow,
-                  sceneID: sceneID,
-                  workspaceID: workspaceID,
-                  tabID: tabID,
-                  sessionID: sessionID
-              ),
+              hasExactBinding,
               targetWindow.promptManager.activeComposeTabID == tabID,
-              targetWindow.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
+              currentActiveSessionID == sessionID
         else {
-            if !hasExactOpenSpotlightBinding(
-                in: targetWindow,
-                sceneID: sceneID,
-                workspaceID: workspaceID,
-                tabID: tabID,
-                sessionID: sessionID
-            ) {
+            if !hasExactBinding {
                 reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
                 return .stale
             }
@@ -1653,21 +1678,17 @@ final class AppDeepLinkRouter {
         }
 
         let finalWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let finalCensus = AgentSessionCarrierResolver.capture(
-            windows: finalWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: true
+        let finalEvidence = await AgentSessionCarrierResolver.judge(
+            windows: finalWindows, sessionID: sessionID, workspaceID: workspaceID, tabID: tabID
         )
-        guard let finalPresenter = finalCensus.presenter(
-            sessionID: sessionID,
-            workspaceID: workspaceID,
-            tabID: tabID
-        ),
-            finalPresenter.location.window === targetWindow,
-            finalPresenter.location.window.sceneID == sceneID,
-            finalPresenter.session.hasLoadedPersistedState,
-            !finalPresenter.session.bindingTransitionInProgress
-        else {
+        guard let finalPresenter = finalEvidence.presenter,
+              finalPresenter.location.window === targetWindow,
+              finalPresenter.location.window.sceneID == sceneID
+        else { return .unavailable }
+        let finalHydration = await targetWindow.agentModeViewModel.runtimeHost.w25SessionHydrationState(
+            for: finalPresenter.session
+        )
+        guard finalHydration.hasLoadedPersistedState, !finalHydration.bindingTransitionInProgress else {
             return .unavailable
         }
 
@@ -1690,42 +1711,38 @@ final class AppDeepLinkRouter {
     ) async -> SpotlightRouteOutcome {
         var didReveal = false
 
-        func resolvePresenterCandidates(_ targetSessionID: UUID) -> [AgentSessionLinkEndpointCandidate] {
+        func isBindingCurrent(_ targetSessionID: UUID = sessionID) async -> Bool {
             guard isSpotlightRequestCurrent(generation),
-                  !spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: targetSessionID),
-                  !spotlightDeletionRegistry.isDeletionInProgress(sessionID: targetSessionID),
+                  await !spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: targetSessionID),
+                  await !spotlightDeletionRegistry.isDeletionInProgress(sessionID: targetSessionID),
                   eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
                   hasExactOpenSpotlightBinding(
-                      in: targetWindow,
-                      sceneID: sceneID,
-                      workspaceID: workspaceID,
-                      tabID: tabID,
-                      sessionID: targetSessionID
+                      in: targetWindow, sceneID: sceneID, workspaceID: workspaceID,
+                      tabID: tabID, sessionID: targetSessionID
                   )
-            else { return [] }
+            else { return false }
+            return true
+        }
+
+        func resolvePresenterCandidates(_ targetSessionID: UUID) async -> [AgentSessionLinkEndpointCandidate] {
+            guard await isBindingCurrent(targetSessionID) else { return [] }
             let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-            let snapshot = AgentSessionCarrierResolver.capture(
-                windows: liveWindows,
-                sessionIDs: [targetSessionID],
-                includeRuntimeOwners: true
+            let evidence = await AgentSessionCarrierResolver.judge(
+                windows: liveWindows, sessionID: targetSessionID, workspaceID: workspaceID, tabID: tabID
             )
-            guard let presenter = snapshot.presenter(
-                sessionID: targetSessionID,
-                workspaceID: workspaceID,
-                tabID: tabID
-            ),
-                presenter.location.window === targetWindow,
-                presenter.location.window.sceneID == sceneID
+            guard let presenter = evidence.presenter,
+                  presenter.location.window === targetWindow,
+                  presenter.location.window.sceneID == sceneID
             else { return [] }
+            if let liveSnapshot = await targetWindow.agentModeViewModel.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+                targetWindow.agentModeViewModel.w25_applyTabSessionSnapshot(liveSnapshot)
+            }
             let candidates = targetWindow.agentModeViewModel.agentSessionLinkCandidates(
-                forSessionIDs: [targetSessionID],
-                includeLocation: false
+                forSessionIDs: [targetSessionID], includeLocation: false
             )[targetSessionID] ?? []
             return candidates.filter {
-                $0.windowID == targetWindow.windowID
-                    && $0.workspaceID == workspaceID
-                    && $0.tabID == tabID
-                    && $0.sessionID == targetSessionID
+                Self.presents(targetWindow, routeID: $0.windowID) && $0.workspaceID == workspaceID
+                    && $0.tabID == tabID && $0.sessionID == targetSessionID
             }
         }
 
@@ -1733,50 +1750,16 @@ final class AppDeepLinkRouter {
             sessionID: sessionID,
             resolve: resolvePresenterCandidates,
             isAvailable: { candidate in
-                self.isSpotlightRequestCurrent(generation)
-                    && !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID)
-                    && !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID)
-                    && self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow
-                    && self.hasExactOpenSpotlightBinding(
-                        in: targetWindow,
-                        sceneID: sceneID,
-                        workspaceID: workspaceID,
-                        tabID: tabID,
-                        sessionID: sessionID
-                    )
-                    && candidate.windowID == targetWindow.windowID
-                    && candidate.workspaceID == workspaceID
-                    && candidate.tabID == tabID
-                    && candidate.sessionID == sessionID
+                guard await isBindingCurrent() else { return false }
+                return Self.presents(targetWindow, routeID: candidate.windowID) && candidate.workspaceID == workspaceID
+                    && candidate.tabID == tabID && candidate.sessionID == sessionID
             },
             prepareNavigation: { route in
-                guard self.isSpotlightRequestCurrent(generation),
-                      !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
-                      !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
-                      self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
-                      self.hasExactOpenSpotlightBinding(
-                          in: targetWindow,
-                          sceneID: sceneID,
-                          workspaceID: workspaceID,
-                          tabID: tabID,
-                          sessionID: sessionID
-                      )
-                else { return }
+                guard await isBindingCurrent() else { return }
                 #if DEBUG
                     if let hook = self.test_spotlightBeforeTabSwitchHook {
                         await hook(itemID)
-                        guard self.isSpotlightRequestCurrent(generation),
-                              !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
-                              !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
-                              self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
-                              self.hasExactOpenSpotlightBinding(
-                                  in: targetWindow,
-                                  sceneID: sceneID,
-                                  workspaceID: workspaceID,
-                                  tabID: tabID,
-                                  sessionID: sessionID
-                              )
-                        else { return }
+                        guard await isBindingCurrent() else { return }
                     }
                 #endif
                 if targetWindow.promptManager.activeComposeTabID != route.tabID {
@@ -1784,19 +1767,9 @@ final class AppDeepLinkRouter {
                 }
             },
             navigate: { _ in
-                guard self.isSpotlightRequestCurrent(generation),
-                      !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
-                      !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
-                      self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
-                      self.hasExactOpenSpotlightBinding(
-                          in: targetWindow,
-                          sceneID: sceneID,
-                          workspaceID: workspaceID,
-                          tabID: tabID,
-                          sessionID: sessionID
-                      ),
+                guard await isBindingCurrent(),
                       targetWindow.promptManager.activeComposeTabID == tabID,
-                      targetWindow.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
+                      await targetWindow.agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tabID) == sessionID
                 else { return }
                 self.revealSpotlightTargetWindow(targetWindow, workspaceID: workspaceID, tabID: tabID)
                 didReveal = true
@@ -1805,19 +1778,15 @@ final class AppDeepLinkRouter {
 
         if didReveal { return .revealed }
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
-        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
         }
-        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+        if await spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
             return .blockedByDeletion
         }
         if !hasExactOpenSpotlightBinding(
-            in: targetWindow,
-            sceneID: sceneID,
-            workspaceID: workspaceID,
-            tabID: tabID,
-            sessionID: sessionID
+            in: targetWindow, sceneID: sceneID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
         ) {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
@@ -1875,7 +1844,7 @@ final class AppDeepLinkRouter {
             && carriers[0].tab.activeAgentSessionID == sessionID
     }
 
-    private func isSpotlightHydrationCurrent(
+    private func isSpotlightHydrationCurrentSync(
         generation: UInt64,
         targetWindow: WindowState,
         originalWorkspace: WorkspaceModel,
@@ -1885,11 +1854,47 @@ final class AppDeepLinkRouter {
         sessionID: UUID
     ) -> Bool {
         guard isSpotlightRequestCurrent(generation),
-              !spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
-              !spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
               eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
               let currentWorkspace = targetWindow.workspaceManager.activeWorkspace,
-              AgentSavedSessionTargetLoader.sameStorage(originalWorkspace, currentWorkspace),
+              AgentSessionRuntimeHost.w25SameWorkspaceStorage(originalWorkspace, currentWorkspace),
+              hasExactOpenSpotlightBinding(
+                  in: targetWindow,
+                  sceneID: sceneID,
+                  workspaceID: workspaceID,
+                  tabID: tabID,
+                  sessionID: sessionID
+              )
+        else { return false }
+        let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
+        for window in liveWindows where window !== targetWindow {
+            guard window.workspaceManager.activeWorkspaceID == workspaceID else { continue }
+            guard let workspace = window.workspaceManager.activeWorkspace,
+                  !workspace.composeTabsDecodeWasLossy,
+                  window.workspaceManager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID]).isEmpty
+            else { return false }
+        }
+        let targetScopeID = targetWindow.agentModeViewModel.runtimeSessionStore.id
+        let directory = AgentSessionRuntimeStore.shared.directory
+        return !directory.entries(forSessionID: sessionID).contains {
+            $0.scopeID != targetScopeID || $0.workspaceID != workspaceID || $0.isConflicting
+        }
+    }
+
+    private func isSpotlightHydrationCurrent(
+        generation: UInt64,
+        targetWindow: WindowState,
+        originalWorkspace: WorkspaceModel,
+        sceneID: UUID,
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID
+    ) async -> Bool {
+        guard isSpotlightRequestCurrent(generation),
+              await !spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
+              await !spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
+              eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
+              let currentWorkspace = targetWindow.workspaceManager.activeWorkspace,
+              AgentSessionRuntimeHost.w25SameWorkspaceStorage(originalWorkspace, currentWorkspace),
               hasExactOpenSpotlightBinding(
                   in: targetWindow,
                   sceneID: sceneID,
@@ -1897,56 +1902,34 @@ final class AppDeepLinkRouter {
                   tabID: tabID,
                   sessionID: sessionID
               ),
-              !windowStatesManager.hasPreparedRuntime(sessionID),
-              targetWindow.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
+              await !windowStatesManager.hasPreparedRuntime(sessionID)
         else { return false }
+        if let prepared = targetWindow.agentModeViewModel.preparedSessionRuntimes,
+           await prepared.hasPreparedRuntime(sessionID)
+        {
+            return false
+        }
 
         // Check physical placement separately from writer readiness during hydration.
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let physical = AgentSessionCarrierResolver.capture(
-            windows: liveWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: false
+        let physical = await AgentSessionCarrierResolver.judge(
+            windows: liveWindows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
         )
-        guard physical.agrees(sessionID: sessionID, workspaceID: workspaceID),
-              !physical.replicatedSessionIDs.contains(sessionID),
-              physical.rows.count == 1,
-              physical.rows[0].window === targetWindow,
-              physical.rows[0].tab.id == tabID,
-              physical.rows[0].stashedTabID == nil
+        guard physical.agrees,
+              !physical.census.replicatedSessionIDs.contains(sessionID),
+              physical.census.rows.count == 1,
+              physical.census.rows[0].window === targetWindow,
+              physical.census.rows[0].tab.id == tabID,
+              physical.census.rows[0].stashedTabID == nil
         else { return false }
 
-        switch windowStatesManager.agentRuntimeStore.resolveWriter(sessionID: sessionID) {
-        case .unavailable(.absent):
-            return true
-        case let .unique(writer):
-            return writer.identity.workspaceID == workspaceID
-                && writer.session.tabID == tabID
-                && targetWindow.agentModeViewModel.sessions[tabID] === writer.session
-        case .unavailable(.bindingTransition):
-            // Permit .bindingTransition only for this exact local session with no other claimant.
-            guard let local = targetWindow.agentModeViewModel.sessions[tabID],
-                  local.activeAgentSessionID == sessionID,
-                  local.bindingTransitionInProgress,
-                  local.persistentSessionBindingIdentity?.workspaceID == workspaceID,
-                  !liveWindows.contains(where: {
-                      $0 !== targetWindow && !$0.agentModeViewModel.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty
-                  })
-            else { return false }
-            return true
-        case .unavailable(.unscopedBinding):
-            guard let local = targetWindow.agentModeViewModel.sessions[tabID],
-                  local.activeAgentSessionID == sessionID,
-                  !local.hasLoadedPersistedState,
-                  !local.bindingTransitionInProgress,
-                  !liveWindows.contains(where: {
-                      $0 !== targetWindow && !$0.agentModeViewModel.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty
-                  })
-            else { return false }
-            return true
-        case .conflicting:
-            return false
-        }
+        return await windowStatesManager.agentRuntimeStore.w25EvaluateSpotlightHydrationCurrent(
+            sessionID: sessionID,
+            workspaceID: workspaceID,
+            tabID: tabID,
+            targetScope: targetWindow.agentModeViewModel.runtimeSessionStore,
+            otherScopes: liveWindows.filter { $0 !== targetWindow }.map(\.agentModeViewModel.runtimeSessionStore)
+        )
     }
 
     private func revealSpotlightTargetWindow(

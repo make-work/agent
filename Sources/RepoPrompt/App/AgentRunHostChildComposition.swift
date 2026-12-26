@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -9,11 +11,11 @@ import RepoPromptWorkspaceCore
 
 /// App wiring only. This creates a child route and empty scope; publishing a carrier and
 /// admitting a provider still belong to the exact workspace and session transactions.
-@MainActor
+@AgentSessionActor
 enum AgentRunHostChildComposition {
     static func compose(
         from parent: AgentRunHostAdmission, childSessionID: UUID,
-        displayName: @escaping @MainActor (UUID) -> String
+        displayName: @escaping @AgentSessionActor (UUID) -> String
     ) async throws -> AgentSessionRuntimeHost {
         let folders = try await parent.rootLease()
         guard folders.hasEveryFolder else {
@@ -27,7 +29,11 @@ enum AgentRunHostChildComposition {
               let execution = routeResources.owner.acquire(.execution)
         else { throw MCPFileToolAuthorityFailure.unavailable }
         let route = routeResources.owner.route
-        let settings = environment.modelRouterSettings ?? GlobalSettingsStore.shared
+        let settings: GlobalSettingsStore = if let configured = environment.modelRouterSettings {
+            configured
+        } else {
+            await W25AppHostMainActorBridge.sharedGlobalSettingsStore()
+        }
         let diagnostics = AppAgentSessionLinkCatalogEventSink()
         let perf = AppAgentModePerfRecorder()
         let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
@@ -74,6 +80,7 @@ enum AgentRunHostChildComposition {
             }
             try await parent.requireCurrent()
             try await activation.retainHostFileResources(rootIDs: folders.roots.map(\.id))
+            let skillCatalogEntries = await W25AppHostMainActorBridge.sharedSkillCatalogEntries()
             try child.installHostRunExecution(
                 sessionTitle: { [weak activation, weak child] session in
                     if let activation,
@@ -83,7 +90,8 @@ enum AgentRunHostChildComposition {
                         return title
                     }
                     return displayName(session.tabID)
-                }, settings: settings, perf: perf, diagnostics: diagnostics
+                }, settings: settings, perf: perf, diagnostics: diagnostics,
+                skillCatalogEntries: skillCatalogEntries
             )
             try await child.registerHostCatalog(service: routeResources.transport)
             try await parent.requireCurrent()
@@ -142,9 +150,9 @@ extension AgentRunHostStartTransaction {
         for target: AgentMCPStartWorktreeCoordinator.Request.Target, from source: AgentRunHostAdmission,
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, stopFence: AgentRunStartStopFence,
         expiry: AgentRunStartExpiry? = nil,
-        validatesCarrier: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
+        validatesCarrier: @escaping @AgentSessionActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
         proposedParentID: UUID? = nil,
-        requireTarget: @escaping @MainActor () throws -> Void
+        requireTarget: @escaping @AgentSessionActor () throws -> Void
     ) async throws -> String? {
         let workspace = try await source.canonicalWorkspace()
         let folders = try await source.rootLease()
@@ -189,23 +197,24 @@ extension AgentRunHostStartTransaction {
                 throw MCPError.invalidParams("agent_run.start child worktree bindings conflict with the routed source.")
             }
         }
-        let coordinator = AgentMCPStartWorktreeCoordinator(
-            operationName: "agent_run.start", vcsService: .shared, gitTargetResolver: .init(),
-            startupPhaseEventSink: AppWorktreeStartupPhaseEventSink()
-        )
-        try await coordinator.prepare(request: request, authority: .init(
-            sessionID: command.identity.sessionID, files: lease.resources.files,
-            requireCurrent: requireCurrent, roots: { (fallbackPath, lease.roots) }, primaryRoot: { fallbackPath },
-            bindings: { session.worktreeBindings }, transition: { bindings, context, hints in
+        let currentBindings = OSAllocatedUnfairLock(initialState: session.worktreeBindings)
+        try await W25AppHostMainActorBridge.prepareStartWorktree(
+            request: request,
+            sessionID: command.identity.sessionID,
+            files: lease.resources.files,
+            fallbackPath: fallbackPath,
+            roots: lease.roots,
+            requireCurrent: { try await requireCurrent() },
+            bindings: { currentBindings.withLock { $0 } },
+            transition: { bindings, context, hints in
                 _ = try await host.scope.worktrees.transition(
                     bindings, command: command, intent: .initialSend, startupContext: context,
                     initializationHintsByBindingID: hints, revalidateAuthority: requireCurrent
                 )
-            },
-            // Canonical transitions publish the root projection with the binding. If those
-            // exact roots did not survive, refuse rather than installing an unfenced fallback.
-            materialize: { _ in false }
-        ))
+                let updatedBindings = await session.worktreeBindings
+                currentBindings.withLock { $0 = updatedBindings }
+            }
+        )
         try await requireCurrent()
         return try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(
             bindings: session.worktreeBindings, fallbackWorkspacePath: fallbackPath

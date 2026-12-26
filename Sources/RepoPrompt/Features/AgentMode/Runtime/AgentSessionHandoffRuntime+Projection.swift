@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 extension AgentSessionHandoffRuntime {
-    struct ClaudeOverflowBannerProjection: Equatable, Sendable {
-        enum State: Equatable, Sendable {
+    struct ClaudeOverflowBannerProjection: Equatable {
+        enum State: Equatable {
             case none
             case prepared
             case recovering(holdID: UUID)
@@ -105,7 +106,7 @@ extension AgentSessionHandoffRuntime {
         let sessionObjectID: ObjectIdentifier
         let binding: AgentSessionRestorationBindingToken?
 
-        @MainActor
+        @AgentSessionActor
         func matches(_ session: AgentTabSession) -> Bool {
             session.tabID == tabID
                 && ObjectIdentifier(session) == sessionObjectID
@@ -118,7 +119,7 @@ extension AgentSessionHandoffRuntime {
         presentedPreviewID: UUID?,
         presentedPreview: SessionIdentitySnapshot?,
         backgroundOutcome: SessionIdentitySnapshot?,
-        canDiscard: @MainActor (AgentTabSession) -> Bool
+        canDiscard: @AgentSessionActor (AgentTabSession) -> Bool
     ) -> ProviderSwitchBannerProjection? {
         guard let session = scope?.sessions[tabID] else { return nil }
         let hasPendingDelivery = session.pendingHandoff.providerSwitchDelivery != nil
@@ -229,7 +230,7 @@ extension AgentSessionHandoffRuntime {
     static func awaitProviderSwitchDeadline<Value: Sendable>(
         seconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds,
         expiry: (@Sendable () async -> Void)? = nil,
-        work: @escaping @MainActor () async -> Value
+        work: @escaping @AgentSessionActor () async -> Value
     ) async -> Value? {
         let (stream, continuation) = AsyncStream<Value>.makeStream()
         Task {

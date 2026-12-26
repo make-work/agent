@@ -648,7 +648,7 @@ private struct ChatPresetEditView: View {
     @State private var mode: ChatPresetMode = .chat
     // No copy preset linkage in chat presets
 
-    // New fields for enhanced configuration
+    /// New fields for enhanced configuration
     @State private var fileTreeMode: FileTreeOption = .auto
     /// Retired. Not shown or used, but saved presets keep the value they hold.
     @State private var codeMapUsage: CodeMapUsage = .auto

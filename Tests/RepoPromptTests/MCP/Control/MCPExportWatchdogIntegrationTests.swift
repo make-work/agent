@@ -682,7 +682,7 @@ import XCTest
                     lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime
                 )
                 let manager = fixture.networkManager
-                let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
+                let scopes = await AgentSessionLinkRuntimeBridge.shared.delegationScopes
                 let gate = MCPQueuedPolicyAdmissionGate()
                 var agents: [QueuedSessionAdminAgent] = []
                 var pendingCall: Task<PersistentMCPTestRPCResponse, Error>?
@@ -699,10 +699,12 @@ import XCTest
                     await removalTask?.value
                     for agent in agents {
                         MCPLifecycleDiagnostics.shared.endCapture(connectionID: agent.endpoint.connectionID)
-                        for request in scopes.pendingRequests(forTab: agent.context.tabID, sessionID: agent.sessionID) {
-                            _ = scopes.withdrawRequest(id: request.id, requesterSessionID: agent.sessionID)
+                        await AgentSessionActor.run {
+                            for request in scopes.pendingRequests(forTab: agent.context.tabID, sessionID: agent.sessionID) {
+                                _ = scopes.withdrawRequest(id: request.id, requesterSessionID: agent.sessionID)
+                            }
+                            scopes.revokeAll(involving: agent.sessionID)
                         }
-                        scopes.revokeAll(involving: agent.sessionID)
                         await manager.clearClientConnectionPolicy(
                             for: agent.endpoint.clientName, windowID: agent.host.routeID, runID: agent.runID
                         )
@@ -718,8 +720,10 @@ import XCTest
                     agents.append(a)
                     let b = try await Self.prepareQueuedSessionAdminAgent(fixture, context: fixture.contextB)
                     agents.append(b)
-                    XCTAssertTrue(scopes.pendingRequests(forTab: a.context.tabID, sessionID: a.sessionID).isEmpty)
-                    XCTAssertFalse(scopes.hasLiveScope(grantedTo: a.sessionID))
+                    await AgentSessionActor.run {
+                        XCTAssertTrue(scopes.pendingRequests(forTab: a.context.tabID, sessionID: a.sessionID).isEmpty)
+                        XCTAssertFalse(scopes.hasLiveScope(grantedTo: a.sessionID))
+                    }
                     var scopeID: UUID?
                     if rename {
                         // Cross the real service for the request, then the real card's explicit
@@ -730,11 +734,14 @@ import XCTest
                         ))
                         XCTAssertEqual(requested["result"] as? String, "pending_user_approval")
                         let requestID = try XCTUnwrap((requested["request_id"] as? String).flatMap(UUID.init(uuidString:)))
-                        let grant = try scopes.approve(
-                            requestID: requestID, presentedWindowID: a.context.window.windowID,
-                            presentedTabID: a.context.tabID, presentedSessionID: a.sessionID,
-                            capabilities: [.observe, .organize]
-                        ).get()
+                        let windowID = a.context.window.windowID
+                        let grant = try await AgentSessionActor.run {
+                            try scopes.approve(
+                                requestID: requestID, presentedWindowID: windowID,
+                                presentedTabID: a.context.tabID, presentedSessionID: a.sessionID,
+                                capabilities: [.observe, .organize]
+                            ).get()
+                        }
                         scopeID = grant.id
                     }
                     var arguments = Self.queuedScopeRequestArguments(a, key: "queued-\(UUID())")
@@ -825,11 +832,15 @@ import XCTest
                         removalTask = Task { await manager.debugRemoveConnection(a.endpoint.connectionID) }
                         try await fulfillment(of: [XCTUnwrap(removalStarted)], timeout: 5)
                     case .scopeRevoked:
-                        try scopes.revoke(scopeID: XCTUnwrap(scopeID))
-                        XCTAssertFalse(scopes.hasLiveScope(grantedTo: a.sessionID))
+                        let revokedScopeID = try XCTUnwrap(scopeID)
+                        await AgentSessionActor.run {
+                            scopes.revoke(scopeID: revokedScopeID)
+                            XCTAssertFalse(scopes.hasLiveScope(grantedTo: a.sessionID))
+                        }
                     }
                     if change != .removed {
-                        XCTAssertEqual(a.host.route.runRouteBindings.connectionIDByRunID[a.runID], a.endpoint.connectionID)
+                        let mappedConn = await AgentSessionActor.run { a.host.route.runRouteBindings.connectionIDByRunID[a.runID] }
+                        XCTAssertEqual(mappedConn, a.endpoint.connectionID)
                         let current = await manager.debugRunPolicyState(for: a.runID)
                         XCTAssertEqual(try XCTUnwrap(current).purpose, .agentModeRun)
                     }
@@ -860,7 +871,10 @@ import XCTest
                                 XCTAssertEqual(object["changed_count"] as? Int, 1)
                             } else {
                                 let requestID = try XCTUnwrap((object["request_id"] as? String).flatMap(UUID.init(uuidString:)))
-                                XCTAssertEqual(scopes.pendingRequests(forTab: a.context.tabID, sessionID: a.sessionID).map(\.id), [requestID])
+                                let pendingIDs = await AgentSessionActor.run {
+                                    scopes.pendingRequests(forTab: a.context.tabID, sessionID: a.sessionID).map(\.id)
+                                }
+                                XCTAssertEqual(pendingIDs, [requestID])
                             }
                         }
                     }
@@ -873,9 +887,11 @@ import XCTest
                         XCTAssertEqual(tab.name, change == .unchanged || change == .policyChangedAfterProvider ? "Renamed by admitted policy" : a.originalName, change.rawValue)
                         XCTAssertEqual(tab.activeAgentSessionID, a.sessionID)
                     } else {
-                        XCTAssertFalse(scopes.hasLiveScope(grantedTo: a.sessionID), "Discovery never approves a scope")
-                        if change.rejectsPolicy || change == .removed {
-                            XCTAssertTrue(scopes.pendingRequests(forTab: a.context.tabID, sessionID: a.sessionID).isEmpty, change.rawValue)
+                        await AgentSessionActor.run {
+                            XCTAssertFalse(scopes.hasLiveScope(grantedTo: a.sessionID), "Discovery never approves a scope")
+                            if change.rejectsPolicy || change == .removed {
+                                XCTAssertTrue(scopes.pendingRequests(forTab: a.context.tabID, sessionID: a.sessionID).isEmpty, change.rawValue)
+                            }
                         }
                     }
                     await manager.debugSetAfterConnectionCallPermitAcquiredForTesting(nil)
@@ -895,7 +911,8 @@ import XCTest
                             try Self.toolResultText(read).contains(a.context.sentinel),
                             "\(change.rawValue): policy changes must preserve this connection's allowed reads: \(read.rawJSON)"
                         )
-                        XCTAssertEqual(a.host.route.runRouteBindings.connectionIDByRunID[a.runID], a.endpoint.connectionID)
+                        let connAfterRead = await AgentSessionActor.run { a.host.route.runRouteBindings.connectionIDByRunID[a.runID] }
+                        XCTAssertEqual(connAfterRead, a.endpoint.connectionID)
                     }
                 } catch {
                     failure = error
@@ -945,15 +962,18 @@ import XCTest
             try await activateWorkspace(for: context)
             let vm = window.agentModeViewModel
             let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
-            let host = vm.runtimeHost
-            _ = try XCTUnwrap(host.workspaceActivation)
-            XCTAssertEqual(session.activeAgentSessionID, sessionID)
-            XCTAssertTrue(session.permitsBoundOperationAndSave)
-            XCTAssertEqual(vm.mcpSpawnParentSessionID(sourceTabID: context.tabID), sessionID)
             let runID = UUID()
-            session.installRunID(runID)
-            _ = session.beginRunAttempt(source: "queued policy fixture")
-            session.runState = .running
+            let (host, ownerRoute, originatingContextSource) = try await AgentSessionActor.run {
+                let host = vm.test_runtimeHost
+                _ = try XCTUnwrap(host.workspaceActivation)
+                XCTAssertEqual(session.activeAgentSessionID, sessionID)
+                XCTAssertTrue(session.permitsBoundOperationAndSave)
+                session.installRunID(runID)
+                _ = session.beginRunAttempt(source: "queued policy fixture")
+                session.runState = .running
+                return (host, host.route, host.originatingContextSource)
+            }
+            XCTAssertEqual(vm.mcpSpawnParentSessionID(sourceTabID: context.tabID), sessionID)
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
             let clientName = "queued-policy-\(UUID())"
             let receipt = await fixture.networkManager.installClientConnectionPolicy(
@@ -961,19 +981,19 @@ import XCTest
                 reason: "Queued session administration fixture", ttl: 60,
                 tabID: context.tabID, runID: runID, additionalTools: [], purpose: .agentModeRun,
                 allowsAgentExternalControlTools: true,
-                routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                routingOwner: ownerRoute, originatingContextSource: originatingContextSource
             )
             _ = try XCTUnwrap(receipt)
             let endpoint = try await PersistentMCPTestEndpoint.make(
                 label: "queued-policy", networkManager: fixture.networkManager, clientName: clientName,
                 requiredToolNames: [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
             )
-            XCTAssertEqual(host.route.runRouteBindings.connectionIDByRunID[runID], endpoint.connectionID)
-            let resolved = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: context.tabID)
+            XCTAssertEqual(ownerRoute.runRouteBindings.connectionIDByRunID[runID], endpoint.connectionID)
+            let resolved = try await AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: context.tabID)
             XCTAssertEqual(resolved.sessionID, sessionID)
             // Scope admission needs owner-valid placement, not the sidebar's UI restore join.
             let placementReady = await waitUntil {
-                OpenWindowsDelegationProvenanceSource().placement(for: sessionID)?.workspaceID == context.workspaceID
+                await OpenWindowsDelegationProvenanceSource().placement(for: sessionID)?.workspaceID == context.workspaceID
             }
             XCTAssertTrue(placementReady, "Restored fixture placement must be published by the real workspace index")
             return QueuedSessionAdminAgent(context: context, endpoint: endpoint, host: host, runID: runID, sessionID: sessionID, originalName: name)
@@ -993,88 +1013,107 @@ import XCTest
 
         private func exerciseWarmLease(overlap: Bool, cancelDuringClear: Bool = false) async throws {
             try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, receipt, first in
-                let owner = agent.host.route
-                let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
-                session.runState = .completed
-                XCTAssertTrue(session.endCurrentRunAttempt(source: "warm lease origin"))
                 let hold = MCPExecutionIgnoringCancellationGate()
                 let joined = MCPProviderEntryCounter()
                 let finished = MCPProviderEntryCounter()
-                defer {
-                    owner.test_beforeConsumeRoutingCleanup = nil
-                    owner.test_onDeferredCleanupJoin = nil
-                }
-                if overlap {
-                    owner.test_beforeConsumeRoutingCleanup = { candidate in
-                        if candidate == receipt { await hold.enterAndWait() }
+                let (owner, session, originatingContextSource, hostRouteID) = try await AgentSessionActor.run {
+                    let owner = agent.host.route
+                    let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
+                    session.runState = .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "warm lease origin"))
+                    if overlap {
+                        owner.test_beforeConsumeRoutingCleanup = { candidate in
+                            if candidate == receipt { await hold.enterAndWait() }
+                        }
+                        owner.test_onDeferredCleanupJoin = { _ = joined.increment() }
                     }
-                    owner.test_onDeferredCleanupJoin = { _ = joined.increment() }
+                    return (owner, session, agent.host.originatingContextSource, agent.host.routeID)
                 }
-                let cleanup = Task { await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true) }
-                if overlap {
-                    let paused = await Self.waitUntil { await hold.enteredCount() == 1 }
-                    guard paused else {
+                do {
+                    let cleanup = Task { await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true) }
+                    if overlap {
+                        let paused = await Self.waitUntil { await hold.enteredCount() == 1 }
+                        guard paused else {
+                            await hold.release()
+                            await cleanup.value
+                            await AgentSessionActor.run {
+                                owner.test_beforeConsumeRoutingCleanup = nil
+                                owner.test_onDeferredCleanupJoin = nil
+                            }
+                            return XCTFail("Origin did not reach route cleanup")
+                        }
+                    } else {
+                        await cleanup.value
+                        if !cancelDuringClear { await manager.debugSuspendNextPendingPolicyCommit() }
+                    }
+                    await AgentSessionActor.run {
+                        _ = session.beginRunAttempt(source: "warm lease successor")
+                        session.runState = .running
+                    }
+                    let gateID = UUID()
+                    let lease = MCPBootstrapLease(
+                        spec: .init(
+                            runID: agent.runID, gateID: gateID, windowID: hostRouteID,
+                            tabID: agent.context.tabID, clientName: agent.endpoint.clientName,
+                            restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                            purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        ),
+                        routingOwner: owner, originatingContextSource: originatingContextSource,
+                        processRegistrationProvider: { .init(receipt: receipt, pid: getpid()) }
+                    )
+                    let acquire = Task {
+                        defer { _ = finished.increment() }
+                        return await lease.acquire()
+                    }
+                    if overlap {
+                        let reached = await Self.waitUntil { joined.value > 0 || finished.value > 0 }
+                        XCTAssertTrue(reached)
+                        XCTAssertEqual(finished.value, 0, "The successor bypassed origin cleanup")
                         await hold.release()
                         await cleanup.value
-                        return XCTFail("Origin did not reach route cleanup")
+                    } else if !cancelDuringClear {
+                        let paused = await Self.waitUntil { await manager.debugIsPendingPolicyCommitSuspended() }
+                        XCTAssertTrue(paused)
+                        let independent = UUID()
+                        let other = await HeadlessAgentConnectionGate.shared.acquireWithDiagnostics(independent, deadline: .milliseconds(250))
+                        XCTAssertTrue(other.acquired, "A suspended policy held the global gate")
+                        if other.acquired { _ = await HeadlessAgentConnectionGate.completeIfActiveWithDiagnostics(independent) }
+                        await manager.debugResumePendingPolicyCommit()
                     }
-                } else {
-                    await cleanup.value
-                    if !cancelDuringClear { await manager.debugSuspendNextPendingPolicyCommit() }
+                    let acquired = await acquire.value
+                    let route = await manager.authoritativeRunCatalogRouteToken(for: agent.runID)
+                    XCTAssertTrue(acquired)
+                    XCTAssertEqual(route?.hasSameClientIncarnation(as: first), true)
+                    if cancelDuringClear {
+                        await AgentSessionActor.run {
+                            owner.test_beforeConsumeRoutingCleanup = { _ in await hold.enterAndWait() }
+                        }
+                        let completing = Task { await lease.cleanupDeferredRouting(completedTurn: true) }
+                        let entered = await Self.waitUntil { await hold.enteredCount() == 1 }
+                        let captured = await manager.deferredTransports[agent.runID] != nil
+                        XCTAssertTrue(entered && captured)
+                        let cancelling = Task { await lease.cancelAndCleanup() }
+                        let revoked = await Self.waitUntil { await manager.deferredTransports[agent.runID] == nil }
+                        await hold.release()
+                        await completing.value
+                        await cancelling.value
+                        XCTAssertTrue(revoked)
+                        let remaining = await manager.deferredTransports[agent.runID] != nil
+                        XCTAssertFalse(remaining)
+                    } else {
+                        await lease.cancelAndCleanup()
+                    }
+                } catch {
+                    await AgentSessionActor.run {
+                        owner.test_beforeConsumeRoutingCleanup = nil
+                        owner.test_onDeferredCleanupJoin = nil
+                    }
+                    throw error
                 }
-                _ = session.beginRunAttempt(source: "warm lease successor")
-                session.runState = .running
-                let gateID = UUID()
-                let lease = MCPBootstrapLease(
-                    spec: .init(
-                        runID: agent.runID, gateID: gateID, windowID: agent.host.routeID,
-                        tabID: agent.context.tabID, clientName: agent.endpoint.clientName,
-                        restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
-                        purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
-                        requiresExpectedAgentPID: true
-                    ),
-                    routingOwner: owner, originatingContextSource: agent.host.originatingContextSource,
-                    processRegistrationProvider: { .init(receipt: receipt, pid: getpid()) }
-                )
-                let acquire = Task {
-                    defer { _ = finished.increment() }
-                    return await lease.acquire()
-                }
-                if overlap {
-                    let reached = await Self.waitUntil { joined.value > 0 || finished.value > 0 }
-                    XCTAssertTrue(reached)
-                    XCTAssertEqual(finished.value, 0, "The successor bypassed origin cleanup")
-                    await hold.release()
-                    await cleanup.value
-                } else if !cancelDuringClear {
-                    let paused = await Self.waitUntil { await manager.debugIsPendingPolicyCommitSuspended() }
-                    XCTAssertTrue(paused)
-                    let independent = UUID()
-                    let other = await HeadlessAgentConnectionGate.shared.acquireWithDiagnostics(independent, deadline: .milliseconds(250))
-                    XCTAssertTrue(other.acquired, "A suspended policy held the global gate")
-                    if other.acquired { _ = await HeadlessAgentConnectionGate.completeIfActiveWithDiagnostics(independent) }
-                    await manager.debugResumePendingPolicyCommit()
-                }
-                let acquired = await acquire.value
-                let route = await manager.authoritativeRunCatalogRouteToken(for: agent.runID)
-                XCTAssertTrue(acquired)
-                XCTAssertEqual(route?.hasSameClientIncarnation(as: first), true)
-                if cancelDuringClear {
-                    owner.test_beforeConsumeRoutingCleanup = { _ in await hold.enterAndWait() }
-                    let completing = Task { await lease.cleanupDeferredRouting(completedTurn: true) }
-                    let entered = await Self.waitUntil { await hold.enteredCount() == 1 }
-                    let captured = await manager.deferredTransports[agent.runID] != nil
-                    XCTAssertTrue(entered && captured)
-                    let cancelling = Task { await lease.cancelAndCleanup() }
-                    let revoked = await Self.waitUntil { await manager.deferredTransports[agent.runID] == nil }
-                    await hold.release()
-                    await completing.value
-                    await cancelling.value
-                    XCTAssertTrue(revoked)
-                    let remaining = await manager.deferredTransports[agent.runID] != nil
-                    XCTAssertFalse(remaining)
-                } else {
-                    await lease.cancelAndCleanup()
+                await AgentSessionActor.run {
+                    owner.test_beforeConsumeRoutingCleanup = nil
+                    owner.test_onDeferredCleanupJoin = nil
                 }
             }
         }
@@ -1125,47 +1164,59 @@ import XCTest
 
         private func checkTabCleanupDuringCapture(closeOrigin: Bool) async throws {
             try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, receipt, first in
-                let owner = agent.host.route
                 let endpoint = first.observerEndpoint
-                let session = try XCTUnwrap(agent.host.scope.sessions[endpoint.tabID])
-                session.runState = .completed
-                XCTAssertTrue(session.endCurrentRunAttempt(source: "tab cleanup during capture"))
                 let hold = MCPExecutionIgnoringCancellationGate()
-                owner.test_beforeDeferredTransportPublication = { candidate in
-                    if candidate == receipt { await hold.enterAndWait() }
+                let owner = try await AgentSessionActor.run {
+                    let owner = agent.host.route
+                    let session = try XCTUnwrap(agent.host.scope.sessions[endpoint.tabID])
+                    session.runState = .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "tab cleanup during capture"))
+                    owner.test_beforeDeferredTransportPublication = { candidate in
+                        if candidate == receipt { await hold.enterAndWait() }
+                    }
+                    return owner
                 }
-                defer { owner.test_beforeDeferredTransportPublication = nil }
-                let cleanup = Task { await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true) }
-                let paused = await Self.waitUntil { await hold.enteredCount() == 1 }
-                guard paused else {
+                do {
+                    let cleanup = Task { await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true) }
+                    let paused = await Self.waitUntil { await hold.enteredCount() == 1 }
+                    guard paused else {
+                        await hold.release()
+                        await cleanup.value
+                        await AgentSessionActor.run { owner.test_beforeDeferredTransportPublication = nil }
+                        return XCTFail("Origin did not capture a verified transport")
+                    }
+                    if closeOrigin {
+                        await manager.cleanupRunRoutingState(forTabID: endpoint.tabID, windowID: endpoint.windowID)
+                    } else {
+                        await manager.cleanupRunRoutingState(forTabID: UUID(), windowID: endpoint.windowID)
+                        await manager.cleanupRunRoutingState(forTabID: endpoint.tabID, windowID: endpoint.windowID &+ 1)
+                    }
                     await hold.release()
                     await cleanup.value
-                    return XCTFail("Origin did not capture a verified transport")
+                    let policyID = await manager.deferredTransports[agent.runID]?.policyID
+                    XCTAssertEqual(policyID, closeOrigin ? nil : receipt.policyID)
+                    XCTAssertTrue(receipt.isConsumed)
+                    XCTAssertNil(owner.runRouteBindings.connectionID(forRunID: agent.runID))
+                } catch {
+                    await AgentSessionActor.run { owner.test_beforeDeferredTransportPublication = nil }
+                    throw error
                 }
-                if closeOrigin {
-                    await manager.cleanupRunRoutingState(forTabID: endpoint.tabID, windowID: endpoint.windowID)
-                } else {
-                    await manager.cleanupRunRoutingState(forTabID: UUID(), windowID: endpoint.windowID)
-                    await manager.cleanupRunRoutingState(forTabID: endpoint.tabID, windowID: endpoint.windowID &+ 1)
-                }
-                await hold.release()
-                await cleanup.value
-                let policyID = await manager.deferredTransports[agent.runID]?.policyID
-                XCTAssertEqual(policyID, closeOrigin ? nil : receipt.policyID)
-                XCTAssertTrue(receipt.isConsumed)
-                XCTAssertNil(owner.runRouteBindings.connectionID(forRunID: agent.runID))
+                await AgentSessionActor.run { owner.test_beforeDeferredTransportPublication = nil }
             }
         }
 
         func testDeferredRouteRecoveryRequiresPhysicalSocketDisconnect() async throws {
             try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, receipt, route in
-                let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
-                session.runState = .completed
-                XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred route recovery"))
+                let owner = try await AgentSessionActor.run {
+                    let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
+                    session.runState = .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred route recovery"))
+                    return agent.host.route
+                }
                 await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true)
                 let retained = await manager.deferredTransports[agent.runID]
                 XCTAssertEqual(retained?.policyID, receipt.policyID)
-                XCTAssertNil(agent.host.route.runRouteBindings.connectionID(forRunID: agent.runID))
+                XCTAssertNil(owner.runRouteBindings.connectionID(forRunID: agent.runID))
                 XCTAssertTrue(manager.hasLiveProviderInputConnection(route))
                 let warm = await ACPDeferredRouteRecovery.droppedTransport(runID: agent.runID, network: manager)
                 XCTAssertNil(warm)
@@ -1204,7 +1255,9 @@ import XCTest
         private func checkWarmLink(_ scenario: WarmLinkCase, ticketOnOriginalSocket: Bool = false) async throws {
             try await withReadyRunCatalogAgent(antigravityVerification: scenario != .unverified) { manager, agent, receipt, first in
                 let socket = agent.endpoint
-                let owner = agent.host.route
+                let (owner, originatingContextSource) = await AgentSessionActor.run {
+                    (agent.host.route, agent.host.originatingContextSource)
+                }
                 let run = agent.runID
                 func callLink() async throws -> String {
                     try await socket.callTool(name: MCPWindowToolName.agentSessionLink, arguments: ["op": "list"]).rawJSON
@@ -1219,9 +1272,12 @@ import XCTest
                     let ticket = try XCTUnwrap(receipt.runBindingTicket)
                     await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: socket.connectionID)
                 }
-                let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
-                session.runState = scenario == .failedTurn ? .failed : .completed
-                XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred MCP turn ended"))
+                let session = try await AgentSessionActor.run {
+                    let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
+                    session.runState = scenario == .failedTurn ? .failed : .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred MCP turn ended"))
+                    return session
+                }
                 await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: scenario != .failedTurn)
                 let gap = await manager.authoritativeRunCatalogRouteToken(for: run)
                 XCTAssertNil(gap)
@@ -1233,14 +1289,16 @@ import XCTest
                 if scenario == .closedTab { await manager.cleanupRunRoutingState(forTabID: agent.context.tabID, windowID: agent.host.routeID) }
                 let idle = try await callLink()
                 XCTAssertFalse(idle.contains(denial), idle)
-                _ = session.beginRunAttempt(source: "deferred MCP continuation")
-                session.runState = .running
+                await AgentSessionActor.run {
+                    _ = session.beginRunAttempt(source: "deferred MCP continuation")
+                    session.runState = .running
+                }
                 let installed = await manager.installClientConnectionPolicy(
                     for: socket.clientName, windowID: agent.host.routeID, restrictedTools: [],
                     tabID: agent.context.tabID, runID: run, additionalTools: [], purpose: .agentModeRun,
                     allowsAgentExternalControlTools: scenario != .changedRole, requiresExpectedAgentPID: true,
                     routingOwner: owner, originatingContextSource: scenario == .changedWriter
-                        ? replacingWriter(agent.host.originatingContextSource) : agent.host.originatingContextSource,
+                        ? replacingWriter(originatingContextSource) : originatingContextSource,
                     reusingProcess: .init(receipt: receipt, pid: scenario == .changedProcess ? 1 : getpid())
                 )
                 let next = try XCTUnwrap(installed)
@@ -1321,11 +1379,14 @@ import XCTest
                     try await Self.activateWorkspace(for: context)
                     let vm = window.agentModeViewModel
                     let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
-                    let host = vm.runtimeHost
                     let runID = UUID()
-                    session.installRunID(runID)
-                    _ = session.beginRunAttempt(source: "run catalog lifecycle fixture")
-                    session.runState = .running
+                    let (host, ownerRoute, originatingContextSource) = await AgentSessionActor.run {
+                        let host = vm.test_runtimeHost
+                        session.installRunID(runID)
+                        _ = session.beginRunAttempt(source: "run catalog lifecycle fixture")
+                        session.runState = .running
+                        return (host, host.route, host.originatingContextSource)
+                    }
                     WindowStatesManager.shared.attachAgentSessionLinkBridge()
                     let clientName = antigravityVerification == nil ? "catalog-lifecycle-\(UUID())" : "antigravity-client"
                     let installedReceipt = await manager.installClientConnectionPolicy(
@@ -1333,7 +1394,7 @@ import XCTest
                         reason: "Run catalog lifecycle fixture", ttl: 60,
                         tabID: context.tabID, runID: runID, additionalTools: [], purpose: .agentModeRun,
                         allowsAgentExternalControlTools: true, requiresExpectedAgentPID: antigravityVerification != nil,
-                        routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                        routingOwner: ownerRoute, originatingContextSource: originatingContextSource
                     )
                     let receipt = try XCTUnwrap(installedReceipt)
                     preparedReceipt = receipt

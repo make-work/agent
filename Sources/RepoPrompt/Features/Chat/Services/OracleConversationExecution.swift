@@ -212,6 +212,12 @@ struct OracleConversationExecution {
         try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: prepared.lanes[0].session.id, groupID: prepared.lanes[0].session.oracleGroupID)
         guard let intent = prepared.group else {
             var lane = prepared.lanes[0]
+            var mirroredReservationChatID: UUID?
+            defer {
+                if let mirroredReservationChatID {
+                    W25OracleSingleReservationMirror.release(mirroredReservationChatID)
+                }
+            }
             let queryID: UUID
             if let job {
                 guard OracleHistoryAdmission.shared.activeTurn(for: lane.session.id) == nil else {
@@ -221,28 +227,33 @@ struct OracleConversationExecution {
                     chatID: lane.session.id,
                     turnID: OracleBackgroundContract.makeStandaloneTurnID()
                 )
-                try job.reserveSingle(handle, mode: mode.rawValue)
+                try await job.reserveSingle(handle, mode: mode.rawValue)
+                W25OracleSingleReservationMirror.reserve(handle.chatID)
+                mirroredReservationChatID = handle.chatID
                 lane = try await prepareStandaloneRecoverySkeleton(lane, turnID: handle.turnID, context: context, ticket: prepared.ticket)
                 try await job.preparedSingle()
                 try Task.checkCancellation()
                 queryID = handle.turnID
                 let query = OracleBackgroundInvocationRegistry.QueryIdentity(sessionID: lane.session.id, queryID: queryID)
                 do {
-                    try job.registerSingleQuery(
+                    try await job.registerSingleQuery(
                         identity: query,
                         isCurrent: { identity in
-                            OracleHistoryAdmission.shared.activeTurn(for: identity.sessionID)?.queryID == identity.queryID
+                            guard Thread.isMainThread else { return true }
+                            return MainActor.assumeIsolated {
+                                OracleHistoryAdmission.shared.activeTurn(for: identity.sessionID)?.queryID == identity.queryID
+                            }
                         },
                         cancel: { identity in
                             await runtime.cancelStream(for: identity.queryID)
                         }
                     )
                 } catch {
-                    job.cancelExecution()
+                    await job.cancelExecution()
                     throw error
                 }
             } else {
-                guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: lane.session.id) == nil else {
+                guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: lane.session.id) == nil else {
                     throw ChatToolError.invalidParams("Oracle work is busy. Collect its result before continuing.")
                 }
                 queryID = UUID()
@@ -258,9 +269,12 @@ struct OracleConversationExecution {
                     try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: lane.session.id)
                     try Task.checkCancellation()
                 }
-                if let job { job.recordSingleOutcome(.completed(response, saved: streamed.saved)) }
+                if let job { await job.recordSingleOutcome(.completed(response, saved: streamed.saved)) }
             } catch {
-                if let job { job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed) }
+                if let job {
+                    let cancelled = await job.isCancellationRequested
+                    await job.recordSingleOutcome(cancelled ? .cancelled : .failed)
+                }
                 throw error
             }
             let actions: [Value]? = if job == nil, saved {
@@ -280,7 +294,8 @@ struct OracleConversationExecution {
             value["agent_run_id"] = history.runID.map { .string($0.uuidString) }
             return .init(reply: reply, fields: value)
         }
-        let id = job?.provenance.invocationID ?? UUID()
+        let jobProvenance = await job?.provenance
+        let id = jobProvenance?.invocationID ?? UUID()
         let request = try OracleGroupRuntime.Request(
             invocationID: id,
             runID: history.runID ?? id,
@@ -288,7 +303,7 @@ struct OracleConversationExecution {
             input: prepared.frozenInput ?? OracleInput(mode: mode, userMessage: message),
             intent: intent,
             agentSessionID: history.sessionID,
-            backgroundExecution: job?.provenance
+            backgroundExecution: jobProvenance
         )
         let owner = try OracleConversationOwner.appTab(workspaceID: history.workspace.id, tabID: history.tabID)
         let callbacks = OracleGroupRuntime.Callbacks(prepared: { document in
@@ -330,10 +345,10 @@ struct OracleConversationExecution {
         let completion = try await OracleHistoryAdmission.shared.executeGroup(ticket: prepared.ticket, groupID: groupID) {
             try await groupRuntime.execute(request, callbacks: callbacks)
         }
-        try job?.recordPublishedTurn(completion.terminalDocument)
+        try await job?.recordPublishedTurn(completion.terminalDocument)
         try OracleHistoryAdmission.shared.require(prepared.ticket, groupID: completion.result.groupID.rawValue)
         history.publish(.group(completion.terminalDocument, invocationID: nil))
-        if let turn = completion.terminalDocument.turns.last { context.toolSettlement?.settled(completion.result, turn.id, prepared.guidance) }
+        if let turn = completion.terminalDocument.turns.last { await context.toolSettlement?.settled(completion.result, turn.id, prepared.guidance) }
         let groupActions: [Value]? = if job == nil {
             await {
                 let built = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)

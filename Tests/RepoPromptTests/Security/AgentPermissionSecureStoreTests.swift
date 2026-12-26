@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -140,8 +141,8 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         XCTAssertEqual(CodexAgentToolPreferences.permissionLevel(defaults: defaults), .autoReview)
     }
 
-    @MainActor
-    func testProductDefaultsFlowThroughTopLevelSettingsSnapshot() throws {
+    @AgentSessionActor
+    func testProductDefaultsFlowThroughTopLevelSettingsSnapshot() async throws {
         let suiteName = "AgentPermissionSecureStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -473,7 +474,7 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         XCTAssertEqual(saved.permissionLevel(), .autoEdit)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testComposerPermissionRefreshDoesNotWaitForBlockedClaudeRead() async throws {
         let secureStrings = FakeSecurePlainStringStore()
         secureStrings.plainValues[AgentPermissionSecureDomain.claude.storageKey] = try encode(

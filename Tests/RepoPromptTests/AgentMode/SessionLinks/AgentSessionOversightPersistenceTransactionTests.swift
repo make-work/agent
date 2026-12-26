@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -10,7 +11,7 @@ import XCTest
 /// reserved, and a reported Stop implies a committed removal before token A's grants were revoked.
 /// Everything the later launch coordinator does assumes exactly this, so these are the cheapest
 /// place to pin it.
-@MainActor
+@AgentSessionActor
 final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
     // MARK: - Fixture
 
@@ -130,8 +131,9 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
             authority: authority,
             host: host,
             toolAdvertisementInvalidator: { [weak host] sessionID in
-                await MainActor.run {
-                    host?.onToolAdvertisementInvalidation?(sessionID)
+                let capturedHost = host
+                await AgentSessionActor.run {
+                    capturedHost?.onToolAdvertisementInvalidation?(sessionID)
                 }
             },
             delegationScopes: scopes
@@ -317,9 +319,9 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         fixture.gate.holdWrites()
         defer { fixture.gate.releaseWrites() }
 
-        @MainActor final class Reply { var outcome: AgentMonitorStopOutcome? }
+        @AgentSessionActor final class Reply { var outcome: AgentMonitorStopOutcome? }
         let reply = Reply()
-        let stopping = Task { @MainActor in
+        let stopping = Task { @AgentSessionActor in
             reply.outcome = await self.stop(fixture, linkID: reference.linkID, generation: reference.generation)
         }
         try await AsyncTestWait.waitUntil("access ends while the save is held") {
@@ -528,7 +530,7 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
 
     private func delegatedAdd(
         _ fixture: Fixture,
-        isCurrent: @escaping @MainActor () -> Bool
+        isCurrent: @escaping @AgentSessionActor () -> Bool
     ) async -> AgentMonitorAddOutcome {
         await fixture.bridge.addDelegatedMonitorLink(
             observerEndpoint: fixture.observer.domainEndpoint,

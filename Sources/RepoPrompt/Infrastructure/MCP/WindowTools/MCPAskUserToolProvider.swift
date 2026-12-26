@@ -159,7 +159,7 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
                     try await revealAgentQuestionIfNeeded(
                         interaction: parsed.interaction,
                         shouldRevealLocally: {
-                            guard command.isCurrent, !targetWindow.isClosing else { return false }
+                            guard await AgentSessionMCPBridge.isCommandCurrent(command), !targetWindow.isClosing else { return false }
                             if let identity = target.identity, let sessionID = identity.sessionID {
                                 guard viewModel.agentSessionLinkModelIdentity(
                                     workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID
@@ -221,14 +221,14 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
     /// Only the reveal is optional; the pending interaction and its response remain independent.
     static func revealAgentQuestionIfNeeded(
         interaction: AgentAskUserInteraction,
-        shouldRevealLocally: () -> Bool,
+        shouldRevealLocally: () async -> Bool,
         hasIncomingManager: () async -> Bool,
         reveal: () async -> Void
     ) async throws {
-        guard shouldRevealLocally() else { return }
+        guard await shouldRevealLocally() else { return }
         let managed = await hasIncomingManager()
         try Task.checkCancellation()
-        guard shouldRevealLocally() else { return }
+        guard await shouldRevealLocally() else { return }
         if managed, AgentSessionInteractionRuntime.overseerCanAnswerQuestion(interaction) { return }
         await reveal()
     }

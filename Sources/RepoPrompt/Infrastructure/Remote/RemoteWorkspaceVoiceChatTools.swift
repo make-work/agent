@@ -178,7 +178,7 @@ struct RemoteWorkspaceVoiceChatTools {
         let page = try await workspace.history(.init(query: query, limit: 20, workspaceID: workspace.workspaceID, before: before))
         try requireAccess()
         guard page.workspaceID == workspace.workspaceID else { throw RemoteWorkspaceVoiceError.unavailable }
-        let liveByID = Dictionary(scopedLiveSessions().map { ($0.sessionID, $0) }, uniquingKeysWith: { first, _ in first })
+        let liveByID = try await Dictionary(scopedLiveSessions().map { ($0.sessionID, $0) }, uniquingKeysWith: { first, _ in first })
         let chats = page.entries.filter { UUID(uuidString: $0.workspaceID) == workspace.workspaceID }
             .map { chatSummary($0, live: liveByID[$0.id]) }
         let active = liveByID.values.filter {
@@ -210,7 +210,7 @@ struct RemoteWorkspaceVoiceChatTools {
         guard let reference, let id = UUID(uuidString: reference) else {
             throw RemoteWorkspaceVoiceError.invalidToolArguments
         }
-        if let live = scopedLiveSessions().first(where: { $0.sessionID == id }) {
+        if let live = try await scopedLiveSessions().first(where: { $0.sessionID == id }) {
             return Self.historyEntry(for: live)
         }
         let history = try await workspace.history(.init(query: id.uuidString, workspaceID: workspace.workspaceID))
@@ -220,8 +220,10 @@ struct RemoteWorkspaceVoiceChatTools {
         return chat
     }
 
-    private func scopedLiveSessions() -> [RemoteSessionSummary] {
-        workspace.liveSessions().filter { $0.isLive && UUID(uuidString: $0.workspaceID) == workspace.workspaceID }
+    private func scopedLiveSessions() async throws -> [RemoteSessionSummary] {
+        let live = try await workspace.liveSessions()
+        try requireAccess()
+        return live.filter { $0.isLive && UUID(uuidString: $0.workspaceID) == workspace.workspaceID }
     }
 
     static func historyEntry(for live: RemoteSessionSummary) -> RemoteHistoryEntry {

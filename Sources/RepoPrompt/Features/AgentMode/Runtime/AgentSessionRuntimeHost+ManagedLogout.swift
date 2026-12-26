@@ -4,6 +4,12 @@ extension AgentSessionRuntimeHost: CodexManagedSessionShutdownParticipant {
     /// The app's existing managed-auth coordinator fences credential publication before calling
     /// this participant. Presentation attachment is irrelevant; cleanup retains original objects.
     func stopCodexSessionsForManagedLogout() async {
+        await performManagedLogoutStop()
+    }
+}
+
+extension AgentSessionRuntimeHost {
+    func performManagedLogoutStop() async {
         codexCoordinator.stopRuntimeTasksForManagedLogout()
         let tasks = scope.sessions.values.compactMap { session -> Task<Void, Never>? in
             guard session.selectedAgent == .codexExec || session.codexController != nil

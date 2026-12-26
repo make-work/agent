@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -45,7 +46,7 @@ final class AgentWindowSessionProjection: Identifiable {
     private let identity: AgentSessionRuntimeStore.WriterIdentity
     private weak var destination: AgentModeViewModel?
     private let activation: AgentModeViewModel.SessionIndexOwner
-    private let readerScopeID: UUID
+    private let readerHostID: ObjectIdentifier
     private var handoffTask: Task<Void, Never>?
 
     init?(_ destination: AgentModeViewModel, tabID: UUID, sessionID: UUID) {
@@ -53,15 +54,18 @@ final class AgentWindowSessionProjection: Identifiable {
               let workspaceID = activation.workspaceID,
               let manager = destination.workspaceManager, manager.activeWorkspaceID == workspaceID,
               Self.hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID),
-              case let .unique(writer) = destination.runtimeSessionStore.resolveWriter(
-                  sessionID: sessionID, expectedWorkspaceID: workspaceID
-              ), writer.scope !== destination.runtimeSessionStore, writer.binding.tabID == tabID,
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
-              let host = writer.currentCanonicalHost
+              destination.sessions[tabID] == nil
         else { return nil }
-        let retainedID = host.workspaceActivation?.retainedCarrierSessionID
-        let isRetained = retainedID == sessionID
-        guard retainedID == nil || isRetained else { return nil }
+        _ = destination.sessionDirectory.flushPendingBatch()
+        guard !AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID),
+              let entry = destination.sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
+              (entry.bindingTabID ?? entry.tabID) == tabID,
+              let writerIdentity = entry.writerIdentity
+        else { return nil }
+        if let localScopeID = destination.w25EnsureScopeIDCached(), entry.scopeID == localScopeID {
+            return nil
+        }
+        let isRetained = entry.isRetainedChild
         // Rows of an independent session are cleared for good once this tab shows another chat.
         let selectionIsCurrent = isRetained
             ? destination.sessionSelectionCheck(tabID: tabID, sessionID: sessionID, owner: activation, manager: manager) : nil
@@ -72,13 +76,14 @@ final class AgentWindowSessionProjection: Identifiable {
         self.tabID = tabID
         self.sessionID = sessionID
         isRetainedSession = isRetained
-        isSubagent = isRetained && host.workspaceActivation?.savedCarrierSessionID == nil
+        isSubagent = isRetained && (entry.parentSessionID != nil || entry.createdByOverseerSessionID != nil)
         draft = destination.ui.sharedSession.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
-        identity = writer.identity
-        readerScopeID = destination.runtimeSessionStore.id
+        identity = writerIdentity
+        readerHostID = ObjectIdentifier(destination.runtimeHost)
         transcript = AgentRunningSessionTranscript(
-            writer: writer,
-            title: manager.composeTab(with: tabID)?.name ?? "Agent Session",
+            writerIdentity: writerIdentity,
+            title: manager.composeTab(with: tabID)?.name ?? entry.title ?? "Agent Session",
+            initialIsLoading: !entry.hasLoadedPersistedState,
             screenUpdates: destination.ui.screenUpdates,
             carrierChanges: isRetained ? manager.$workspaces.dropFirst().map { _ in () }.eraseToAnyPublisher() : nil,
             selectionIsCurrent: selectionIsCurrent
@@ -109,28 +114,32 @@ final class AgentWindowSessionProjection: Identifiable {
     private var selectedDestination: AgentModeViewModel? {
         guard let destination, !destination.hasPreparedForWindowClose, !destination.hasDetachedClosingPresentation,
               destination.ui.sharedSession.current === self, destination.currentTabID == tabID,
-              destination.runtimeSessionStore.id == readerScopeID,
+              ObjectIdentifier(destination.runtimeHost) == readerHostID,
               destination.sessionIndexStore.isOwnerCurrent(activation),
               !destination.isAwaitingWorkspaceAdoption,
               let manager = destination.workspaceManager, !manager.isSwitchingWorkspace,
               manager.activeWorkspaceID == identity.workspaceID,
-              Self.hasExactCarrier(manager, workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID),
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID)
+              Self.hasExactCarrier(manager, workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID)
         else { return nil }
         return destination
     }
 
-    private var currentWriter: AgentSessionRuntimeStore.Writer? {
-        guard let destination = selectedDestination,
-              case let .unique(writer) = destination.runtimeSessionStore.resolveWriter(
-                  sessionID: sessionID, expectedWorkspaceID: identity.workspaceID
-              ), writer.identity == identity, writer.binding.tabID == tabID, writer.currentCanonicalHost != nil
-        else { return nil }
-        return writer
+    private var isWriterCurrentInDirectory: Bool {
+        guard let destination else { return false }
+        _ = destination.sessionDirectory.flushPendingBatch()
+        guard !AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID),
+              let entry = destination.sessionDirectory.uniqueEntry(
+                  forSessionID: sessionID,
+                  workspaceID: identity.workspaceID
+              ),
+              entry.writerIdentity == identity,
+              (entry.bindingTabID ?? entry.tabID) == tabID
+        else { return false }
+        return true
     }
 
     var hasInteractiveRoute: Bool {
-        currentWriter != nil && destination?.ui.sharedSession.resolveActions?(identity, tabID) != nil
+        isCurrent() && destination?.ui.sharedSession.resolveActions?(identity, tabID) != nil
     }
 
     private var resolvedActions: AgentWindowSessionActions? {
@@ -138,21 +147,13 @@ final class AgentWindowSessionProjection: Identifiable {
         return destination.ui.sharedSession.resolveActions?(identity, tabID)
     }
 
-    /// Typing passes false: it needs only the exact writer. Decisions also check routing across all windows.
-    private func currentInteractionContext(checksRouting: Bool = true) -> (
-        command: AgentSessionRuntimeStore.Command,
-        runtime: AgentSessionInteractionRuntime
-    )? {
-        guard !Task.isCancelled, let writer = currentWriter, destination?.isAgentModeActive == true,
-              !checksRouting || resolvedActions != nil,
-              let runtime = writer.scope.installedInteractions,
-              let command = try? writer.admitCommand().get()
-        else { return nil }
-        return (command, runtime)
+    private func canInvokeInteraction(checksRouting: Bool = true) -> Bool {
+        guard !Task.isCancelled, isCurrent(), destination?.isAgentModeActive == true else { return false }
+        return !checksRouting || resolvedActions != nil
     }
 
     func isCurrent() -> Bool {
-        currentWriter != nil
+        selectedDestination != nil && isWriterCurrentInDirectory
     }
 
     var canSend: Bool {
@@ -160,212 +161,277 @@ final class AgentWindowSessionProjection: Identifiable {
         return isRetainedSession || !transcript.isDetached
     }
 
-    func send(_ text: String, expected: AgentSharedTurnTarget? = nil) async -> AgentModeViewModel.UserTurnSubmissionResult {
-        guard !Task.isCancelled, let writer = currentWriter, writer.session.hasLoadedPersistedState,
-              !writer.session.terminalCommitInProgress,
-              expected == nil || expected == AgentSharedTurnTarget(writer.session),
-              let actions = resolvedActions
-        else {
+    /// Empties the field in the same step as the key press. What is typed from then on is the next draft.
+    func takeDraft(_ text: String) -> Bool {
+        guard draft.text == text else { return false }
+        draft.text = ""
+        return true
+    }
+
+    /// The text comes back above newer typing. A window that closed meanwhile leaves it for the next one.
+    private func giveBack(_ text: String, to store: AgentWindowSessionStore?) {
+        let workspaceID = identity.workspaceID
+        if let store, store.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text) {
+            store.drainPeerInputEdits()
+        } else {
+            let unsentTextStore = store?.unsentTextStore ?? AgentUnsentTextStore.shared
+            unsentTextStore.keep(text, ofChat: sessionID, in: workspaceID)
+        }
+    }
+
+    /// From here on the message belongs to the send. Only a refusal gives it back, and only once.
+    func send(
+        _ text: String, expected: AgentSharedTurnTarget? = nil, tookDraft: Bool? = nil
+    ) async -> AgentModeViewModel.UserTurnSubmissionResult {
+        guard !Task.isCancelled, isCurrent(), let actions = resolvedActions else {
+            if tookDraft == true {
+                giveBack(text, to: destination?.ui.sharedSession)
+            }
             return .blocked(message: "Session changed. Check the current chat before sending.")
         }
-        let input = PeerInput(reader: self, text: text, turn: AgentSharedTurnTarget(writer.session))
-        let result = await actions.submit(text, peerInput: input)
-        if result == .submitted {
-            input.accepted()
+        let workspaceID = identity.workspaceID
+        let tabID = tabID
+        let sessionID = sessionID
+        let store = destination?.ui.sharedSession
+        let tookDraft = tookDraft ?? takeDraft(text)
+        let windowStates = WindowStatesManager.shared
+        let gate = AgentW25MainSelectionGate(
+            isCurrentOnMain: true,
+            isClosedOrTerminating: windowStates.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true),
+            isClosedProvider: { [weak store, windowStates] in
+                windowStates.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true)
+            },
+            onRestore: { [weak store] restoredText in
+                store?.enqueuePeerInputRestore(
+                    workspaceID: workspaceID,
+                    tabID: tabID,
+                    sessionID: sessionID,
+                    text: restoredText
+                ) ?? false
+            }
+        )
+        guard let prepared = await AgentSessionRuntimeStore.w25PrepareSharedSend(
+            identity: identity,
+            tabID: tabID,
+            expected: expected,
+            text: text,
+            tookDraft: tookDraft,
+            gate: gate
+        ) else {
+            if tookDraft {
+                giveBack(text, to: store)
+            }
+            return .blocked(message: "Session changed. Check the current chat before sending.")
+        }
+        gate.update(
+            isCurrentOnMain: isCurrent() && resolvedActions != nil,
+            isClosedOrTerminating: WindowStatesManager.shared.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true)
+        )
+        let result = await actions.submit(text, peerInput: prepared.peerInput)
+        gate.update(isClosedOrTerminating: WindowStatesManager.shared.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true))
+        let isSettled = await AgentSessionRuntimeStore.w25FinishSharedSend(
+            identity: identity,
+            peerInput: prepared.peerInput,
+            submitted: result == .submitted
+        )
+        if isSettled {
+            store?.drainPeerInputEdits()
         } else {
-            writer.scope.drafts.returnToPeer(input, for: writer.session)
+            giveBack(text, to: store)
         }
         return result
     }
 
-    /// A queued start can be withdrawn after its editor has cleared. Recover into this
-    /// window and exact saved session even if it has been backgrounded in the meantime.
-    @MainActor
-    private final class PeerInput: AgentPeerComposerInput {
-        let id = UUID()
-        private weak var reader: AgentWindowSessionProjection?
-        private weak var store: AgentWindowSessionStore?
-        private let workspaceID: UUID
-        private let tabID: UUID
-        private let sessionID: UUID
-        private let turn: AgentSharedTurnTarget
-        let text: String
-        private var consumed = false
-        private var restored = false
-
-        init(reader: AgentWindowSessionProjection, text: String, turn: AgentSharedTurnTarget) {
-            self.reader = reader
-            store = reader.destination?.ui.sharedSession
-            workspaceID = reader.identity.workspaceID
-            tabID = reader.tabID
-            sessionID = reader.sessionID
-            self.turn = turn
-            self.text = text
-        }
-
-        func isCurrent(for session: AgentTabSession) -> Bool {
-            guard !Task.isCancelled, !restored, !consumed, let reader, reader.currentWriter?.session === session,
-                  reader.resolvedActions != nil else { return false }
-            return turn.permitsSubmission(to: session)
-        }
-
-        func accepted() {
-            guard !restored, !consumed else { return }
-            consumed = true
-            if reader?.draft.text == text { reader?.draft.text = "" }
-        }
-
-        func restore() -> Bool {
-            guard !restored else { return true }
-            restored = true
-            // The pane's text goes with the app. The chat saves what it keeps.
-            guard !WindowStatesManager.shared.isTerminating else { return false }
-            // Text that was never accepted is still in the pane, or was kept when its window closed.
-            guard consumed else { return true }
-            guard let store, !store.isClosed else { return false }
-            let draft = store.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
-            draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
-            return true
-        }
-    }
-
     @discardableResult
     func stop(_ target: AgentRunCancelTarget) async -> Bool {
-        guard !Task.isCancelled, let writer = currentWriter,
-              AgentSharedTurnTarget(writer.session).cancellation == target,
-              let actions = resolvedActions
-        else { return false }
+        guard !Task.isCancelled, isCurrent(), let actions = resolvedActions else { return false }
+        guard await AgentSessionRuntimeStore.w25MatchesCancelTarget(
+            identity: identity,
+            tabID: tabID,
+            target: target
+        ) else { return false }
         return await actions.stop(target)
     }
 
     func reveal() async {
-        guard !isRetainedSession, currentWriter != nil, let actions = resolvedActions else { return }
+        guard !isRetainedSession, isCurrent(), let actions = resolvedActions else { return }
         await actions.reveal?()
     }
 
     // MARK: - Pending Interaction Resolution
 
     func isCodexHookApprovalStrictModeEnabled() -> Bool {
-        guard let context = currentInteractionContext() else { return true }
-        return context.runtime.isCodexHookApprovalStrictModeEnabled(for: context.command.writer.session)
+        guard canInvokeInteraction() else { return true }
+        if case let .codexHookReview(_, isStrictModeEnabled) = transcript.snapshot?.pendingInteraction {
+            return isStrictModeEnabled
+        }
+        return true
     }
 
     func submitCodexHookReviewDecision(
         requestID: UUID,
         decision: AgentCodexHookReviewDecision
     ) async throws {
-        guard let context = currentInteractionContext() else {
+        guard canInvokeInteraction() else {
             throw AgentCodexHookReviewResolutionError.staleWriter
         }
-        try await context.runtime.submitCodexHookReviewDecision(
-            command: context.command,
+        try await AgentSessionRuntimeStore.w25SubmitCodexHookReviewDecision(
+            identity: identity,
+            tabID: tabID,
             requestID: requestID,
             decision: decision
         )
     }
 
     func submitApplyEditsReviewDecision(reviewID: UUID, decision: ApplyEditsReviewDecision) async {
-        guard let context = currentInteractionContext() else { return }
-        await context.runtime.submitApplyEditsReviewDecision(
-            command: context.command,
+        guard canInvokeInteraction() else { return }
+        await AgentSessionRuntimeStore.w25SubmitApplyEditsReviewDecision(
+            identity: identity,
+            tabID: tabID,
             reviewID: reviewID,
             decision: decision
         )
     }
 
     func submitWorktreeMergeReviewDecision(reviewID: UUID, decision: WorktreeMergeReviewDecision) {
-        guard let context = currentInteractionContext() else { return }
-        context.runtime.submitWorktreeMergeReviewDecision(
-            command: context.command,
-            reviewID: reviewID,
-            decision: decision
-        )
+        guard canInvokeInteraction() else { return }
+        let identity = identity
+        let tabID = tabID
+        Task {
+            await AgentSessionRuntimeStore.w25SubmitWorktreeMergeReviewDecision(
+                identity: identity,
+                tabID: tabID,
+                reviewID: reviewID,
+                decision: decision
+            )
+        }
     }
 
     func submitApprovalDecision(requestID: UUID, decision: AgentApprovalDecision) {
-        guard let context = currentInteractionContext() else { return }
-        context.runtime.submitApprovalDecision(
-            command: context.command,
-            requestID: requestID,
-            decision: decision,
-            rememberExplicitSessionApproval: true
-        )
+        guard canInvokeInteraction() else { return }
+        let identity = identity
+        let tabID = tabID
+        Task {
+            await AgentSessionRuntimeStore.w25SubmitApprovalDecision(
+                identity: identity,
+                tabID: tabID,
+                requestID: requestID,
+                decision: decision
+            )
+        }
     }
 
     func submitPermissionsDecision(requestID: UUID, decision: AgentApprovalDecision) {
-        guard let context = currentInteractionContext() else { return }
-        context.runtime.submitPermissionsDecision(
-            command: context.command,
-            requestID: requestID,
-            decision: decision
-        )
+        guard canInvokeInteraction() else { return }
+        let identity = identity
+        let tabID = tabID
+        Task {
+            await AgentSessionRuntimeStore.w25SubmitPermissionsDecision(
+                identity: identity,
+                tabID: tabID,
+                requestID: requestID,
+                decision: decision
+            )
+        }
     }
 
     func submitMCPElicitationResponse(requestID: UUID, response: AgentMCPElicitationResponse) {
-        guard let context = currentInteractionContext() else { return }
-        context.runtime.submitMCPElicitationResponse(
-            command: context.command,
-            requestID: requestID,
-            response: response
-        )
+        guard canInvokeInteraction() else { return }
+        let identity = identity
+        let tabID = tabID
+        Task {
+            await AgentSessionRuntimeStore.w25SubmitMCPElicitationResponse(
+                identity: identity,
+                tabID: tabID,
+                requestID: requestID,
+                response: response
+            )
+        }
     }
 
     func submitUserInputResponse(requestID: UUID, response: AgentRequestUserInputResponse) {
-        guard let context = currentInteractionContext() else { return }
-        context.runtime.submitUserInputResponse(
-            command: context.command,
-            requestID: requestID,
-            response: response
-        )
+        guard canInvokeInteraction() else { return }
+        let identity = identity
+        let tabID = tabID
+        Task {
+            await AgentSessionRuntimeStore.w25SubmitUserInputResponse(
+                identity: identity,
+                tabID: tabID,
+                requestID: requestID,
+                response: response
+            )
+        }
+    }
+
+    private func shownQuestion(_ interactionID: UUID) -> AgentAskUserPendingState? {
+        guard case let .askUser(pending)? = transcript.snapshot?.pendingInteraction,
+              pending.id == interactionID else { return nil }
+        return pending
     }
 
     func latestAnswer(interactionID: UUID, questionID: String) -> AgentAskUserDraft? {
-        guard let pending = currentWriter?.session.pendingAskUser,
-              pending.interaction.id == interactionID,
+        guard isCurrent(), let pending = shownQuestion(interactionID),
               pending.interaction.questions.contains(where: { $0.id == questionID })
         else { return nil }
         return pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
-        guard let context = currentInteractionContext(checksRouting: false) else { return }
-        if context.runtime.updateAskUserDraft(
-            command: context.command,
-            interactionID: interactionID,
-            questionID: questionID,
-            draft: draft
-        ) {
-            transcript.publishAnswers(context.command.writer.session.pendingAskUser)
+        guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        pending.draftsByQuestionID[questionID] = draft
+        let identity = identity
+        let tabID = tabID
+        transcript.answerEdits.edit(pending) {
+            await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
+                identity: identity,
+                tabID: tabID,
+                interactionID: interactionID,
+                questionID: questionID,
+                draft: draft
+            )
         }
     }
 
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
-        guard let context = currentInteractionContext(checksRouting: false) else { return }
-        if context.runtime.updateAskUserQuestionIndex(
-            command: context.command,
-            interactionID: interactionID,
-            index: index
-        ) {
-            transcript.publishAnswers(context.command.writer.session.pendingAskUser)
+        guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        pending.currentQuestionIndex = index
+        let identity = identity
+        let tabID = tabID
+        transcript.answerEdits.edit(pending) {
+            await AgentSessionRuntimeStore.w25UpdateAskUserQuestionIndex(
+                identity: identity,
+                tabID: tabID,
+                interactionID: interactionID,
+                index: index
+            )
         }
     }
 
     func resolveAskUserResponse(interactionID: UUID, skipAll: Bool) {
-        guard let context = currentInteractionContext() else { return }
-        if skipAll {
-            context.runtime.skipAskUser(command: context.command, interactionID: interactionID)
-        } else {
-            _ = try? context.runtime.resolveAskUserResponse(
-                command: context.command,
+        guard canInvokeInteraction(), let pending = shownQuestion(interactionID) else { return }
+        let identity = identity
+        let tabID = tabID
+        transcript.answerEdits.submit {
+            await AgentSessionRuntimeStore.w25ResolveAskUserResponse(
+                identity: identity,
+                tabID: tabID,
                 interactionID: interactionID,
-                skipAll: false
+                shown: skipAll ? nil : pending.draftsByQuestionID
             )
         }
     }
 
     func noteAskUserCardActivity(interactionID: UUID) {
-        guard let context = currentInteractionContext(checksRouting: false) else { return }
-        context.runtime.noteAskUserCardActivity(command: context.command, interactionID: interactionID)
+        guard canInvokeInteraction(checksRouting: false) else { return }
+        let identity = identity
+        let tabID = tabID
+        Task {
+            await AgentSessionRuntimeStore.w25NoteAskUserCardActivity(
+                identity: identity,
+                tabID: tabID,
+                interactionID: interactionID
+            )
+        }
     }
 
     // MARK: - Handoff & Continuation
@@ -377,13 +443,19 @@ final class AgentWindowSessionProjection: Identifiable {
             await handoffRetainedSessionToLocalTab()
             return
         }
-        guard let writer = currentWriter, writer.hasDetachedCanonicalHost,
-              let destination, var workspace = destination.workspaceManager?.activeWorkspace,
+        guard isCurrent(),
+              await AgentSessionRuntimeStore.w25HasDetachedCanonicalHost(identity: identity, tabID: tabID),
+              let destination,
+              var workspace = destination.workspaceManager?.activeWorkspace,
               workspace.composeTabs.contains(where: { $0.id == tabID && $0.activeAgentSessionID == identity.sessionID })
         else { return }
         workspace.activeComposeTabID = tabID
         await destination.handleWorkspaceSwitch(workspace)
-        destination.ui.sharedSession.restoreDraftIfNeeded(writer.session, in: destination)
+        await destination.ui.sharedSession.restoreDraftIfNeeded(
+            tabID: tabID,
+            expectedSessionID: identity.sessionID,
+            in: destination
+        )
     }
 
     private func handleSnapshotUpdated(_ snapshot: AgentRunningSessionTranscript.Snapshot) {
@@ -407,7 +479,7 @@ final class AgentWindowSessionProjection: Identifiable {
 
     fileprivate func scheduleAutomaticHandoffIfNeeded() {
         guard isRetainedSession, handoffTask == nil else { return }
-        handoffTask = Task { @MainActor [weak self] in
+        handoffTask = Task { [weak self] in
             defer { self?.handoffTask = nil }
             await self?.handoffRetainedSessionToLocalTab()
         }
@@ -420,33 +492,29 @@ final class AgentWindowSessionProjection: Identifiable {
         else { return }
 
         // Only retire the original writer. A sibling may already have taken the visit.
-        if let writer = currentWriter {
-            guard let host = writer.currentCanonicalHost, writer.hasDetachedCanonicalHost,
-                  host.workspaceActivation?.retainedCarrierSessionID == sessionID,
-                  host.retainedControlRegistration == nil, writer.session.mcpControlContext == nil,
-                  !writer.session.runState.isActive, writer.scope.settlement(for: writer.session).canJoinHostDrain,
-                  let owners = destination.preparedSessionRuntimes,
-                  owners.claimPreparedRuntimeVisit(sessionID)
-            else { return }
-            defer { owners.finishPreparedRuntimeVisit(sessionID) }
-            let released = await owners.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: false)
-            // The writer can leave before host cleanup finishes. Its only release callback
-            // may have arrived during this task, so recheck the slot even if the wait expired.
-            guard released || writer.scope.sessions[tabID] !== writer.session else { return }
+        if isWriterCurrentInDirectory {
+            let released = await AgentSessionRuntimeStore.w25ReleaseRetainedHostForVisit(
+                identity: identity,
+                tabID: tabID,
+                sessionID: sessionID,
+                preparedSessionRuntimes: destination.preparedSessionRuntimes
+            )
+            guard released else { return }
         }
 
         guard !Task.isCancelled, selectedDestination === destination,
               destination.isAgentModeActive || destination.loadsOpenChatBeforeFirstShow
         else { return }
-        switch destination.runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: identity.workspaceID) {
-        case .unavailable(.absent):
-            break
-        case let .unique(successor):
-            guard successor.identity != identity, successor.binding.tabID == tabID,
-                  successor.scope === destination.runtimeSessionStore
-                  || Self.canPresent(destination, tabID: tabID, expectedSessionID: sessionID)
-            else { return }
-        case .conflicting, .unavailable:
+        let postStatus = await destination.runtimeHost.w25CheckPostHandoffWriterStatus(
+            sessionID: sessionID,
+            expectedWorkspaceID: identity.workspaceID,
+            previousIdentity: identity,
+            tabID: tabID
+        )
+        guard postStatus.shouldReenterSelection else { return }
+        if postStatus.needsCanPresentCheck,
+           !Self.canPresent(destination, tabID: tabID, expectedSessionID: sessionID)
+        {
             return
         }
         // Re-run selection from the current binding. The old projection cannot authorize the new writer.
@@ -460,17 +528,18 @@ final class AgentWindowSessionProjection: Identifiable {
               let workspaceID = activation.workspaceID,
               let manager = destination.workspaceManager, manager.activeWorkspaceID == workspaceID,
               let sessionID = expectedSessionID ?? manager.activeAgentSessionID(forTabID: tabID),
-              hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID),
-              case let .unique(writer) = destination.runtimeSessionStore.resolveWriter(
-                  sessionID: sessionID, expectedWorkspaceID: workspaceID
-              ),
-              writer.scope !== destination.runtimeSessionStore,
-              writer.binding.tabID == tabID,
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
-              let host = writer.currentCanonicalHost
+              hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
         else { return false }
-        let retainedID = host.workspaceActivation?.retainedCarrierSessionID
-        return retainedID == nil || retainedID == sessionID
+        _ = destination.sessionDirectory.flushPendingBatch()
+        guard !AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID),
+              let entry = destination.sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
+              (entry.bindingTabID ?? entry.tabID) == tabID,
+              entry.writerIdentity != nil
+        else { return false }
+        if let localScopeID = destination.w25EnsureScopeIDCached(), entry.scopeID == localScopeID {
+            return false
+        }
+        return true
     }
 }
 
@@ -489,25 +558,45 @@ final class AgentWindowSessionStore: ObservableObject {
         let sessionID: UUID
     }
 
+    private struct PeerEditQueueState {
+        var isClosed = false
+        var pending: [(DraftKey, String)] = []
+        var isDrainScheduled = false
+    }
+
+    private nonisolated let peerEditQueue = OSAllocatedUnfairLock(initialState: PeerEditQueueState())
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
-    /// Unsent text from closed windows, for the next window that opens the same chat.
-    private static var draftsFromClosedWindows: [DraftKey: String] = [:]
-    fileprivate private(set) var isClosed = false
+    private var restoringDraftTasks: [DraftKey: Task<Void, Never>] = [:]
+    /// Keeps the text of a closed window for the next one that opens the same chat, also after a restart.
+    var unsentTextStore = AgentUnsentTextStore.shared
+
+    nonisolated var isClosedSnapshot: Bool {
+        peerEditQueue.withLock(\.isClosed)
+    }
 
     func closeForWindow() {
+        saveDrafts()
         detach()
-        isClosed = true
+    }
+
+    /// Before the window closes or the app quits. A later return is refused, so its writer keeps the text.
+    func saveDrafts() {
+        // Seal before draining so no later return can miss the replacement reader.
+        peerEditQueue.withLock { $0.isClosed = true }
+        drainPeerInputEdits()
         for (key, draft) in drafts {
-            Self.draftsFromClosedWindows[key] = AgentComposerDraftRestorationReducer.compose(
-                restoredText: draft.text, above: Self.draftsFromClosedWindows[key] ?? ""
-            )
+            unsentTextStore.keep(draft.text, ofChat: key.sessionID, in: key.workspaceID)
         }
         drafts = [:]
     }
 
     private func existingDraft(_ key: DraftKey) -> AgentWindowSessionDraft? {
         if let draft = drafts[key] { return draft }
-        guard !isClosed, let text = Self.draftsFromClosedWindows.removeValue(forKey: key) else { return nil }
+        guard !isClosedSnapshot else { return nil }
+        let text = unsentTextStore.takeKept(ofChat: key.sessionID, in: key.workspaceID).reduce("") {
+            AgentComposerDraftRestorationReducer.compose(restoredText: $1, above: $0)
+        }
+        guard !text.isEmpty else { return nil }
         let draft = AgentWindowSessionDraft()
         draft.text = text
         drafts[key] = draft
@@ -522,24 +611,137 @@ final class AgentWindowSessionStore: ObservableObject {
         return draft
     }
 
+    @discardableResult
+    nonisolated func enqueuePeerInputRestore(
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID,
+        text: String
+    ) -> Bool {
+        let admission = peerEditQueue.withLock { state -> (accepted: Bool, schedule: Bool) in
+            guard !state.isClosed else { return (false, false) }
+            state.pending.append((DraftKey(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID), text))
+            guard !state.isDrainScheduled else { return (true, false) }
+            state.isDrainScheduled = true
+            return (true, true)
+        }
+        if admission.schedule {
+            Task { await self.drainPeerInputEdits() }
+        }
+        return admission.accepted
+    }
+
+    fileprivate func drainPeerInputEdits() {
+        while true {
+            let batch = peerEditQueue.withLock { state -> [(DraftKey, String)] in
+                if state.pending.isEmpty {
+                    state.isDrainScheduled = false
+                    return []
+                }
+                let items = state.pending
+                state.pending.removeAll(keepingCapacity: true)
+                return items
+            }
+            guard !batch.isEmpty else { return }
+            for (key, text) in batch {
+                let draft = draft(workspaceID: key.workspaceID, tabID: key.tabID, sessionID: key.sessionID)
+                draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
+            }
+        }
+    }
+
     /// Restore only after the normal local load has installed the authoritative composer.
     func restoreDraftIfNeeded(_ session: AgentTabSession, in owner: AgentModeViewModel) {
-        let tabID = session.tabID
-        guard owner.ui.sharedSession === self, current == nil,
-              let id = session.activeAgentSessionID, let manager = owner.workspaceManager, let workspace = manager.activeWorkspace,
-              let draft = existingDraft(DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: id)), !draft.text.isEmpty,
-              owner.currentTabID == tabID, owner.isAgentModeActive, !owner.hasPreparedForWindowClose, !owner.hasDetachedClosingPresentation,
-              !owner.isAwaitingWorkspaceAdoption, owner.sessions[tabID] === session,
-              session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative,
-              AgentWindowSessionProjection.hasExactCarrier(manager, workspaceID: workspace.id, tabID: tabID, sessionID: id),
-              case let .unique(writer) = owner.runtimeSessionStore.resolveWriter(sessionID: id, expectedWorkspaceID: workspace.id),
-              writer.scope === owner.runtimeSessionStore, writer.session === session, writer.isCurrent
-        else { return }
-        let text = draft.text
-        if owner.draftRuntime.text(for: tabID) != text {
-            owner.restoreComposerDraft(tabID: tabID, text: text, message: "Your window’s draft was restored.", strategy: .prependAlways)
+        guard let tabID = owner.sessions.first(where: { $0.value === session })?.key else { return }
+        Task { [weak self, weak owner] in
+            guard let self, let owner else { return }
+            await restoreDraftIfNeeded(tabID: tabID, expectedSessionID: nil, in: owner)
         }
-        if draft.text == text, owner.sessions[tabID] === session, writer.isCurrent, owner.draftRuntime.text(for: tabID).hasPrefix(text) {
+    }
+
+    func restoreDraftIfNeeded(tabID: UUID, expectedSessionID: UUID?, in owner: AgentModeViewModel) async {
+        guard owner.ui.sharedSession === self, current == nil,
+              let manager = owner.workspaceManager, let workspace = manager.activeWorkspace,
+              owner.currentTabID == tabID, owner.isAgentModeActive,
+              !owner.hasPreparedForWindowClose, !owner.hasDetachedClosingPresentation,
+              !owner.isAwaitingWorkspaceAdoption, owner.sessions[tabID] != nil
+        else { return }
+        let candidateSessionID = expectedSessionID ?? manager.activeAgentSessionID(forTabID: tabID)
+        guard let sessionID = candidateSessionID else { return }
+        let draftKey = DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: sessionID)
+        if let existingTask = restoringDraftTasks[draftKey] {
+            await existingTask.value
+            return
+        }
+        guard let draft = existingDraft(draftKey),
+              !draft.text.isEmpty,
+              AgentWindowSessionProjection.hasExactCarrier(
+                  manager,
+                  workspaceID: workspace.id,
+                  tabID: tabID,
+                  sessionID: sessionID
+              )
+        else { return }
+        let task = Task { [weak self, weak owner] in
+            guard let self, let owner else { return }
+            await performRestoreDraft(
+                draft: draft,
+                tabID: tabID,
+                sessionID: sessionID,
+                workspaceID: workspace.id,
+                in: owner
+            )
+        }
+        restoringDraftTasks[draftKey] = task
+        await task.value
+        if restoringDraftTasks[draftKey] == task {
+            restoringDraftTasks.removeValue(forKey: draftKey)
+        }
+    }
+
+    private func performRestoreDraft(
+        draft: AgentWindowSessionDraft,
+        tabID: UUID,
+        sessionID: UUID,
+        workspaceID: UUID,
+        in owner: AgentModeViewModel
+    ) async {
+        guard let manager = owner.workspaceManager else { return }
+        let text = draft.text
+        let eligibility = await owner.runtimeHost.w25CheckDraftRestoreEligibility(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            expectedWorkspaceID: workspaceID,
+            draftText: text
+        )
+        guard eligibility.eligible, let resolvedID = eligibility.sessionID, resolvedID == sessionID,
+              owner.currentTabID == tabID, owner.isAgentModeActive,
+              !owner.hasPreparedForWindowClose, !owner.hasDetachedClosingPresentation,
+              !owner.isAwaitingWorkspaceAdoption,
+              AgentWindowSessionProjection.hasExactCarrier(
+                  manager,
+                  workspaceID: workspaceID,
+                  tabID: tabID,
+                  sessionID: sessionID
+              )
+        else { return }
+        if eligibility.needsRestore {
+            await owner.restoreComposerDraftAsync(
+                tabID: tabID,
+                text: text,
+                message: "Your window’s draft was restored.",
+                strategy: .prependAlways,
+                onlyIn: (sessionID, workspaceID)
+            )
+        }
+        guard draft.text == text else { return }
+        let confirmed = await owner.runtimeHost.w25ConfirmRestoredDraftHasPrefix(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            expectedWorkspaceID: workspaceID,
+            prefix: text
+        )
+        if confirmed, draft.text == text {
             draft.text = ""
         }
     }
@@ -577,12 +779,13 @@ extension AgentModeViewModel {
     fileprivate func sessionSelectionCheck(
         tabID: UUID, sessionID: UUID, owner: SessionIndexOwner, manager: WorkspaceManagerViewModel
     ) -> @MainActor () -> Bool {
-        let readerScope = runtimeSessionStore.id
+        let readerHostID = ObjectIdentifier(runtimeHost)
         let generation = sessionActivationGeneration
         return { [weak self, weak manager] in
             guard let self, let manager, let workspaceID = owner.workspaceID,
                   !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
-                  sessionActivationGeneration == generation, runtimeSessionStore.id == readerScope, sessionIndexStore.isOwnerCurrent(owner),
+                  sessionActivationGeneration == generation, ObjectIdentifier(runtimeHost) == readerHostID,
+                  sessionIndexStore.isOwnerCurrent(owner),
                   manager.activeWorkspaceID == workspaceID, currentTabID == tabID else { return false }
             return AgentWindowSessionProjection.hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
         }
@@ -591,57 +794,35 @@ extension AgentModeViewModel {
     /// The pane refuses a session whose owner is shutting down, being deleted or ambiguous. Only a
     /// confirmed absence permits the ordinary disk restoration path to acquire a local writer.
     func presentUnavailableSessionIfNeeded(tabID: UUID) -> Bool {
-        guard canonicalWorkspaceHostPreparation != nil, sessions[tabID] == nil,
+        guard canonicalWorkspaceHostPreparation != nil,
+              sessions[tabID] == nil,
+              runtimeHost.w25_cachedTabSnapshot(for: tabID) == nil,
               let sessionID = explicitActiveSessionID(for: tabID) else { return false }
-        let resolution = runtimeSessionStore.resolveWriter(sessionID: sessionID)
-        let registry = AgentSessionDeletionRegistry.shared
-        let blocked = registry.blocksNewOversight(sessionID: sessionID)
-        if case .unavailable(.absent) = resolution, !blocked { return false }
+        let blocked = AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID)
+        _ = sessionDirectory.flushPendingBatch()
+        let localScopeID = w25EnsureScopeIDCached()
+        let entries = sessionDirectory.entries(forSessionID: sessionID).filter {
+            localScopeID == nil || $0.scopeID != localScopeID
+        }
+        guard !entries.isEmpty || blocked else { return false }
         ui.sharedSession.unavailableTabID = tabID
         guard let owner = sessionIndexOwner, let manager = workspaceManager else { return true }
         let isCurrent = sessionSelectionCheck(tabID: tabID, sessionID: sessionID, owner: owner, manager: manager)
         guard isCurrent() else { return true }
-        if blocked {
-            guard registry.isDeletionInProgress(sessionID: sessionID) else { return true }
-            Task { [weak self] in
-                guard await registry.waitForDeletionAttemptToSettle(sessionID: sessionID) == nil, isCurrent() else { return }
-                self?.onTabChanged(tabID)
+        let host = runtimeHost
+        let owners = preparedSessionRuntimes
+        let recoveryTask = Task { [weak self] in
+            // The deletion may already have failed by the time this task starts.
+            let recovered = if blocked {
+                await AgentSessionDeletionRegistry.shared.waitForDeletionAttemptToSettle(sessionID: sessionID) == nil
+            } else {
+                await host.w25WaitForUnavailableSessionRecovery(sessionID: sessionID, preparedSessionRuntimes: owners)
             }
-            return true
-        }
-        guard case let .unique(writer) = resolution else { return true }
-        // If an idle, settled retained oversight host still holds the claim, retire it for this
-        // explicit visit so the tab does not stay stranded on "Session unavailable".
-        if writer.scope !== runtimeSessionStore,
-           !writer.session.runState.isActive,
-           let host = writer.currentCanonicalHost,
-           host.workspaceActivation?.retainedCarrierSessionID == sessionID,
-           host.retainedControlRegistration == nil,
-           writer.session.mcpControlContext == nil,
-           writer.scope.settlement(for: writer.session).canJoinHostDrain,
-           let owners = preparedSessionRuntimes,
-           owners.hasPreparedRuntime(sessionID)
-        {
-            Task { [weak self] in
-                guard let self, isCurrent(), owners.claimPreparedRuntimeVisit(sessionID) else { return }
-                defer { owners.finishPreparedRuntimeVisit(sessionID) }
-                let released = await owners.releasePreparedOversightOwnerForVisit(
-                    sessionID: sessionID,
-                    preparingReplacement: false
-                )
-                guard released, isCurrent(),
-                      case .unavailable(.absent) = runtimeSessionStore.resolveWriter(sessionID: sessionID)
-                else { return }
-                onTabChanged(tabID)
-            }
-        }
-        // Retirement can release the claim while this tab remains selected. Only confirmed
-        // absence permits re-entry into normal disk hydration, never another live incarnation.
-        ui.sharedSession.releaseObservation = runtimeSessionStore.store.writerRunStateChanges.sink { [weak self, weak scope = writer.scope] ids in
-            guard ids.contains(sessionID), scope?.isRetiring != false, let self, isCurrent(),
-                  !registry.blocksNewOversight(sessionID: sessionID),
-                  case .unavailable(.absent) = runtimeSessionStore.resolveWriter(sessionID: sessionID) else { return }
+            guard !Task.isCancelled, recovered, let self, isCurrent() else { return }
             onTabChanged(tabID)
+        }
+        ui.sharedSession.releaseObservation = AnyCancellable {
+            recoveryTask.cancel()
         }
         return true
     }

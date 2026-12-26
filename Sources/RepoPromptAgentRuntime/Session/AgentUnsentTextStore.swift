@@ -7,7 +7,7 @@ import RepoPromptDomainRuntime
 /// `UnsentText.json` next to the workspace document follows it, off the main thread.
 package actor AgentUnsentTextStore {
     package static let shared = AgentUnsentTextStore()
-    package static let filename = "UnsentText.json"
+    package static let filename = DomainWorkspaceStoragePath.unsentTextFilename
     package typealias Locate = @Sendable () async -> WorkspaceSessionLocation?
     private static let log = Logger(subsystem: "com.repoprompt.agent", category: "unsent-text")
 
@@ -23,7 +23,7 @@ package actor AgentUnsentTextStore {
     }
 
     private struct Workspace {
-        /// Oldest input first. An empty list marks a deleted tab, so a later read cannot bring it back.
+        /// Oldest input first. An empty list marks a deleted tab or chat, so a later read cannot bring it back.
         var tabs: [UUID: [Entry]] = [:]
         var locate: Locate
         var isRead = false
@@ -131,7 +131,9 @@ package actor AgentUnsentTextStore {
             }
         }
         fields.append(String(draft.tags.count))
-        for tag in draft.tags { fields += [tag.relativePath, tag.displayName] }
+        for tag in draft.tags {
+            fields += [tag.relativePath, tag.displayName]
+        }
         fields += [draft.workflowID, draft.workflowName]
         return takeoverUUID(fields)
     }
@@ -144,7 +146,7 @@ package actor AgentUnsentTextStore {
     private static func recoveredTakeoverBatchID(_ ids: [UUID], sessionID: UUID?) -> UUID {
         if ids.count == 1, let id = ids.first { return id }
         let fields: [String?] = ["recovered-batch", sessionID?.uuidString]
-        return takeoverUUID(fields + ids.map { $0.uuidString })
+        return takeoverUUID(fields + ids.map(\.uuidString))
     }
 
     private static func takeoverUUID(_ fields: [String?]) -> UUID {
@@ -155,10 +157,26 @@ package actor AgentUnsentTextStore {
             if let field { hash.update(data: Data(field.utf8)) }
         }
         var bytes = Array(hash.finalize().prefix(16))
-        bytes[6] = (bytes[6] & 0x0f) | 0x80 // Custom UUID (version 8).
-        bytes[8] = (bytes[8] & 0x3f) | 0x80
-        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+        bytes[6] = (bytes[6] & 0x0F) | 0x80 // Custom UUID (version 8).
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3],
+            bytes[4],
+            bytes[5],
+            bytes[6],
+            bytes[7],
+            bytes[8],
+            bytes[9],
+            bytes[10],
+            bytes[11],
+            bytes[12],
+            bytes[13],
+            bytes[14],
+            bytes[15]
+        ))
     }
 
     package nonisolated func recordRecoveredTakeover(
@@ -228,6 +246,42 @@ package actor AgentUnsentTextStore {
             return true
         }
         if didDrop { Task(priority: .utility) { await synchronize(workspaceID) } }
+    }
+
+    /// Keeps text of a chat that no composer can take now. A tab can change chats, so the chat's ID is the key.
+    package nonisolated func keep(_ text: String, ofChat sessionID: UUID, in workspaceID: UUID) {
+        guard text.contains(where: { !$0.isWhitespace }) else { return }
+        workspaces.withLockUnchecked { workspaces in
+            var workspace = workspaces[workspaceID] ?? Workspace(locate: { nil })
+            guard workspace.tabs[sessionID]?.isEmpty != true else { return } // The chat was deleted.
+            workspace.tabs[sessionID, default: []].append(Entry(draft: .init(text: text, tags: [], workflow: nil, queuedID: UUID())))
+            workspace.isChanged = true
+            workspaces[workspaceID] = workspace
+        }
+        Task(priority: .utility) { await synchronize(workspaceID) }
+    }
+
+    /// Hands over what `keep` has, oldest first.
+    package nonisolated func takeKept(ofChat sessionID: UUID, in workspaceID: UUID) -> [String] {
+        let kept = workspaces.withLockUnchecked { workspaces in
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return [Entry]() }
+            workspaces[workspaceID]?.tabs[sessionID] = nil
+            workspaces[workspaceID]?.isChanged = true
+            return kept
+        }
+        if !kept.isEmpty { Task(priority: .utility) { await synchronize(workspaceID) } }
+        return kept.map(\.draft.text)
+    }
+
+    /// Moves what `keep` has to the chat's tab, where the next `claim` finds it. False if there is nothing.
+    package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) -> Bool {
+        workspaces.withLockUnchecked { workspaces in
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return false }
+            workspaces[workspaceID]?.tabs[sessionID] = nil
+            workspaces[workspaceID]?.tabs[tabID, default: []] += kept
+            workspaces[workspaceID]?.isChanged = true
+            return true
+        }
     }
 
     /// For a deleted tab or chat.

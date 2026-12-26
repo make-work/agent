@@ -256,7 +256,7 @@ extension APISettingsViewModel {
                 guard isOn(feature), !hasPreparedForWindowClose else { return }
                 startModelFetchIfNeeded(for: provider)
             }
-        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .history, .branchSwitcher:
+        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher:
             break
         }
     }
@@ -310,7 +310,7 @@ extension APISettingsViewModel {
             availableFireworksModels = []
             availableGrokModels = []
             availableGroqModels = []
-        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .history, .branchSwitcher:
+        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher:
             break
         }
         for provider in Self.storedKeyProviders where provider.optionalFeature == feature {

@@ -14,7 +14,11 @@ package enum VCSMetadataFileReader {
     package static func contents(of url: URL) throws -> Data {
         let path = url.path
         guard url.isFileURL, !path.utf8.contains(0) else { throw POSIXError(.EINVAL) }
-        let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        var descriptor: Int32 = -1
+        while true {
+            descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            if descriptor >= 0 || errno != EINTR { break }
+        }
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(descriptor) }
 

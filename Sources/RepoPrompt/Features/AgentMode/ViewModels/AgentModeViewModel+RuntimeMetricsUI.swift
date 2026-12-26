@@ -4,7 +4,23 @@ import RepoPromptAgentRuntime
 @MainActor
 extension AgentModeViewModel {
     func activeClaudeWakePressurePresentation() -> ClaudeWakeContextPressure.Presentation? {
-        activeSession.flatMap { .init(session: $0) }
+        guard let tabID = currentTabID else { return nil }
+        if let cached = ui.statusPills.cachedWakePressure(for: tabID) {
+            return cached
+        }
+        let host = runtimeHost
+        Task { [weak self] in
+            let presentation = await host.w25ClaudeWakePressurePresentation(tabID: tabID)
+            guard let self, currentTabID == tabID, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else {
+                return
+            }
+            let previous = ui.statusPills.cachedWakePressure(for: tabID)
+            ui.statusPills.cacheWakePressure(presentation, for: tabID)
+            if previous != presentation, !isActiveUISyncSuppressed {
+                syncRuntimeMetricsUIState()
+            }
+        }
+        return nil
     }
 
     func syncRuntimeMetricsUIState(

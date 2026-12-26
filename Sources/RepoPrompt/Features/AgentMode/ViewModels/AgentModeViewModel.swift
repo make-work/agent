@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import os
 import OSLog
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -38,7 +39,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #endif
     }
 
-    static let slashSkillSuggestionLimit = 6
+    nonisolated static let slashSkillSuggestionLimit = 6
 
     typealias CodexControllerFactory = (
         _ runID: UUID,
@@ -69,7 +70,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet {
             // Hydration/performance can change without a revision, including during batched sync.
             if let tabID = activeTranscriptPresentation.tabID {
-                sessions[tabID]?.quietTranscriptDisplayCache = nil
+                ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
             }
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
@@ -296,73 +297,151 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    static let lastUsedAgentKey = "agentMode.lastUsedAgent"
-    static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
+    nonisolated static let lastUsedAgentKey = "agentMode.lastUsedAgent"
+    nonisolated static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
 
-    @Published var providerSwitchPreview: ProviderSwitchPreview?
+    @Published var providerSwitchPreview: ProviderSwitchPreview? {
+        didSet {
+            runtimeHost.w25_setOpenProviderSwitchPreviewTargetSync(
+                providerSwitchPreview.map { ($0.tabID, $0.destination) }
+            )
+        }
+    }
+
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
-        runtimeSessionStore.handoff.providerSwitchMutation
+        runtimeHost.w25_cachedProviderSwitchMutation()
     }
 
     @Published var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
     #if DEBUG
-        var test_providerSwitchRetirement: (@MainActor (TabSession) async -> Void)?
+        var test_providerSwitchRetirement: (@AgentSessionActor (TabSession) async -> Void)?
         var test_beforeExactStashWorktreeRelease: (@MainActor (UUID) async -> Void)?
         var test_providerSwitchSkillCatalog: AgentSkillCatalog {
             skillCatalog
         }
 
-        var test_providerSwitchIdleProbe: (@MainActor (TabSession) async throws -> Void)?
+        var test_providerSwitchIdleProbe: (@AgentSessionActor (TabSession) async throws -> Void)?
         var test_providerSwitchDeadlineGates: [ProviderSwitchDeadline: @Sendable () async -> Void] = [:]
-        var test_providerSwitchGeneration: (@MainActor (TabSession, UUID, String) async -> Void)?
-        var test_providerSwitchGenerationStart: (@MainActor (TabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?
-        var test_providerSwitchGenerationRebuildDidFinish: (@MainActor () -> Void)?
-        var test_providerSwitchBeforeSave: (@MainActor (TabSession) -> Void)?
-        var test_providerSwitchStart: (@MainActor (TabSession, String, String) async -> Void)?
-        var test_beforeProviderSwitchScheduledAdmission: (@MainActor (TabSession) async -> Void)?
-        var test_afterExplicitTaggedFilePreparation: (@MainActor (TabSession) async -> Void)?
-        var test_beforeProviderSwitchPreviewRefresh: (@MainActor (TabSession) async -> Void)?
-        var test_providerSwitchForceStop: (@MainActor (TabSession) async -> Void)?
+        var test_providerSwitchGeneration: (@AgentSessionActor (TabSession, UUID, String) async -> Void)?
+        var test_providerSwitchGenerationStart: (@AgentSessionActor (TabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?
+        var test_providerSwitchGenerationRebuildDidFinish: W25MainAction?
+        var test_providerSwitchBeforeSave: (@AgentSessionActor (TabSession) -> Void)?
+        var test_providerSwitchStart: (@AgentSessionActor (TabSession, String, String) async -> Void)? {
+            didSet { runtimeHost.w25_setProviderSwitchStartOverrideSync(test_providerSwitchStart) }
+        }
+
+        var test_beforeProviderSwitchBannerAction: (@Sendable () async -> Void)?
+        var test_beforeProviderSwitchScheduledAdmission: W25SessionRetirementOverride?
+        var test_afterExplicitTaggedFilePreparation: W25SessionRetirementOverride?
+        var test_beforeProviderSwitchPreviewRefresh: W25SessionRetirementOverride?
+        var test_providerSwitchForceStop: (@AgentSessionActor (TabSession) async -> Void)?
         var test_providerSwitchStopDeadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds
     #endif
+
+    struct ModelSelectionOwner: Equatable {
+        let host: ObjectIdentifier
+        let session: ObjectIdentifier
+        let tabID: UUID
+        let binding: AgentPersistentSessionBindingIdentity?
+        let generation: UInt64
+    }
+
+    func modelSelectionOwner(for tabID: UUID?) -> ModelSelectionOwner? {
+        guard let tabID, let session = sessions[tabID], let mirror = session.liveProjectionMirror(),
+              mirror.tabID == tabID else { return nil }
+        return ModelSelectionOwner(
+            host: ObjectIdentifier(runtimeHost), session: ObjectIdentifier(session), tabID: tabID,
+            binding: mirror.persistentBinding, generation: mirror.bindingTransitionGeneration
+        )
+    }
 
     /// Selected agent kind
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue, !isRestoringState else { return }
-            if let session = activeSession,
-               !canSelectAgent(selectedAgent, for: session)
-            {
+            guard let owner = modelSelectionOwner(for: currentTabID) else {
                 isRestoringState = true
-                selectedAgent = session.selectedAgent
-                selectedModelRaw = session.selectedModelRaw
-                selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
+                selectedAgent = oldValue
                 isRestoringState = false
                 return
             }
-            if usesProductionAgentDefaultsAndModelPolling {
-                UserDefaults.standard.set(selectedAgent.rawValue, forKey: Self.lastUsedAgentKey)
+            if let tabID = currentTabID,
+               let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+               !w25_canSelectAgent(selectedAgent, snapshot: snapshot)
+            {
+                isRestoringState = true
+                selectedAgent = snapshot.selectedAgent
+                selectedModelRaw = snapshot.selectedModelRaw
+                selectedReasoningEffortRaw = snapshot.selectedReasoningEffortRaw
+                isRestoringState = false
+                return
             }
-            if let session = activeSession {
-                let previousAgent = session.selectedAgent
-                if previousAgent != selectedAgent {
-                    codexCoordinator.handleProviderSwitch(from: previousAgent, to: selectedAgent, session: session)
-                    claudeCoordinator.handleProviderIdentityTransitionSync(
-                        session: session,
-                        from: previousAgent,
-                        to: selectedAgent
-                    )
-                }
-                session.selectedAgent = selectedAgent
-                if !isModelRawValid(selectedModelRaw, for: selectedAgent) {
-                    selectedModelRaw = defaultModelRaw(for: selectedAgent)
-                }
-                codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-                updatePermissionBindingState(from: session)
-                persistenceRuntime.scheduleSave(for: session.tabID)
-            }
-            persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            updateDynamicModelPolling()
+            commitAgentSelection(model: selectedModelRaw, owner: owner)
+        }
+    }
+
+    func selectAgentModel(_ agent: AgentProviderKind, rawModel: String) {
+        guard let owner = modelSelectionOwner(for: currentTabID) else { return }
+        guard agent != selectedAgent else {
+            selectModel(rawModel: rawModel)
+            return
+        }
+        guard !isRestoringState, canSelectAgentInCurrentChat(agent) else { return }
+        isRestoringState = true
+        selectedAgent = agent
+        isRestoringState = false
+        commitAgentSelection(model: rawModel, owner: owner)
+    }
+
+    private func commitAgentSelection(model: String, owner: ModelSelectionOwner) {
+        if usesProductionAgentDefaultsAndModelPolling {
+            UserDefaults.standard.set(selectedAgent.rawValue, forKey: Self.lastUsedAgentKey)
+        }
+        let modelRaw = isModelRawValid(model, for: selectedAgent) ? model : defaultModelRaw(for: selectedAgent)
+        if modelRaw != selectedModelRaw {
+            isRestoringState = true
+            selectedModelRaw = modelRaw
+            isRestoringState = false
+        }
+        enqueueModelSelection(owner: owner, changingProvider: true)
+        persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: modelRaw)
+        updateDynamicModelPolling()
+        syncAllActiveUIState()
+    }
+
+    /// Keep picker changes in input order and never resolve a delayed selection against a new tab owner.
+    private(set) var modelSelectionTask: Task<Void, Never>?
+
+    /// Runs one composer setting change after those clicked before it. Sending waits for all of them.
+    func enqueueSettingChange(_ change: @escaping @MainActor (AgentSessionRuntimeHost) async -> Void) {
+        let host = runtimeHost
+        let previous = modelSelectionTask
+        modelSelectionTask = Task {
+            await previous?.value
+            await change(host)
+        }
+    }
+
+    private func enqueueModelSelection(owner: ModelSelectionOwner, changingProvider: Bool) {
+        let tabID = owner.tabID
+        let host = runtimeHost
+        guard ObjectIdentifier(host) == owner.host, let session = sessions[tabID],
+              ObjectIdentifier(session) == owner.session else { return }
+        let agent = selectedAgent
+        let model = selectedModelRaw
+        enqueueSettingChange { [weak self] host in
+            guard let self, runtimeHost === host else { return }
+            let result = await host.w25_applyModelSelection(
+                owner: owner, agent: agent, model: model, changingProvider: changingProvider
+            )
+            guard runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
+            w25_applyTabSessionSnapshot(snapshot)
+            guard result?.applied == false, currentTabID == tabID, selectedAgent == agent, selectedModelRaw == model else { return }
+            isRestoringState = true
+            selectedAgent = snapshot.selectedAgent
+            selectedModelRaw = snapshot.selectedModelRaw
+            selectedReasoningEffortRaw = snapshot.selectedReasoningEffortRaw
+            isRestoringState = false
             syncAllActiveUIState()
         }
     }
@@ -371,11 +450,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
-            if let session = activeSession,
-               !canSelectModel(selectedModelRaw, for: session)
+            guard let owner = modelSelectionOwner(for: currentTabID) else {
+                isRestoringState = true
+                selectedModelRaw = oldValue
+                isRestoringState = false
+                return
+            }
+            if let tabID = currentTabID,
+               let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+               !w25_canSelectModel(selectedModelRaw, snapshot: snapshot)
             {
                 isRestoringState = true
-                selectedModelRaw = session.selectedModelRaw
+                selectedModelRaw = snapshot.selectedModelRaw
                 isRestoringState = false
                 syncComposerUIState()
                 syncRuntimeMetricsUIState()
@@ -389,16 +475,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             // Persist last-used model for this agent so it survives app reboot
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            if let session = activeSession {
-                session.selectedModelRaw = selectedModelRaw
-                codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-                updatePermissionBindingState(from: session)
-                persistenceRuntime.scheduleSave(for: session.tabID)
-                claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
-                    for: session,
-                    reason: "selected_model_changed"
-                )
-            }
+            enqueueModelSelection(owner: owner, changingProvider: false)
             syncComposerUIState()
             ui.statusPills.update(makeStatusPillsSnapshot())
             syncRuntimeMetricsUIState()
@@ -414,19 +491,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ui.statusPills.update(makeStatusPillsSnapshot())
                 syncRunInteractionUIState()
             }
-            guard let session = activeSession else { return }
-            session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
-            codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
-            if session.selectedAgent == .codexExec,
-               let effort = CodexReasoningEffort.parse(session.selectedReasoningEffortRaw)
-            {
-                CodexAgentToolPreferences.setLastUsedReasoningEffort(
-                    effort,
-                    forModelRaw: session.selectedModelRaw
+            guard let owner = modelSelectionOwner(for: currentTabID) else { return }
+            let targetEffortRaw = selectedReasoningEffortRaw
+            enqueueSettingChange { [weak self] host in
+                let result = await host.w25_applySelectedReasoningEffortChange(
+                    owner: owner,
+                    selectedReasoningEffortRaw: targetEffortRaw
                 )
-                codexCoordinator.recordLastUsedReasoningEffort(effort, forModelRaw: session.selectedModelRaw)
+                guard let self else { return }
+                if modelSelectionOwner(for: owner.tabID) == owner, let snapshot = result?.snapshot {
+                    w25_applyTabSessionSnapshot(snapshot)
+                } else if currentTabID == owner.tabID, let session = sessions[owner.tabID] {
+                    // The tab holds another chat now. Show the effort that chat really uses.
+                    updateBindingsFromSession(session)
+                }
             }
-            persistenceRuntime.scheduleSave(for: session.tabID)
         }
     }
 
@@ -440,7 +519,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var selectedReasoningEffortDisplayName: String {
-        codexCoordinator.selectedReasoningEffortDisplayName(raw: selectedReasoningEffortRaw)
+        CodexReasoningEffort.parse(selectedReasoningEffortRaw)?.displayName
+            ?? CodexReasoningEffort.medium.displayName
     }
 
     var isProviderPickerLockedForCurrentTab: Bool {
@@ -448,39 +528,59 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func isProviderPickerLocked(tabID: UUID?) -> Bool {
-        guard let tabID,
-              let session = sessions[tabID] else { return false }
-        return session.isProviderSelectionLocked
+        guard let tabID else { return false }
+        return w25_tabSessionSnapshotsByTabID[tabID]?.isProviderSelectionLocked ?? false
     }
 
     func canSelectAgentInCurrentChat(_ candidate: AgentProviderKind) -> Bool {
-        guard let session = activeSession else { return true }
-        return canSelectAgent(candidate, for: session)
+        guard let tabID = currentTabID,
+              let snapshot = w25_tabSessionSnapshotsByTabID[tabID]
+        else { return true }
+        return w25_canSelectAgent(candidate, snapshot: snapshot)
     }
 
     var lockedAgentSelectionMessage: String? {
-        lockedAgentSelectionMessage(for: activeSession)
+        lockedAgentSelectionMessage(tabID: currentTabID)
     }
 
     func lockedAgentSelectionMessage(tabID: UUID?) -> String? {
-        guard let tabID else { return nil }
-        return lockedAgentSelectionMessage(for: sessions[tabID])
+        guard let tabID,
+              let snapshot = w25_tabSessionSnapshotsByTabID[tabID]
+        else { return nil }
+        return lockedAgentSelectionMessage(snapshot: snapshot)
     }
 
-    private func lockedAgentSelectionMessage(for session: TabSession?) -> String? {
-        guard let session, session.isProviderSelectionLocked else { return nil }
-        if session.selectedAgent.usesClaudeNativeRuntime {
+    private func lockedAgentSelectionMessage(snapshot: W25TabSessionSnapshot) -> String? {
+        guard snapshot.isProviderSelectionLocked else { return nil }
+        if snapshot.selectedAgent.usesClaudeNativeRuntime {
             return "Fork (⑂) or start a new chat to switch agent kinds."
         }
-        return "Fork (⑂) or start a new chat to switch from \(session.selectedAgent.displayName)."
+        return "Fork (⑂) or start a new chat to switch from \(snapshot.selectedAgent.displayName)."
+    }
+
+    func w25_canSelectModel(_ rawModel: String, snapshot: W25TabSessionSnapshot) -> Bool {
+        !snapshot.hasPendingHandoffProviderSwitch || rawModel == snapshot.selectedModelRaw
+    }
+
+    func w25_canSelectAgent(_ candidate: AgentProviderKind, snapshot: W25TabSessionSnapshot) -> Bool {
+        if snapshot.hasPendingHandoffProviderSwitch { return candidate == snapshot.selectedAgent }
+        return !snapshot.isProviderSelectionLocked
+            || candidate == snapshot.selectedAgent
+            || (snapshot.selectedAgent.usesClaudeNativeRuntime && candidate.usesClaudeNativeRuntime)
     }
 
     func canSelectModel(_ rawModel: String, for session: TabSession) -> Bool {
-        session.pendingHandoff.providerSwitchDelivery == nil || rawModel == session.selectedModelRaw
+        guard let tabID = w25_tabID(for: session),
+              let snapshot = w25_tabSessionSnapshotsByTabID[tabID]
+        else { return true }
+        return w25_canSelectModel(rawModel, snapshot: snapshot)
     }
 
     func canSelectAgent(_ candidate: AgentProviderKind, for session: TabSession) -> Bool {
-        session.permitsMCPProviderSelection(candidate)
+        guard let tabID = w25_tabID(for: session),
+              let snapshot = w25_tabSessionSnapshotsByTabID[tabID]
+        else { return true }
+        return w25_canSelectAgent(candidate, snapshot: snapshot)
     }
 
     // MARK: - Session Management
@@ -505,6 +605,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         workspaceHostBinding.host
     }
 
+    nonisolated var w25_currentRuntimeHost: AgentSessionRuntimeHost {
+        workspaceHostBinding.currentHost
+    }
+
+    nonisolated var w25_currentRuntimeScope: AgentSessionRuntimeStore.Scope {
+        workspaceHostBinding.currentHost.scope
+    }
+
     /// Only installed by composition with a fully registered independent executable route.
     typealias CanonicalWorkspaceHostPreparation = @MainActor (
         WorkspaceModel, SessionIndexOwner, AgentWorkspaceSessionIndexStore
@@ -517,7 +625,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// Read-only main-actor directory of live session metadata; never used for command admission.
     var sessionDirectory: AgentSessionDirectory {
-        runtimeSessionStore.store.directory
+        w25_sessionDirectory
+    }
+
+    /// Process-wide unsent composer text store (`nonisolated`, safe to access on `@MainActor`).
+    var unsentTextStore: AgentUnsentTextStore {
+        .shared
     }
 
     func presentsRuntimeScope(_ scope: AgentSessionRuntimeStore.Scope) -> Bool {
@@ -526,11 +639,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
     var sessions: [UUID: TabSession] {
-        runtimeSessionStore.sessions
+        w25_cachedSessionsByTabID
     }
 
-    private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
-        let previous = runtimeSessionStore.sessions
+    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true, _ mutate: () -> Void) {
+        let previous = sessions
         // Preserve @Published's will-change ordering without a second stored dictionary.
         if publishWillChange {
             objectWillChange.send()
@@ -545,19 +658,24 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
             clearRestorationRecoveryObserver(on: oldSession)
             if sessions[tabID] == nil {
+                ui.statusPills.clearTabCaches(for: tabID)
                 ui.transcript.updateRestorationRecoveryNotice(nil, for: tabID)
             }
         }
         for (tabID, newSession) in sessions where previous[tabID] !== newSession {
             installRestorationRecoveryObserver(on: newSession)
         }
-        synchronizeRunPresentationAttachments(previous: previous)
+        if syncAttachments {
+            synchronizeRunPresentationAttachments(previous: previous)
+        }
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
         syncSidebarUIState(refresh: true, reason: .sessionList)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
         // delete, MCP control teardown) instead of five separate call sites that could drift.
         if keepsOversight {
-            AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+            Task { [runtimeHost] in
+                await runtimeHost.w25_noteLinkCandidateReadinessChanged()
+            }
             agentSessionLinkPruneProjections()
         } else {
             notifyAgentSessionLinkBindingsChanged(previous: previous)
@@ -565,28 +683,43 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         syncAttentionNotificationObservers()
     }
 
-    func installRuntimeSession(_ session: TabSession) {
-        applyRuntimeSessionMutation {
-            runtimeSessionStore.installSession(session)
-        }
-        draftRuntime.takeUnsentText(for: session)
-    }
-
-    func removeRuntimeSession(tabID: UUID) {
-        applyRuntimeSessionMutation(removing: { $0 == tabID }) {
-            runtimeSessionStore.removeSession(tabID: tabID)
-        }
-    }
-
-    func clearRuntimeSessions() {
+    func w25_clearSessionMirrorsOnly() {
         applyRuntimeSessionMutation(removing: { _ in true }) {
-            runtimeSessionStore.removeAllSessions()
+            let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
+            Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)
+            w25_cachedSessionsByTabID.removeAll()
+            w25_tabIDBySessionObjectID.removeAll()
+            w25_tabSessionSnapshotsByTabID.removeAll()
+            w25_pendingWorktreeMergeReviewByTabID.removeAll()
+            w25_activeWorktreeMergeConflictByTabID.removeAll()
+        }
+    }
+
+    func w25_removeSessionMirrorOnly(tabID: UUID) {
+        applyRuntimeSessionMutation(removing: { $0 == tabID }) {
+            if let prev = w25_tabSessionSnapshotsByTabID[tabID], let sessionID = prev.activeAgentSessionID {
+                let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
+                if Self.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID == scopeID {
+                    Self.w25_liveWorktreeBindingsBySessionID.removeValue(forKey: sessionID)
+                }
+            }
+            if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
+                w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
+            }
+            w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
+            w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
+            w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
         }
     }
 
     func detachUnavailableRuntimeSession(tabID: UUID) {
         applyRuntimeSessionMutation(removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false) {
-            runtimeSessionStore.removeSession(tabID: tabID)
+            if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
+                w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
+            }
+            w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
+            w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
+            w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
         }
     }
 
@@ -610,19 +743,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     let agentSessionLinkSubagentCensusChanged = PassthroughSubject<Set<UUID>, Never>()
 
     var provisionalParentSessionIDBySessionID: [UUID: UUID] = [:]
-
-    private typealias AgentRunOracleReviewKey = AgentSessionMCPRuntime.AgentRunOracleReviewKey
-
-    /// Ephemeral launch snapshots. They are intentionally outside TabSession persistence.
-    private var pendingAgentRunOracleReviewContextsBySessionID: [UUID: PendingAgentRunOracleReviewContext] {
-        get { runtimeSessionStore.mcp.pendingAgentRunOracleReviewContextsBySessionID }
-        set { runtimeSessionStore.mcp.pendingAgentRunOracleReviewContextsBySessionID = newValue }
-    }
-
-    private var delegatedAgentRunOracleReviewContextsByKey: [AgentRunOracleReviewKey: DelegatedAgentRunOracleReviewContext] {
-        get { runtimeSessionStore.mcp.delegatedAgentRunOracleReviewContextsByKey }
-        set { runtimeSessionStore.mcp.delegatedAgentRunOracleReviewContextsByKey = newValue }
-    }
 
     /// Session index entries for the active workspace. Owned by
     /// `sessionIndexStore`; this projection keeps existing call sites working.
@@ -699,10 +819,64 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     lazy var ui = AgentModeUIFacades(perfRecorder: perfRecorder)
 
-    var monitorPillPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] {
-        get { runtimeSessionStore.presentation.monitorPropsByEndpoint }
-        set { runtimeSessionStore.presentation.monitorPropsByEndpoint = newValue }
+    struct W25PresentationWindowSnapshot {
+        var runtimeHostObjectID: ObjectIdentifier?
+        var workspaceOwnerWorkspaceID: UUID?
+        var workspaceOwnerIsCurrent: Bool = false
+        var hasPreparedForWindowClose: Bool = false
+        var hasDetachedClosingPresentation: Bool = false
+        var currentTabID: UUID?
+        var allowsHeadlessActiveTranscriptBindingPublication: Bool = false
+        var activeTranscriptPresentationTabID: UUID?
+        var fallbackWorkspacePath: String?
+        var activeWorkspaceID: UUID?
+        var activeWorkspaceRepoPaths: [String]?
+        var contextStoreObjectID: ObjectIdentifier?
+        var isAwaitingWorkspaceAdoption: Bool = false
+        var tabDisplayNamesByID: [UUID: String] = [:]
     }
+
+    nonisolated let w25_presentationWindowState = OSAllocatedUnfairLock(initialState: W25PresentationWindowSnapshot())
+
+    func w25_syncPresentationWindowState() {
+        var displayNames: [UUID: String] = [:]
+        if let tabs = workspaceManager?.activeWorkspace?.composeTabs {
+            for tab in tabs {
+                if !tab.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    displayNames[tab.id] = AgentSession.validatedName(tab.name)
+                } else if let sid = tab.activeAgentSessionID ?? boundSessionID(for: tab.id),
+                          let entry = ownerValidatedSessionIndex[sid]
+                {
+                    displayNames[tab.id] = AgentSession.validatedName(entry.name)
+                } else {
+                    displayNames[tab.id] = AgentSession.validatedName(normalizedSessionTitle(tab.name))
+                }
+            }
+        }
+        if let currentTabID, displayNames[currentTabID] == nil {
+            displayNames[currentTabID] = codexThreadDisplayName(for: currentTabID)
+        }
+        let snapshot = W25PresentationWindowSnapshot(
+            runtimeHostObjectID: ObjectIdentifier(runtimeHost),
+            workspaceOwnerWorkspaceID: sessionIndexStore.sessionIndexOwner?.workspaceID,
+            workspaceOwnerIsCurrent: sessionIndexStore.sessionIndexOwner.map { sessionIndexStore.isOwnerCurrent($0) } ?? false,
+            hasPreparedForWindowClose: hasPreparedForWindowClose,
+            hasDetachedClosingPresentation: hasDetachedClosingPresentation,
+            currentTabID: currentTabID,
+            allowsHeadlessActiveTranscriptBindingPublication: allowsHeadlessActiveTranscriptBindingPublication,
+            activeTranscriptPresentationTabID: activeTranscriptPresentation.tabID,
+            fallbackWorkspacePath: workspacePathProvider(),
+            activeWorkspaceID: workspaceManager?.activeWorkspaceID,
+            activeWorkspaceRepoPaths: workspaceManager?.activeWorkspace?.repoPaths,
+            contextStoreObjectID: promptManager.map { ObjectIdentifier($0.workspaceFileContextStore) },
+            isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
+            tabDisplayNamesByID: displayNames
+        )
+        w25_presentationWindowState.withLock { $0 = snapshot }
+    }
+
+    /// Presentation only. The runtime owns the projections for every writer in its scope.
+    var monitorPillPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
 
     /// In-memory palette-slot assignments for overseer sessions, reconciled inside the
     /// projection mutation boundary so a row re-rendered by the oversight-change notification
@@ -735,163 +909,94 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// discarded rather than allowed to settle a successor's level.
     var agentSessionLinkDiscoveryCompletedGeneration: UInt64?
 
-    /// Latest authoritative outbound link inventory per endpoint session, published by the same
-    /// bridge pass that rebuilds `monitorPillPropsByEndpoint`.
-    ///
-    /// Read synchronously by the provider dispatch adapters, which cannot afford an actor hop while a
-    /// user turn is already committed. Membership is authoritative for *what the prompt says*; every
-    /// actual tool call is still authorized live against the domain authority.
-    ///
-    /// Each entry carries the exact incarnation it was published to, so a rebound tab reusing the
-    /// same session UUID is refused the previous incarnation's inventory rather than inheriting it.
-    var agentSessionLinkPromptInventoryBySessionID: [UUID: AgentSessionLinkPublishedPromptInventory] {
-        get { linkExecutionRuntime.agentSessionLinkPromptInventoryBySessionID }
-        set { linkExecutionRuntime.agentSessionLinkPromptInventoryBySessionID = newValue }
-        _modify { yield &linkExecutionRuntime.agentSessionLinkPromptInventoryBySessionID }
-    }
-
     /// Latest server-observed MCP catalog projection for each exact observer incarnation.
     var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] {
-        get { linkExecutionRuntime.agentSessionLinkRunCatalogProjectionByEndpoint }
-        set { linkExecutionRuntime.agentSessionLinkRunCatalogProjectionByEndpoint = newValue }
-        _modify { yield &linkExecutionRuntime.agentSessionLinkRunCatalogProjectionByEndpoint }
+        runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint }
     }
 
     #if DEBUG
         /// W0 observes the actual scheduled idle dispatch and refuses before any provider work.
-        var test_beforeRoutineIdleFollowUpStart: ((TabSession, UUID) -> Bool)? {
-            get { linkExecutionRuntime.test_beforeRoutineIdleFollowUpStart }
-            set { linkExecutionRuntime.test_beforeRoutineIdleFollowUpStart = newValue }
-            _modify { yield &linkExecutionRuntime.test_beforeRoutineIdleFollowUpStart }
-        }
+        var test_beforeRoutineIdleFollowUpStart: ((TabSession, UUID) -> Bool)?
 
         var test_afterClaudeAttachmentSelfCancel: (@MainActor () async -> Void)?
-        var test_claudeAttachmentRestartFinished: (@MainActor () -> Void)?
+        var test_claudeAttachmentRestartFinished: W25MainAction?
         var test_afterProviderInputAugmentation: (@MainActor () async -> Void)? {
-            get { providerInputRuntime.test_afterProviderInputAugmentation }
-            set { providerInputRuntime.test_afterProviderInputAugmentation = newValue }
+            didSet {
+                let bridged: (@Sendable () async -> Void)? = test_afterProviderInputAugmentation.map { fn in
+                    { await fn() }
+                }
+                runtimeHost.w25_testSetAfterProviderInputAugmentationSync(bridged)
+                Task { [runtimeHost] in
+                    await runtimeHost.w25_testSetAfterProviderInputAugmentation(bridged)
+                }
+            }
         }
 
-        var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)?
+        var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)? {
+            didSet {
+                let hook = test_beforeACPToolIdleWait
+                Task { [runtimeHost] in
+                    await runtimeHost.w25_testSetBeforeACPToolIdleWait(
+                        hook.map { fn in { try await fn() } }
+                    )
+                }
+            }
+        }
+
         var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)? {
-            get { runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart }
-            set { runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = newValue }
+            didSet {
+                let hook = test_beforeScheduledACPFollowUpStart
+                Task { [runtimeHost] in
+                    await runtimeHost.w25_testSetBeforeScheduledACPFollowUpStart(
+                        hook.map { fn in { await fn() } }
+                    )
+                }
+            }
         }
 
-        var test_didFinishScheduledACPFollowUpStart: (@MainActor () -> Void)? {
-            get { runtimeSessionStore.continuation.test_didFinishScheduledACPFollowUpStart }
-            set { runtimeSessionStore.continuation.test_didFinishScheduledACPFollowUpStart = newValue }
+        var test_didFinishScheduledACPFollowUpStart: W25MainAction? {
+            didSet {
+                let hook = test_didFinishScheduledACPFollowUpStart
+                Task { [runtimeHost] in
+                    await runtimeHost.w25_testSetDidFinishScheduledACPFollowUpStart(
+                        hook.map { fn in { await fn() } }
+                    )
+                }
+            }
         }
 
         /// Replaces only the provider start of a self worktree relocation's continuation turn.
         var test_selfWorktreeRelocationContinuationStarter: (@MainActor (TabSession, String) async -> Void)?
 
         /// Test-only live-authority seam for prompt readiness orchestration.
-        var test_agentSessionLinkHasActiveOutboundLink: ((DomainAgentSessionLinkEndpointIdentity) async -> Bool)? {
-            get { linkExecutionRuntime.test_agentSessionLinkHasActiveOutboundLink }
-            set { linkExecutionRuntime.test_agentSessionLinkHasActiveOutboundLink = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkHasActiveOutboundLink }
-        }
+        var test_agentSessionLinkHasActiveOutboundLink: ((DomainAgentSessionLinkEndpointIdentity) async -> Bool)?
 
         /// Test-only exact route-token seam for synthetic catalog publications.
-        var test_agentSessionLinkAuthoritativeRunCatalogRouteToken: ((UUID, Int, UUID) async -> AgentSessionLinkRunCatalogRouteToken?)? {
-            get { linkExecutionRuntime.test_agentSessionLinkAuthoritativeRunCatalogRouteToken }
-            set { linkExecutionRuntime.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkAuthoritativeRunCatalogRouteToken }
-        }
+        var test_agentSessionLinkAuthoritativeRunCatalogRouteToken: ((UUID, Int, UUID) async -> AgentSessionLinkRunCatalogRouteToken?)?
 
         /// Test-only bounded route-token wait seam (run, window, tab, timeout seconds); mirrors the
         /// immediate seam above for `ProviderInputRouteWait`. Must honor the timeout. When only the
         /// immediate seam is installed, waits re-check it until it yields a token or time runs out.
-        var test_agentSessionLinkAwaitAuthoritativeRunCatalogRouteToken: ((UUID, Int, UUID, TimeInterval) async -> AgentSessionLinkRunCatalogRouteToken?)? {
-            get { linkExecutionRuntime.test_agentSessionLinkAwaitAuthoritativeRunCatalogRouteToken }
-            set { linkExecutionRuntime.test_agentSessionLinkAwaitAuthoritativeRunCatalogRouteToken = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkAwaitAuthoritativeRunCatalogRouteToken }
-        }
+        var test_agentSessionLinkAwaitAuthoritativeRunCatalogRouteToken: ((UUID, Int, UUID, TimeInterval) async -> AgentSessionLinkRunCatalogRouteToken?)?
 
         /// Test-only synchronous route fence for synthetic Codex catalog projections.
-        var test_agentSessionLinkCurrentRunCatalogRouteToken: ((AgentSessionLinkRunCatalogRouteToken, UUID) -> Bool)? {
-            get { linkExecutionRuntime.test_agentSessionLinkCurrentRunCatalogRouteToken }
-            set { linkExecutionRuntime.test_agentSessionLinkCurrentRunCatalogRouteToken = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkCurrentRunCatalogRouteToken }
-        }
+        var test_agentSessionLinkCurrentRunCatalogRouteToken: ((AgentSessionLinkRunCatalogRouteToken, UUID) -> Bool)?
 
         /// Test-only suspension point after async route qualification and before Codex's final route fence.
-        var test_agentSessionLinkAfterProviderInputRouteReadiness: (() async -> Void)? {
-            get { linkExecutionRuntime.test_agentSessionLinkAfterProviderInputRouteReadiness }
-            set { linkExecutionRuntime.test_agentSessionLinkAfterProviderInputRouteReadiness = newValue }
-        }
+        var test_agentSessionLinkAfterProviderInputRouteReadiness: (() async -> Void)?
 
         /// Supplies an optional frozen claim component for real native-adapter release tests.
-        var test_agentSessionLinkLocalInputDecoration: ((AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration?)? {
-            get { linkExecutionRuntime.test_agentSessionLinkLocalInputDecoration }
-            set { linkExecutionRuntime.test_agentSessionLinkLocalInputDecoration = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkLocalInputDecoration }
-        }
+        var test_agentSessionLinkLocalInputDecoration: ((AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration?)?
 
         /// Gates only the Read proof, retaining the production claim and synchronous handoff owners.
-        var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)? {
-            get { linkExecutionRuntime.test_agentSessionLinkLocalInputReadProof }
-            set { linkExecutionRuntime.test_agentSessionLinkLocalInputReadProof = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkLocalInputReadProof }
-        }
+        var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)?
 
         /// Routes isolated native fixtures to their real authority; final Manage fences remain production-owned.
-        var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)? {
-            get { linkExecutionRuntime.test_agentSessionLinkManagedMetadataProof }
-            set { linkExecutionRuntime.test_agentSessionLinkManagedMetadataProof = newValue }
-            _modify { yield &linkExecutionRuntime.test_agentSessionLinkManagedMetadataProof }
-        }
+        var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
     #endif
 
-    /// Endpoints whose prompt inventory is fenced while one or more membership writes that will change
-    /// it are in flight.
-    ///
-    /// Held here rather than in the caller performing the write, because the fence has to be visible
-    /// to *every* publisher: the bridge's ordinary projection refresh publishes an inventory it read
-    /// from the authority before the fence went up, and a fence that is only a local variable in the
-    /// writing function cannot stop it.
-    var agentSessionLinkPromptInventoryHoldsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold] {
-        get { linkExecutionRuntime.agentSessionLinkPromptInventoryHoldsByEndpoint }
-        set { linkExecutionRuntime.agentSessionLinkPromptInventoryHoldsByEndpoint = newValue }
-        _modify { yield &linkExecutionRuntime.agentSessionLinkPromptInventoryHoldsByEndpoint }
-    }
-
-    /// Monotonic, never reset: it only has to distinguish the concurrent participants in one
-    /// endpoint's fence, so no writer can settle another's participation or lower a fence others are
-    /// still relying on.
-    var agentSessionLinkNextPromptInventoryHoldToken: UInt64 {
-        get { linkExecutionRuntime.agentSessionLinkNextPromptInventoryHoldToken }
-        set { linkExecutionRuntime.agentSessionLinkNextPromptInventoryHoldToken = newValue }
-        _modify { yield &linkExecutionRuntime.agentSessionLinkNextPromptInventoryHoldToken }
-    }
-
-    /// Latest passive status-notice queue per endpoint session, published by the same bridge pass
-    /// that rebuilds `agentSessionLinkPromptInventoryBySessionID`.
-    ///
-    /// Cached beside the inventory rather than inside it: membership is authority state that decides
-    /// what the agent may be told, while this is observer-local delivery state that is joined to the
-    /// inventory at dispatch only while their link-set revisions still match.
-    ///
-    /// Each snapshot carries the exact incarnation it was reduced for, so a rebound tab reusing the
-    /// same session UUID is refused the previous incarnation's queue rather than inheriting it.
-    var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] {
-        get { linkExecutionRuntime.agentSessionLinkPassiveNoticesBySessionID }
-        set { linkExecutionRuntime.agentSessionLinkPassiveNoticesBySessionID = newValue }
-        _modify { yield &linkExecutionRuntime.agentSessionLinkPassiveNoticesBySessionID }
-    }
-
-    /// Ephemeral per-observer claim bookkeeping for the oversight prompt supplement.
-    var agentSessionLinkPromptClaimStore: AgentSessionLinkOutboundPromptClaimStore {
-        linkExecutionRuntime.agentSessionLinkPromptClaimStore
-    }
-
     /// Host liveness is read synchronously at every periodic admission/fence; injectable for clock tests.
-    var agentSessionLinkPeriodicObserverIsLive: (DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        get { linkExecutionRuntime.agentSessionLinkPeriodicObserverIsLive }
-        set { linkExecutionRuntime.agentSessionLinkPeriodicObserverIsLive = newValue }
-        _modify { yield &linkExecutionRuntime.agentSessionLinkPeriodicObserverIsLive }
-    }
+    var agentSessionLinkPeriodicObserverIsLive: (DomainAgentSessionLinkEndpointIdentity) -> Bool = { _ in false }
 
     // MARK: - Dependencies
 
@@ -923,7 +1028,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Overrides `<workspace>/AgentSessions/attachments` (tests); `nil` uses the active workspace.
     var sessionAttachmentsRootOverride: (() -> URL?)?
     var sessionAttachmentLimits: AgentSessionAttachmentStore.Limits = .standard {
-        didSet { runtimeSessionStore.attachments.limits = sessionAttachmentLimits }
+        didSet {
+            let next = sessionAttachmentLimits
+            Task { [runtimeHost] in
+                await runtimeHost.w25_updateSessionAttachmentLimits(next)
+            }
+        }
     }
 
     /// Attachment roots already swept this process (`AgentModeViewModel+DraftsAttachments`).
@@ -937,7 +1047,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// to the shared polling service; the DEBUG test init can inject a scripted provider so
     /// picker tests never touch a live ACP process.
     let openCodeModelParameterStreamProvider: (String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>
-    let skillCatalog: AgentSkillCatalog
+    var w25_injectedSkillCatalog: AgentSkillCatalog?
+    var w25_cachedSkillCatalog: AgentSkillCatalog?
+    var skillCatalog: AgentSkillCatalog {
+        if let catalog = w25_cachedSkillCatalog ?? w25_injectedSkillCatalog {
+            return catalog
+        }
+        preconditionFailure("Skill catalog must be initialized via runtime host bootstrap.")
+    }
+
     let connectionPolicyInstaller: ConnectionPolicyInstaller
     let mcpServerEnabler: MCPServerEnabler
     var mcpRunToolCanceller: MCPRunToolCanceller {
@@ -964,31 +1082,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     let usesProductionAgentDefaultsAndModelPolling: Bool
     let clearConsumedAttachmentsAfterProviderConsumption: Bool
     let applyEditsApprovalStore: ApplyEditsApprovalStore
-    var runService: AgentModeRunService {
-        if let execution = runtimeSessionStore.execution { return execution }
-        precondition(
-            canonicalWorkspaceHostPreparation == nil && runtimeHost.workspaceActivation == nil,
-            "Compose canonical execution before attaching presentation."
-        )
-        let execution = makeRunService()
-        runtimeSessionStore.installExecution(execution)
-        return execution
-    }
-
-    var runComposition: AgentModeRunComposition {
-        AgentModeRunComposition(execution: runService, resources: runtimeHost.providerResources, workspace: .init(fallbackWorkspacePath: workspacePathProvider()))
-    }
-
     let sessionLifecycleAuthority = AgentSessionLifecycleAuthority()
     var modelRouterSettingsStore: GlobalSettingsStore = .shared
 
-    var composerSubmitRuntime: AgentSessionComposerSubmitRuntime {
-        runtimeSessionStore.submissions
+    var isRestoringState = false {
+        didSet {
+            if isRestoringState != oldValue {
+                w25_pushWorkspaceInputs()
+            }
+        }
     }
 
-    var isRestoringState = false
     var isActiveUISyncSuppressed: Bool {
-        runtimeSessionStore.presentation.isActiveUISyncSuppressed
+        w25_activeUISyncSuppressionDepth > 0 || AgentSessionPresentationRuntime.isMainActorUISyncSuppressed
+    }
+
+    func w25_withActiveUISyncSuppressed<T>(_ body: () throws -> T) rethrows -> T {
+        w25_activeUISyncSuppressionDepth += 1
+        defer { w25_activeUISyncSuppressionDepth -= 1 }
+        return try body()
     }
 
     /// Last `AgentSessionRunState` the sidebar attention system observed for
@@ -1026,10 +1138,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var antigravityModelsSubscriptionTask: Task<Void, Never>?
     var skillCatalogDeltaObservationTask: Task<Void, Never>?
     var skillCatalogRefreshDebounceTask: Task<Void, Never>?
-    lazy var sessionIndexStore = AgentWorkspaceSessionIndexStore(perfRecorder: perfRecorder)
-    var workspaceSwitchProvider: AgentModeWorkspaceSwitchCleanupProvider {
-        runtimeHost.workspaceSwitchCleanup
-    }
+    let sessionIndexStore: AgentWorkspaceSessionIndexStore
 
     var sessionListCacheTask: Task<Void, Never>?
     var sessionListCacheGeneration: UInt64 = 0
@@ -1058,12 +1167,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         _ workspace: WorkspaceModel
     ) async throws -> Void
     var saveInFlightSessionIDs: Set<UUID> {
-        runtimeSessionStore.saveQueue.inFlightSessionIDs
+        w25_saveInFlightSessionIDs
     }
 
     var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
+    var w25_customPersistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     #if DEBUG
-        private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false
+        private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false {
+            didSet {
+                if bypassesAgentSessionPersistenceSuppressionForTesting != oldValue {
+                    runtimeHost.w25_setBypassesPersistenceSuppressionOverrideSync(bypassesAgentSessionPersistenceSuppressionForTesting)
+                    w25_pushWorkspaceInputs()
+                }
+            }
+        }
     #else
         let bypassesAgentSessionPersistenceSuppressionForTesting = false
     #endif
@@ -1075,7 +1192,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             trustedCanonicalItemCount: canonicalItemCount
         )
     } {
-        didSet { runtimeSessionStore.persistence.saver = agentSessionSaver }
+        didSet {
+            let saver = agentSessionSaver
+            let bridged: @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL = { session, workspace, count in
+                try await saver(session, workspace, count)
+            }
+            w25_customPersistenceSaverOverride = bridged
+            runtimeHost.w25_setPersistenceSaverOverrideSync(bridged)
+            Task { [runtimeHost] in
+                await runtimeHost.w25_installLockBackedPersistenceSaverIfNeeded()
+            }
+        }
     }
 
     #if DEBUG
@@ -1166,19 +1293,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         lastKnownWorkspaceSnapshot?.id
     }
 
-    var draftRuntime: AgentSessionDraftRuntime {
-        runtimeSessionStore.drafts
-    }
-
-    var tabDraftText: [UUID: AgentQueuedDraft] {
-        get { draftRuntime.pendingTabDrafts }
-        set { draftRuntime.pendingTabDrafts = newValue }
-    }
-
-    var draftRestorationLedger: AgentComposerDraftRestorationLedger {
-        get { draftRuntime.ledger }
-        set { draftRuntime.ledger = newValue }
-    }
+    var pendingFileIntakesByTabID: [UUID: Int] = [:]
+    /// Workspace retry fallback only. The host consumes its own pending draft first, including
+    /// imports completed since teardown handed this window its copy.
+    var tabDraftText: [UUID: AgentQueuedDraft] = [:]
 
     var peerIndexObservation: AnyCancellable?
     var pendingPeerBindings: [UUID: AnyCancellable] = [:]
@@ -1189,7 +1307,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         OracleBackgroundInvocationRegistry.shared
     }
 
-    let listeners = ListenerRegistry()
+    let listeners = MainActorListenerRegistry()
+    var w25_sessionMutationTailTask: Task<Void, Never>?
+    var w25_pendingInitialStartLocationTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+    var w25_renamePersistenceTasksByTabID: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    func w25_drainPendingDraftWrites() async {
+        await runtimeHost.w25DrainPendingDraftOps()
+    }
+
     var isAgentModeActive = false
     /// Set for a window that waits for its first show. Its open chat may have a wake due, which only starts once loaded.
     var loadsOpenChatBeforeFirstShow = false
@@ -1200,8 +1326,27 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_activeWorkspaceIDForSessionIndexOverride: UUID?
         var test_suppressesAgentSessionPersistenceOverride: Bool?
         var test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = false
-        var test_persistentBindingResolutionSnapshotBuildCount = 0
-        var test_persistentBindingClaimRowsVisited = 0
+        private nonisolated let w25_debugBindingCountersLock = OSAllocatedUnfairLock(initialState: (builds: 0, claimRows: 0))
+
+        var test_persistentBindingResolutionSnapshotBuildCount: Int {
+            get { w25_debugBindingCountersLock.withLock(\.builds) }
+            set { w25_debugBindingCountersLock.withLock { $0.builds = newValue } }
+        }
+
+        var test_persistentBindingClaimRowsVisited: Int {
+            get { w25_debugBindingCountersLock.withLock(\.claimRows) }
+            set { w25_debugBindingCountersLock.withLock { $0.claimRows = newValue } }
+        }
+
+        nonisolated func w25_recordDebugBindingResolutionBuild() {
+            w25_debugBindingCountersLock.withLock { $0.builds &+= 1 }
+        }
+
+        nonisolated func w25_recordDebugBindingClaimRowVisits(_ count: Int) {
+            guard count > 0 else { return }
+            w25_debugBindingCountersLock.withLock { $0.claimRows += count }
+        }
+
         var test_sidebarSessionRowsBuildCount = 0
         var test_sidebarListProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.
@@ -1211,10 +1356,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterExplicitTabSessionReady: (@MainActor () async -> Void)?
         var test_afterProvisionalExistingTabBindingInstalled: (@MainActor () async -> Void)?
         var test_afterDurableExplicitTabSessionBinding: (@MainActor () async -> Void)?
-        var test_afterMCPControlActivation: (@MainActor (TabSession) async -> Void)? {
-            get { mcpRuntime.test_afterMCPControlActivation }
-            set { mcpRuntime.test_afterMCPControlActivation = newValue }
-        }
+        var test_afterMCPControlActivation: W25SessionRetirementOverride?
 
         /// Passive: runs synchronously in the real switch listener right after it queues the existing
         /// `handleWorkspaceSwitch` task for `owner`.
@@ -1224,6 +1366,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Passive: runs synchronously when that queued adoption task finishes, on every exit.
         var test_afterWorkspaceSwitchAdoptionCompleted: (@MainActor (SessionIndexOwner) -> Void)?
         var test_afterPreparingWorkspaceHost: (@MainActor (SessionIndexOwner) async -> Void)?
+        /// Suspension after the last currency check, before the text for the destination is read.
+        var test_beforeMovingDrafts: (@MainActor () async -> Void)?
         var test_workspaceSwitchOversightBridge: AgentSessionLinkRuntimeBridge?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every exit.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
@@ -1236,15 +1380,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             AgentRunTerminalCommitRevision,
             AgentRunEpochTransitionKind?,
             TabSession
-        ) async -> AgentRunTerminalPublicationResult)? {
-            get { runtimeSessionStore.mcp.test_terminalPublicationOverride }
-            set { runtimeSessionStore.mcp.test_terminalPublicationOverride = newValue }
-        }
+        ) async -> AgentRunTerminalPublicationResult)?
     #endif
     weak var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
     /// Tabs a link is opening. Their saved chat must name the same tab before any of it is shown.
     var tabIDsOpeningFromLink: Set<UUID> = []
-    var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
+    var providerSwitchExactOwnerProbe: (@AgentSessionActor @Sendable (TabSession) -> Bool)? {
+        didSet {
+            runtimeHost.w25_setProviderSwitchExactOwnerProbeSync(providerSwitchExactOwnerProbe)
+            Task { [runtimeHost] in _ = await runtimeHost.w25_refreshAllSnapshotCaches() }
+        }
+    }
+
     let windowCloseState = WindowCloseState()
     /// The restore service has already loaded and projected all metadata before
     /// it begins yielding preferred rows. Publishing those rows in fixed-size
@@ -1267,16 +1414,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterRebindWorktreeRelease: (@MainActor () async -> Void)?
         var test_beforeRestorationHydrationAdmission: (@MainActor () async -> Void)?
         var test_beforePersistedHydrationExecution: (@MainActor () async -> Void)?
-        var test_restorationHydrationTaskDidFinish: (@MainActor () -> Void)?
+        var test_restorationHydrationTaskDidFinish: W25MainAction?
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)? {
-            get { mcpRuntime.test_afterMCPControlRegistration }
-            set { mcpRuntime.test_afterMCPControlRegistration = newValue }
+            didSet {
+                let bridged: (@Sendable (UUID) async -> Void)? = test_afterMCPControlRegistration.map { fn in
+                    { id in await fn(id) }
+                }
+                runtimeHost.w25_testSetAfterMCPControlRegistrationSync(bridged)
+                Task { [runtimeHost] in
+                    await runtimeHost.w25_testSetAfterMCPControlRegistration(bridged)
+                }
+            }
         }
 
-        var test_afterMCPControlSetupAwait: (@MainActor (TabSession) async -> Void)? {
-            get { mcpRuntime.test_afterMCPControlSetupAwait }
-            set { mcpRuntime.test_afterMCPControlSetupAwait = newValue }
-        }
+        var test_afterMCPControlSetupAwait: W25SessionRetirementOverride?
 
         /// Holds lane creation after provenance is installed and before configuration.
         var test_afterOversightLaneProvision: (@MainActor (UUID) async -> Void)?
@@ -1285,13 +1436,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforeHandoffDestinationWorktreeInstall: (@MainActor () async -> Void)?
         var test_afterFreshForegroundSessionCreation: (@MainActor (AgentSessionCreationHandle) async -> Void)?
         var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)? {
-            get { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement }
-            set { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement = newValue }
+            didSet {
+                let bridged: (@Sendable (AgentSessionCreationHandle) async -> Void)? = test_afterConfiguredCreationAcknowledgement.map { fn in
+                    { handle in await fn(handle) }
+                }
+                runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgementSync(bridged)
+                Task { [runtimeHost] in
+                    await runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgement(bridged)
+                }
+            }
         }
 
         var test_persistHandoffCarrier: (@MainActor (AgentSessionCreationHandle) async -> Bool)?
-        var test_afterHandoffDestinationCreation: (@MainActor (TabSession) async -> Void)?
-        var test_afterHandoffChatClone: (@MainActor (TabSession) async -> Void)?
+        var test_afterHandoffDestinationCreation: W25SessionRetirementOverride?
+        var test_afterHandoffChatClone: W25SessionRetirementOverride?
         var test_updateBindingsCallCount: Int = 0
         var test_syncComposerCallCount: Int = 0
         var test_stagedSlashCommandPropsCallCount: Int = 0
@@ -1306,7 +1464,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             dataService
         }
 
-        var test_beforeSessionPersistenceDrainWait: (@MainActor () -> Void)?
+        var test_beforeSessionPersistenceDrainWait: W25MainAction?
     #endif
 
     // MARK: - Initialization
@@ -1315,17 +1473,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Monotonic uptime of the most recent `syncRuntimeMetricsUIState()` push, used to
     /// throttle 40Hz token-estimate UI churn during active streaming.
     var lastStreamingRuntimeMetricsSyncUptime: TimeInterval = 0
-    private func makeClaudeCoordinatorHostCapabilities() -> ClaudeAgentModeCoordinator.HostCapabilities {
-        _ = persistenceRuntime
-        _ = mcpRuntime
-        return runtimeHost.makeClaudeCapabilities(
-            links: linkExecutionRuntime,
-            inputEnvironmentForSession: { [source = runtimeInputEnvironmentSource] _ in source() },
-            sessionTitle: { [weak manager = workspaceManager] session in
-                AgentSessionRestoreSupport.normalizedSessionTitle(manager?.composeTabName(with: session.tabID))
-            }
-        )
-    }
 
     init(
         windowID: Int,
@@ -1338,13 +1485,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         applyEditsApprovalStore: ApplyEditsApprovalStore = .shared,
         clearConsumedAttachmentsAfterProviderConsumption: Bool = true,
         skillCatalog: AgentSkillCatalog? = nil,
-        modelRouterSettingsStore: GlobalSettingsStore = .shared,
+        modelRouterSettingsStore: GlobalSettingsStore? = nil,
         usesProductionAgentDefaultsAndModelPolling: Bool = true,
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         canonicalWorkspaceHostPreparation: CanonicalWorkspaceHostPreparation? = nil
     ) {
+        GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
         self.windowID = windowID
         workspaceHostBinding = WorkspaceHostBinding(runtimeHost)
         self.canonicalWorkspaceHostPreparation = canonicalWorkspaceHostPreparation
@@ -1355,11 +1503,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
         self.oracleViewModel = oracleViewModel
         self.applyEditsApprovalStore = applyEditsApprovalStore
-        self.modelRouterSettingsStore = modelRouterSettingsStore
+        self.modelRouterSettingsStore = modelRouterSettingsStore ?? .shared
         self.catalogDiagnosticsSink = catalogDiagnosticsSink
         self.restorePerfRecorder = restorePerfRecorder
         self.perfRecorder = perfRecorder
-        self.skillCatalog = skillCatalog ?? AgentSkillCatalog(sharing: AppDomainRuntimeComposition.shared.skillCatalogEntries)
+        sessionIndexStore = AgentWorkspaceSessionIndexStore(perfRecorder: perfRecorder)
+        w25_injectedSkillCatalog = skillCatalog
+        w25_cachedSkillCatalog = skillCatalog
         let codexWorkspacePathProvider = { [weak workspaceManager] in
             workspaceManager?.activeWorkspace?.repoPaths.first
         }
@@ -1385,22 +1535,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         shouldManageCodexTooling = true
         self.usesProductionAgentDefaultsAndModelPolling = usesProductionAgentDefaultsAndModelPolling
         self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
-        installAdministrationComposition(runtimeSessionStore.administration)
-        installWorktreeComposition(runtimeSessionStore.worktrees)
         #if DEBUG
-            if canonicalWorkspaceHostPreparation != nil {
-                installBootstrapPlaceholderLinkExecution()
-            } else {
-                installLegacyLinkExecution()
-                configureCodexRuntime(codexCoordinator)
-                claudeCoordinator.installHostCapabilities(
-                    makeClaudeCoordinatorHostCapabilities(),
-                    providerBindingService: providerBindingService
-                )
-            }
+            let useBootstrapPlaceholder = canonicalWorkspaceHostPreparation != nil
         #else
-            installBootstrapPlaceholderLinkExecution()
+            let useBootstrapPlaceholder = true
         #endif
+        w25_initialBootstrapTask = Task { [weak self] in
+            await self?.w25_bootstrapRuntimeHostComposition(
+                useBootstrapPlaceholderLinks: useBootstrapPlaceholder,
+                usesSharedSkillCatalog: true
+            )
+            self?.w25_initialBootstrapTask = nil
+        }
         observeOverseerProjection()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
@@ -1422,10 +1568,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         ui.screenUpdates.shown
             .sink { [weak self] in self?.flushPendingUIRefresh() }
             .store(in: &cancellables)
-        runtimeSessionStore.store.writerRunStateChanges
-            .sink { [weak self] in self?.refreshSidebarWriters($0) }
-            .store(in: &cancellables)
-        modelRouterSettingsStore.objectWillChange
+        self.modelRouterSettingsStore.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -1438,12 +1581,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         syncAllActiveUIState()
         scheduleInitialSkillCatalogRefresh()
         sessionIndexStore.delegate = self
-        workspaceSwitchProvider.delegate = self
-        #if DEBUG
-            if canonicalWorkspaceHostPreparation == nil {
-                _ = runService
-            }
-        #endif
     }
 
     #if DEBUG
@@ -1508,9 +1645,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testRestorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             testPerfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
         ) {
+            GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
             windowID = testWindowID
             promptManager = testPromptManager
-            workspaceFileContextStore = testWorkspaceFileContextStore
+            workspaceFileContextStore = testWorkspaceFileContextStore ?? testPromptManager?.workspaceFileContextStore
             workspaceManager = testWorkspaceManager
             oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer
@@ -1519,7 +1657,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             catalogDiagnosticsSink = testCatalogDiagnosticsSink
             restorePerfRecorder = testRestorePerfRecorder
             perfRecorder = testPerfRecorder
-            self.skillCatalog = skillCatalog ?? AgentSkillCatalog()
+            w25_injectedSkillCatalog = skillCatalog
+            w25_cachedSkillCatalog = skillCatalog
             attachmentWorkspaceDirectoryProvider = {
                 if let testWorkspaceDirectory {
                     return testWorkspaceDirectory
@@ -1613,16 +1752,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 usesInjectedTestRouting: true
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
+            sessionIndexStore = AgentWorkspaceSessionIndexStore(perfRecorder: perfRecorder)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
-            installAdministrationComposition(runtimeSessionStore.administration)
-            installWorktreeComposition(runtimeSessionStore.worktrees)
-            installLegacyLinkExecution()
-            configureCodexRuntime(codexCoordinator)
+            w25_initialBootstrapTask = Task { [weak self] in
+                await self?.w25_bootstrapRuntimeHostComposition(
+                    useBootstrapPlaceholderLinks: false,
+                    usesSharedSkillCatalog: false
+                )
+                self?.w25_initialBootstrapTask = nil
+            }
             observeOverseerProjection()
-            claudeCoordinator.installHostCapabilities(
-                makeClaudeCoordinatorHostCapabilities(),
-                providerBindingService: providerBindingService
-            )
             testMCPServer?.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
                 guard let self else { return .unavailable }
                 return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
@@ -1642,8 +1781,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             syncAllActiveUIState()
             scheduleInitialSkillCatalogRefresh()
             sessionIndexStore.delegate = self
-            workspaceSwitchProvider.delegate = self
-            _ = runService
         }
     #endif
 
@@ -1661,6 +1798,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // convention used by `ContextBuilderAgentViewModel` (no deinit) and
         // `WindowState` (deinit skips MainActor work).
         cancellables.removeAll()
+        w25_initialBootstrapTask?.cancel()
         uiRefreshTask?.cancel()
         visibleTabSnapshotFetchTask?.cancel()
         codexModelsSubscriptionTask?.cancel()
@@ -1672,16 +1810,61 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionListCacheGeneration &+= 1
     }
 
-    var linkExecutionRuntime: AgentSessionLinkExecutionRuntime {
-        guard let runtime = runtimeSessionStore.linkExecution else {
-            preconditionFailure("Link execution must be installed by host composition before presentation.")
-        }
-        return runtime
-    }
-
     // MARK: - Transcript restoration presentation (§4.1)
 
     let transcriptRestoration = AgentTranscriptRestorationStore()
+
+    // MARK: - W25 Main-Actor Projections & Runtime Host Bridge
+
+    var w25_sessionDirectory = AgentSessionDirectory()
+    var w25_runtimeScopeID: UUID?
+    weak var w25_workspaceActivation: AgentSessionHostWorkspaceActivation?
+    var w25_hasCanonicalWorkspaceActivation: Bool {
+        w25_workspaceActivation != nil
+    }
+
+    struct W25PresentedActivation {
+        weak var value: AgentSessionHostWorkspaceActivation?
+    }
+
+    /// Hosts this window has shown. Their idle chats stay protected after it moves to another workspace.
+    var w25_presentedActivationsByScopeID: [UUID: W25PresentedActivation] = [:]
+    var w25_isHostPreservable = false
+    var w25_hostIsRetiring = false
+    var w25_saveInFlightSessionIDs: Set<UUID> = []
+    var w25_activeUISyncSuppressionDepth: Int = 0
+    var w25_tabSessionSnapshotsByTabID: [UUID: W25TabSessionSnapshot] = [:]
+    var w25_tabIDBySessionObjectID: [ObjectIdentifier: UUID] = [:]
+    var w25_cachedSessionsByTabID: [UUID: TabSession] = [:]
+    var w25_pendingWorktreeMergeReviewByTabID: [UUID: PendingWorktreeMergeReview] = [:]
+    var w25_activeWorktreeMergeConflictByTabID: [UUID: AgentSessionWorktreeMergeOperation] = [:]
+    let w25_lifecycleReconciler = MainActorLifecycleProjectionReconciler()
+    var w25_outstandingProvisionalTargetsCache: [UUID: MCPSessionTarget] = [:]
+    var w25_initialBootstrapTask: Task<Void, Never>?
+    var w25_stressSerialTask: Task<Void, Never>?
+
+    typealias W25SessionRetirementOverride = @MainActor (TabSession) async -> Void
+    typealias W25WorktreeCommitAuthority = @AgentSessionActor (@AgentSessionActor () throws -> Void) throws -> Void
+    typealias W25MainAction = @MainActor () -> Void
+    typealias W25TokenRemover = @MainActor (UUID) -> Void
+    #if DEBUG
+        typealias W25StressAction = @MainActor (AgentModeViewModel) async -> Void
+    #endif
+
+    struct W25LiveWorktreeBindingCacheEntry {
+        let scopeID: UUID
+        let transitionInProgress: Bool
+        let bindings: [AgentSessionWorktreeBinding]
+        weak var workspaceFileContextStore: WorkspaceFileContextStore?
+    }
+
+    static var w25_liveWorktreeBindingsBySessionID: [UUID: W25LiveWorktreeBindingCacheEntry] = [:]
+
+    static func w25_removeLiveWorktreeBindings(forScopeID scopeID: UUID) {
+        w25_liveWorktreeBindingsBySessionID = w25_liveWorktreeBindingsBySessionID.filter {
+            $0.value.scopeID != scopeID
+        }
+    }
 
     /// The presentation scope whose committed projection `activeTranscriptPresentation` currently
     /// holds; attached at each publish boundary, never re-derived from the selected session (§4.1).

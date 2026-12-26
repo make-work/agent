@@ -542,7 +542,7 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
             let revisionAfterBoth = afterBoth.first?.revision ?? -1
 
             let third = try store.spendTurn(pair: pair, limit: 2)
-            let heldAtLimit: Bool = if case .exhausted = third { true } else { false }
+            let heldAtLimit = if case .exhausted = third { true } else { false }
 
             let resumed = try store.resumeTurnUsage(
                 pair: pair,

@@ -40,7 +40,7 @@ struct DefaultApplicationOpener {
 }
 
 /// Lightweight value representation of a selected file derived from `StoredSelection`.
-struct WorkspaceSelectedFile: Identifiable, Equatable, Hashable, Sendable {
+struct WorkspaceSelectedFile: Identifiable, Equatable, Hashable {
     let id: UUID
     let fullPath: String
     let relativePath: String
@@ -266,12 +266,12 @@ final class WorkspaceFilesViewModel: ObservableObject {
     init(
         alwaysReadableHomeDirectoryURL: URL? = nil,
         workspaceFileContextStore: WorkspaceFileContextStore,
-        settingsStore: GlobalSettingsStore = .shared,
+        settingsStore: GlobalSettingsStore? = nil,
         defaultApplicationOpener: DefaultApplicationOpener = .system,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
         self.restorePerfRecorder = restorePerfRecorder
-        self.settingsStore = settingsStore
+        self.settingsStore = settingsStore ?? .shared
         self.alwaysReadableHomeDirectoryURL = (alwaysReadableHomeDirectoryURL ?? FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL
         self.workspaceFileContextStore = workspaceFileContextStore
         fileStoreSubject = CurrentValueSubject(workspaceFileContextStore)
@@ -577,12 +577,16 @@ final class WorkspaceFilesViewModel: ObservableObject {
             _ = await flight.task.value
         }
         guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
-            isLoading = false
+            if currentFolderLoadingTaskID == nil {
+                isLoading = false
+            }
             throw CancellationError()
         }
 
         if workspaceFileContextRootsByRootKey[key] != nil {
-            isLoading = false
+            if currentFolderLoadingTaskID == nil {
+                isLoading = false
+            }
             return
         }
 
@@ -838,8 +842,16 @@ final class WorkspaceFilesViewModel: ObservableObject {
             return .superseded
         }
 
-        rootLoadGenerationByRootKey[rootKey] = (rootLoadGenerationByRootKey[rootKey] ?? 0) &+ 1
         let hasMatchingShell = rootFolders.contains { $0.standardizedFullPath == rootKey && $0.id == expected.id }
+        if admitted == nil,
+           !hasMatchingShell,
+           workspaceFileContextRootsByRootKey[rootKey]?.id != expected.id,
+           preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id != expected.id
+        {
+            return .alreadyAbsent
+        }
+
+        rootLoadGenerationByRootKey[rootKey] = (rootLoadGenerationByRootKey[rootKey] ?? 0) &+ 1
         if hasMatchingShell {
             detachRootShell(id: expected.id, dropSelections: true)
         } else {
@@ -1022,6 +1034,11 @@ final class WorkspaceFilesViewModel: ObservableObject {
         if paths.isEmpty, !allowEmpty {
             return
         }
+        let next = await resolveFileSelection(paths, clear: clear)
+        await applyResolvedFileSelection(next)
+    }
+
+    func resolveFileSelection(_ paths: [String], clear: Bool = true) async -> StoredSelection {
         var nextPaths: [String] = clear ? [] : storedSelection.selectedPaths
         var existingSet = Set(nextPaths.map(StandardizedPath.absolute))
         for raw in paths {
@@ -1038,15 +1055,19 @@ final class WorkspaceFilesViewModel: ObservableObject {
                 nextPaths.append(resolvedPath)
             }
         }
-        let next = StoredSelection(
+        return StoredSelection(
             selectedPaths: nextPaths,
             manualCodemapPaths: clear ? [] : storedSelection.manualCodemapPaths,
             slices: clear ? [:] : storedSelection.slices,
             codemapAutoEnabled: storedSelection.codemapAutoEnabled
         )
+    }
+
+    func applyResolvedFileSelection(_ next: StoredSelection) async {
+        let identity = selectionCoordinator?.activeSelectionIdentity()
         installStoredSelection(next)
-        if let selectionCoordinator {
-            _ = await selectionCoordinator.persistActiveSelection(next, source: .runtimeMutation, mirrorToUI: false)
+        if let selectionCoordinator, let identity, selectionCoordinator.activeSelectionIdentity() == identity {
+            _ = await selectionCoordinator.persistSelection(next, for: identity, source: .runtimeMutation, mirrorToUIIfActive: false)
         }
     }
 

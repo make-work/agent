@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - Operation-time authorization
 
@@ -253,7 +254,7 @@ extension AgentSessionLinkRuntimeBridge {
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         observerSessionID: UUID?,
         message: String,
-        originIsCurrent: @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
+        originIsCurrent: @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
     ) async -> OverseerMessageDisposition {
         let authorization: DomainAgentSessionLinkAuthority.RequestAttentionAuthorization
         switch await authorizeInverseLinkForPassiveEnqueue(
@@ -962,9 +963,9 @@ extension AgentSessionLinkRuntimeBridge {
     struct SendCommitFence {
         /// Runs immediately before the authority hop. `false` abandons the delivery with no target
         /// mutation; `true` closes the cancellation window for good.
-        let willCommit: @MainActor () -> Bool
+        let willCommit: @AgentSessionActor () -> Bool
         /// Runs immediately after a successful commit, still on the main actor.
-        let didCommit: @MainActor () -> Void
+        let didCommit: @AgentSessionActor () -> Void
     }
 
     /// Orchestrates one attributed send across the authority ledger and the target's MainActor.
@@ -1063,7 +1064,7 @@ extension AgentSessionLinkRuntimeBridge {
             workflow = value
         case let .unresolved(workflowReference):
             if let workflowReference {
-                guard let resolved = workflowReference.resolved() else {
+                guard let resolved = await MainActor.run(body: { workflowReference.resolved() }) else {
                     // Nothing is staged yet, so releasing the reservation is the whole rollback: no
                     // row, no transcript mutation, and the same key may be retried with a valid
                     // reference.
@@ -1107,7 +1108,7 @@ extension AgentSessionLinkRuntimeBridge {
             kind: delivery == .managedSteer ? .steer : .send, reservation: reservation, idempotencyKey: idempotencyKey
         )
         request.turnBudgetDispatchID = dispatchID
-        let commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome = {
+        let commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome = {
             await AgentSessionLinkTurnBudgetWiring.commitSendAuthorization(
                 bridge: self, lease: target.lease, reservation: reservation,
                 idempotencyKey: idempotencyKey, causeKind: delivery == .managedSteer ? .steer : .send,

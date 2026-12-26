@@ -1,13 +1,14 @@
 import CryptoKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Frozen payload construction and configured-creation stamps. Provider coordinators and
 /// presentation objects do not participate in serializing a session's owned state.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionPayloadBuilder {
-    package enum ConfigurationEncodingError: LocalizedError, Sendable {
+    package enum ConfigurationEncodingError: LocalizedError {
         case invalidJSONObject
 
         package var errorDescription: String? {
@@ -34,6 +35,13 @@ package enum AgentSessionPayloadBuilder {
         }
         let entries = sending.compactMap(AgentQueuedDraft.init) + (queuedDrafts(session) ?? [])
         return entries.isEmpty ? nil : entries
+    }
+
+    /// A new start must save "sending" before it can write, so only an ended run attempt saves "ready" again.
+    private static func savedProviderSwitchDelivery(_ session: AgentTabSession) -> AgentProviderSwitchDelivery? {
+        session.pendingHandoff.providerSwitchDispatch?.runOwnership == nil
+            ? session.pendingHandoff.providerSwitchDelivery
+            : AgentSessionLinkDeliveryReadiness.providerSwitchDelivery(session)
     }
 
     package static func makePayload(
@@ -82,7 +90,7 @@ package enum AgentSessionPayloadBuilder {
             ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,
             delegationScopeID: session.delegationScopeID,
-            pendingHandoffProviderSwitchDelivery: session.pendingHandoff.providerSwitchDelivery,
+            pendingHandoffProviderSwitchDelivery: savedProviderSwitchDelivery(session),
             pendingHandoffPayload: session.pendingHandoff.payload,
             pendingHandoffAwaitsLocalClaudeOverflowInput: session.pendingHandoff.awaitsLocalClaudeOverflowInput ? true : nil,
             pendingHandoffCreatedAt: session.pendingHandoff.createdAt,
@@ -161,7 +169,7 @@ package enum AgentSessionPayloadBuilder {
         payload.lastRunStartedAt = session.lastRunStartedAt
         payload.worktreeBindings = session.worktreeBindings
         payload.worktreeMergeOperations = session.worktreeMergeOperations
-        payload.pendingHandoffProviderSwitchDelivery = session.pendingHandoff.providerSwitchDelivery
+        payload.pendingHandoffProviderSwitchDelivery = savedProviderSwitchDelivery(session)
         payload.pendingHandoffPayload = session.pendingHandoff.payload
         payload.pendingHandoffAwaitsLocalClaudeOverflowInput = session.pendingHandoff.awaitsLocalClaudeOverflowInput ? true : nil
         payload.pendingHandoffCreatedAt = session.pendingHandoff.createdAt
@@ -197,7 +205,7 @@ package enum AgentSessionPayloadBuilder {
     }
 }
 
-package struct AgentPersistableTranscriptSnapshot: Sendable {
+package struct AgentPersistableTranscriptSnapshot {
     package let transcript: AgentTranscript
     package let projectionCounts: AgentTranscriptProjectionCounts
     package let canonicalVisibleRowCount: Int

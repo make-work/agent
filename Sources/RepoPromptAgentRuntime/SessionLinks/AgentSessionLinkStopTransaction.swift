@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Immutable identity and attribution captured from the authorized link before routing.
@@ -77,7 +78,7 @@ package enum AgentSessionLinkStopAdmission: Equatable {
 }
 
 /// App-owned completion signal. A timed-out MCP waiter never cancels the cleanup task.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionLinkStopSignal<Value> {
     private var result: Value?
     private var continuations: [CheckedContinuation<Value, Never>] = []

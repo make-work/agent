@@ -8,6 +8,7 @@ import RepoPromptShared
 /// Off-main debounced atomic writer for `AgentsMap/live-state.json`.
 /// Carries only structured status metadata for external observers (e.g. Atlas) — never transcript text.
 actor AgentsMapLiveStateProjection {
+    private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "AgentsMapLiveState")
     static let schemaVersion = 1
     static let defaultDebounceNanoseconds: UInt64 = 250_000_000
     static let maxCurrentStepBytes = 160
@@ -18,7 +19,7 @@ actor AgentsMapLiveStateProjection {
             .appendingPathComponent("live-state.json", isDirectory: false)
     }
 
-    private struct ActiveState: Sendable {
+    private struct ActiveState {
         var projection: AgentsMapLiveStateProjection?
     }
 
@@ -35,7 +36,7 @@ actor AgentsMapLiveStateProjection {
 
     // MARK: - Wire Schema
 
-    struct WindowEntry: Equatable, Sendable, Encodable {
+    struct WindowEntry: Equatable, Encodable {
         let workspaceID: String
         let workspaceName: String
         let primaryRepoPath: String?
@@ -66,7 +67,7 @@ actor AgentsMapLiveStateProjection {
         }
     }
 
-    struct SessionEntry: Equatable, Sendable, Encodable {
+    struct SessionEntry: Equatable, Encodable {
         let workspaceID: String
         let tabID: String
         let name: String
@@ -125,12 +126,12 @@ actor AgentsMapLiveStateProjection {
     }
 
     /// Semantic projection payload compared off-main so unchanged ticks perform zero disk writes.
-    struct Content: Equatable, Sendable {
+    struct Content: Equatable {
         let windows: [WindowEntry]
         let sessions: [String: SessionEntry]
     }
 
-    struct Document: Encodable, Sendable {
+    struct Document: Encodable {
         let version: Int
         let appEpoch: String
         let pid: Int32
@@ -150,7 +151,7 @@ actor AgentsMapLiveStateProjection {
 
     // MARK: - Coalescing & Off-Main Atomic Writer State
 
-    private struct GateState: Sendable {
+    private struct GateState {
         var isStarted = false
         var isFrozen = false
         var hasScheduledFlush = false
@@ -225,7 +226,7 @@ actor AgentsMapLiveStateProjection {
             }
         }
         guard let stoppedGeneration else { return }
-        Task { await self.cancelPendingDebounce(throughGeneration: stoppedGeneration) }
+        Task { await self.finishStop(throughGeneration: stoppedGeneration) }
     }
 
     nonisolated func freezeForTermination() {
@@ -267,12 +268,31 @@ actor AgentsMapLiveStateProjection {
         debounceTask = nil
     }
 
+    /// Runs after any write still under way. A restarted writer owns the file again, so a late call leaves it alone.
+    func finishStop(throughGeneration generation: UInt64) {
+        cancelPendingDebounce(throughGeneration: generation)
+        guard gate.withLock({ !$0.isStarted }) else { return }
+        do {
+            try profileLocations.validateMetadataFile(fileURL)
+            // Removes a file only, never a directory. Often nothing was written yet.
+            guard unlink(fileURL.path) == 0 || errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            Self.logger.error("Live state was not removed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func scheduleDebouncedFlush(generation: UInt64) {
         let isCurrent = gate.withLock { state in
             state.isStarted && !state.isFrozen && state.generation == generation
         }
         guard isCurrent else { return }
         debounceTask?.cancel()
+        // Each start writes a fresh document, even if nothing changed since the last one.
+        if debounceGeneration != generation {
+            lastWrittenContent = nil
+        }
         debounceGeneration = generation
         let delay = debounceNanoseconds
         debounceTask = Task { [weak self] in
@@ -381,207 +401,90 @@ actor AgentsMapLiveStateProjection {
     }
 
     static func formatISO8601UTC(_ date: Date) -> String {
-        DomainAgentRunSnapshot.timestamp(date)
+        AgentMCPToolHelpers.timestamp(date)
     }
 }
 
 extension WindowStatesManager {
+    private nonisolated static func subscribeNotificationCenter(
+        _ name: Notification.Name,
+        notify: @escaping @Sendable () -> Void
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: name)
+            .sink { _ in notify() }
+    }
+
+    private nonisolated static func subscribeObjectWillChange(
+        _ publisher: ObservableObjectPublisher,
+        notify: @escaping @Sendable () -> Void
+    ) -> AnyCancellable {
+        publisher.sink { _ in notify() }
+    }
+
     func observeAgentsMapLiveStateChanges(notify: @escaping @Sendable () -> Void) -> Set<AnyCancellable> {
         var cancellables: Set<AnyCancellable> = []
-        objectWillChange
-            .sink { _ in notify() }
+        Self.subscribeObjectWillChange(objectWillChange, notify: notify)
             .store(in: &cancellables)
-        agentRuntimeStore.writerRunStateChanges
-            .sink { _ in notify() }
+        let directoryChanges = agentRuntimeStore.directory.observeChanges()
+        let directoryTask = Task {
+            for await _ in directoryChanges {
+                notify()
+            }
+        }
+        AnyCancellable { directoryTask.cancel() }
             .store(in: &cancellables)
-        agentRuntimeStore.writerLiveStateChanges
-            .sink { _ in notify() }
+        agentRuntimeStore.addWriterLiveStateObserver(notify)
             .store(in: &cancellables)
-        let center = NotificationCenter.default
         for name in [
             Notification.Name.windowCountDidChange,
             Notification.Name.repoPromptWindowInstanceNumberDidChange,
             Notification.Name.activeComposeTabChanged,
             Notification.Name.agentSessionBindingDidChange
         ] {
-            center.publisher(for: name)
-                .sink { _ in notify() }
+            Self.subscribeNotificationCenter(name, notify: notify)
                 .store(in: &cancellables)
         }
         return cancellables
     }
 
-    func captureAgentsMapLiveStateContent() -> AgentsMapLiveStateProjection.Content? {
+    func captureAgentsMapLiveStateContent() async -> AgentsMapLiveStateProjection.Content? {
         guard !isTerminating else { return nil }
 
-        var windows: [AgentsMapLiveStateProjection.WindowEntry] = []
-        var openWorkspaceIDs: Set<UUID> = []
-        var sessions: [String: AgentsMapLiveStateProjection.SessionEntry] = [:]
-
-        // 1. Open windows and their loaded sessions.
+        var openWindows: [AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor] = []
         for window in allWindows where !window.isClosing {
             guard let workspace = window.workspaceManager.activeWorkspace else { continue }
-            openWorkspaceIDs.insert(workspace.id)
-
+            // Capture copy-on-write snapshots. Only the session actor knows which rows will be emitted.
+            let workspaceIndex = window.workspaceManager.workspaceIndexMap[workspace.id]
+            let positions = window.workspaceManager.sessionCarrierPositionsByTabID
+            let tabs = workspace.composeTabs
             let activeTabID = window.promptManager.activeComposeTabID
-            let activeSessionID: UUID? = activeTabID.flatMap { tabID in
-                window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID
-                    ?? window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
+            let fallbackActiveSessionID = activeTabID.flatMap { tabID in
+                window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
             }
-            windows.append(.init(
-                workspaceID: workspace.id.uuidString,
+            let vm = window.agentModeViewModel
+            let index = vm.ownerValidatedSessionIndex
+            openWindows.append(.init(
+                scope: vm.runtimeSessionStore,
+                workspaceID: workspace.id,
                 workspaceName: workspace.name,
                 primaryRepoPath: workspace.repoPaths.first.map { ($0 as NSString).expandingTildeInPath },
                 isSystemWorkspace: workspace.isSystemWorkspace,
-                isWindowless: false,
-                activeTabID: activeTabID?.uuidString,
-                activeSessionID: activeSessionID?.uuidString
+                activeTabID: activeTabID,
+                fallbackActiveSessionID: fallbackActiveSessionID,
+                tabName: { tabID in
+                    // Preserve first-in-array order for duplicate IDs and exclude stashes.
+                    guard let offset = positions[tabID]?.lazy
+                        .filter({ !$0.isStashed && $0.workspace == workspaceIndex })
+                        .map(\.tab).min(), tabs.indices.contains(offset), tabs[offset].id == tabID else { return nil }
+                    return tabs[offset].name
+                },
+                savedName: { index[$0]?.name }
             ))
-
-            let vm = window.agentModeViewModel
-            let savedSessions = vm.ownerValidatedSessionIndex
-            for session in vm.sessions.values {
-                guard let sessionID = session.activeAgentSessionID else { continue }
-                let key = sessionID.uuidString
-                if sessions[key] != nil,
-                   case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
-                   writer.session !== session
-                {
-                    continue
-                }
-                let name = window.workspaceManager.firstTabCarrier(tabID: session.tabID, workspaceID: workspace.id)?.tab.name
-                    ?? savedSessions[sessionID]?.name
-                    ?? "Untitled"
-                sessions[key] = Self.makeAgentsMapLiveStateSessionEntry(
-                    session: session,
-                    workspaceID: workspace.id,
-                    name: name
-                )
-            }
         }
 
-        // 2. Windowless-loaded workspaces and retained execution hosts.
-        var windowlessWorkspaceIDs: Set<UUID> = []
-        for host in agentRuntimeStore.retainedExecutionHosts {
-            guard host.route.identity.kind == .independent, !host.route.isClosing, !host.scope.isRetiring,
-                  let activation = host.workspaceActivation, activation.isCurrent,
-                  activation.owns(scope: host.scope, route: host.route),
-                  let workspaceID = activation.key.owner.workspaceID
-            else { continue }
-
-            let boundSessions = host.scope.sessions.values.lazy.filter { $0.activeAgentSessionID != nil }
-            let metadata = activation.workspaceLease?.snapshot.document.metadata
-            if !openWorkspaceIDs.contains(workspaceID),
-               !boundSessions.isEmpty,
-               metadata?.isEphemeral != true,
-               windowlessWorkspaceIDs.insert(workspaceID).inserted
-            {
-                let rawPrimaryRoot = activation.oversightPrimaryRoot
-                    ?? metadata?.canonicalLoadableRepoPaths.first
-                windows.append(.init(
-                    workspaceID: workspaceID.uuidString,
-                    workspaceName: activation.oversightWorkspaceName ?? metadata?.name ?? "Untitled Project",
-                    primaryRepoPath: rawPrimaryRoot.map { ($0 as NSString).expandingTildeInPath },
-                    isSystemWorkspace: metadata?.isSystemWorkspace ?? false,
-                    isWindowless: true,
-                    activeTabID: nil,
-                    activeSessionID: nil
-                ))
-            }
-
-            for session in boundSessions {
-                guard let sessionID = session.activeAgentSessionID else { continue }
-                let key = sessionID.uuidString
-                if sessions[key] != nil,
-                   case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
-                   writer.session !== session
-                {
-                    continue
-                }
-                let name = activation.oversightTitle(tabID: session.tabID, sessionID: sessionID)
-                    ?? activation.savedTitle
-                    ?? "Agent Session"
-                sessions[key] = Self.makeAgentsMapLiveStateSessionEntry(
-                    session: session,
-                    workspaceID: workspaceID,
-                    name: name
-                )
-            }
-        }
-
-        return .init(windows: windows, sessions: sessions)
-    }
-
-    static func makeAgentsMapLiveStateSessionEntry(
-        session: AgentTabSession,
-        workspaceID: UUID,
-        name: String
-    ) -> AgentsMapLiveStateProjection.SessionEntry {
-        let pendingKind: String? = if let kind = AgentModeViewModel.pendingInteractionKind(for: session) {
-            kind.rawValue
-        } else if session.pendingCodexHookReview != nil {
-            DomainAgentSessionLinkPendingInteractionKind.review.rawValue
-        } else {
-            nil
-        }
-        let hasPendingInteraction = pendingKind != nil
-            || session.waitingPrompt != nil
-            || session.runState == .waitingForApproval
-            || session.runState == .waitingForQuestion
-            || session.runState == .waitingForUser
-
-        let pendingInteractionID = AgentsMapDirectSendRouting.pendingInteractionID(for: session)?.uuidString
-        let activeTurnID: String? = session.runState.isActive
-            ? AgentsMapDirectSendRouting.currentTurnRequestID(for: session)?.uuidString
-            : nil
-        let currentStep: String? = session.runState.isActive
-            ? AgentsMapLiveStateProjection.sanitizeCurrentStep(session.runningStatusText)
-            : nil
-
-        let contextUsed = session.contextUsageSnapshot?.used
-        let contextLimit = session.contextUsageSnapshot?.window ?? session.identityValidContextWindowCapacity
-        let lastTurnID = session.transcript.turns.last?.id.uuidString
-        let lastReplyAt = agentsMapLastReplyTimestamp(for: session)
-            .map(AgentsMapLiveStateProjection.formatISO8601UTC)
-
-        return .init(
-            workspaceID: workspaceID.uuidString,
-            tabID: session.tabID.uuidString,
-            name: name,
-            runState: session.runState.rawValue,
-            hasPendingInteraction: hasPendingInteraction,
-            pendingKind: pendingKind,
-            pendingInteractionID: pendingInteractionID,
-            activeTurnID: activeTurnID,
-            currentStep: currentStep,
-            contextUsed: contextUsed,
-            contextLimit: contextLimit,
-            lastTurnID: lastTurnID,
-            lastReplyAt: lastReplyAt,
-            agentKind: session.selectedAgent.rawValue,
-            agentModel: session.selectedModelRaw,
-            agentReasoningEffort: session.persistedReasoningEffortRaw
+        return await AgentsMapDirectSendRouting.captureLiveStateContent(
+            openWindows: openWindows,
+            runtimeStore: agentRuntimeStore
         )
-    }
-
-    private static func agentsMapLastReplyTimestamp(for session: AgentTabSession) -> Date? {
-        var latest: Date?
-        if let lastTurn = session.transcript.turns.last,
-           lastTurn.conclusionActivityID != nil || lastTurn.completedAt != nil || !lastTurn.responseSpans.isEmpty
-        {
-            latest = lastTurn.completedAt
-                ?? lastTurn.responseSpans.last?.completedAt
-                ?? lastTurn.responseSpans.last?.lastActivityAt
-                ?? lastTurn.lastActivityAt
-        }
-        // Check only a small bounded tail of working items; never read message text.
-        if let tailAssistantDate = session.items.reversed().prefix(32).first(where: { $0.kind == .assistant })?.timestamp {
-            if let existing = latest {
-                latest = max(existing, tailAssistantDate)
-            } else {
-                latest = tailAssistantDate
-            }
-        }
-        return latest
     }
 }

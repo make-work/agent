@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import os
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
@@ -178,6 +179,7 @@ extension WindowState {
             // The dispatch owns this acceptance's completion, even if a newer acceptance
             // arrived while it ran.
             dispatch.completion?()
+            self.finishNavigationCleanup()
         }
     }
 
@@ -220,6 +222,26 @@ extension WindowState {
         // Default fallback over the snapshot.
         if let target = resolveWorkspace(for: entry) {
             resolvedTarget = 1
+            // Older snapshots can resolve two different rows to one catalog identity.
+            let wasSuperseded = supersededStartupRestore
+            await workspaceManager.workspaceActivityCoordinator.waitForCompetingActivation(
+                workspaceID: target.id, ownerID: workspaceManager.instanceID
+            )
+            guard !Task.isCancelled, !isClosing, supersededStartupRestore == wasSuperseded,
+                  restoreLifetime.isCurrentDispatch(acceptanceSequence) else { return }
+            // Once an old path or name resolves uniquely, the saved UUID row owns
+            // the restore even when its scene has yet to arrive.
+            let reserved = entry.workspaceID == nil && windowStatesManager?.hasReservedRestore(
+                for: target.id, excluding: workspaceManager.instanceID, pendingOpen: false
+            ) == true
+            let presented = windowStatesManager?.findWindowState(showing: target.id) != nil
+            if !supersededStartupRestore, reserved || presented,
+               workspaceManager.activeWorkspaceID == nil, !workspaceManager.isSwitchingWorkspace,
+               restoreLifetime.discardDuplicate(acceptanceSequence: acceptanceSequence)
+            {
+                unusedNavigationRequest = sceneID
+                return
+            }
             #if DEBUG
                 WorkspaceRestorePerfLog.log(
                     "restore.window workspaceResolved windowID=\(windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(target.id)) workspaceName=\(target.name) entryWorkspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID))"
@@ -342,7 +364,7 @@ extension WindowState {
             entry.sceneID = sceneID
             entry.frame = frameDescriptor ?? entry.frame
             entry.isMiniaturized = sessionMiniaturized ?? entry.isMiniaturized
-            return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
+            return WindowSessionCaptureCandidate(windowID: windowID, entry: entry, preservesRestore: true)
         case .captureLive:
             guard let workspace else {
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
@@ -370,7 +392,7 @@ extension WindowState {
                 retained.lastFocusedAt = manager.lastUserFocusedAt(forWindowID: windowID) ?? retained.lastFocusedAt
                 retained.frame = frameDescriptor ?? retained.frame
                 retained.isMiniaturized = sessionMiniaturized ?? retained.isMiniaturized
-                return WindowSessionCaptureCandidate(windowID: windowID, entry: retained)
+                return WindowSessionCaptureCandidate(windowID: windowID, entry: retained, preservesRestore: isOutgoingSwitchGap)
             }
             let entry = makeLiveSessionEntry(for: workspace)
             lastCoherentSessionEntry = workspace.isEphemeral ? nil : entry
@@ -440,8 +462,11 @@ extension WindowState {
                 if queuedCommand.retry(expectedRoot: expectedRoot, failure: failure, in: windowID) {
                     commandQueue.insert(queuedCommand, at: 0)
                 }
-            case let .forward(targetWindow, folderRoute):
-                if queuedCommand.transfer(to: targetWindow.windowID, route: folderRoute, from: windowID) {
+            case let .forward(targetWindow, folderRoute, workspaceID):
+                if queuedCommand.transfer(
+                    to: targetWindow.windowID, route: folderRoute, workspaceID: workspaceID,
+                    tabID: targetWindow.promptManager.activeComposeTabID, from: windowID
+                ) {
                     targetWindow.enqueueQueuedCommand(queuedCommand)
                 }
             }
@@ -483,8 +508,10 @@ extension WindowState {
             return
         case .blockedByActiveDifferentSession:
             // Unless another chat is running in that tab, the link is waiting and opens the chat by itself.
-            guard let running = agentModeViewModel.sessions[route.tabID], running.runState.isActive,
-                  running.activeAgentSessionID != route.sessionID else { return }
+            guard let entry = AgentSessionRuntimeStore.shared.directory.entry(
+                scopeID: agentModeViewModel.runtimeSessionStore.id,
+                tabID: route.tabID
+            ), entry.runState.isActive, entry.sessionID != route.sessionID else { return }
             message = "Its tab is running another agent. Try again after that agent finishes."
         case .workspaceUnavailable, .tabUnavailable, .sessionUnavailable, .sessionMismatch:
             message = "This window is still showing another chat. The linked chat may have been closed, moved or deleted."
@@ -513,9 +540,13 @@ extension WindowState {
         focusIntent: ComposeTabFocusIntent = .userInitiated,
         trace: WorkspaceRevealTrace? = nil,
         lookupIsCurrent: (@MainActor () -> Bool)? = nil,
+        lookupIsCurrentAsync: (() async -> Bool)? = nil,
         existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
     ) async -> AgentSessionRouteResult {
         trace?.mark(.tabStart)
+        if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+            return .workspaceUnavailable
+        }
         guard lookupIsCurrent?() != false, !isClosing, !Task.isCancelled, !workspaceManager.isSwitchingWorkspace,
               let activeWorkspace = workspaceManager.activeWorkspace,
               activeWorkspace.id == workspaceID
@@ -532,10 +563,16 @@ extension WindowState {
         let lookup = lookupIsCurrent.map { AgentModeViewModel.SessionLookup(isCurrent: $0) }
         let visitRegistry = workspaceLink ? nil : agentModeViewModel.preparedSessionRuntimes
         let visitSessionID = sessionID ?? workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID)
-        let visitIntent = existingVisitIntent ?? visitSessionID.flatMap { visitRegistry?.beginRuntimeVisitIntent($0) }
-        func visitIsCurrent() -> Bool {
+        let visitIntent: UUID? = if let existingVisitIntent {
+            existingVisitIntent
+        } else if let visitSessionID, let visitRegistry {
+            await visitRegistry.beginRuntimeVisitIntent(visitSessionID)
+        } else {
+            nil
+        }
+        func visitIsCurrent() async -> Bool {
             guard let visitSessionID, let visitRegistry else { return true }
-            return visitRegistry.isRuntimeVisitIntentCurrent(visitSessionID, intent: visitIntent)
+            return await visitRegistry.isRuntimeVisitIntentCurrent(visitSessionID, intent: visitIntent)
         }
         let resume: @MainActor (UUID) async -> Void = { [weak self] intent in
             guard let self else { return }
@@ -546,8 +583,14 @@ extension WindowState {
             if result == .routed { onDeferredSuccess?() }
         }
 
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
-        let preparedTarget = visitSessionID.flatMap { visitRegistry?.hasPreparedRuntime($0) == true ? $0 : nil }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        let preparedTarget: UUID? = if let visitSessionID, let visitRegistry,
+                                       await visitRegistry.hasPreparedRuntime(visitSessionID)
+        {
+            visitSessionID
+        } else {
+            nil
+        }
         if let target = sessionID ?? preparedTarget {
             trace?.mark(.sessionStart)
             let activationResult = await agentModeViewModel.activateRoutedAgentSession(
@@ -570,7 +613,10 @@ extension WindowState {
         if workspaceLink, isClosing || Task.isCancelled || workspaceManager.activeWorkspaceID != workspaceID || workspaceManager.isSwitchingWorkspace {
             return .workspaceUnavailable
         }
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+            return .sessionUnavailable
+        }
         if let lookupIsCurrent {
             guard lookupIsCurrent(), let current = workspaceManager.activeWorkspace,
                   current.composeTabs.contains(where: { $0.id == tabID }) == tabIsActive,
@@ -600,6 +646,9 @@ extension WindowState {
         else {
             return .workspaceUnavailable
         }
+        if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+            return .sessionUnavailable
+        }
         if let lookupIsCurrent {
             guard lookupIsCurrent() else { return .sessionUnavailable }
             // A canonical stash has no active runtime until its tab has been restored.
@@ -612,12 +661,16 @@ extension WindowState {
                 trace?.mark(.sessionEnd)
                 guard result == .ready else { return agentSessionRouteResult(for: result) }
             }
-            guard lookupIsCurrent(), agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else {
+            if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+                return .sessionUnavailable
+            }
+            let currentActiveSessionID = await agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tabID)
+            guard lookupIsCurrent(), currentActiveSessionID == sessionID else {
                 return .sessionUnavailable
             }
         }
         if workspaceLink { return .routed }
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
         let finalActivationResult = await agentModeViewModel.activateRoutedAgentSession(
             tabID: tabID,
             sessionID: sessionID,
@@ -778,6 +831,11 @@ extension WindowState {
     @MainActor
     func handleCommand(_ queuedCommand: AppCommandLifetime) async -> CommandHandlingOutcome {
         let command = queuedCommand.command
+        if let forwardedID = queuedCommand.forwardedWorkspaceID,
+           !isSettledShowingWorkspace(forwardedID) || queuedCommand.forwardedTabID != promptManager.activeComposeTabID
+        {
+            return .terminal(.failed(.routeChangedAfterRetry))
+        }
         if let folderPath = command.folderPath, !folderPath.isEmpty {
             return await handleFolderCommand(
                 queuedCommand,
@@ -826,6 +884,15 @@ extension WindowState {
 
         if let interruption = commandInterruptionResult() {
             return .terminal(interruption)
+        }
+        let windows = windowStatesManager
+        guard await windows?.beginWorkspaceOpen(target.workspace.id) != false else { return .terminal(.cancelled) }
+        defer { windows?.workspaceNavigation.end(target.workspace.id) }
+        if let interruption = commandInterruptionResult() { return .terminal(interruption) }
+        if let forwardedID = queuedCommand.forwardedWorkspaceID,
+           target.workspace.id != forwardedID || !isSettledShowingWorkspace(forwardedID) || queuedCommand.forwardedTabID != promptManager.activeComposeTabID
+        {
+            return .terminal(.failed(.routeChangedAfterRetry))
         }
 
         if let forwardingOutcome = forwardingOutcome(
@@ -920,10 +987,7 @@ extension WindowState {
             )
         }
 
-        guard applyStoredPromptIfNeeded(queuedCommand.command) else {
-            return .terminal(.failed(.payloadApplicationFailed))
-        }
-        return await applyRemainingPayload(queuedCommand.command)
+        return await applyRemainingPayload(queuedCommand)
     }
 
     func resolveFolderTarget(
@@ -940,10 +1004,33 @@ extension WindowState {
                 expectedRoot: expectedRoot
             )
         }
+        // A transfer targets an existing workspace, not another create-on-miss attempt.
+        if let forwardedID = queuedCommand.forwardedWorkspaceID,
+           case .authorityExactRoot = queuedCommand.folderRoute
+        {
+            let activationState = workspaceManager.captureFolderOpenActivationState()
+            do {
+                guard case let .matched(workspace) = try await workspaceManager.persistentFolderOpenSelection(forFolderPath: folderURL.path),
+                      workspace.id == forwardedID, isSettledShowingWorkspace(forwardedID)
+                else { return .terminal(.failed(.routeChangedAfterRetry)) }
+                return .resolved(ResolvedFolderTarget(workspace: workspace, source: .authority, activationState: activationState))
+            } catch is CancellationError {
+                return .terminal(.cancelled)
+            } catch {
+                return .terminal(.failed(.authorityFailure))
+            }
+        }
         if shouldBeEphemeral {
+            if queuedCommand.forwardedWorkspaceID != nil,
+               let workspace = workspaceManager.activeWorkspace,
+               !WorkspaceFolderOpenResolver.containsExactRoot(expectedRoot, in: workspace)
+            {
+                return .terminal(.failed(.routeChangedAfterRetry))
+            }
             return await resolveEphemeralFolderTarget(
                 folderURL: folderURL,
-                expectedRoot: expectedRoot
+                expectedRoot: expectedRoot,
+                allowsCreation: queuedCommand.forwardedWorkspaceID == nil
             )
         }
 
@@ -1098,7 +1185,8 @@ extension WindowState {
 
     func resolveEphemeralFolderTarget(
         folderURL: URL,
-        expectedRoot: WorkspaceRootSetKey
+        expectedRoot: WorkspaceRootSetKey,
+        allowsCreation: Bool
     ) async -> FolderTargetResolution {
         let activationState = workspaceManager.captureFolderOpenActivationState()
         guard let routingCatalog = await workspaceManager.workspaceRoutingCatalogSnapshot() else {
@@ -1188,6 +1276,7 @@ extension WindowState {
         if let interruption = commandInterruptionResult() {
             return .terminal(interruption)
         }
+        guard allowsCreation else { return .terminal(.failed(.routeChangedAfterRetry)) }
         // Blocked persistent recovery permits ephemeral reuse, but is not a no-match creation path.
         guard !recoveryBlocked else {
             return .terminal(.failed(.authorityFailure))
@@ -1225,26 +1314,15 @@ extension WindowState {
                 target.source.route(
                     workspaceID: target.workspace.id,
                     expectedRoot: expectedRoot
-                )
+                ),
+                workspaceID: target.workspace.id
             )
         }
 
-        guard queuedCommand.command.focus == true,
+        guard !target.workspace.isSystemWorkspace,
               let windowStatesManager,
-              let activeWindow = windowStatesManager.allWindows.first(where: { window in
-                  guard window !== self,
-                        !window.isClosing,
-                        queuedCommand.canForward(to: window.windowID),
-                        let activeWorkspace = window.workspaceManager.activeWorkspace,
-                        activeWorkspace.id == target.workspace.id
-                  else {
-                      return false
-                  }
-                  return WorkspaceFolderOpenResolver.containsExactRoot(
-                      expectedRoot,
-                      in: activeWorkspace
-                  )
-              })
+              let activeWindow = windowStatesManager.findWindowState(showing: target.workspace.id),
+              activeWindow !== self, queuedCommand.canForward(to: activeWindow.windowID)
         else {
             return nil
         }
@@ -1253,7 +1331,8 @@ extension WindowState {
             target.source.route(
                 workspaceID: target.workspace.id,
                 expectedRoot: expectedRoot
-            )
+            ),
+            workspaceID: target.workspace.id
         )
     }
 
@@ -1285,19 +1364,27 @@ extension WindowState {
             }
         }
 
-        guard applyStoredPromptIfNeeded(command) else {
-            return .terminal(.failed(.payloadApplicationFailed))
+        let windows = windowStatesManager
+        let destination = command.workspaceName.flatMap { name in
+            workspaceManager.workspaces.first { !$0.isSystemWorkspace && $0.name == name }?.id
         }
-
-        if command.newPrompt != nil, command.focus == true {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            focusWindowIfPossible()
+        if let destination, await windows?.beginWorkspaceOpen(destination) == false { return .terminal(.cancelled) }
+        defer { if let destination { windows?.workspaceNavigation.end(destination) } }
+        if let interruption = commandInterruptionResult() { return .terminal(interruption) }
+        if queuedCommand.forwardedWorkspaceID != nil {
+            return await applyRemainingPayload(queuedCommand)
+        }
+        if let destination, let owner = windows?.findWindowState(showing: destination), owner !== self {
+            guard queuedCommand.canForward(to: owner.windowID) else { return .terminal(.failed(.routeChangedAfterRetry)) }
+            return .forward(owner, queuedCommand.folderRoute, workspaceID: destination)
         }
         if command.newPrompt != nil,
            command.workspaceName == nil,
            command.fileList.isEmpty,
            command.promptText == nil
         {
+            guard applyStoredPromptIfNeeded(command) else { return .terminal(.failed(.payloadApplicationFailed)) }
+            if command.focus == true { focusWindowIfPossible() }
             return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
         }
 
@@ -1309,14 +1396,6 @@ extension WindowState {
                 {
                     workspaceManager.workspaces[index].isEphemeral = true
                 }
-                if command.focus == true,
-                   let windowStatesManager,
-                   let existingWindow = windowStatesManager.findWindowState(showing: existing.id)
-                {
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                    existingWindow.focusWindowIfPossible()
-                    return .terminal(.completed(workspaceID: existing.id))
-                }
                 targetWorkspace = existing
             } else {
                 targetWorkspace = workspaceManager.createWorkspace(
@@ -1326,10 +1405,11 @@ extension WindowState {
                 )
             }
 
-            let switchResult = await workspaceManager.requestWorkspaceSwitch(
-                to: targetWorkspace,
-                saveState: true
-            )
+            let switchResult: WorkspaceSwitchResult = if isSettledShowingWorkspace(targetWorkspace.id) {
+                .switched
+            } else {
+                await workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
+            }
             if let interruption = commandInterruptionResult() {
                 return .terminal(interruption)
             }
@@ -1346,7 +1426,7 @@ extension WindowState {
         guard workspaceManager.activeWorkspace != nil else {
             return .terminal(.failed(.workspaceUnavailable))
         }
-        return await applyRemainingPayload(command)
+        return await applyRemainingPayload(queuedCommand)
     }
 
     func applyStoredPromptIfNeeded(_ command: AppCommand) -> Bool {
@@ -1365,24 +1445,38 @@ extension WindowState {
         }
     }
 
-    func applyRemainingPayload(
-        _ command: AppCommand
-    ) async -> CommandHandlingOutcome {
-        if !command.fileList.isEmpty {
-            await workspaceFilesViewModel.selectFiles(withPaths: command.fileList)
-            if let interruption = commandInterruptionResult() {
-                return .terminal(interruption)
-            }
+    func applyRemainingPayload(_ queuedCommand: AppCommandLifetime) async -> CommandHandlingOutcome {
+        let command = queuedCommand.command
+        let revealReusedWindow = queuedCommand.forwardedWorkspaceID != nil
+        let workspaceID = queuedCommand.forwardedWorkspaceID ?? workspaceManager.activeWorkspaceID
+        let tabID = revealReusedWindow ? queuedCommand.forwardedTabID : promptManager.activeComposeTabID
+        func isCurrent() -> Bool {
+            workspaceManager.activeWorkspaceID == workspaceID && (workspaceID.map(isSettledShowingWorkspace) ?? true)
+                && !promptManager.isSwitchingComposeTab && promptManager.activeComposeTabID == tabID
         }
-
+        let stale = CommandHandlingOutcome.terminal(.failed(.routeChangedAfterRetry))
+        guard isCurrent() else { return stale }
+        let selection = command.fileList.isEmpty ? nil : await workspaceFilesViewModel.resolveFileSelection(command.fileList)
+        #if DEBUG
+            if selection != nil { await commandFilesResolvedForTesting?() }
+        #endif
+        if let interruption = commandInterruptionResult() { return .terminal(interruption) }
+        guard isCurrent() else { return stale }
+        guard applyStoredPromptIfNeeded(command) else { return .terminal(.failed(.payloadApplicationFailed)) }
+        // Finish the tab edits before selection persistence can suspend. A later
+        // tab change cancels the reveal without inviting a retry of completed edits.
         if let prompt = command.promptText, !prompt.isEmpty {
+            guard isCurrent() else { return stale }
             promptManager.promptText = prompt
         }
-        if command.focus == true {
-            NSApplication.shared.activate(ignoringOtherApps: true)
+        if let selection {
+            guard isCurrent() else { return stale }
+            await workspaceFilesViewModel.applyResolvedFileSelection(selection)
+        }
+        if isCurrent(), commandInterruptionResult() == nil, command.focus == true || (revealReusedWindow && command.focus == nil) {
             focusWindowIfPossible()
         }
-        return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
+        return .terminal(.completed(workspaceID: workspaceID))
     }
 
     func presentStoredPromptCommandPersistenceFailure() {

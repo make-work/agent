@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// App-owned composition hooks for `AgentSessionDataService`. Headless/module clients
@@ -43,9 +44,14 @@ enum AgentSessionDataServiceAppIntegration {
         ))
     }()
 
-    @MainActor
-    static func installHooks() {
+    /// Safe from any thread. Launch needs these before the first session is read.
+    static func installDataServiceHooks() {
         _ = hookInstallation
+    }
+
+    @AgentSessionActor
+    static func installHooks() {
+        installDataServiceHooks()
         if AgentRuntimeCatalogAdvertisementSignal.onChange == nil {
             AgentRuntimeCatalogAdvertisementSignal.onChange = { @Sendable sessionID in
                 if let sessionID {

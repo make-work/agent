@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
 /// The single synchronous application of a built transcript to runtime state. No active
 /// tab, UI publication, workspace model or provider factory participates in hydration.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionTranscriptRuntime {
     package static func materializedProjection(for session: AgentTabSession) -> AgentTranscriptProjection {
         let projection = session.isCompressedHistoryRevealed ? session.fullTranscriptProjection : session.workingTranscriptProjection

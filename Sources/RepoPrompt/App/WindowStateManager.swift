@@ -1,3 +1,4 @@
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
@@ -148,6 +149,10 @@ class WindowStatesManager: ObservableObject {
         didSet { publishRoutingInventory() }
     }
 
+    nonisolated var isTerminatingSnapshot: Bool {
+        routingInventory.snapshot.isTerminating
+    }
+
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
     let linkCensuses = NSMapTable<NSUUID, AgentSessionLinkCensusStore>.strongToWeakObjects()
@@ -250,8 +255,25 @@ class WindowStatesManager: ObservableObject {
         }
     #endif
 
+    private final class WeakWindowBox: @unchecked Sendable {
+        weak var window: WindowState?
+        init(_ window: WindowState) {
+            self.window = window
+        }
+    }
+
+    private nonisolated static let sharedLiveWindowsLock = OSAllocatedUnfairLock<[WeakWindowBox]>(initialState: [])
+
+    nonisolated static func liveWindowsSnapshot() -> [WindowState] {
+        sharedLiveWindowsLock.withLock { $0.compactMap(\.window) }
+    }
+
     @Published private var materializedWindows: [WindowState] = [] {
         didSet {
+            if self === WindowStatesManager.shared {
+                let boxes = materializedWindows.map(WeakWindowBox.init)
+                Self.sharedLiveWindowsLock.withLock { $0 = boxes }
+            }
             modelRoutingWindowIndexes = Dictionary(
                 materializedWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
@@ -358,16 +380,6 @@ class WindowStatesManager: ObservableObject {
     func modelRoutingWindow(withID id: Int) -> WindowState? {
         guard !isTerminating else { return nil }
         return indexedRegisteredWindow(withID: id)
-    }
-
-    /// Catalog visibility only. The tool revalidates the caller and route at mutation time.
-    static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) -> Bool {
-        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
-              GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
-              let session = shared.agentSessionLinkCatalogSession(for: endpoint),
-              session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
-              session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration else { return false }
-        return session.parentSessionID == nil
     }
 
     func indexedRegisteredWindow(withID id: Int) -> WindowState? {
@@ -716,6 +728,16 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func configureRestoreCoordinator() {
+        workspaceActivityCoordinator.windowOpenIsReserved = { [weak self] id, owner in
+            guard let self else { return false }
+            let pending = windowOpenWaiters.contains { $0.restoreWorkspaceID == id }
+            return hasReservedRestore(for: id, excluding: owner, pendingOpen: pending)
+        }
+        restoreCoordinator.retireDuplicateWindow = { [weak self] id in
+            guard let state = self?.window(withID: id), state.openIntent == .nativeRestored else { return }
+            state.unusedNavigationRequest = state.sceneID
+            state.finishNavigationCleanup()
+        }
         restoreCoordinator.canUseLaunchWindow = { [weak self] id in
             guard let state = self?.window(withID: id), !state.isClosing, !state.supersededStartupRestore else { return false }
             return state.workspaceManager.activeWorkspaceID == nil && !state.workspaceManager.isSwitchingWorkspace
@@ -851,7 +873,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Finds a window that's showing a specific workspace
     func findWindowState(showing workspaceId: UUID) -> WindowState? {
-        allWindows.first { $0.workspaceManager.activeWorkspace?.id == workspaceId }
+        allWindows.first { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceId }
     }
 
     /// Counts how many windows are showing a specific workspace
@@ -964,27 +986,16 @@ class WindowStatesManager: ObservableObject {
         restoredInstanceNumbersByWorkspace.removeAll()
         guard let snapshot else { return }
 
-        var maxByWorkspace: [UUID: Int] = [:]
-        for entry in snapshot.windows {
-            guard !entry.isEphemeral, let workspaceID = entry.workspaceID else { continue }
-
-            // Only process entries with valid instance numbers
-            guard let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
-
-            restoredInstanceNumbersByWorkspace[workspaceID, default: []].append(number)
-            maxByWorkspace[workspaceID] = max(maxByWorkspace[workspaceID] ?? number, number)
+        let eligible = snapshot.windows.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
+        // A discarded window's number may still be referenced by a saved client binding.
+        // Only the surviving identity is reusable, but new numbers must clear every row.
+        for entry in eligible {
+            guard let id = entry.workspaceID, let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
+            nextInstanceNumberByWorkspace[id] = max(nextInstanceNumberByWorkspace[id] ?? 1, number + 1)
         }
-
-        // Deduplicate malformed snapshots. Exact claims take a number out of this pool before
-        // activation. Callers without an exact saved number keep the legacy saved order.
-        for (wsID, numbers) in restoredInstanceNumbersByWorkspace {
-            var seen: Set<Int> = []
-            restoredInstanceNumbersByWorkspace[wsID] = numbers.filter { seen.insert($0).inserted }
-        }
-
-        // A window may already have allocated a live number while the snapshot was loading.
-        for (wsID, maxNumber) in maxByWorkspace {
-            nextInstanceNumberByWorkspace[wsID] = max(nextInstanceNumberByWorkspace[wsID] ?? 1, maxNumber + 1)
+        for entry in WindowRestoreCoordinator.uniqueRestoreEntries(eligible) {
+            guard let id = entry.workspaceID, let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
+            restoredInstanceNumbersByWorkspace[id] = [number]
         }
     }
 
@@ -1208,9 +1219,11 @@ class WindowStatesManager: ObservableObject {
                 state.unusedNavigationRequest = state.sceneID
             case .nativeRestored:
                 // A delayed native scene is redundant only if its exact cold replacement won.
-                if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
-                   let owner = window(withID: ownerID), !owner.isClosing,
-                   owner.openIntent == .restore(slotID: state.sceneID)
+                if restoreCoordinator.discardedSceneIDs.contains(state.sceneID) {
+                    state.unusedNavigationRequest = state.sceneID
+                } else if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
+                          let owner = window(withID: ownerID), !owner.isClosing,
+                          owner.openIntent == .restore(slotID: state.sceneID)
                 {
                     state.unusedNavigationRequest = state.sceneID
                 }
@@ -1414,7 +1427,8 @@ class WindowStatesManager: ObservableObject {
 
         let candidates = orderedWindows.map { host -> WindowSessionCaptureCandidate in
             let window = host.placementOwner
-            var entry = host.readyState?.sessionCaptureCandidate().entry
+            let capture = host.readyState?.sessionCaptureCandidate()
+            var entry = capture?.entry
             let awaitingTabs = window.pendingRestorePlacement?.tabOrderIndex != nil
                 || (host.awaitingNativeTabs && window.tabGroupPosition == nil)
                 || (window.nsWindow == nil && window.restoredTabOrderIndex != nil)
@@ -1422,7 +1436,8 @@ class WindowStatesManager: ObservableObject {
             entry?.tabGroup = tabGroupIndex(for: window)
             entry?.isSelectedTab = window.tabGroupPosition?.selected
             return WindowSessionCaptureCandidate(
-                windowID: host.windowID, entry: entry, awaitingTabPlacement: awaitingTabs
+                windowID: host.windowID, entry: entry, awaitingTabPlacement: awaitingTabs,
+                preservesRestore: capture?.preservesRestore == true
             )
         }
 
@@ -1547,6 +1562,8 @@ class WindowStatesManager: ObservableObject {
             // and the final session writes must still record the user's per-window switch (#143).
             for window in self.terminationWindowSnapshot {
                 window.freezeMCPToolsPreferenceForTermination()
+                // The unsent-text store is written next, before any window closes.
+                window.agentModeViewModel.ui.sharedSession.saveDrafts()
             }
             if !self.suppressSessionWritesForRun, !AppLaunchConfiguration.current.suppressesWindowPersistence,
                !self.restoreCoordinator.isLoadingSnapshot
@@ -1560,7 +1577,8 @@ class WindowStatesManager: ObservableObject {
                 host.terminate()
             }
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
-            _ = (oracleInvocations ?? .shared).beginShutdown()
+            let registry = oracleInvocations ?? .shared
+            Task { _ = await registry.beginShutdown() }
             self.preparedOversightCleanupTask?.cancel()
             // Cancel any pending focus/workspace change notifications that might trigger updates
             self.cancellablesDuringTermination()
@@ -1713,9 +1731,9 @@ class WindowStatesManager: ObservableObject {
     }
 
     func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult {
-        let participants = Self.managedCodexLogoutParticipants(
+        let participants = await Self.managedCodexLogoutParticipants(
             presenters: allWindows.map(\.agentModeViewModel),
-            retainedHosts: AgentSessionRuntimeStore.shared.retainedExecutionHosts
+            retainedHosts: AgentSessionRuntimeStore.shared.w25RetainedExecutionHosts()
         )
         return await CodexManagedLogoutCoordinator.shared.stopSessionsAndSignOut(
             participants: participants,
@@ -1737,17 +1755,10 @@ class WindowStatesManager: ObservableObject {
         // hosts include detached epochs that no longer occur in the presentation census.
         canonicalDeferredVisitTickets.removeAll()
         let store = agentRuntimeStore
-        var seenHosts: Set<ObjectIdentifier> = []
-        let retainedHosts = (store.retainedExecutionHosts + store.retainedDrains.compactMap(\.scope.executableHost)).filter {
-            seenHosts.insert(ObjectIdentifier($0)).inserted
-        }
-        let retainedHostIDs = Set(retainedHosts.map(ObjectIdentifier.init))
-        var seenDrains: Set<ObjectIdentifier> = []
-        let hostDrains = (retainedHosts.map { $0.beginFinalShutdown() } + store.retainedDrains).filter {
-            seenDrains.insert(ObjectIdentifier($0)).inserted
-        }
-        let hostShutdown = Task { await AgentSessionHostDrainRuntime.shutdown(hostDrains) }
-        let oracleDrain = (oracleInvocations ?? .shared).beginShutdown()
+        let shutdownPlan = await store.w25BeginFinalShutdownOfRetainedHosts()
+        let retainedHostIDs = shutdownPlan.retainedHostIDs
+        let hostShutdown = shutdownPlan.hostShutdown
+        let oracleDrain = await (oracleInvocations ?? .shared).beginShutdown()
         _ = await OracleBackgroundInvocationRegistry.awaitDrain(oracleDrain, timeout: 2)
         closingWindowReferences.removeAll { $0.value == nil }
         let windows = deduplicatedWindows(
@@ -1756,8 +1767,13 @@ class WindowStatesManager: ObservableObject {
         defer {
             terminationWindowSnapshot.removeAll()
             preparedOversightConsentPairs.removeAll()
-            preparedOversightRunObservations.values.forEach { $0.invalidate() }
+            let observations = Array(preparedOversightRunObservations.values)
             preparedOversightRunObservations.removeAll()
+            if !observations.isEmpty {
+                Task { for observation in observations {
+                    await observation.invalidate()
+                } }
+            }
             preparedOversightPendingVisits.removeAll()
             preparedOversightPreparationInFlight.removeAll()
             preparedOversightUIVisits.removeAll()
@@ -1781,10 +1797,9 @@ class WindowStatesManager: ObservableObject {
         // Timed-out producers and their original hosts remain retained by the canonical store.
         _ = await hostShutdown.value
         // Providers get no longer than that. Unfinished saves do, up to the quit deadline.
-        let saves = store.retainedDrains.map { drain in Task { await drain.scope.persistence.finishSavesForQuit() } }
-        for save in saves {
-            await save.value
-        }
+        await store.w25FinishRetainedDrainSavesForQuit()
+        // Quit's first write started before this. It can miss the last edit and text returned since.
+        await AgentUnsentTextStore.shared.flushAll()
         closingWindowReferences.removeAll { reference in
             guard let window = reference.value else { return true }
             return participatingWindowIdentities.contains(ObjectIdentifier(window))

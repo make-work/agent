@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -83,64 +84,79 @@ final class GrokBuildContextUsageTests: XCTestCase {
         let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
             preconditionFailure("Grok usage tests must not start Codex")
         })
-        let session = AgentTabSession(tabID: UUID())
-        session.selectedAgent = .grokBuild
-        session.selectedModelRaw = "default"
+        await viewModel.test_ensureRuntimeBootstrapped()
         let sidebar = AgentRuntimeSidebarViewModel()
         let expectedCounts = [26278, 25827, 20000, 210_000, 220_000]
         // Zero is an explicit withdrawal, never a real context-window capacity.
         let expectedWindows = [1_000_000, 128_000, 128_000, 1_000_000, 0]
+        let session = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .grokBuild
+            session.selectedModelRaw = "default"
+            return session
+        }
         for (index, stop) in stops.enumerated() {
             XCTAssertEqual(stop.contextUsedTokens, expectedCounts[index])
             XCTAssertEqual(stop.modelContextWindow, expectedWindows[index])
-            viewModel.ingestNonCodexTurnFinalization(
-                promptTokens: stop.promptTokens, completionTokens: stop.completionTokens,
-                contextUsedTokens: stop.contextUsedTokens, modelContextWindow: stop.modelContextWindow, session: session
-            )
-            XCTAssertEqual(session.contextUsageSnapshot?.used, expectedCounts[index])
-            XCTAssertEqual(session.contextUsageSnapshot?.confidence, .bestEffort)
-            XCTAssertNil(session.vouchedContextCount, "Finalization estimates remain ring-only, not exact occupancy")
-            sidebar.update(items: [], codexUsage: session.codexContextUsage, selectedAgent: .grokBuild, selectedModelRaw: "default")
             let reportedWindow: Int? = expectedWindows[index] > 0 ? expectedWindows[index] : nil
-            XCTAssertEqual(session.contextUsageSnapshot?.window, reportedWindow)
+            let codexUsage = await Task { @AgentSessionActor in
+                _ = await viewModel.test_runtimeHost.w25IngestNonCodexTurnFinalization(
+                    promptTokens: stop.promptTokens, completionTokens: stop.completionTokens,
+                    contextUsedTokens: stop.contextUsedTokens, modelContextWindow: stop.modelContextWindow, session: session
+                )
+                XCTAssertEqual(session.contextUsageSnapshot?.used, expectedCounts[index])
+                XCTAssertEqual(session.contextUsageSnapshot?.confidence, .bestEffort)
+                XCTAssertNil(session.vouchedContextCount, "Finalization estimates remain ring-only, not exact occupancy")
+                XCTAssertEqual(session.contextUsageSnapshot?.window, reportedWindow)
+                XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.windowTokens, reportedWindow)
+                return session.codexContextUsage
+            }.value
+            sidebar.update(items: [], codexUsage: codexUsage, selectedAgent: .grokBuild, selectedModelRaw: "default")
             XCTAssertEqual(sidebar.snapshot.contextWindowTokens, reportedWindow)
             XCTAssertEqual(sidebar.snapshot.effectiveContextWindowTokens, reportedWindow ?? 500_000)
-            XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.windowTokens, reportedWindow)
         }
         XCTAssertEqual(stops.first?.promptTokens, 139_056)
         XCTAssertEqual(stops.first?.completionTokens, 1200)
         // Assert the SAME session after the unknown model: no unrelated fresh snapshot can
         // hide a carried 128k/1M window or a context count rejected against that stale bound.
-        XCTAssertNil(session.codexContextUsage?.modelContextWindow)
+        let finalModelContextWindow = await AgentSessionActor.run { session.codexContextUsage?.modelContextWindow }
+        XCTAssertNil(finalModelContextWindow)
         XCTAssertEqual(sidebar.snapshot.usedTokens, 220_000)
         XCTAssertEqual(sidebar.snapshot.effectiveContextWindowTokens, 500_000)
     }
 
     @MainActor
-    func testExplicitUnknownWindowClearsStoredBoundWithoutFreshCount() {
+    func testExplicitUnknownWindowClearsStoredBoundWithoutFreshCount() async {
         let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
             preconditionFailure("Grok usage tests must not start Codex")
         })
-        let session = AgentTabSession(tabID: UUID())
-        session.selectedAgent = .grokBuild
-        viewModel.ingestNonCodexTurnFinalization(
-            promptTokens: nil, completionTokens: nil, contextUsedTokens: 100_000,
-            modelContextWindow: 128_000, session: session
-        )
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let (session, initialUsage) = await Task { @AgentSessionActor in
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .grokBuild
+            _ = await viewModel.test_runtimeHost.w25IngestNonCodexTurnFinalization(
+                promptTokens: nil, completionTokens: nil, contextUsedTokens: 100_000,
+                modelContextWindow: 128_000, session: session
+            )
+            return (session, session.codexContextUsage)
+        }.value
         let sidebar = AgentRuntimeSidebarViewModel()
-        sidebar.update(items: [], codexUsage: session.codexContextUsage, selectedAgent: .grokBuild, selectedModelRaw: "default")
+        sidebar.update(items: [], codexUsage: initialUsage, selectedAgent: .grokBuild, selectedModelRaw: "default")
         let before = sidebar.snapshot
-        viewModel.ingestNonCodexTurnFinalization(
-            promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
-            modelContextWindow: 0, session: session
-        )
-        sidebar.update(items: [], codexUsage: session.codexContextUsage, selectedAgent: .grokBuild, selectedModelRaw: "default")
-        XCTAssertEqual(session.contextUsageSnapshot?.used, 100_000)
-        XCTAssertNil(session.contextUsageSnapshot?.window)
+        let updatedUsage = await Task { @AgentSessionActor in
+            _ = await viewModel.test_runtimeHost.w25IngestNonCodexTurnFinalization(
+                promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
+                modelContextWindow: 0, session: session
+            )
+            XCTAssertEqual(session.contextUsageSnapshot?.used, 100_000)
+            XCTAssertNil(session.contextUsageSnapshot?.window)
+            XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.windowTokens)
+            return session.codexContextUsage
+        }.value
+        sidebar.update(items: [], codexUsage: updatedUsage, selectedAgent: .grokBuild, selectedModelRaw: "default")
         XCTAssertNotEqual(sidebar.snapshot, before, "A window withdrawal must publish even when the count is unchanged")
         XCTAssertNil(sidebar.snapshot.contextWindowTokens)
         XCTAssertEqual(sidebar.snapshot.effectiveContextWindowTokens, 500_000)
-        XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.windowTokens)
     }
 
     @MainActor
@@ -154,17 +170,20 @@ final class GrokBuildContextUsageTests: XCTestCase {
         let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
             preconditionFailure("Grok usage tests must not start Codex")
         })
-        let session = AgentTabSession(tabID: UUID())
-        session.selectedAgent = .grokBuild
-        for (index, stop) in stops.enumerated() {
-            XCTAssertEqual(stop.contextUsedTokens, index == 1 ? 25678 : nil)
-            viewModel.ingestNonCodexTurnFinalization(
-                promptTokens: stop.promptTokens, completionTokens: stop.completionTokens,
-                contextUsedTokens: stop.contextUsedTokens, modelContextWindow: stop.modelContextWindow, session: session
-            )
-            XCTAssertEqual(session.contextUsageSnapshot?.used, index == 0 ? nil : 25678)
-            XCTAssertEqual(session.contextUsageSnapshot?.confidence, .bestEffort)
-        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        await Task { @AgentSessionActor in
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .grokBuild
+            for (index, stop) in stops.enumerated() {
+                XCTAssertEqual(stop.contextUsedTokens, index == 1 ? 25678 : nil)
+                _ = await viewModel.test_runtimeHost.w25IngestNonCodexTurnFinalization(
+                    promptTokens: stop.promptTokens, completionTokens: stop.completionTokens,
+                    contextUsedTokens: stop.contextUsedTokens, modelContextWindow: stop.modelContextWindow, session: session
+                )
+                XCTAssertEqual(session.contextUsageSnapshot?.used, index == 0 ? nil : 25678)
+                XCTAssertEqual(session.contextUsageSnapshot?.confidence, .bestEffort)
+            }
+        }.value
     }
 
     func testReportedModelWindowsSurviveCatalogPersistenceIncludingVariants() async throws {

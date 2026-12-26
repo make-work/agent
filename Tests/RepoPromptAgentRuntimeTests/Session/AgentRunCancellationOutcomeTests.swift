@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -12,8 +13,8 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
         requireSendable(AgentPersistentSessionBindingIdentity.self)
     }
 
-    @MainActor
-    func testStartFenceRejectsOldGenerationAndOldBindingButAllowsNewWork() {
+    @AgentSessionActor
+    func testStartFenceRejectsOldGenerationAndOldBindingButAllowsNewWork() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let firstBinding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(firstBinding)
@@ -30,8 +31,8 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
         XCTAssertFalse(newInstruction.permitsStart(of: session))
     }
 
-    @MainActor
-    func testStopGateCanOnlyBeReleasedByItsOwnBindingAndRequest() {
+    @AgentSessionActor
+    func testStopGateCanOnlyBeReleasedByItsOwnBindingAndRequest() async {
         var state = AgentRunStopState()
         let binding = AgentPersistentSessionBindingIdentity(tabID: UUID(), sessionID: UUID())
         let stopID = UUID()
@@ -48,8 +49,8 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
         XCTAssertFalse(state.isStopping(binding: binding))
     }
 
-    @MainActor
-    func testTimedOutStopGateExpiresOnInPlaceRebindWithoutReleasingSuccessor() {
+    @AgentSessionActor
+    func testTimedOutStopGateExpiresOnInPlaceRebindWithoutReleasingSuccessor() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let oldBinding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(oldBinding)
@@ -68,8 +69,8 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
         XCTAssertTrue(session.stopState.releaseManagedStop(id: newStopID, binding: newBinding))
     }
 
-    @MainActor
-    func testPublicationTimeRebindRetainsCausalResultWithoutAttribution() {
+    @AgentSessionActor
+    func testPublicationTimeRebindRetainsCausalResultWithoutAttribution() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(binding)
@@ -96,8 +97,8 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
         XCTAssertFalse(attributed)
     }
 
-    @MainActor
-    func testRecorderOnlyAttributesPrimaryAcceptedCancellationForExactOwnership() {
+    @AgentSessionActor
+    func testRecorderOnlyAttributesPrimaryAcceptedCancellationForExactOwnership() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(binding)

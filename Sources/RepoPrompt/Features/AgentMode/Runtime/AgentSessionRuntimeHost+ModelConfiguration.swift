@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -12,8 +13,8 @@ extension AgentSessionRuntimeHost {
         selection: AgentModelCatalog.NormalizedAgentSelection,
         reasoningEffortRaw: String?,
         parameters: [ACPModelParameterSelection],
-        beforeCommit: (@MainActor () async -> Void)? = nil,
-        requireAdmission: @MainActor () throws -> Void
+        beforeCommit: (@AgentSessionActor () async -> Void)? = nil,
+        requireAdmission: @AgentSessionActor () throws -> Void
     ) async throws {
         func requireProviderSwitchPermission() throws {
             let differs = selection.agent != session.selectedAgent || selection.modelRaw != session.selectedModelRaw

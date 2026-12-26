@@ -19,10 +19,10 @@ enum AgentRunExecutionContracts {
         return description.isEmpty ? String(describing: error) : description
     }
 
-    typealias HeadlessProviderFactory = @MainActor (_ agent: AgentProviderKind, _ modelString: String?) -> HeadlessAgentProvider
-    typealias ACPProviderFactory = @MainActor (_ agent: AgentProviderKind, _ modelString: String?) async throws -> (any ACPAgentProvider)?
-    typealias ACPControllerFactory = @MainActor (_ provider: any ACPAgentProvider, _ runRequest: ACPRunRequest) throws -> ACPAgentSessionController
-    typealias ConnectionPolicyInstaller = @MainActor (
+    typealias HeadlessProviderFactory = @AgentSessionActor (_ agent: AgentProviderKind, _ modelString: String?) -> HeadlessAgentProvider
+    typealias ACPProviderFactory = @AgentSessionActor (_ agent: AgentProviderKind, _ modelString: String?) async throws -> (any ACPAgentProvider)?
+    typealias ACPControllerFactory = @AgentSessionActor (_ provider: any ACPAgentProvider, _ runRequest: ACPRunRequest) throws -> ACPAgentSessionController
+    typealias ConnectionPolicyInstaller = @AgentSessionActor (
         _ clientName: String,
         _ windowID: Int,
         _ restrictedTools: Set<String>,
@@ -37,11 +37,11 @@ enum AgentRunExecutionContracts {
         _ allowsAgentExternalControlTools: Bool,
         _ requiresExpectedAgentPID: Bool
     ) async -> Void
-    typealias MCPServerEnabler = @MainActor () async -> Bool
+    typealias MCPServerEnabler = @Sendable () async -> Bool
 }
 
 extension AgentACPRunInput {
-    @MainActor
+    @AgentSessionActor
     func makeRequest(
         workspacePath: String?,
         attachments: [AgentFileAttachment],

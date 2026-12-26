@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class BatchConfirmationCoordinatorTests: XCTestCase {
-    func testRequestApproveApplyAndConsumeLifecycle() throws {
+    func testRequestApproveApplyAndConsumeLifecycle() async throws {
         let coordinator = BatchConfirmationCoordinator()
         let granteeID = UUID()
         let targetA = UUID()

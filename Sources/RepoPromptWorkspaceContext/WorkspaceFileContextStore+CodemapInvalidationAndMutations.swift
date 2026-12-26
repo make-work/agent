@@ -6,9 +6,9 @@ import RepoPromptInstrumentation
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-extension WorkspaceFileContextStore {
+package extension WorkspaceFileContextStore {
     @discardableResult
-    package func createFile(
+    func createFile(
         rootID: UUID,
         relativePath: String,
         content: String,
@@ -59,7 +59,7 @@ extension WorkspaceFileContextStore {
     }
 
     @discardableResult
-    package func editFile(
+    func editFile(
         rootID: UUID,
         relativePath: String,
         newContent: String,
@@ -169,7 +169,7 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    package func moveFile(rootID: UUID, from oldRelativePath: String, to newRelativePath: String) async throws {
+    func moveFile(rootID: UUID, from oldRelativePath: String, to newRelativePath: String) async throws {
         let state = try state(for: rootID)
         let oldPath = StandardizedPath.relative(oldRelativePath)
         let newPath = StandardizedPath.relative(newRelativePath)
@@ -233,7 +233,7 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    package func deleteFile(rootID: UUID, relativePath: String) async throws {
+    func deleteFile(rootID: UUID, relativePath: String) async throws {
         let state = try state(for: rootID)
         let standardizedRelativePath = StandardizedPath.relative(relativePath)
         let mutation = beginPathMutation(rootID: rootID, relativePaths: [standardizedRelativePath])
@@ -269,7 +269,7 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    package func moveItemToTrash(rootID: UUID, relativePath: String) async throws {
+    func moveItemToTrash(rootID: UUID, relativePath: String) async throws {
         let state = try state(for: rootID)
         let standardizedRelativePath = StandardizedPath.relative(relativePath)
         let oldFile = file(rootID: rootID, relativePath: standardizedRelativePath)

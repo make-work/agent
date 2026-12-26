@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 
 /// Qualifies transcript presentation facts by owner, tab, session object, binding
@@ -35,7 +36,7 @@ struct AgentPersistedLoadAttempt: Equatable {
     }
 }
 
-enum AgentPersistedLoadExit: Equatable, Sendable {
+enum AgentPersistedLoadExit: Equatable {
     case payloadApplied
     case missingPayload
     case loadFailed
@@ -87,26 +88,35 @@ struct AgentSessionPresentationRecord: Equatable {
 
 /// One current record per tab. A producer may unwind after its record has been
 /// replaced, but only the current attempt may publish a restoration outcome.
-@MainActor
-final class AgentTranscriptRestorationStore {
+/// Lock-backed so `@MainActor` views/ViewModels and `@AgentSessionActor` runtime
+/// restoration helpers share a single race-free authority without cross-actor hops.
+final class AgentTranscriptRestorationStore: @unchecked Sendable {
     struct Producer {
         let attempt: AgentPersistedLoadAttempt
         let task: Task<Void, Never>
     }
 
-    private(set) var records: [UUID: AgentSessionPresentationRecord] = [:]
-    private var producers: [UUID: Producer] = [:]
+    private struct State {
+        var records: [UUID: AgentSessionPresentationRecord] = [:]
+        var producers: [UUID: Producer] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var records: [UUID: AgentSessionPresentationRecord] {
+        lock.withLock(\.records)
+    }
 
     func record(for tabID: UUID) -> AgentSessionPresentationRecord? {
-        records[tabID]
+        lock.withLock { $0.records[tabID] }
     }
 
     func producer(for tabID: UUID) -> Producer? {
-        producers[tabID]
+        lock.withLock { $0.producers[tabID] }
     }
 
     func expectSavedBinding(in scope: AgentSessionPresentationScope) {
-        records[scope.tabID] = .init(scope: scope, phase: .notStarted)
+        lock.withLock { $0.records[scope.tabID] = .init(scope: scope, phase: .notStarted) }
     }
 
     func admit(
@@ -119,38 +129,48 @@ final class AgentTranscriptRestorationStore {
             scope: scope, attemptID: UUID(), sourceItemsRevision: sourceItemsRevision,
             commitToken: commitToken, retriedAttemptID: retriedAttemptID
         )
-        records[scope.tabID] = .init(scope: scope, phase: .loading(attempt))
+        lock.withLock { $0.records[scope.tabID] = .init(scope: scope, phase: .loading(attempt)) }
         return attempt
     }
 
     func trackProducer(_ task: Task<Void, Never>, attempt: AgentPersistedLoadAttempt) {
-        guard records[attempt.scope.tabID]?.phase == .loading(attempt) else { return }
-        producers[attempt.scope.tabID] = .init(attempt: attempt, task: task)
+        lock.withLock { state in
+            guard state.records[attempt.scope.tabID]?.phase == .loading(attempt) else { return }
+            state.producers[attempt.scope.tabID] = .init(attempt: attempt, task: task)
+        }
     }
 
     func finishProducer(_ task: Task<Void, Never>, tabID: UUID) {
-        if producers[tabID]?.task == task { producers[tabID] = nil }
+        lock.withLock { state in
+            if state.producers[tabID]?.task == task { state.producers[tabID] = nil }
+        }
     }
 
     @discardableResult
     func settle(_ attempt: AgentPersistedLoadAttempt, exit: AgentPersistedLoadExit, missingOrigin: AgentMissingPayloadOrigin? = nil) -> Bool {
         let scope = attempt.scope
-        guard records[scope.tabID]?.phase == .loading(attempt) else { return false }
-        records[scope.tabID] = .init(scope: scope, phase: .settled(attempt, exit), missingOrigin: missingOrigin)
-        return true
+        return lock.withLock { state in
+            guard state.records[scope.tabID]?.phase == .loading(attempt) else { return false }
+            state.records[scope.tabID] = .init(scope: scope, phase: .settled(attempt, exit), missingOrigin: missingOrigin)
+            return true
+        }
     }
 
     func invalidateBinding(for tabID: UUID) {
-        records[tabID] = nil
+        lock.withLock { $0.records[tabID] = nil }
     }
 
     func removeTab(_ tabID: UUID) {
-        records[tabID] = nil
-        producers[tabID] = nil
+        lock.withLock { state in
+            state.records[tabID] = nil
+            state.producers[tabID] = nil
+        }
     }
 
     func removeAll() {
-        records.removeAll()
-        producers.removeAll()
+        lock.withLock { state in
+            state.records.removeAll()
+            state.producers.removeAll()
+        }
     }
 }

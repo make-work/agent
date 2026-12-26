@@ -85,12 +85,20 @@ class WindowState: ObservableObject {
     }
 
     /// Per-window teardown guard. Not @Published (we don't want SwiftUI updates during teardown).
+    private nonisolated let w25_closingLock = OSAllocatedUnfairLock(initialState: false)
+
+    nonisolated var isClosingSnapshot: Bool {
+        w25_closingLock.withLock { $0 }
+    }
+
     private(set) var isClosing: Bool = false {
         didSet {
             guard oldValue != isClosing else { return }
+            let closing = isClosing
+            w25_closingLock.withLock { $0 = closing }
             windowStatesManager?.publishRoutingInventory()
             // Exact candidate lookup excludes this window only after the flag changes.
-            AgentSessionLinkCandidateReadinessSignal.didChange()
+            Task { await AgentSessionLinkCandidateReadinessSignal.didChange() }
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
             if isClosing {
                 windowStatesManager?.spotlightObserver?.windowStatesManagerDidBeginClosingWindow(self)
@@ -288,8 +296,13 @@ class WindowState: ObservableObject {
         )
         // Role facts count only from the runtime currently owning this workspace.
         let isOverseer = selectedTab.map { tab in
-            agentModeViewModel.currentPaneOwner?.workspaceID == workspaceID
-                && agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tab.id)?.workspaceID == workspaceID
+            let entry = AgentSessionRuntimeStore.shared.directory.entry(
+                scopeID: agentModeViewModel.runtimeSessionStore.id,
+                tabID: tab.id
+            )
+            return agentModeViewModel.currentPaneOwner?.workspaceID == workspaceID
+                && entry?.workspaceID == workspaceID
+                && entry?.isRetiring == false
                 && agentModeViewModel.agentSessionLinkIsOverseer(tabID: tab.id)
         } ?? false
         return CoherentWindowTitlePresentation(
@@ -322,7 +335,7 @@ class WindowState: ObservableObject {
     enum CommandHandlingOutcome {
         case terminal(AppCommandExecutionResult)
         case retry(expectedRoot: WorkspaceRootSetKey, failure: AppCommandExecutionFailure)
-        case forward(WindowState, FolderRouteState)
+        case forward(WindowState, FolderRouteState, workspaceID: UUID)
     }
 
     enum FolderTargetResolution {
@@ -378,6 +391,7 @@ class WindowState: ObservableObject {
     var isProcessingCommandQueue = false
     #if DEBUG
         var automaticallyProcessesEnqueuedCommands = true
+        var commandFilesResolvedForTesting: (@MainActor () async -> Void)?
         var persistentFolderCreationCommitDidRecordHandlerForTesting: ((UUID) -> Void)?
 
         func setAutomaticCommandProcessingForTesting(_ enabled: Bool) {
@@ -704,6 +718,7 @@ class WindowState: ObservableObject {
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
+            windowRegistry: manager,
             deferWindowTools: sceneSample != nil,
             restoredToolsRequest: savedRestoreEntry.map {
                 $0.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
@@ -1055,8 +1070,9 @@ class WindowState: ObservableObject {
         // The retained host drain joins its own Oracle producers. Waiting here would delay
         // starting that drain and skip its bounded observation when the window closes.
         let detachedAgentHost = detachedAgentExecutionAtClose?.host
+        let hasWorkspaceActivation = await agentModeViewModel.runtimeHost.w25HasWorkspaceActivation()
         if detachedAgentHost == nil, !WindowStatesManager.shared.isTerminating,
-           agentModeViewModel.runtimeHost.workspaceActivation == nil
+           !hasWorkspaceActivation
         {
             await agentModeViewModel.joinOracleBackgroundWindowDrain()
         }
@@ -1106,7 +1122,12 @@ class WindowState: ObservableObject {
         }
         // Independent host approvals are keyed to their own route. If the route is shared,
         // the host's exact interaction owner, not this closing window, settles those requests.
-        if detachedAgentHost?.routeID != windowID {
+        let detachedRouteID: Int? = if let detachedAgentHost {
+            await detachedAgentHost.w25RouteID()
+        } else {
+            nil
+        }
+        if detachedRouteID != windowID {
             WorkspaceApprovalManager.shared.cancelPending(forWindowID: windowID)
         }
 
@@ -1135,8 +1156,19 @@ class WindowState: ObservableObject {
         }
     }
 
+    func isSettledShowingWorkspace(_ id: UUID) -> Bool {
+        !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
+            && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
+            && workspaceManager.activeWorkspace?.id == id
+    }
+
     /// Attempts to bring this window to the front if possible
     func focusWindowIfPossible() {
+        guard !isClosing else { return }
+        if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == windowID {
+            MCPBackgroundModeCoordinator.shared.restore()
+        }
+        if nsWindow?.isMiniaturized == true { nsWindow?.deminiaturize(nil) }
         NSApplication.shared.activate(ignoringOtherApps: true)
         nsWindow?.makeKeyAndOrderFront(nil)
     }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptWorkspaceContext
@@ -12,7 +13,7 @@ extension AgentSessionProviderInputRuntime {
         enum Validation {
             case none
             case startup(AgentSessionHostStartupResources)
-            case captured(isCurrent: @MainActor () -> Bool, validate: @MainActor () async -> Bool)
+            case captured(isCurrent: @AgentSessionActor () -> Bool, validate: @AgentSessionActor () async -> Bool)
         }
 
         let store: WorkspaceFileContextStore
@@ -35,7 +36,7 @@ extension AgentSessionProviderInputRuntime {
             self.validation = validation
         }
 
-        @MainActor func isCurrent() -> Bool {
+        @AgentSessionActor func isCurrent() -> Bool {
             switch validation {
             case .none: true
             case let .startup(resources): resources.isCurrent
@@ -43,7 +44,7 @@ extension AgentSessionProviderInputRuntime {
             }
         }
 
-        @MainActor func validate() async -> Bool {
+        @AgentSessionActor func validate() async -> Bool {
             switch validation {
             case .none: true
             case let .startup(resources): await resources.validate()
@@ -85,13 +86,13 @@ extension AgentSessionProviderInputRuntime {
         taggedFileAttachments: [AgentTaggedFileAttachment],
         agent: AgentProviderKind,
         workspacePaths: [String],
-        workspace: @MainActor () async throws -> WorkspaceSource?,
+        workspace: @AgentSessionActor () async throws -> WorkspaceSource?,
         workspaceCaptureOrder: WorkspaceCaptureOrder = .afterSkillExpansion,
         session: AgentTabSession?,
         handoff: AgentSessionHandoffRuntime,
         ignoresPendingHandoff: Bool,
         skipsSlashExpansion: Bool,
-        isCurrent: @MainActor () -> Bool,
+        isCurrent: @AgentSessionActor () -> Bool,
         onTaggedFileFailures: TaggedFileFailuresHandler = { _ in }
     ) async rethrows -> String {
         guard isCurrent() else { return text }
@@ -135,10 +136,10 @@ extension AgentSessionProviderInputRuntime {
         taggedFileAttachments: [AgentTaggedFileAttachment],
         agent: AgentProviderKind,
         workspacePaths: [String],
-        workspace: @MainActor () async throws -> WorkspaceSource?,
+        workspace: @AgentSessionActor () async throws -> WorkspaceSource?,
         workspaceCaptureOrder: WorkspaceCaptureOrder = .afterSkillExpansion,
         skipsSlashExpansion: Bool,
-        isCurrent: @MainActor () -> Bool
+        isCurrent: @AgentSessionActor () -> Bool
     ) async rethrows -> TaggedFileAugmentation {
         guard isCurrent() else { return .init(text: text, includedPaths: [], failures: []) }
         var source: WorkspaceSource?
@@ -184,8 +185,8 @@ extension AgentSessionProviderInputRuntime {
         session: AgentTabSession,
         initialMessage: String,
         assumeFreshProvider: Bool = false,
-        input: @MainActor () async throws -> InitialThreadInput?,
-        isCurrent: @MainActor () -> Bool
+        input: @AgentSessionActor () async throws -> InitialThreadInput?,
+        isCurrent: @AgentSessionActor () -> Bool
     ) async rethrows -> String {
         guard isCurrent(), Self.shouldIncludeInitialThreadContext(for: session, assumeFreshProvider: assumeFreshProvider) else { return initialMessage }
         let captured = try await input()

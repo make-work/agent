@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -77,12 +78,99 @@ final class AgentSessionDirectoryTests: XCTestCase {
         XCTAssertEqual(directory.revision, 1)
     }
 
-    func testRuntimeStorePublishesRowsBadgesTitlesConflictsAndForeignParentToDirectory() throws {
+    #if DEBUG
+        func testSingleChatUpdateVisitsOnlyThatChatAndKeepsIndexesAndChangesExact() async throws {
+            typealias Entry = AgentSessionDirectory.Entry
+            let directory = AgentSessionDirectory(drainScheduler: { _ in })
+            let scopes = [UUID(), UUID(), UUID()]
+            let workspaces = [UUID(), UUID()]
+            func entry(_ base: Entry, workspaceID: UUID?, sessionID: UUID?, title: String) -> Entry {
+                Entry(
+                    scopeID: base.scopeID, tabID: base.tabID, sessionID: sessionID, workspaceID: workspaceID,
+                    title: title, lastActivityAt: base.lastActivityAt
+                )
+            }
+            let entries = (0 ..< 300).map { index in
+                Entry(
+                    scopeID: scopes[index % 3], tabID: UUID(), sessionID: UUID(), workspaceID: workspaces[index % 2],
+                    title: "Chat \(index)", lastActivityAt: Date(timeIntervalSince1970: 0)
+                )
+            }
+            directory.enqueueFullSnapshot(entries)
+            XCTAssertTrue(directory.flushPendingBatch())
+            var expected = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+            let before = directory.snapshot
+            var changes = directory.observeChanges().makeAsyncIterator()
+
+            func assertDrain(visits: Int, revision: UInt64, touching touched: [Entry], line: UInt = #line) async throws {
+                directory.test_entriesVisited = 0
+                XCTAssertTrue(directory.flushPendingBatch(), line: line)
+                XCTAssertEqual(directory.test_entriesVisited, visits, line: line)
+                let next = await changes.next()
+                let change = try XCTUnwrap(next, line: line)
+                XCTAssertEqual(change.revision, revision, line: line)
+                XCTAssertEqual(change.changedSessionIDs, Set(touched.compactMap(\.sessionID)), line: line)
+                XCTAssertEqual(change.changedWorkspaceIDs, Set(touched.compactMap(\.workspaceID)), line: line)
+                XCTAssertEqual(change.changedScopeIDs, Set(touched.map(\.scopeID)), line: line)
+
+                let snapshot = directory.snapshot
+                let rebuilt = AgentSessionDirectory.Snapshot(revision: revision, entriesByKey: expected)
+                XCTAssertEqual(snapshot, rebuilt, line: line)
+                func keys(_ entries: [Entry]) -> [String] {
+                    entries.map(\.tabID.uuidString).sorted()
+                }
+                for scopeID in scopes {
+                    XCTAssertEqual(keys(snapshot.entries(inScope: scopeID)), keys(rebuilt.entries(inScope: scopeID)), line: line)
+                }
+                for workspaceID in workspaces {
+                    XCTAssertEqual(
+                        keys(snapshot.entries(inWorkspace: workspaceID)), keys(rebuilt.entries(inWorkspace: workspaceID)), line: line
+                    )
+                }
+                for sessionID in Set((entries + touched).compactMap(\.sessionID)) {
+                    XCTAssertEqual(
+                        keys(snapshot.entries(forSessionID: sessionID)), keys(rebuilt.entries(forSessionID: sessionID)), line: line
+                    )
+                }
+            }
+
+            let renamed = entry(entries[0], workspaceID: entries[0].workspaceID, sessionID: entries[0].sessionID, title: "Renamed")
+            expected[renamed.key] = renamed
+            directory.enqueue(upserts: [renamed])
+            try await assertDrain(visits: 1, revision: 2, touching: [entries[0], renamed])
+
+            // Two chats now claim one session, and the moved chat leaves its old workspace.
+            let moved = entry(entries[1], workspaceID: workspaces[0], sessionID: entries[2].sessionID, title: "Moved")
+            expected[moved.key] = moved
+            directory.enqueue(upserts: [moved])
+            try await assertDrain(visits: 1, revision: 3, touching: [entries[1], moved])
+
+            expected[moved.key] = nil
+            directory.enqueue(removals: [moved.key])
+            try await assertDrain(visits: 1, revision: 4, touching: [moved])
+
+            let removedScope = expected.values.filter { $0.scopeID == scopes[2] }
+            expected = expected.filter { $0.key.scopeID != scopes[2] }
+            directory.enqueueScopeRemoval(scopeID: scopes[2])
+            try await assertDrain(visits: 100, revision: 5, touching: removedScope)
+
+            directory.enqueue(upserts: [renamed], removals: [moved.key])
+            XCTAssertFalse(directory.flushPendingBatch(), "Unchanged and already removed chats publish nothing")
+            XCTAssertEqual(directory.revision, 5)
+            XCTAssertEqual(before, AgentSessionDirectory.Snapshot(
+                revision: 1, entriesByKey: Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+            ), "A snapshot already handed out never changes")
+        }
+    #endif
+
+    @AgentSessionActor
+    func testRuntimeStorePublishesRowsBadgesTitlesConflictsAndForeignParentToDirectory() async throws {
         var deletionStatus: AgentSessionDeletionStatus = .live
         let store = AgentSessionRuntimeStore(
             deletionStatus: { _ in deletionStatus },
             reconcileContextWindow: { _ in }
         )
+        let directory = store.directory
         let scopeA = store.makeScope()
         let scopeB = store.makeScope()
         let workspaceID = UUID()
@@ -121,73 +209,103 @@ final class AgentSessionDirectoryTests: XCTestCase {
         scopeA.installSession(sessionA)
         sessionA.runState = .running
 
-        XCTAssertTrue(store.directory.flushPendingBatch())
         let expectedWriter = try XCTUnwrap(store.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
-        let entry = try XCTUnwrap(store.directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        let scopeAID = scopeA.id
+        let scopeBID = scopeB.id
+        var lastRevision: UInt64 = 0
+        lastRevision = try await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            let entry = try XCTUnwrap(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
 
-        XCTAssertEqual(entry.title, "Refactor directory")
-        XCTAssertEqual(entry.runState, .running)
-        XCTAssertTrue(entry.hasPendingInteraction)
-        XCTAssertTrue(entry.hasLoadedPersistedState)
-        XCTAssertEqual(entry.parentSessionID, parentID)
-        XCTAssertEqual(entry.createdByOverseerSessionID, overseerID)
-        XCTAssertEqual(entry.worktreeBindingSummaries.count, 1)
-        XCTAssertEqual(entry.worktreeBindingSummaries.first?.branch, "feat/dir")
-        XCTAssertEqual(entry.writerRunState, expectedWriter)
-        XCTAssertEqual(
-            store.directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID),
-            expectedWriter
-        )
-        XCTAssertEqual(
-            store.directory.foreignParent(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID, excluding: scopeB.id),
-            parentID
-        )
-        XCTAssertNil(
-            store.directory.foreignParent(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID, excluding: scopeA.id)
-        )
-        XCTAssertTrue(store.directory.hasRunningSession(inWorkspace: workspaceID))
+            XCTAssertEqual(entry.title, "Refactor directory")
+            XCTAssertEqual(entry.runState, .running)
+            XCTAssertTrue(entry.hasPendingInteraction)
+            XCTAssertTrue(entry.hasLoadedPersistedState)
+            XCTAssertEqual(entry.parentSessionID, parentID)
+            XCTAssertEqual(entry.createdByOverseerSessionID, overseerID)
+            XCTAssertEqual(entry.worktreeBindingSummaries.count, 1)
+            XCTAssertEqual(entry.worktreeBindingSummaries.first?.branch, "feat/dir")
+            XCTAssertEqual(entry.writerRunState, expectedWriter)
+            XCTAssertEqual(
+                directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID),
+                expectedWriter
+            )
+            XCTAssertEqual(
+                directory.foreignParent(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID, excluding: scopeBID),
+                parentID
+            )
+            XCTAssertNil(
+                directory.foreignParent(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID, excluding: scopeAID)
+            )
+            XCTAssertTrue(directory.hasRunningSession(inWorkspace: workspaceID))
+            return directory.revision
+        }
 
         // A competing claim in another scope must flip both sides to conflicting.
         let duplicate = scopeB.makeSession(tabID: UUID())
-        duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: sessionID, workspaceID: UUID()))
+        let duplicateTabID = duplicate.tabID
+        duplicate.installPersistentSessionBinding(.init(tabID: duplicateTabID, sessionID: sessionID, workspaceID: UUID()))
         scopeB.installSession(duplicate)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-
-        XCTAssertNil(store.directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
-        XCTAssertNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
-        XCTAssertEqual(store.directory.entry(scopeID: scopeA.id, tabID: tabA)?.isConflicting, true)
-        XCTAssertEqual(store.directory.entry(scopeID: scopeB.id, tabID: duplicate.tabID)?.isConflicting, true)
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+            XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+            XCTAssertEqual(directory.entry(scopeID: scopeAID, tabID: tabA)?.isConflicting, true)
+            XCTAssertEqual(directory.entry(scopeID: scopeBID, tabID: duplicateTabID)?.isConflicting, true)
+            return directory.revision
+        }
 
         // Removing the competing scope restores uniqueness in one batch.
-        scopeB.removeSession(tabID: duplicate.tabID)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertEqual(
-            store.directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID),
-            expectedWriter
-        )
+        scopeB.removeSession(tabID: duplicateTabID)
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertEqual(
+                directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID),
+                expectedWriter
+            )
+            return directory.revision
+        }
 
         // Deletion status and retirement clear unique writer projection.
         deletionStatus = .deleting
         store.noteDeletionStatusChanged(forSessionID: sessionID)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+            return directory.revision
+        }
 
         deletionStatus = .live
         store.noteDeletionStatusChanged(forSessionID: sessionID)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertNotNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertNotNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+            return directory.revision
+        }
 
         scopeA.beginRetirement()
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertEqual(store.directory.entry(scopeID: scopeA.id, tabID: tabA)?.isRetiring, true)
-        XCTAssertNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
-        XCTAssertFalse(store.directory.hasRunningSession(inWorkspace: workspaceID))
+        _ = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertEqual(directory.entry(scopeID: scopeAID, tabID: tabA)?.isRetiring, true)
+            XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+            XCTAssertFalse(directory.hasRunningSession(inWorkspace: workspaceID))
+            return directory.revision
+        }
     }
 
-    func testStaleDirectorySnapshotNeverDecidesCommandAdmission() throws {
-        let directory = AgentSessionDirectory(drainScheduler: { _ in
-            // Deliberately hold drains so the directory snapshot lags behind runtime state.
-        })
+    @AgentSessionActor
+    func testStaleDirectorySnapshotNeverDecidesCommandAdmission() async throws {
+        let directory = await MainActor.run {
+            AgentSessionDirectory(drainScheduler: { _ in
+                // Deliberately hold drains so the directory snapshot lags behind runtime state.
+            })
+        }
         var deletionStatus: AgentSessionDeletionStatus = .live
         let store = AgentSessionRuntimeStore(
             deletionStatus: { _ in deletionStatus },
@@ -209,60 +327,77 @@ final class AgentSessionDirectoryTests: XCTestCase {
         scope.installSession(session)
 
         // Directory is still completely empty, yet authoritative command admission succeeds.
-        XCTAssertTrue(directory.snapshot.entriesByKey.isEmpty)
+        await MainActor.run { XCTAssertTrue(directory.snapshot.entriesByKey.isEmpty) }
         let command = try scope.admit(session: session, expectedWorkspaceID: workspaceID)
         XCTAssertTrue(command.isCurrent)
 
         // Flush once so the directory now shows an active unique writer.
-        XCTAssertTrue(directory.flushPendingBatch())
-        XCTAssertNotNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        await MainActor.run {
+            XCTAssertTrue(directory.flushPendingBatch())
+            XCTAssertNotNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        }
 
         // Introduce a conflict without draining the directory: directory still looks healthy,
         // while authoritative admission must reject immediately.
         let duplicate = competing.makeSession(tabID: UUID())
         duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: sessionID, workspaceID: workspaceID))
         competing.installSession(duplicate)
-        XCTAssertNotNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        await MainActor.run {
+            XCTAssertNotNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        }
         XCTAssertFalse(command.isCurrent)
         XCTAssertThrowsError(try scope.admit(session: session, expectedWorkspaceID: workspaceID))
 
         // Remove conflict and flush conflict state before recovering without flushing:
         // authoritative admission succeeds even while directory still shows conflict.
-        XCTAssertTrue(directory.flushPendingBatch())
-        XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        await MainActor.run {
+            XCTAssertTrue(directory.flushPendingBatch())
+            XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        }
         competing.removeSession(tabID: duplicate.tabID)
-        XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        await MainActor.run {
+            XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        }
         XCTAssertTrue(command.isCurrent)
 
         // Mark deleting without draining: authoritative admission rejects even when directory is stale.
-        XCTAssertTrue(directory.flushPendingBatch())
+        await MainActor.run { XCTAssertTrue(directory.flushPendingBatch()) }
         deletionStatus = .deleting
-        XCTAssertNotNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        await MainActor.run {
+            XCTAssertNotNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        }
         XCTAssertFalse(command.isCurrent)
     }
 
+    @AgentSessionActor
     func testDeallocatedWeakScopeRemovesDirectoryEntriesAndClearsConflict() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let directory = store.directory
         let scopeA = store.makeScope()
         var scopeB: AgentSessionRuntimeStore.Scope? = store.makeScope()
         let scopeBID = try XCTUnwrap(scopeB?.id)
         let workspaceID = UUID()
         let sessionID = UUID()
         let sessionA = scopeA.makeSession(tabID: UUID())
+        let sessionATabID = sessionA.tabID
         let sessionB = try XCTUnwrap(scopeB).makeSession(tabID: UUID())
-        sessionA.installPersistentSessionBinding(.init(tabID: sessionA.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        sessionA.installPersistentSessionBinding(.init(tabID: sessionATabID, sessionID: sessionID, workspaceID: workspaceID))
         sessionB.installPersistentSessionBinding(.init(tabID: sessionB.tabID, sessionID: sessionID, workspaceID: workspaceID))
         scopeA.installSession(sessionA)
         scopeB?.installSession(sessionB)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertNil(store.directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        await MainActor.run {
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, 0)
+            XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
+        }
 
         scopeB = nil
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while store.directory.entries(inScope: scopeBID).isEmpty == false
-            || store.directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID) == nil
-        {
-            store.directory.flushPendingBatch()
+        while await MainActor.run(body: {
+            directory.entries(inScope: scopeBID).isEmpty == false
+                || directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID) == nil
+        }) {
+            await MainActor.run { _ = directory.flushPendingBatch() }
             if ContinuousClock.now >= deadline {
                 XCTFail("Timed out waiting for deallocated scope cleanup in directory")
                 break
@@ -270,8 +405,10 @@ final class AgentSessionDirectoryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
 
-        XCTAssertTrue(store.directory.entries(inScope: scopeBID).isEmpty)
-        XCTAssertEqual(store.directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID)?.tabID, sessionA.tabID)
+        await MainActor.run {
+            XCTAssertTrue(directory.entries(inScope: scopeBID).isEmpty)
+            XCTAssertEqual(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID)?.tabID, sessionATabID)
+        }
     }
 
     func testDirectoryEnqueueAndSessionSettingsSnapshotDoNotBlockWhenMainThreadIsBlocked() throws {
@@ -346,23 +483,19 @@ final class AgentSessionDirectoryTests: XCTestCase {
     }
 
     /// Blocked-main runtime store test (Part 2 common step 5).
-    /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
     func testRuntimeStoreMutationAndCommandAdmissionCompleteWhileMainThreadIsBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RP_TEST_AGENT_SESSION_OFF_MAIN"] == "1",
-            "Blocked-main runtime store test runs once W4 moves session actors off @MainActor"
-        )
-        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
+        let directory = AgentSessionDirectory()
         let workspaceID = UUID()
         let sessionID = UUID()
         let tabID = UUID()
         let mainBlocked = DispatchSemaphore(value: 0)
         let workerDone = DispatchSemaphore(value: 0)
 
-        let worker = Task.detached { () -> (admitted: Bool, scope: AgentSessionRuntimeStore.Scope) in
+        let worker = Task.detached { () -> (admitted: Bool, store: AgentSessionRuntimeStore, scope: AgentSessionRuntimeStore.Scope) in
             mainBlocked.wait()
             let outcome = await Self.performRuntimeStoreMutation(
-                store: store,
+                directory: directory,
                 workspaceID: workspaceID,
                 sessionID: sessionID,
                 tabID: tabID
@@ -376,22 +509,28 @@ final class AgentSessionDirectoryTests: XCTestCase {
         XCTAssertEqual(waitResult, .success, "Runtime store admission and directory enqueue must finish with main blocked")
 
         let outcome = await worker.value
-        withExtendedLifetime(outcome.scope) {
+        withExtendedLifetime((outcome.store, outcome.scope)) {
             XCTAssertTrue(outcome.admitted)
-            store.directory.flushPendingBatch()
-            let entry = store.directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID)
+            directory.flushPendingBatch()
+            let entry = directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID)
             XCTAssertEqual(entry?.tabID, tabID)
             XCTAssertEqual(entry?.runState, .running)
             XCTAssertEqual(entry?.title, "Off-main session")
         }
     }
 
+    @AgentSessionActor
     private static func performRuntimeStoreMutation(
-        store: AgentSessionRuntimeStore,
+        directory: AgentSessionDirectory,
         workspaceID: UUID,
         sessionID: UUID,
         tabID: UUID
-    ) async -> (admitted: Bool, scope: AgentSessionRuntimeStore.Scope) {
+    ) -> (admitted: Bool, store: AgentSessionRuntimeStore, scope: AgentSessionRuntimeStore.Scope) {
+        let store = AgentSessionRuntimeStore(
+            deletionStatus: { _ in .live },
+            reconcileContextWindow: { _ in },
+            directory: directory
+        )
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: tabID)
         let binding = AgentPersistentSessionBindingIdentity(
@@ -407,8 +546,8 @@ final class AgentSessionDirectoryTests: XCTestCase {
         guard case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID),
               case let .success(command) = writer.admitCommand(.restored)
         else {
-            return (false, scope)
+            return (false, store, scope)
         }
-        return (command.isCurrent, scope)
+        return (command.isCurrent, store, scope)
     }
 }

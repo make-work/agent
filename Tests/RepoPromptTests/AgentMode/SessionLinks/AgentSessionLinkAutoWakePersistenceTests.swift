@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
@@ -6,8 +7,8 @@ import XCTest
 /// Auto-wake is live-session configuration: fresh sessions may default on, but every restoration
 /// path must preserve the durable choice and legacy payloads must never opt a user in implicitly.
 final class AgentSessionLinkAutoWakePersistenceTests: XCTestCase {
-    @MainActor
-    func testDurableRestorationOverridesFreshDefaultWithoutArmingWake() throws {
+    @AgentSessionActor
+    func testDurableRestorationOverridesFreshDefaultWithoutArmingWake() async throws {
         let savedOff = AgentSession(
             id: UUID(),
             name: "Observer",
@@ -19,16 +20,19 @@ final class AgentSessionLinkAutoWakePersistenceTests: XCTestCase {
             periodicIdleWakeIntervalSeconds: 7200
         )
         let decodedOff = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(savedOff))
-        let viewModel = AgentModeViewModel(
-            testWindowID: 1,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let live = viewModel.session(for: UUID())
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWindowID: 1,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let live = await viewModel.session(for: UUID())
         XCTAssertTrue(live.oversight.autoWakeOnUpdates, "fresh sessions default on")
         XCTAssertTrue(live.oversight.routineWakeIntervalEnabled)
         XCTAssertEqual(live.oversight.routineWakeIntervalSeconds, 300)

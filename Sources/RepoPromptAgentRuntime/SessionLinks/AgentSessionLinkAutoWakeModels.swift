@@ -329,13 +329,13 @@ package struct AgentSessionLinkWakeSnoozeCommand {
 }
 
 /// Durable periodic-idle wake policy delta for one observer endpoint.
-package enum AgentSessionLinkPeriodicIdleWakeChange: Sendable {
+package enum AgentSessionLinkPeriodicIdleWakeChange {
     case enabled(Bool)
     case intervalSeconds(Int)
 }
 
 /// Durable wake policy delta for one observer endpoint.
-package enum AgentSessionLinkWakePolicyChange: Sendable {
+package enum AgentSessionLinkWakePolicyChange {
     case automaticUpdates(Bool)
     case selectedTargets(Set<UUID>)
     case routineInterval(enabled: Bool, seconds: Int)

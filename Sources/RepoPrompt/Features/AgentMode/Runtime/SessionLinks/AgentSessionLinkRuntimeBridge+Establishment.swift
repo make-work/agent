@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - Add
 
@@ -787,7 +788,7 @@ extension AgentSessionLinkRuntimeBridge {
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
         let automaticProof = proof.flatMap { $0.requireObserverAuthoritative ? $0 : nil }
-        @MainActor func automaticProofDrifted() -> Bool {
+        @AgentSessionActor func automaticProofDrifted() -> Bool {
             guard let automaticProof else { return false }
             return !restorationPlacementMatches(automaticProof, pair: pair)
         }
@@ -848,7 +849,7 @@ extension AgentSessionLinkRuntimeBridge {
                 }
             }
         }
-        @MainActor func abandon(_ pending: DomainAgentSessionLinkPendingReservation) async {
+        @AgentSessionActor func abandon(_ pending: DomainAgentSessionLinkPendingReservation) async {
             if let edit { await authority.abandonPairEdit(edit) }
             else { await authority.abandonReservation(pending) }
         }
@@ -892,7 +893,7 @@ extension AgentSessionLinkRuntimeBridge {
                 return EstablishmentResult(outcome: .failed(.rebinding))
             }
             let reference = Self.reference(for: grant)
-            @MainActor func existingGrantClosureFailure() async -> EstablishmentResult? {
+            @AgentSessionActor func existingGrantClosureFailure() async -> EstablishmentResult? {
                 guard await deletionFenceAllowsEstablishment(pair) else {
                     await revoke(
                         reference: reference,
@@ -973,7 +974,7 @@ extension AgentSessionLinkRuntimeBridge {
             return EstablishmentResult(outcome: .rejected(message: Self.message(for: rejection)))
         }
 
-        @MainActor func pendingReservationClosureFailure() async -> EstablishmentResult? {
+        @AgentSessionActor func pendingReservationClosureFailure() async -> EstablishmentResult? {
             guard await deletionFenceAllowsEstablishment(pair),
                   !isRetiringEndpoint(observerEndpoint, targetEndpoint)
             else {
@@ -1173,7 +1174,7 @@ extension AgentSessionLinkRuntimeBridge {
             await revoke(reference: grantReference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .failed(.closing))
         }
-        @MainActor func activationEndpointsDrifted() -> Bool {
+        @AgentSessionActor func activationEndpointsDrifted() -> Bool {
             if let proof, !liveCandidatesStillMatch(proof, pair: pair) { return true }
             return !expectedEndpoints.isEmpty && !liveCandidatesStillMatch(expectedEndpoints, pair: pair)
         }
@@ -1395,7 +1396,7 @@ extension AgentSessionLinkRuntimeBridge {
         targetSessionID: UUID,
         linkID: UUID,
         generation: UInt64,
-        isStillAuthorized: (@MainActor () -> Bool)? = nil
+        isStillAuthorized: (@AgentSessionActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         guard !isFrozenForTermination else {
             return .failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
@@ -1452,7 +1453,7 @@ extension AgentSessionLinkRuntimeBridge {
         expectedReference: DomainAgentSessionLinkReference,
         admitted: ReferenceBookkeeping?,
         retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil,
-        isStillAuthorized: (@MainActor () -> Bool)? = nil
+        isStillAuthorized: (@AgentSessionActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         let pair = AgentSessionOversightIntent(
             observerSessionID: observerEndpoint.sessionID,
@@ -1549,7 +1550,7 @@ extension AgentSessionLinkRuntimeBridge {
         reference: DomainAgentSessionLinkReference,
         admittedClose: ReferenceBookkeeping? = nil,
         retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil,
-        isStillAuthorized: (@MainActor () -> Bool)? = nil
+        isStillAuthorized: (@AgentSessionActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         guard isStillAuthorized?() ?? true else {
             return .failed(message: "Delegated authority ended before the unlink.")

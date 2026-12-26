@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -9,7 +10,7 @@ import XCTest
 /// Every input asserted here gates observed status or send-readiness. If one stops firing, a
 /// overseen session can look idle to a cross-window observer while it is still committing a terminal
 /// turn, draining a steering queue, mid-submission, rebinding, or not yet hydrated.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkObservationSignalTests: XCTestCase {
     private func makeSession() -> (AgentTabSession, () -> Int, AnyCancellable) {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
@@ -46,7 +47,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
 
     // MARK: - Non-replaying contract
 
-    func testSignalDoesNotReplayToNewSubscribers() {
+    func testSignalDoesNotReplayToNewSubscribers() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
 
@@ -61,7 +62,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(received, 1)
     }
 
-    func testAcceptedTurnClearsWaitingOnAndPublishesExactlyOnce() throws {
+    func testAcceptedTurnClearsWaitingOnAndPublishesExactlyOnce() async throws {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         session.oversight.waitingOn = try XCTUnwrap(DomainAgentSessionWaitingOn(
@@ -81,7 +82,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
 
     /// The terminal-commit phase is owned by `AgentRunAttemptLifecycle`, so this drives the phase
     /// through that owner rather than writing the (now read-only) `TabSession` projection.
-    func testTerminalCommitTransitionsWake() {
+    func testTerminalCommitTransitionsWake() async {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
@@ -97,7 +98,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
 
     /// An aborted commit is the other way the phase clears, and it must wake observers too:
     /// an overseen session that aborts settlement is no longer committing.
-    func testAbortedTerminalCommitWakes() {
+    func testAbortedTerminalCommitWakes() async {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
@@ -107,7 +108,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(count(), 2)
     }
 
-    func testFollowUpAndInstructionQueuesWake() {
+    func testFollowUpAndInstructionQueuesWake() async {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         session.mcpFollowUpRunPending = true
@@ -118,7 +119,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(count(), 3)
     }
 
-    func testClaudeSteeringQueueWakes() {
+    func testClaudeSteeringQueueWakes() async {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         session.pendingClaudeSteeringInstructions.append(
@@ -139,7 +140,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(count(), 2)
     }
 
-    func testComposerSubmissionInFlightTransitionsWake() {
+    func testComposerSubmissionInFlightTransitionsWake() async {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         let attempt = makeSubmitAttempt(for: session)
@@ -156,7 +157,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(count(), 2)
     }
 
-    func testBindingTransitionAndHydrationWake() throws {
+    func testBindingTransitionAndHydrationWake() async throws {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         session.hasLoadedPersistedState = true

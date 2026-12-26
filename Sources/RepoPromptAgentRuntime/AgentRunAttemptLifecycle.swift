@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 // MARK: - App-host run-attempt lifecycle facade
@@ -28,7 +29,7 @@ import RepoPromptDomainRuntime
 /// The facade is provider-neutral and presentation-free: it must not touch
 /// transcript, UI, persistence, provider, or MCP state, must not launch tasks,
 /// and must not retain the barrier or hooks.
-@MainActor
+@AgentSessionActor
 package final class AgentRunAttemptLifecycle {
     /// Atomic snapshot of the host-owned values captured when an attempt
     /// begins. Carries no live session or provider references.

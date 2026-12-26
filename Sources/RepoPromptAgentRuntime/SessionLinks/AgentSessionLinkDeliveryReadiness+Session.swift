@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
-package typealias AgentSessionLinkMainPredicate = @MainActor () -> Bool
-package typealias AgentSessionLinkMainVoid = @MainActor () -> Void
-package typealias AgentSessionLinkDeadlineSleep = @MainActor (TimeInterval) async -> Void
+package typealias AgentSessionLinkMainPredicate = @AgentSessionActor () -> Bool
+package typealias AgentSessionLinkMainVoid = @AgentSessionActor () -> Void
+package typealias AgentSessionLinkDeadlineSleep = @AgentSessionActor (TimeInterval) async -> Void
 
-@MainActor
+@AgentSessionActor
 package extension AgentSessionLinkDeliveryReadiness {
     static func providerSwitchHasOwnedCarryingAttempt(_ session: AgentTabSession) -> Bool {
         guard let delivery = session.pendingHandoff.providerSwitchDelivery,
@@ -31,8 +32,22 @@ package extension AgentSessionLinkDeliveryReadiness {
         return false
     }
 
+    /// The delivery that decides whether the handover can be sent. A staged handover counts as ready again when
+    /// its start is over, no provider claimed it and its message is gone, because then nothing was written.
+    /// The proof of that lives in memory only. After a restart "sending" stays uncertain.
+    static func providerSwitchDelivery(_ session: AgentTabSession) -> AgentProviderSwitchDelivery? {
+        let handoff = session.pendingHandoff
+        guard handoff.providerSwitchDelivery == .sending, handoff.isStagedForSend,
+              let proof = handoff.providerSwitchDispatch, proof.dispatchID == nil,
+              proof.binding == session.currentRestorationBindingToken,
+              !session.runState.isActive, session.activeRunOwnership == nil,
+              !providerSwitchHasOwnedCarryingAttempt(session), !providerSwitchNeedsReview(session)
+        else { return handoff.providerSwitchDelivery }
+        return .ready
+    }
+
     static func providerSwitchUnconfirmed(_ session: AgentTabSession) -> Bool {
-        session.pendingHandoff.providerSwitchDelivery == .sending && !providerSwitchHasOwnedCarryingAttempt(session)
+        providerSwitchDelivery(session) == .sending && !providerSwitchHasOwnedCarryingAttempt(session)
     }
 
     static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil) -> Bool {

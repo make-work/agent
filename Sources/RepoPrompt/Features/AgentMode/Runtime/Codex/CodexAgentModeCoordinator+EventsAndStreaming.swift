@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,7 +14,7 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     func ensureCodexToolTrackingForReadySessionIfNeeded(for session: AgentTabSession, runID: UUID) async {
         guard shouldManageCodexTooling else { return }
@@ -973,7 +974,8 @@ extension CodexAgentModeCoordinator {
         // report progress on another turn. A still-live process owns its remaining output.
         if case let .commandExecutionRunning(update) = event, update.afterCompletion,
            let id = update.invocationID,
-           existingBashExecutionLookup(invocationID: id, processID: nil, fallbackSignature: nil, session: session) == nil {
+           existingBashExecutionLookup(invocationID: id, processID: nil, fallbackSignature: nil, session: session) == nil
+        {
             if applyLateRunningOutputToTerminalBashResultIfNeeded(
                 invocationID: id, argsJSON: nil, processID: nil, appendedOutput: update.appendedOutput, session: session
             )?.didChange == true {
@@ -1146,7 +1148,8 @@ extension CodexAgentModeCoordinator {
             }
             let autoApproveCompanion = CodexComputerUseWorkflow.automaticallyApprovesCompanion(
                 armed: computerUseArmed && session.isCodexComputerUseArmed
-                    && session.codexComputerUseOwnershipTransitionHolds.isEmpty && featurePreferences().computerUseEnabled,
+                    && session.codexComputerUseOwnershipTransitionHolds.isEmpty && featurePreferences().computerUseEnabled
+                    && session.codexController?.computerUseStayedOn == true,
                 approvalPolicy: session.permissionProfile.codexApprovalPolicy,
                 sandboxMode: session.permissionProfile.codexSandboxMode
             )

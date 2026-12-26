@@ -7,6 +7,7 @@ package enum OptionalFeature: String, CaseIterable {
     case contextBuilder
     case spotlight
     case operatorPresence
+    case agentsMapLiveState
     case history
     case branchSwitcher
     case openCode
@@ -25,6 +26,7 @@ package enum OptionalFeature: String, CaseIterable {
         case .contextBuilder: "Context Builder"
         case .spotlight: "Spotlight search"
         case .operatorPresence: "Operator Presence"
+        case .agentsMapLiveState: "Agents Map live updates"
         case .history: "Session history"
         case .branchSwitcher: "Sidebar branch switcher"
         case .openCode: "OpenCode"
@@ -41,7 +43,7 @@ package enum OptionalFeature: String, CaseIterable {
 
     package var isProvider: Bool {
         switch self {
-        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .history, .branchSwitcher: false
+        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher: false
         case .openCode, .cursor, .devin, .grokBuild, .compatibleBackends,
              .openRouter, .customEndpoint, .azure, .otherHTTP: true
         }
@@ -52,7 +54,7 @@ package enum OptionalFeature: String, CaseIterable {
     package var isOnByDefault: Bool {
         switch self {
         case .mobileRemote, .history, .branchSwitcher: false
-        case .contextBuilder, .spotlight, .operatorPresence, .openCode, .cursor, .devin, .grokBuild,
+        case .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .openCode, .cursor, .devin, .grokBuild,
              .compatibleBackends, .openRouter, .customEndpoint, .azure, .otherHTTP: true
         }
     }
@@ -62,7 +64,7 @@ package enum OptionalFeature: String, CaseIterable {
         switch self {
         case .contextBuilder: [MCPWindowToolName.contextBuilder]
         case .history: [MCPWindowToolName.history]
-        case .mobileRemote, .spotlight, .operatorPresence, .branchSwitcher, .openCode, .cursor, .devin, .grokBuild,
+        case .mobileRemote, .spotlight, .operatorPresence, .agentsMapLiveState, .branchSwitcher, .openCode, .cursor, .devin, .grokBuild,
              .compatibleBackends, .openRouter, .customEndpoint, .azure, .otherHTTP: []
         }
     }

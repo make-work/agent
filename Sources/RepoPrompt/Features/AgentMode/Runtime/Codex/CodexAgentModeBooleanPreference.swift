@@ -37,12 +37,8 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 
-    @MainActor
-    func setEnabled(_ enabled: Bool, defaults: UserDefaults) {
-        if defaults === UserDefaults.standard {
-            setEnabledInGlobalSettingsStore(enabled)
-            return
-        }
+    func setEnabled(_ enabled: Bool, injectedDefaults defaults: UserDefaults) {
+        precondition(defaults !== UserDefaults.standard)
         switch self {
         case .goalSupport:
             CodexGoalSupport.setEnabled(enabled, defaults: defaults)
@@ -86,7 +82,7 @@ enum CodexAgentModeBooleanPreference {
     }
 
     @MainActor
-    private func setEnabledInGlobalSettingsStore(_ enabled: Bool) {
+    func setEnabledInGlobalSettingsStore(_ enabled: Bool) {
         switch self {
         case .goalSupport:
             GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
@@ -104,6 +100,22 @@ enum CodexAgentModeBooleanPreference {
             GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
         case .toolSuggestions:
             GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
+        }
+    }
+}
+
+extension CodexToolSettingMutation {
+    var booleanPreference: (preference: CodexAgentModeBooleanPreference, enabled: Bool)? {
+        switch self {
+        case let .goalSupport(enabled): (.goalSupport, enabled)
+        case let .computerUse(enabled): (.computerUse, enabled)
+        case let .reasoningSummaries(enabled): (.reasoningSummaries, enabled)
+        case let .memories(enabled): (.memories, enabled)
+        case let .apps(enabled): (.apps, enabled)
+        case let .plugins(enabled): (.plugins, enabled)
+        case let .mcpElicitation(enabled): (.mcpElicitation, enabled)
+        case let .toolSuggestions(enabled): (.toolSuggestions, enabled)
+        case .bashTool, .searchTool, .mcpServer: nil
         }
     }
 }

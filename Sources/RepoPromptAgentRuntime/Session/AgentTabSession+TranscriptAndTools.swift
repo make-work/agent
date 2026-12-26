@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-@MainActor
+@AgentSessionActor
 package extension AgentTabSession {
     typealias ToolCorrelationScanResult = AgentToolCorrelationScanResult
     typealias ToolCorrelationBoundary = AgentToolCorrelationBoundary

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -14,16 +15,16 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     typealias ConnectionPolicyInstaller = AgentRunExecutionContracts.ConnectionPolicyInstaller
-    typealias CodexRouteOwnerValidator = @MainActor (
+    typealias CodexRouteOwnerValidator = @AgentSessionActor (
         _ controller: any CodexSessionControlling,
         _ runID: UUID,
         _ windowID: Int,
         _ tabID: UUID
     ) async -> Bool
-    typealias TerminalSessionBinder = @MainActor (AgentTabSession) -> AgentRunTerminalSessionBinding
+    typealias TerminalSessionBinder = @AgentSessionActor (AgentTabSession) -> AgentRunTerminalSessionBinding
     typealias ActiveAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
     typealias NativeToolLivenessState = AgentCodexNativeToolLivenessState
 
@@ -167,10 +168,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     let runtimeWorkspacePathsProvider: (AgentTabSession) throws -> CodexRuntimeWorkspacePaths
     let codexControllerFactory: CodexControllerFactory
     let codexCapabilitiesForLaunch: (_ isMCPRelated: Bool) -> CodexCapabilitySettings
-    private let computerUseRuntimeUnavailableMessage: () -> String?
-    private let computerUseRuntimePreflight: () async -> String?
-    private let computerUseCompanionReady: () -> Bool
-    private let computerUseReservedEntryExists: () -> Bool
+    private let computerUseRuntimeUnavailableMessage: @AgentSessionActor () -> String?
+    private let computerUseRuntimePreflight: @AgentSessionActor () async -> String?
+    private let computerUseCompanionReady: @AgentSessionActor () -> Bool
+    private let computerUseReservedEntryExists: @AgentSessionActor () -> Bool
     let connectionPolicyInstaller: ConnectionPolicyInstaller
     let routeOwnerValidator: CodexRouteOwnerValidator
     let shouldManageCodexTooling: Bool
@@ -179,7 +180,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private(set) var activeAgentRunWaitDrain: ActiveAgentRunWaitDrain
     private let featurePreferencesProvider: FeaturePreferencesProvider
     #if DEBUG
-        var testCodexSendObserverWaitEntered: (@MainActor () -> Void)?
+        var testCodexSendObserverWaitEntered: (@AgentSessionActor () -> Void)?
     #endif
     let authRecovery: any CodexManagedAuthRecovering
     let codexHookApprovalSettings: any CodexHookApprovalSettingsProviding
@@ -239,10 +240,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     let catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink
     let perfRecorder: any AgentModePerfRecording
 
-    init(
+    nonisolated init(
         windowID: Int,
         routingOwner: MCPHostRouteResources? = nil,
-        runtimeWorkspacePathsProvider: @escaping (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
+        runtimeWorkspacePathsProvider: @escaping @AgentSessionActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
         codexControllerFactory: @escaping CodexControllerFactory,
         connectionPolicyInstaller: @escaping ConnectionPolicyInstaller,
         routeOwnerValidator: @escaping CodexRouteOwnerValidator = { controller, runID, windowID, tabID in
@@ -255,11 +256,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             )
         },
         shouldManageCodexTooling: Bool,
-        codexCapabilitiesForLaunch: @escaping (_ isMCPRelated: Bool) -> CodexCapabilitySettings = { _ in .disabled },
-        computerUseRuntimeUnavailableMessage: (() -> String?)? = nil,
-        computerUseRuntimePreflight: (() async -> String?)? = nil,
-        computerUseCompanionReady: @escaping () -> Bool = { CodexNativeSessionController.computerUseClientPath() != nil },
-        computerUseReservedEntryExists: @escaping () -> Bool = { CodexNativeSessionController.hasReservedComputerUseEntry(MCPIntegrationHelper.codexMCPServerEntries()) },
+        codexCapabilitiesForLaunch: @escaping @AgentSessionActor (_ isMCPRelated: Bool) -> CodexCapabilitySettings = { _ in .disabled },
+        computerUseRuntimeUnavailableMessage: (@AgentSessionActor () -> String?)? = nil,
+        computerUseRuntimePreflight: (@AgentSessionActor () async -> String?)? = nil,
+        computerUseCompanionReady: @escaping @AgentSessionActor () -> Bool = { CodexNativeSessionController.computerUseClientPath() != nil },
+        computerUseReservedEntryExists: @escaping @AgentSessionActor () -> Bool = { CodexNativeSessionController.hasReservedComputerUseEntry(MCPIntegrationHelper.codexMCPServerEntries()) },
         authRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
         codexHookApprovalSettings: any CodexHookApprovalSettingsProviding,
         activeToolQuery: @escaping ActiveToolQuery = { _ in false },
@@ -703,7 +704,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     func normalizeCodexSelectionForSession(
         _ session: AgentTabSession,
         preservingExplicitEffort: Bool,
-        updateBindings: (@MainActor (String, String?) -> Void)? = nil
+        updateBindings: (@AgentSessionActor (String, String?) -> Void)? = nil
     ) {
         if session.selectedAgent == .codexExec {
             let normalizedModel = Self.normalizedCodexSelectionModelRaw(from: session.selectedModelRaw)
@@ -797,7 +798,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     #if DEBUG
         struct TestComputerUseProbes {
-            let preflight: @MainActor () async -> String?
+            let preflight: @AgentSessionActor () async -> String?
             let companionReady: Bool
             let reservedEntryExists: Bool
         }
@@ -836,14 +837,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     /// Both local activation surfaces commit authority here, only after current eligibility.
     func armCodexComputerUse(
-        session: AgentTabSession, requestID: UUID, requestIsCurrent: @MainActor () -> Bool
+        session: AgentTabSession, requestID: UUID, requestIsCurrent: @AgentSessionActor () async -> Bool
     ) async throws {
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
         let runtimeMessage = await computerUseRuntimeRequirementMessage()
         let admissionMessage = runtimeMessage ?? computerUseAdmissionMessage(session: session)
+        let stillCurrent = await requestIsCurrent()
         guard admissionMessage == nil,
-              requestIsCurrent(), !Task.isCancelled,
+              stillCurrent, !Task.isCancelled,
               session.codexComputerUseArmingRequestID == requestID,
               session.persistentSessionBindingIdentity == binding,
               session.bindingTransitionGeneration == generation,

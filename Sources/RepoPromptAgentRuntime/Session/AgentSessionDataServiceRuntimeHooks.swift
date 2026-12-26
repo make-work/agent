@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
 /// Opaque durable-deletion attempt token bridged between `AgentSessionDataService`
 /// and the process-owned deletion registry installed at app composition.
-package struct AgentSessionDurableDeletionToken: Sendable {
+package struct AgentSessionDurableDeletionToken {
     package let rawValue: any Sendable
 
     package init(_ rawValue: any Sendable) {
@@ -13,20 +14,20 @@ package struct AgentSessionDurableDeletionToken: Sendable {
 
 /// Process-composition callbacks injected into `AgentSessionDataService` so the
 /// persistence actor remains app-free in `RepoPromptAgentRuntime`.
-package struct AgentSessionDataServiceRuntimeHooks: Sendable {
+package struct AgentSessionDataServiceRuntimeHooks {
     package let normalizePersistedSelection: @Sendable (_ agentRaw: String?, _ modelRaw: String?) -> AgentNormalizedSelection
     package let defaultWorktreeMergeReconciliationHooks: @Sendable () -> AgentSessionWorktreeMergeReconciliationHooks
     package let beginDurableDeletion: @Sendable (
         _ sessionID: UUID,
         _ origin: AgentSessionDeletionOrigin,
-        _ admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
+        _ admissionIsCurrent: (@AgentSessionActor @Sendable () throws -> Bool)?
     ) async throws -> AgentSessionDurableDeletionToken
     package let didFailDurableDeletion: @Sendable (_ token: AgentSessionDurableDeletionToken) async -> Void
     package let didCommitDurableDeletion: @Sendable (_ token: AgentSessionDurableDeletionToken, _ fileRemoved: Bool?) async -> Void
-    package let isOracleIdleForDeletion: @MainActor @Sendable (_ sessionID: UUID) -> Bool
-    package let closeAllOracleInvocations: @MainActor @Sendable (_ sessionID: UUID) -> Task<Void, Never>
-    package let removeIdleDeletedOracleSession: @MainActor @Sendable (_ sessionID: UUID) -> Void
-    package let removeSettledOracleSession: @MainActor @Sendable (_ sessionID: UUID) -> Void
+    package let isOracleIdleForDeletion: @AgentSessionActor @Sendable (_ sessionID: UUID) -> Bool
+    package let closeAllOracleInvocations: @AgentSessionActor @Sendable (_ sessionID: UUID) -> Task<Void, Never>
+    package let removeIdleDeletedOracleSession: @AgentSessionActor @Sendable (_ sessionID: UUID) -> Void
+    package let removeSettledOracleSession: @AgentSessionActor @Sendable (_ sessionID: UUID) -> Void
 
     package init(
         normalizePersistedSelection: @escaping @Sendable (_ agentRaw: String?, _ modelRaw: String?) -> AgentNormalizedSelection = { agentRaw, modelRaw in
@@ -49,20 +50,20 @@ package struct AgentSessionDataServiceRuntimeHooks: Sendable {
         beginDurableDeletion: @escaping @Sendable (
             _ sessionID: UUID,
             _ origin: AgentSessionDeletionOrigin,
-            _ admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
+            _ admissionIsCurrent: (@AgentSessionActor @Sendable () throws -> Bool)?
         ) async throws -> AgentSessionDurableDeletionToken = { _, _, admissionIsCurrent in
             if let admissionIsCurrent {
-                let current = try await MainActor.run { try admissionIsCurrent() }
+                let current = try await AgentSessionActor.run { try admissionIsCurrent() }
                 if !current { throw AgentSessionDestructiveCommitRefused() }
             }
             return AgentSessionDurableDeletionToken(UUID())
         },
         didFailDurableDeletion: @escaping @Sendable (_ token: AgentSessionDurableDeletionToken) async -> Void = { _ in },
         didCommitDurableDeletion: @escaping @Sendable (_ token: AgentSessionDurableDeletionToken, _ fileRemoved: Bool?) async -> Void = { _, _ in },
-        isOracleIdleForDeletion: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Bool = { _ in true },
-        closeAllOracleInvocations: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Task<Void, Never> = { _ in Task {} },
-        removeIdleDeletedOracleSession: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Void = { _ in },
-        removeSettledOracleSession: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Void = { _ in }
+        isOracleIdleForDeletion: @escaping @AgentSessionActor @Sendable (_ sessionID: UUID) -> Bool = { _ in true },
+        closeAllOracleInvocations: @escaping @AgentSessionActor @Sendable (_ sessionID: UUID) -> Task<Void, Never> = { _ in Task {} },
+        removeIdleDeletedOracleSession: @escaping @AgentSessionActor @Sendable (_ sessionID: UUID) -> Void = { _ in },
+        removeSettledOracleSession: @escaping @AgentSessionActor @Sendable (_ sessionID: UUID) -> Void = { _ in }
     ) {
         self.normalizePersistedSelection = normalizePersistedSelection
         self.defaultWorktreeMergeReconciliationHooks = defaultWorktreeMergeReconciliationHooks

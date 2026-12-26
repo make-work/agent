@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Logging
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
@@ -92,14 +93,15 @@ struct RepoPromptSwiftUIApp: App {
         // Start decoding the canonical MCP tool catalog early, off the main thread.
         MCPCanonicalToolSchemaCache.startPreparing()
 
-        AgentSessionDataServiceAppIntegration.installHooks()
+        AgentSessionDataServiceAppIntegration.installDataServiceHooks()
         AgentSessionDataService.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         AgentSessionDataService.shared.installPerfRecorder(AppAgentModePerfRecorder())
         AgentRunCoordinator.shared.installPerfRecorder(AppAgentModePerfRecorder())
         AIProviderFactory.installPerfRecorder(AppAgentModePerfRecorder())
-        AgentSessionDeletionRegistry.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
-        Task {
-            await AgentSessionLinkRuntimeBridge.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
+        Task { @AgentSessionActor in
+            AgentSessionDataServiceAppIntegration.installHooks()
+            AgentSessionDeletionRegistry.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
+            AgentSessionLinkRuntimeBridge.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         }
 
         ProcessDebugLogging.log(
@@ -217,8 +219,8 @@ private struct OperatorPresenceCommands: Commands {
         CommandGroup(after: .appSettings) {
             if presence.isActive {
                 Menu("Operator Presence") {
-                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { presence.perform(.here) }
-                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { presence.perform(.away) }
+                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { presence.performUIAction(.here) }
+                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { presence.performUIAction(.away) }
                 }
             }
         }
@@ -535,7 +537,7 @@ public enum RepoPromptApplication {
         // Before defaults migration, provider launch snapshots, property wrappers,
         // or any settings/session singleton can observe or normalize this profile.
         switch MCPFilesystemIdentity.current.product {
-        case .repoPromptCE: Self.checkDebugStateBoundary()
+        case .repoPromptCE: checkDebugStateBoundary()
         case .minibrainAgent: MinibrainProfileBootstrap.admitOrExit()
         }
         // A launch that is refused, or that waits for the user, is not a startup to time.

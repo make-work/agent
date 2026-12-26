@@ -1,5 +1,6 @@
 import AppKit
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -268,7 +269,7 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertTrue(gate.shouldPersistNow(reason: "workspaceSwitch"))
     }
 
-    private struct OffMainTabSessionOutcome: Sendable, Equatable {
+    private struct OffMainTabSessionOutcome: Equatable {
         let notices: [AgentSessionRestorationRecoveryNotice?]
         let runStateCallbacks: Int
         let sourceItemCallbacks: Int
@@ -276,14 +277,9 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         let presentationRunStateEvents: Int
     }
 
-    /// Blocked-main readiness check for W3-D. Skipped until W4 switches session runtimes
-    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
-    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    /// Main stays blocked until the scenario has finished.
     func testTabSessionCallbacksPresentationAndRecoveryNoticeCompleteWithMainBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
@@ -291,7 +287,7 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 entered.resume()
-                _ = releaseMain.wait(timeout: .now() + 5)
+                XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
             }
         }
 
@@ -315,7 +311,7 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertEqual(outcome.presentationRunStateEvents, 1)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func runOffMainTabSessionScenario() async -> OffMainTabSessionOutcome {
         let store = AgentSessionRuntimeStore(
             deletionStatus: { _ in .live },
@@ -508,6 +504,58 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.unclaimedEntries, [row])
     }
 
+    func testNativeDuplicateRetiresBeforeOrAfterSettlementAndOnlyWinnerIsSaved() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        let id = UUID(), oldKey = UUID(), newKey = UUID()
+        var old = makeEntry(id: id, name: "Old", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 1), tabGroup: 3)
+        old.sceneID = oldKey
+        var other = makeEntry(name: "Other", tabGroup: 3)
+        other.sceneID = UUID()
+        var latest = makeEntry(id: id, name: "Latest", lastFocusedAt: Date(timeIntervalSince1970: 2))
+        latest.isMiniaturized = true
+        latest.sceneID = newKey
+        var applied: [WindowSessionCaptureCandidate] = []
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            applied.append(.init(windowID: windowID, entry: entry))
+            completion()
+        }
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.finishLoading(entries: [old, other, latest])
+        XCTAssertEqual(coordinator.slots.map(\.entry.workspaceName), ["Other", "Latest"])
+        XCTAssertNil(coordinator.slots.first?.entry.tabGroup)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 3, key: oldKey, decoded: false), .retire)
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: other.sceneID))
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .nativeRestored, sceneID: newKey))
+        coordinator.nativeRestorationFinished()
+        try await waitUntil("native winners settled") { coordinator.phase == .settled(.complete) }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 4, key: oldKey, decoded: true), .retire)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 5, key: oldKey, decoded: true, issued: .empty), .ordinary)
+        XCTAssertTrue(coordinator.shouldPersistNow(reason: "native"))
+        let saved = WindowSessionSnapshotBuilder.build(candidates: applied, excludedWindowIDs: [], unclaimedRestoreEntries: coordinator.unclaimedEntries)
+        XCTAssertEqual(saved.windows.map(\.sceneID), [other.sceneID, newKey])
+    }
+
+    func testLiveOwnerReplacesAnUnopenedDuplicateEvenWithOlderFocusTime() {
+        let id = UUID()
+        let saved = makeEntry(id: id, name: "Failed", lastFocusedAt: .distantFuture)
+        let active = makeEntry(id: id, name: "Live")
+        let candidates = [WindowSessionCaptureCandidate(windowID: 10, entry: active)]
+        let snapshot = WindowSessionSnapshotBuilder.build(candidates: candidates, excludedWindowIDs: [], unclaimedRestoreEntries: [saved])
+        XCTAssertEqual(snapshot.windows, [active])
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        defer { coordinator.cancelForTermination() }
+        coordinator.beginLoading()
+        coordinator.finishLoading(entries: [saved])
+        XCTAssertEqual(coordinator.interruptedSnapshot(candidates: candidates, excluding: [], tabHosts: [:]).windows, [active])
+
+        let chooser = WindowSessionCaptureCandidate(windowID: 20, entry: saved, preservesRestore: true)
+        let both = [chooser] + candidates
+        XCTAssertEqual(WindowSessionSnapshotBuilder.build(candidates: both, excludedWindowIDs: []).windows, [active])
+        XCTAssertEqual(coordinator.interruptedSnapshot(candidates: both, excluding: [], tabHosts: [:]).windows, [active])
+        XCTAssertEqual(WindowSessionSnapshotBuilder.build(candidates: both, excludedWindowIDs: [10]).windows, [saved])
+    }
+
     func testDuplicateAndClosedKeysRequireProvenStartupRetirement() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
         defer { coordinator.cancelForTermination() }
@@ -578,9 +626,9 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
     }
 
     func testNativeArrivalsClaimExactlyOnceAroundLoadAndNotification() async throws {
-        let workspace = UUID()
+        // Distinct workspaces can share a name. Only scene identity should match a native arrival.
         let entries = (0 ..< 54).map { i in
-            var row = makeEntry(id: workspace, name: "Same", instanceNumber: i + 1, mcpToolsEnabled: i.isMultiple(of: 2))
+            var row = makeEntry(name: "Same", instanceNumber: i + 1, mcpToolsEnabled: i.isMultiple(of: 2))
             row.sceneID = UUID()
             row.isMiniaturized = i >= 5
             return row
@@ -1446,7 +1494,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(fields["failed"], 0)
             XCTAssertEqual(fields["blocked"], 0)
 
-            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: childStates)
 
@@ -1460,23 +1508,21 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         do {
             opener.resetForTesting()
             let sessionURL = tempDir.appendingPathComponent("v6-ordinary-launch.json")
-            let wsShared = UUID()
-            let wsOther = UUID()
             let key0 = UUID()
             let key1 = UUID()
             let key2 = UUID()
             var row0 = makeEntry(
-                id: wsShared, name: "Shared", lastFocused: false,
+                name: "Shared", lastFocused: false,
                 lastFocusedAt: Date(timeIntervalSince1970: 1000), instanceNumber: 1, mcpToolsEnabled: false
             )
             row0.sceneID = key0
             var row1 = makeEntry(
-                id: wsShared, name: "Shared", lastFocused: true,
+                name: "Shared", lastFocused: true,
                 lastFocusedAt: Date(timeIntervalSince1970: 2000), instanceNumber: 2, mcpToolsEnabled: false
             )
             row1.sceneID = key1
             var row2 = makeEntry(
-                id: wsOther, name: "Other", lastFocused: false,
+                name: "Other", lastFocused: false,
                 lastFocusedAt: Date(timeIntervalSince1970: 1500), instanceNumber: 1, mcpToolsEnabled: false
             )
             row2.sceneID = key2
@@ -1567,7 +1613,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(fields["failed"], 0)
             XCTAssertEqual(fields["blocked"], 0)
 
-            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: childStates)
 
@@ -1636,7 +1682,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .opening)
             XCTAssertEqual(manager.restoreCoordinator.ownerWindowID(for: keyPreferred), host.windowID)
 
-            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: [])
 
@@ -1692,7 +1738,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 }
                 if alreadyEntered { continuation.resume() }
             }
-            loadingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await loadingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             releaseRead.signal()
             await loadingManager.persistFrozenWindowSession()
             XCTAssertEqual(try Data(contentsOf: loadingURL), priorBytes)
@@ -1725,7 +1771,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             await fulfillment(of: [settled], timeout: 5)
             XCTAssertTrue(suppressedManager.isSessionWritesSuppressedForTesting)
             await suppressedManager.persistWindowSessionImmediately(reason: "suppressedAfterRestore")
-            suppressedManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await suppressedManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await suppressedManager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: suppressedManager, hosts: [host], windows: [window], extraStates: [])
             XCTAssertEqual(try Data(contentsOf: suppressedURL), priorBytes)
@@ -2558,7 +2604,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 group.removeWindow(windows[1])
                 XCTAssertTrue(windows.allSatisfy { ($0.tabGroup?.windows.count ?? 0) < 2 })
             }
-            owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await owner.persistFrozenWindowSession()
             for state in owner.allWindows {
                 state.attachWindow(nil)
@@ -2585,7 +2631,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         try bytes.write(to: url)
         let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
         manager.restoreCoordinator.beginLoading()
-        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: url), bytes)
 
@@ -2615,6 +2661,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         let wsB = UUID()
         let wsC = UUID()
         let saved = WindowSessionSnapshot(version: 5, windows: [
+            makeEntry(id: wsC, name: "Old Gamma", lastFocusedAt: Date(timeIntervalSince1970: 50)),
             makeEntry(id: wsA, name: "Alpha", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 100)),
             makeEntry(id: wsB, name: "Beta", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 200)),
             makeEntry(id: wsC, name: "Gamma", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 300))
@@ -2670,8 +2717,11 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(migrated.version, 6)
         XCTAssertEqual(Set(migrated.windows.compactMap(\.sceneID)), Set(createdWindows.prefix(3).map(\.sceneID)))
         // Flush the snapshot and prevent asynchronous close writes racing directory removal.
-        manager.setTerminatingForTesting(true)
         await manager.persistWindowSessionImmediately(reason: "testMigration")
+        manager.setTerminatingForTesting(true)
+        let disk = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+        XCTAssertEqual(disk.windows.count, 3)
+        XCTAssertEqual(disk.windows.filter { $0.workspaceID == wsC }.map(\.workspaceName), ["Gamma"])
         for window in createdWindows {
             window.beginClose()
             await window.tearDown()
@@ -2751,7 +2801,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
         await manager.persistWindowSessionImmediately(reason: "testAttemptOverwrite")
-        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: sessionURL), futurePayload, "Newer-version snapshot must remain byte-identical")
     }
@@ -3123,7 +3173,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         manager.persistWindowSession(reason: "afterSettle")
         await manager.persistWindowSessionImmediately(reason: "immediate")
-        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
 
@@ -3147,7 +3197,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         )
         terminatingManager.loadWindowRestoreSessionIfNeeded()
         try await waitUntil("read entered") { readEntered.withLock { $0 } }
-        terminatingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await terminatingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         releaseRead.signal()
         await terminatingManager.persistFrozenWindowSession()
         XCTAssertEqual(terminatedAckCalls.withLock { $0 }, 0)
@@ -3354,7 +3404,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
     /// Quits and returns the windows the next launch will find.
     private func quit(_ manager: WindowStatesManager, savedAt url: URL) async throws -> [WindowSessionEntry] {
-        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         for window in manager.allWindows {
             window.attachWindow(nil)
@@ -3411,29 +3461,17 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         relaunch.restoreCoordinator.cancelForTermination()
     }
 
-    func testProtectedLaunchReleasesOneSavedWindowPerWindowShowingItsWorkspace() async throws {
+    func testProtectedLaunchKeepsOnlyLatestDuplicateUntilItOpens() async throws {
         let shared = WorkspaceModel(name: "Shared", repoPaths: [])
-        let other = WorkspaceModel(name: "Other", repoPaths: [])
-        let url = try save([2, 1].map { makeEntry(id: shared.id, name: shared.name, instanceNumber: $0) })
+        let url = try save([2, 1].map {
+            makeEntry(id: shared.id, name: shared.name, lastFocused: $0 == 1, instanceNumber: $0)
+        })
         let manager = try await protectedLaunch(savedAt: url)
-        XCTAssertEqual(manager.restoreCoordinator.heldEntries.count, 2)
-
+        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [1])
         let first = await openWindow(on: shared, in: manager)
-        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
-        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
-
-        for workspace in [shared, other, shared] {
-            await show(workspace, in: first)
-        }
-        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
-        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
-
-        let second = await openWindow(on: shared, in: manager)
         XCTAssertTrue(manager.restoreCoordinator.heldEntries.isEmpty)
-        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: second.windowID), 2)
-
         let rows = try await quit(manager, savedAt: url)
-        XCTAssertEqual(rows.map(\.sceneID), [first.sceneID, second.sceneID])
+        XCTAssertEqual(rows.map(\.sceneID), [first.sceneID])
     }
 
     func testProtectedLaunchKeepsManyUnopenedWindowsInTheirOwnTabGroups() async throws {
@@ -3519,7 +3557,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
             _ = await openWindow(on: WorkspaceModel(name: "New", repoPaths: []), in: manager)
             await manager.persistWindowSessionImmediately(reason: "afterUnreadable")
-            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             for window in manager.allWindows {
                 manager.unregisterWindowState(window)
@@ -3533,7 +3571,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url, launchMigration: .protectedChooser)
             if startsLoading { manager.loadWindowRestoreSessionIfNeeded() }
             XCTAssertEqual(manager.isLoadingWindowRestoreSnapshot, startsLoading)
-            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             XCTAssertEqual(try Data(contentsOf: url), valid)
         }
@@ -3570,7 +3608,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(failedReadAcks.withLock { $0 }, 0)
         XCTAssertTrue(failedReadManager.isSessionWritesSuppressedForTesting)
-        failedReadManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await failedReadManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await failedReadManager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: sessionURL), validBytes)
         let backupsAfterReadFailure = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
@@ -3618,7 +3656,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(corruptFirstAcks.withLock { $0 }, 1, "Corrupt JSON on Launch 1 must acknowledge ready -> done")
         XCTAssertTrue(corruptFirst.isSessionWritesSuppressedForTesting)
         await corruptFirst.persistWindowSessionImmediately(reason: "blockedOnLaunch1")
-        corruptFirst.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await corruptFirst.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await corruptFirst.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: corruptURL), corruptBytes)
         XCTAssertTrue(
@@ -3664,7 +3702,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(ackFailManager.isSessionWritesSuppressedForTesting)
         await ackFailManager.persistWindowSessionImmediately(reason: "blockedAfterAckFail")
-        ackFailManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await ackFailManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await ackFailManager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: ackFailURL), validBytes)
     }
@@ -3850,7 +3888,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(v7Manager.isSessionWritesSuppressedForTesting)
         await v7Manager.persistWindowSessionImmediately(reason: "v7Blocked")
-        v7Manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await v7Manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await v7Manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: v7URL), v7Payload)
 
@@ -3900,22 +3938,23 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 ),
                 now: { Date(timeIntervalSince1970: 1000) }
             )
-            let host = TestAgentSessionLinkEndpointHost(topology: topology)
-            host.discovery = [
-                AgentSessionLinkDiscoveryState(
-                    epoch: AgentSessionLinkDiscoveryEpoch(windowID: 1, workspaceID: UUID(), generation: 1),
-                    isComplete: true
+            let state: AgentSessionOversightLaunchCoordinator.EntryState? = await Task { @AgentSessionActor in
+                let host = TestAgentSessionLinkEndpointHost(topology: topology)
+                host.discovery = [
+                    AgentSessionLinkDiscoveryState(
+                        epoch: AgentSessionLinkDiscoveryEpoch(windowID: 1, workspaceID: UUID(), generation: 1),
+                        isComplete: true
+                    )
+                ]
+                let bridge = AgentSessionLinkRuntimeBridge(
+                    authority: authority,
+                    host: host,
+                    toolAdvertisementInvalidator: { _ in }
                 )
-            ]
-            let bridge = AgentSessionLinkRuntimeBridge(
-                authority: authority,
-                host: host,
-                toolAdvertisementInvalidator: { _ in }
-            )
-            await bridge.bootstrapIntentStore(store)
-            await bridge.test_settleLaunchReconciliation()
-
-            let state = bridge.test_launchEntryState(for: pair)
+                await bridge.bootstrapIntentStore(store)
+                await bridge.test_settleLaunchReconciliation()
+                return bridge.test_launchEntryState(for: pair)
+            }.value
             if expectMissing {
                 XCTAssertTrue(topology.provesAbsence, "\(label) should prove absence")
                 XCTAssertEqual(state, .terminal(.missing), "\(label) should classify absent pair as missing")
@@ -4047,17 +4086,21 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             try await assertRestoredInstanceNumbers(policy: .lastActiveWindow, saved: [1, 2], expected: [2])
         }
 
-        func testForegroundFirstRestoreReservesBothNumbersBeforeEitherActivation() async throws {
+        func testForegroundFirstRestoreReservesOnlyTheWinningNumber() async throws {
             try await assertRestoredInstanceNumbers(
                 policy: .allSavedWindows,
                 saved: [1, 2],
-                expected: [2, 1],
+                expected: [2],
                 expectedUnrelated: 3
             )
         }
 
+        func testDiscardedInstanceCannotBeReissuedToANewWindow() async throws {
+            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [2, 1], expected: [1], expectedUnrelated: 3)
+        }
+
         func testDuplicateSavedNumbersAreAssignedOnlyOnce() async throws {
-            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [1, 1], expected: [1, 2])
+            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [1, 1], expected: [1])
         }
 
         private func assertRestoredInstanceNumbers(

@@ -24,7 +24,7 @@ enum AgentComposerSubject: Equatable {
 /// One projection for the workspace and exact inactive sessions.
 @MainActor
 enum AgentComposerProjection {
-    static let providerBindings = AgentModeProviderBindingService()
+    static let providerControlsProjection = AgentProviderControlsProjection()
 
     static func merging(_ updates: [ACPModelParameterSelection], into held: [ACPModelParameterSelection]) -> [ACPModelParameterSelection] {
         var selections = held
@@ -67,7 +67,6 @@ enum AgentComposerProjection {
         let controlled = sessionSnapshot?.isMCPControlledOrOriginated ?? false
         let availability = vm?.agentAvailabilityContext ?? .current
         let available = AgentModelCatalog.isAgentAvailable(agent, availability: availability)
-        let controls = vm?.providerBindingService ?? providerBindings
         let acp = vm?.acpModelParameterControls(session: session, agent: agent, model: model) ?? []
         return AgentComposerProps(
             computerUse: sessionSnapshot.flatMap { vm?.computerUseComposerProps(snapshot: $0) } ?? .hidden,
@@ -88,7 +87,7 @@ enum AgentComposerProjection {
             canUseLinkedAgentSession: vm?.hasLinkedAgentSession(for: tabID) ?? false,
             isCurrentTabMCPControlled: current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled,
             areModelControlsDisabled: (current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled) || (sessionSnapshot?.runState.isActive == true && (agent == .cursor || !acp.isEmpty)) || (!current && state.isActive),
-            providerControls: current ? vm?.activeProviderControlsBinding : controls.controlsBinding(
+            providerControls: current ? vm?.activeProviderControlsBinding : providerControlsProjection.controlsBinding(
                 selectedAgent: agent, selectedModelRaw: model,
                 claudeEffortLevel: sessionSnapshot?.claudeEffortLevel,
                 permissionProfile: sessionSnapshot?.permissionProfile ?? .userConfigured, isSubagent: sessionSnapshot?.parentSessionID != nil,
@@ -101,7 +100,7 @@ enum AgentComposerProjection {
             selectedAgent: agent, selectedModelRaw: model,
             selectedModelDisplayName: current ? (vm?.selectedModelDisplayName ?? model) : (vm?.inputBarModelDisplayName(rawModel: model, agentKind: agent) ?? model),
             selectedReasoningEffortRaw: effort,
-            selectedReasoningEffortDisplayName: current ? (vm?.selectedReasoningEffortDisplayName ?? "") : (vm?.codexCoordinator.selectedReasoningEffortDisplayName(raw: effort) ?? effort ?? ""),
+            selectedReasoningEffortDisplayName: current ? (vm?.selectedReasoningEffortDisplayName ?? "") : (effort.flatMap { CodexReasoningEffort.parse($0)?.displayName } ?? effort ?? ""),
             acpModelParameterControls: acp,
             availableAgents: vm?.availableAgents ?? AgentProviderKind.allCases.filter { AgentModelCatalog.isAgentAvailable($0, availability: availability) },
             isProviderPickerLockedForCurrentTab: vm?.isProviderPickerLocked(tabID: tabID) ?? false,
@@ -114,9 +113,15 @@ enum AgentComposerProjection {
             fileTagLookupContextIdentity: vm?.agentWorkspaceLookupContextIdentity(tabID: tabID, session: session) ?? AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
             // Exact-session editors also observe canonical text. A single window-wide
             // restoration event can be overwritten by another tab before CC's throttled refresh.
-            draftText: current ? nil : sessionSnapshot?.draftText,
-            draftReplacementSequence: sessionSnapshot.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
+            draftText: current ? nil : (sessionSnapshot?.draftText ?? tabID.flatMap { vm?.runtimeHost.w25CachedDraftState(for: $0).snapshot.text }),
+            draftReplacementSequence: tabID.map { id in
+                max(
+                    vm?.runtimeHost.w25CachedDraftState(for: id).replacementSequence ?? 0,
+                    vm?.ui.statusPills.cachedDraftReplacementSequence(for: id) ?? 0
+                )
+            } ?? 0,
             canQueueWhileRunning: sessionSnapshot?.canQueueWhileRunning ?? false,
+            returnMustWait: sessionSnapshot?.returnMustWait ?? false,
             hasSelectedWorkflow: current ? (vm?.selectedWorkflow != nil) : (sessionSnapshot?.hasSelectedWorkflow ?? false),
             queuedMessages: sessionSnapshot?.queuedMessages ?? []
         )

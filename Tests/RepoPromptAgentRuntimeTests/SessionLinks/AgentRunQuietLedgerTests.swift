@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
 /// Small source/lifecycle fixture for pure `AgentRunQuietLedger` tests.
-@MainActor
+@AgentSessionActor
 private struct AgentQuietCheckInFixture {
     var ledger = AgentRunQuietLedger()
     let owner = AgentRunOwnership(binding: AgentRunBindingIdentity(tabID: UUID(), persistentSessionID: UUID(), persistentBindingGeneration: UUID()))
@@ -80,8 +81,8 @@ private struct AgentQuietCheckInFixture {
 final class AgentRunQuietLedgerTests: XCTestCase {
     private static let providers: [AgentSessionLinkPromptProviderContext] = [.antigravity, .claudeCode, .codexExec]
 
-    @MainActor
-    func testExactTokenAloneCertifiesForEveryProvider() {
+    @AgentSessionActor
+    func testExactTokenAloneCertifiesForEveryProvider() async {
         let replies = [["[rp:noop]"], ["[", "rp:no", "op]"], [" \t", "[rp:noop]", "\r\n"], [" \t[rp:", "noop]\r\n"]]
         for provider in Self.providers {
             for (index, chunks) in replies.enumerated() {
@@ -101,8 +102,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testAnyOtherReplyStaysOrdinaryInBothStreamAndFinishedRows() {
+    @AgentSessionActor
+    func testAnyOtherReplyStaysOrdinaryInBothStreamAndFinishedRows() async {
         let replies = [
             ["[rp:noop]Dropping the closing token."], ["Done. [rp:noop]"], ["[rp:noop] Done"], ["[rp:noop]."], ["`[rp:noop]`"],
             ["[rp:noop][rp:noop]"], ["[rp:noop]", "[rp:noop]"], ["[RP:NOOP]"], ["[rp: noop]"], ["[rp:", " ", "noop]"],
@@ -135,8 +136,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testAuthoritativeMessageCannotHideDifferentStreamedText() {
+    @AgentSessionActor
+    func testAuthoritativeMessageCannotHideDifferentStreamedText() async {
         for (streamed, complete) in [("no", "[rp:noop]"), ("[rp:noop]", ""), ("[rp:noop]", "[rp:noop] Done"), ("", "[rp:")] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin()
@@ -147,8 +148,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testToolsAndUnrecognisedEventsStayOrdinaryAndNeutralEventsDoNot() {
+    @AgentSessionActor
+    func testToolsAndUnrecognisedEventsStayOrdinaryAndNeutralEventsDoNot() async {
         for provider in Self.providers {
             for type in ["tool_call", "tool_result", "tool_progress", "event", "error", "system", "invented"] {
                 var fixture = AgentQuietCheckInFixture()
@@ -179,8 +180,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testSealSummaryNamesTheRefusingMessageTypeButNotItsText() throws {
+    @AgentSessionActor
+    func testSealSummaryNamesTheRefusingMessageTypeButNotItsText() async throws {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin(provider: .claudeCode)
         var unknown = AIStreamResult(type: "event", text: "private words")
@@ -194,8 +195,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertFalse(summary.contains("private"), summary)
     }
 
-    @MainActor
-    func testAntigravityAlsoNeedsOneOwnedInputAndAnIdleEndTurn() {
+    @AgentSessionActor
+    func testAntigravityAlsoNeedsOneOwnedInputAndAnIdleEndTurn() async {
         let cases: [(String, AgentRunQuietLedger.Veto?)] = [
             ("valid", nil), ("no-input", nil), ("no-stop", nil), ("bad-stop", .nativeSequence), ("second-stop", .nativeSequence),
             ("busy-start", .inventory), ("second-input", .repeatedInput), ("owner-lost", .provider),
@@ -226,8 +227,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testFinishedRangeRejectsEverythingExceptThinkingOwnMarkerAndToken() {
+    @AgentSessionActor
+    func testFinishedRangeRejectsEverythingExceptThinkingOwnMarkerAndToken() async {
         for variant in [
             "valid", "inline", "large", "streaming", "gap", "duplicate", "foreign-marker", "tool-call", "tool-result", "user", "error",
             "metadata", "stamp", "tool-field", "attachment", "tagged-file", "successor"
@@ -264,8 +265,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testQuietAndOrdinaryClosuresAdvanceCheckedAggregateFactsOnce() {
+    @AgentSessionActor
+    func testQuietAndOrdinaryClosuresAdvanceCheckedAggregateFactsOnce() async {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
         let rows = fixture.tokenRows()
@@ -291,8 +292,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertEqual(fixture.ledger.facts, AgentRunQuietFacts(settledThrough: 3, ordinaryThrough: 3), "A silent close without the token remains ordinary")
     }
 
-    @MainActor
-    func testTokenRangeRequiresCompleteOrderedUniqueAllocatedRows() {
+    @AgentSessionActor
+    func testTokenRangeRequiresCompleteOrderedUniqueAllocatedRows() async {
         for corruption in ["none", "lost-prefix", "lost-tail", "reordered", "duplicate-identity", "streaming"] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin()
@@ -311,8 +312,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testTokenMarkerRequiresPositiveRegistrationAndCanonicalSource() {
+    @AgentSessionActor
+    func testTokenMarkerRequiresPositiveRegistrationAndCanonicalSource() async {
         for variant in ["valid", "unregistered", "changed-text", "changed-kind", "forged-identity"] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin()
@@ -329,8 +330,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testMissingBeginNeedsAuthoritativeEndAndCannotProveQuiet() {
+    @AgentSessionActor
+    func testMissingBeginNeedsAuthoritativeEndAndCannotProveQuiet() async {
         var fixture = AgentQuietCheckInFixture()
         XCTAssertNil(fixture.seal())
         fixture.ledger.markRoutineWake(owner: fixture.owner, wakeID: fixture.wakeID)
@@ -342,8 +343,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertTrue(fixture.ledger.hiddenSourceIDs.isEmpty)
     }
 
-    @MainActor
-    func testStaleOwnerAndBindingMarksEndsAndSealsCannotMutateSuccessor() throws {
+    @AgentSessionActor
+    func testStaleOwnerAndBindingMarksEndsAndSealsCannotMutateSuccessor() async throws {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
         let stale = AgentRunOwnership(
@@ -374,8 +375,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertEqual(result?.facts, AgentRunQuietFacts(settledThrough: 2, ordinaryThrough: 0))
     }
 
-    @MainActor
-    func testAbandonedPredecessorIsOrdinaryButSealedPredecessorIsNotRecounted() {
+    @AgentSessionActor
+    func testAbandonedPredecessorIsOrdinaryButSealedPredecessorIsNotRecounted() async {
         for sealed in [false, true] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin()
@@ -388,8 +389,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testAcceptedOccurrenceIsInsertOnlyAcrossRepeatedBeginAndPhysicalMarks() {
+    @AgentSessionActor
+    func testAcceptedOccurrenceIsInsertOnlyAcrossRepeatedBeginAndPhysicalMarks() async {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin(routine: false)
         fixture.ledger.noteOccurrence(owner: fixture.owner)
@@ -399,8 +400,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertTrue(fixture.ledger.hiddenSourceIDs.isEmpty)
     }
 
-    @MainActor
-    func testPhysicalMarkAbsentConflictingAndSameWakeReentry() {
+    @AgentSessionActor
+    func testPhysicalMarkAbsentConflictingAndSameWakeReentry() async {
         for variant in 0 ..< 3 {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin(routine: variant != 0)
@@ -410,8 +411,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testDefaultFalseNormalProofTerminalStateSuccessorAndRangeVetoes() throws {
+    @AgentSessionActor
+    func testDefaultFalseNormalProofTerminalStateSuccessorAndRangeVetoes() async throws {
         for state in [AgentSessionRunState.cancelled, .failed, .running, .waitingForUser, .idle] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin()
@@ -435,8 +436,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertEqual(defaulted?.isQuiet, false)
     }
 
-    @MainActor
-    func testSealIsImmutableAgainstLateInputMarksRangeLossAndDuplicateBarrier() {
+    @AgentSessionActor
+    func testSealIsImmutableAgainstLateInputMarksRangeLossAndDuplicateBarrier() async {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
         let rows = fixture.tokenRows()
@@ -450,8 +451,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertEqual(fixture.ledger.hiddenSourceIDs, hidden)
     }
 
-    @MainActor
-    func testCapturedActiveStatusUsesOpeningFactsAndTerminalStatusUsesSealBeforeEnd() {
+    @AgentSessionActor
+    func testCapturedActiveStatusUsesOpeningFactsAndTerminalStatusUsesSealBeforeEnd() async {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
         let opening = fixture.ledger.facts
@@ -468,8 +469,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertEqual(fixture.ledger.sourceFacts(owner: successor, capturedState: .running), sealed?.facts)
     }
 
-    @MainActor
-    func testExhaustionStaysUnknownWithoutWrappingResetOrQuietProjection() throws {
+    @AgentSessionActor
+    func testExhaustionStaysUnknownWithoutWrappingResetOrQuietProjection() async throws {
         XCTAssertNil(AgentRunQuietFacts(settledThrough: 2, ordinaryThrough: 3))
         var fixture = AgentQuietCheckInFixture()
         fixture.ledger = try AgentRunQuietLedger(initialFacts: XCTUnwrap(AgentRunQuietFacts(settledThrough: UInt64.max - 1, ordinaryThrough: 7)))
@@ -494,8 +495,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertNil(fixture.ledger.facts)
     }
 
-    @MainActor
-    func testPendingMarkerSurvivesEndAndUnrelatedRetirementUntilProducerNoCallOrMaterialization() {
+    @AgentSessionActor
+    func testPendingMarkerSurvivesEndAndUnrelatedRetirementUntilProducerNoCallOrMaterialization() async {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
         let rows = fixture.tokenRows()
@@ -520,8 +521,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         XCTAssertTrue(neverAccepted.ledger.hiddenSourceIDs.isEmpty)
     }
 
-    @MainActor
-    func testDiscardingMaterializedLiveProofKeepsFactsAndInvalidatesOpenRange() {
+    @AgentSessionActor
+    func testDiscardingMaterializedLiveProofKeepsFactsAndInvalidatesOpenRange() async {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
         let rows = fixture.tokenRows()
@@ -547,8 +548,8 @@ final class AgentRunQuietLedgerTests: XCTestCase {
 }
 
 extension AgentRunQuietLedgerTests {
-    @MainActor
-    func testProducerCompletionBeforeAndAfterSealRetiresOnlyUnmaterializedMarker() {
+    @AgentSessionActor
+    func testProducerCompletionBeforeAndAfterSealRetiresOnlyUnmaterializedMarker() async {
         for beforeSeal in [false, true] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin()
@@ -568,8 +569,8 @@ extension AgentRunQuietLedgerTests {
         XCTAssertTrue(materialized.ledger.hiddenSourceIDs.contains(marker.id))
     }
 
-    @MainActor
-    func testPriorOrdinaryPhysicalDispatchAndDistinctWakeCannotGainRoutineOrigin() {
+    @AgentSessionActor
+    func testPriorOrdinaryPhysicalDispatchAndDistinctWakeCannotGainRoutineOrigin() async {
         for ordinary in [true, false] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin(routine: false)
@@ -579,8 +580,8 @@ extension AgentRunQuietLedgerTests {
         }
     }
 
-    @MainActor
-    func testTwoHundredTokenSealsAfterLongUnrelatedHistoryStayBounded() {
+    @AgentSessionActor
+    func testTwoHundredTokenSealsAfterLongUnrelatedHistoryStayBounded() async {
         let binding = AgentRunBindingIdentity(tabID: UUID(), persistentSessionID: UUID(), persistentBindingGeneration: UUID())
         var ledger = AgentRunQuietLedger()
         var history = (0 ..< 10000).map { AgentChatItem.assistant("Ordinary retained history", sequenceIndex: $0) }

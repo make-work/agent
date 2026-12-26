@@ -1,3 +1,4 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptFileSystem
 import RepoPromptMCPServer
@@ -203,7 +204,11 @@ extension MCPServerViewModel {
             ]
             forwarded["session_id"] = args["session_id"]
             forwarded["message"] = args["message"]
-            return try await makeAgentSessionLinkToolService(route: routeResources, metadata: metadata).execute(args: forwarded)
+            return try await executeAgentSessionLinkTool(
+                route: routeResources,
+                metadata: metadata,
+                args: forwarded
+            )
         }
         return toolService
     }
@@ -269,35 +274,38 @@ extension MCPServerViewModel {
 
         let sourceSessionID = snapshot.sourceAgentSessionID
         let sourceSession: AgentModeViewModel.TabSession?
+        let sourceRunID: UUID?
         let bindingState: AgentSessionWorktreeBindingState
         if let sourceSessionID {
             let hydrated = await targetWindow.agentModeViewModel.ensureSessionReady(tabID: sourceTabID)
-            guard hydrated.activeAgentSessionID == sourceSessionID,
-                  snapshot.routedRunID == nil || hydrated.runID == snapshot.routedRunID
+            let hydratedIdentity = await AgentSessionMCPBridge.sessionRunIdentity(hydrated)
+            guard hydratedIdentity.activeAgentSessionID == sourceSessionID,
+                  snapshot.routedRunID == nil || hydratedIdentity.runID == snapshot.routedRunID
             else {
                 return unavailable(
                     "The launching Agent session changed while its review context was being captured.",
-                    hydrated.runID
+                    hydratedIdentity.runID
                 )
             }
             sourceSession = hydrated
+            sourceRunID = hydratedIdentity.runID
             bindingState = targetWindow.agentModeViewModel.worktreeBindingState(
                 forAgentSessionID: sourceSessionID,
                 tabID: sourceTabID
             )
         } else {
             sourceSession = nil
+            sourceRunID = nil
             bindingState = .notApplicable
         }
 
         guard bindingState != .unhydrated, bindingState != .unavailable else {
             return unavailable(
                 "The launching Agent session's worktree bindings were unavailable.",
-                sourceSession?.runID
+                sourceRunID
             )
         }
         let bindings = bindingState.bindings ?? []
-        let sourceRunID = sourceSession?.runID
         guard initial.snapshot.activeAgentSessionID == sourceSessionID else {
             return unavailable(
                 "The launching tab changed after its review selection was frozen.",
@@ -359,7 +367,12 @@ extension MCPServerViewModel {
                     sourceRunID
                 )
             }
-            guard sourceSession?.runID == sourceRunID else {
+            let latestRunID: UUID? = if let sourceSession {
+                await AgentSessionMCPBridge.sessionRunIdentity(sourceSession).runID
+            } else {
+                nil
+            }
+            guard latestRunID == sourceRunID else {
                 return unavailable(
                     "The launching Agent run changed while its frozen review capability was being created.",
                     sourceRunID
@@ -485,6 +498,18 @@ extension MCPServerViewModel {
         return window
     }
 
+    private nonisolated static func wakeRoutingWindowSnapshot(
+        withID windowID: Int,
+        route: MCPHostRouteResources
+    ) -> (ObjectIdentifier, AgentSessionRuntimeStore.Scope)? {
+        guard !MCPRoutingInventory.shared.snapshot.isTerminating,
+              let window = WindowStatesManager.liveWindowsSnapshot().first(where: {
+                  $0.windowID == windowID && !$0.isClosingSnapshot && $0.mcpServer.routeResources === route
+              })
+        else { return nil }
+        return (ObjectIdentifier(window), window.agentModeViewModel.w25_currentRuntimeScope)
+    }
+
     func agentSelfToolService(route routeResources: MCPHostRouteResources) -> AgentSelfMCPToolService {
         AgentSelfMCPToolService(
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
@@ -494,41 +519,59 @@ extension MCPServerViewModel {
             },
             captureCallOrigin: { AgentSelfMCPCallOrigin.current },
             readSelf: { window, endpoint, origin in
-                window.agentModeViewModel.linkExecutionRuntime.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
+                let scope = window.agentModeViewModel.w25_currentRuntimeScope
+                return await AgentSessionActor.run {
+                    guard let links = scope.linkExecution else { return nil }
+                    return links.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
+                }
             },
             scheduleCompact: { window, endpoint, origin, note, key in
-                await window.agentModeViewModel.linkExecutionRuntime.agentSelfCompactMCPAdmission(
+                let scope = window.agentModeViewModel.w25_currentRuntimeScope
+                guard let links = await AgentSessionActor.run(body: { scope.linkExecution }) else {
+                    return .unavailable
+                }
+                return await links.agentSelfCompactMCPAdmission(
                     endpoint: endpoint, origin: origin, note: note, idempotencyKey: key
                 )
             },
             resolveWakeRoute: { metadata, origin in
                 let endpoint = origin.endpoint
-                guard !routeResources.isClosing, let connectionID = metadata.connectionID,
+                let isRouteClosing = await routeResources.isClosing
+                guard !isRouteClosing, let connectionID = metadata.connectionID,
                       let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(
                           runID: origin.runID, windowID: endpoint.windowID, tabID: endpoint.tabID
                       ), token.connectionID == connectionID, token.observerEndpoint == endpoint
                 else { return nil }
-                guard let window = Self.wakeRoutingWindow(withID: endpoint.windowID, route: routeResources) else { return nil }
-                let links = window.agentModeViewModel.linkExecutionRuntime
+                guard let resolved = Self.wakeRoutingWindowSnapshot(withID: endpoint.windowID, route: routeResources) else {
+                    return nil
+                }
+                let (windowIdentity, scope) = resolved
                 return .init { patch, settings, outbound in
-                    await links.agentSelfConfigureWakeMCPAdmission(
+                    guard let links = scope.linkExecution else { return nil }
+                    return await links.agentSelfConfigureWakeMCPAdmission(
                         patch: patch, origin: origin, settings: settings, outbound: outbound
                     ) {
-                        !routeResources.isClosing && !window.isClosing
-                            && routeResources.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
+                        let inventory = MCPRoutingInventory.shared.snapshot
+                        guard !routeResources.isClosing, !inventory.isTerminating,
+                              let routedWindow = inventory.window(withID: endpoint.windowID),
+                              routedWindow.windowIdentity == windowIdentity, !routedWindow.isClosing
+                        else { return false }
+                        return routeResources.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
                     }
                 }
             },
-            resolveLinkAuthority: { AgentSessionLinkExecutionRuntime.selfWakeLinkAuthority }
+            resolveLinkAuthority: { AgentSessionLinkRuntimeBridge.sharedLinkAuthority }
         )
     }
 
     private func becomeOverseerToolService(route routeResources: MCPHostRouteResources) -> BecomeOverseerMCPToolService {
-        BecomeOverseerMCPToolService(
+        let currentService = service
+        let currentWindowID = windowID
+        return BecomeOverseerMCPToolService(
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
             resolveObserverEndpoint: { [self] metadata in
-                guard let invocation = try? service.captureInvocationContext(
-                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: windowID
+                guard let invocation = try? currentService.captureInvocationContext(
+                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: currentWindowID
                 ), let connectionID = metadata.connectionID,
                 let endpoint = await resolveAgentSessionLinkModelObserverEndpoint(
                     route: routeResources,
@@ -539,8 +582,8 @@ extension MCPServerViewModel {
                 return endpoint
             },
             resolveRoutedEndpointForRefusal: { [self] metadata in
-                guard let invocation = try? service.captureInvocationContext(
-                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: windowID
+                guard let invocation = try? currentService.captureInvocationContext(
+                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: currentWindowID
                 ) else { return nil }
                 return await resolveAgentSessionLinkModelObserverEndpoint(
                     route: routeResources,
@@ -551,12 +594,14 @@ extension MCPServerViewModel {
         )
     }
 
-    private func agentSessionLinkToolService(route routeResources: MCPHostRouteResources) -> AgentSessionLinkMCPToolService {
-        makeAgentSessionLinkToolService(route: routeResources)
-    }
-
-    private func makeAgentSessionLinkToolService(route routeResources: MCPHostRouteResources, metadata: RequestMetadata? = nil) -> AgentSessionLinkMCPToolService {
-        AgentSessionLinkMCPToolService(
+    private func executeAgentSessionLinkTool(
+        route routeResources: MCPHostRouteResources,
+        metadata: RequestMetadata? = nil,
+        args: [String: Value]
+    ) async throws -> Value {
+        let currentService = service
+        let currentWindowID = windowID
+        return try await AgentSessionMCPBridge.executeSessionLink(
             toolName: MCPWindowToolName.agentSessionLink,
             captureRequestMetadata: { [self] in
                 if let metadata { return metadata }
@@ -591,14 +636,13 @@ extension MCPServerViewModel {
                     modelRouteToken: invocationContext.dispatchAuthorization?.windowIdentity?.modelRouteToken
                 )
             },
-            captureMessageOrigin: { [self] in
-                guard let invocation = try? service.captureInvocationContext(
-                    toolName: MCPWindowToolName.agentSessionLink, expectedWindowID: windowID
+            captureMessageOrigin: { [currentService, currentWindowID, routeResources] in
+                guard let invocation = try? currentService.captureInvocationContext(
+                    toolName: MCPWindowToolName.agentSessionLink, expectedWindowID: currentWindowID
                 ) else { return nil }
-                return routeResources.captureOverseerMessageOrigin(
-                    invocation, windowRuntime: try? requireTargetWindow().agentModeViewModel.linkExecutionRuntime
-                )
-            }
+                return routeResources.captureOverseerMessageOrigin(invocation)
+            },
+            args: args
         )
     }
 
@@ -647,7 +691,7 @@ extension MCPServerViewModel {
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while executing agent_session_link")
                 }
-                return try await agentSessionLinkToolService(route: routeResources).execute(args: args)
+                return try await executeAgentSessionLinkTool(route: routeResources, args: args)
             },
             executeBecomeOverseer: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing become_overseer") }

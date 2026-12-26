@@ -11,6 +11,9 @@ enum ACPModelParameterResolver {
         workspacePath: String? = nil,
         openCodeParameters: OpenCodeACPModelParameterSnapshot? = nil
     ) -> [ACPResolvedModelParameter] {
+        if providerID == .cursor {
+            GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
+        }
         guard let parameterSet = parameterSet(
             providerID: providerID,
             selectedModelRaw: selectedModelRaw,
@@ -126,6 +129,9 @@ enum ACPModelParameterResolver {
         selectedModelRaw: String,
         persistedSelections: [ACPModelParameterSelection]
     ) -> [ACPModelParameterSelection] {
+        if providerID == .cursor {
+            GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
+        }
         var selections = persistedSelections
         if providerID == .cursor,
            let specifier = try? CursorAIModelCatalog.ModelSpecifier(raw: selectedModelRaw),

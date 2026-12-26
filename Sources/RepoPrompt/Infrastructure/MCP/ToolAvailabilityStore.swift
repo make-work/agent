@@ -12,9 +12,14 @@ enum ToolAvailability {
     fileprivate static let disabled = OSAllocatedUnfairLock<Set<String>?>(initialState: nil)
 
     static func disabledTools() async -> Set<String> {
+        disabledToolsSnapshot()
+    }
+
+    static func disabledToolsSnapshot() -> Set<String> {
         if let disabled = disabled.withLock({ $0 }) { return disabled }
-        // Nothing has loaded the saved switches yet.
-        return await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let saved = Set(UserDefaults.standard.stringArray(forKey: ToolAvailabilityStore.defaultsKey) ?? [])
+        let normalized = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
+        return normalized.union(GlobalSettingsStore.sharedOptionalFeatures().suppressedToolNames)
     }
 }
 
@@ -23,10 +28,18 @@ enum ToolAvailability {
 final class ToolAvailabilityStore: ObservableObject {
     // MARK: - Published state
 
+    private nonisolated let instanceDisabledLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    nonisolated func isEnabledSnapshot(_ name: String) -> Bool {
+        !instanceDisabledLock.withLock { $0.contains(name) }
+    }
+
     @Published private(set) var disabledTools: Set<String> {
         willSet {
             if disabledTools != newValue {
-                publish(newValue.union(globallySuppressedTools))
+                let combined = newValue.union(globallySuppressedTools)
+                instanceDisabledLock.withLock { $0 = combined }
+                publish(combined)
                 ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
@@ -35,7 +48,9 @@ final class ToolAvailabilityStore: ObservableObject {
     @Published private(set) var globallySuppressedTools: Set<String> {
         willSet {
             if globallySuppressedTools != newValue {
-                publish(disabledTools.union(newValue))
+                let combined = disabledTools.union(newValue)
+                instanceDisabledLock.withLock { $0 = combined }
+                publish(combined)
                 ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
@@ -73,12 +88,15 @@ final class ToolAvailabilityStore: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard, settings: GlobalSettingsStore = .shared, isShared: Bool = false) {
+    init(defaults: UserDefaults = .standard, settings: GlobalSettingsStore? = nil, isShared: Bool = false) {
+        let settings = settings ?? .shared
         self.isShared = isShared
         self.defaults = defaults
         let saved = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
         disabledTools = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
         globallySuppressedTools = settings.optionalFeatures().suppressedToolNames
+        let initialCombined = disabledTools.union(globallySuppressedTools)
+        instanceDisabledLock.withLock { $0 = initialCombined }
         if disabledTools != saved {
             save()
         }
@@ -231,7 +249,7 @@ final class ToolAvailabilityStore: ObservableObject {
         defaults.set(Array(disabledTools), forKey: Self.defaultsKey)
     }
 
-    private static let defaultsKey = "mcp.disabledTools"
+    fileprivate nonisolated static let defaultsKey = "mcp.disabledTools"
 
     private func setGloballySuppressedTools(_ names: Set<String>) {
         guard globallySuppressedTools != names else { return }

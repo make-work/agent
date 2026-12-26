@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 /// App-side typed adapters over `AgentTabSession`'s and `AgentTabSessionUIState`'s
 /// module-boundary storage slots.
-@MainActor
+@AgentSessionActor
 extension AgentTabSession {
     convenience init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
         self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: AgentTabSession.reconcileAppContextWindow)
@@ -54,7 +55,7 @@ extension AgentTabSession {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentTabSessionUIState {
     var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache? {
         get { quietTranscriptDisplayCacheStorage as? AgentQuietTranscriptDisplayCache }

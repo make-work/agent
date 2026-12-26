@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 @testable import RepoPromptDomainRuntime
 import XCTest
@@ -371,8 +372,8 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
 
     // MARK: - Dual revision lifecycle & quiet veto
 
-    @MainActor
-    func testDualRevisionLifecycleReverseLevelEditAndFinalUnlinkEndedNotice() throws {
+    @AgentSessionActor
+    func testDualRevisionLifecycleReverseLevelEditAndFinalUnlinkEndedNotice() async throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let selfEndpoint = makeEndpoint(windowID: 1)
         let peerID = UUID()
@@ -462,7 +463,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     func testSynchronousHandoffStripsRevokedPeerMessageAndVetoesQuietWhenLive() async throws {
         let authority = makeAuthority()
         let sender = makeEndpoint(windowID: 1)
@@ -574,7 +575,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertNil(revokedReleased.fragment)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testWaitingContinuationExcludesPendingPeerTextWhileAttentionAndOverseerMessageStillWork() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint(windowID: 1)
@@ -705,7 +706,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertTrue(overseerClaim.fragment.contains("Overseer continuation ok"))
     }
 
-    @MainActor
+    @AgentSessionActor
     func testZeroRowInventoryAndOffPrefixRevocationOmitSupplementWhilePreservingIndependentInput() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint(windowID: 1)
@@ -1173,7 +1174,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertEqual(afterWindow.result, .accepted)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testPassiveOnlyRetryRejectsExcludedObservationLaneWhenOtherPeerSurvives() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint(windowID: 1)

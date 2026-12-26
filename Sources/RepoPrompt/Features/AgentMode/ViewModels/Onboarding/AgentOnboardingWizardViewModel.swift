@@ -81,7 +81,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     // MCP & CLI installers
     @Published var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
-    @Published var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    @Published var claudeRPInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @Published var installFeedback: String?
     @Published var installFeedbackIsError = false
 
@@ -442,11 +442,12 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     }
 
     func installClaudeRP() {
+        guard let name = CLIPathInstaller.claudeRPCommandName else { return }
         Task {
             do {
                 try await CLIPathInstaller.installClaudeRP()
                 refreshInstallStatuses()
-                showInstallFeedback("\(CLIPathInstaller.claudeRPCommandName) installed")
+                showInstallFeedback("\(name) installed")
             } catch {
                 showInstallFeedback("Install failed: \(error.localizedDescription)", isError: true)
             }

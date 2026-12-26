@@ -14,6 +14,7 @@ extension Notification.Name {
     static let showCLIProvidersTab = Notification.Name("showCLIProvidersTab")
     /// Posted when the UI should show the Agent Mode settings tab
     static let showAgentModeSettingsTab = Notification.Name("showAgentModeSettingsTab")
+    static let showAgentsMapSettingsTab = Notification.Name("showAgentsMapSettingsTab")
     /// Posted when the UI should open Settings to the Agent Models tab.
     static let showAgentModelsSettingsTab = Notification.Name("showAgentModelsSettingsTab")
     /// Posted when the UI should open Settings to the Agent Permissions tab.

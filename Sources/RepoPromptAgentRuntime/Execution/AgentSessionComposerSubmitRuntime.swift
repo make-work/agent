@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// A peer editor owns its own text. The writer keeps this receipt until queued input
 /// is handed off or withdrawn. No window or presenter is required for local input.
-@MainActor
+@AgentSessionActor
 package protocol AgentPeerComposerInput: AnyObject {
     /// The send, its row and its saved copy share this ID.
     var id: UUID { get }
@@ -50,9 +51,9 @@ package extension AgentTabSession {
 
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
 /// or the one exact destination writer installed by the first-send handoff.
-@MainActor
+@AgentSessionActor
 package struct AgentSessionComposerSubmitClaim {
-    package let attempt: AgentComposerSubmitAttempt
+    package nonisolated let attempt: AgentComposerSubmitAttempt
     package let sourceSession: AgentTabSession
     package let draftMutationGeneration: UInt64
     package let composerTextVersion: UInt64
@@ -150,7 +151,7 @@ package enum AgentSessionComposerSubmitClaimResult {
 /// The sole check-and-mutate body for the session's existing submission claim. Local focus,
 /// draft and creation-target checks remain presentation inputs; programmatic targets use only
 /// an admitted writer. This is not a second submission ledger or a run-lifecycle owner.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionComposerSubmitRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
 

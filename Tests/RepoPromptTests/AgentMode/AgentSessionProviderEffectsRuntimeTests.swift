@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -8,7 +9,7 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionAttachmentRuntimeTests: XCTestCase {
     func testExactRetentionJoinIgnoresSiblingAndReplacementButWaitsAfterCancellation() async throws {
         let f = try Fixture()
@@ -222,7 +223,7 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
             for change in Change.allCases {
                 let f = try Fixture()
                 let runtime = f.scope.attachments
-                @MainActor
+                @AgentSessionActor
                 final class CanonicalReadState {
                     var workspace: WorkspaceModel
                     var reads = 0
@@ -344,7 +345,7 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         }
     }
 
-    func testSweepReleasesWindowFreeOwnerOnlyAfterScopeAndPendingWorkAreGone() throws {
+    func testSweepReleasesWindowFreeOwnerOnlyAfterScopeAndPendingWorkAreGone() async throws {
         var f: Fixture? = try Fixture()
         let root = try XCTUnwrap(f?.root)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -390,7 +391,7 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         XCTAssertTrue(invalidated.snapshot().contains(originalPath))
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Location {
         var value: AgentSessionAttachmentLocation
         init(_ value: AgentSessionAttachmentLocation) {
@@ -398,7 +399,7 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9Attachment-\(UUID())")
         let store = AgentSessionRuntimeStore()
@@ -428,33 +429,36 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionStreamRuntimeTests: XCTestCase {
-    func testClaudeReasoningPreviewAccumulatesChunksAndBoundsBufferAfterFullBlock() {
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: NSTemporaryDirectory(),
-            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
-        )
+    func testClaudeReasoningPreviewAccumulatesChunksAndBoundsBufferAfterFullBlock() async {
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: NSTemporaryDirectory(),
+                codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         // Exercise immediate updates to an already visible reasoning status, without a timer.
         _ = session.setRunningStatus("Thinking", source: .reasoning)
         let deltas = ["First line\nInvest", "igating the ", "parser."]
         for delta in deltas {
-            XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(delta, session: session))
+            XCTAssertTrue(viewModel.test_stream.test_applyClaudeReasoningStatusDelta(delta, session: session))
         }
         let fullBlock = deltas.joined()
         XCTAssertEqual(session.claudeReasoningStatusBuffer, fullBlock)
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         // The translator can emit the complete multiline thinking block after its chunks.
-        XCTAssertFalse(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(fullBlock, session: session))
+        XCTAssertFalse(viewModel.test_stream.test_applyClaudeReasoningStatusDelta(fullBlock, session: session))
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         let oversizedDelta = String(repeating: "🧠", count: 4000) + "\nLatest "
-        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
+        XCTAssertTrue(viewModel.test_stream.test_applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
-        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta("bounded line", session: session))
+        XCTAssertTrue(viewModel.test_stream.test_applyClaudeReasoningStatusDelta("bounded line", session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer, String((oversizedDelta + "bounded line").suffix(4000)))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
         XCTAssertEqual(session.runningStatusText, "Latest bounded line")
@@ -532,8 +536,8 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         let acceptedAfterRebind = await f.scope.stream.applyReroutedStreamResult(staleResult, to: command)
         XCTAssertFalse(acceptedAfterRebind)
         XCTAssertEqual(target.items.map(\.text), acceptedText)
-        let reboundCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
-            tabID: target.tabID, binding: try XCTUnwrap(target.persistentSessionBindingIdentity),
+        let reboundCommand = try AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: target.tabID, binding: XCTUnwrap(target.persistentSessionBindingIdentity),
             runID: targetRunID, runAttemptID: reboundOwner.attemptID
         )
 
@@ -551,8 +555,8 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertTrue(recycled.items.isEmpty)
         XCTAssertEqual(target.items.map(\.text), acceptedText)
 
-        let recycledCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
-            tabID: recycled.tabID, binding: try XCTUnwrap(recycled.persistentSessionBindingIdentity),
+        let recycledCommand = try AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: recycled.tabID, binding: XCTUnwrap(recycled.persistentSessionBindingIdentity),
             runID: targetRunID, runAttemptID: recycledOwner.attemptID
         )
         let acceptedBeforeRelease = await f.scope.stream.applyReroutedStreamResult(.init(type: "final_content", text: "before release"), to: recycledCommand)
@@ -567,15 +571,14 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
     }
 
     nonisolated func testStreamToolMailboxAndTerminalCommitProceedWhileMainThreadIsBlocked() async throws {
-        let sessionRunsOnMainActor = true
-        try XCTSkipIf(sessionRunsOnMainActor, "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor.")
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let mainBlocked = DispatchSemaphore(value: 0)
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
         DispatchQueue.main.async {
             mainBlocked.signal()
-            releaseMain.wait()
+            XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
         }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -586,7 +589,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         try await runOffMainStreamToolMailboxAndBarrierScenario()
     }
 
-    @MainActor
+    @AgentSessionActor
     private func runOffMainStreamToolMailboxAndBarrierScenario() async throws {
         let f = Fixture()
         let session = f.session
@@ -598,13 +601,13 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         )
         XCTAssertEqual(session.items.map(\.text), ["off-main stream"])
 
-        @MainActor final class ToolTrace {
+        @AgentSessionActor final class ToolTrace {
             var events: [String] = []
         }
         let trace = ToolTrace()
         let mailbox = AgentToolEventDeliveryMailbox()
-        let called: @MainActor @Sendable () -> Void = { trace.events.append("called") }
-        let completed: @MainActor @Sendable () -> Void = { trace.events.append("completed") }
+        let called: @AgentSessionActor @Sendable () -> Void = { trace.events.append("called") }
+        let completed: @AgentSessionActor @Sendable () -> Void = { trace.events.append("completed") }
         mailbox.enqueue { await called() }
         mailbox.enqueue { await completed() }
         await mailbox.waitUntilIdle()
@@ -669,7 +672,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         }
     }
 
-    func testToolHooksCannotRefreshOrSaveARecycledTabAndStillFinalizeExactTranscript() {
+    func testToolHooksCannotRefreshOrSaveARecycledTabAndStillFinalizeExactTranscript() async {
         let f = Fixture()
         let hooks = f.scope.stream.makeToolTrackingHooks()
         let successor = AgentTabSession(tabID: f.session.tabID)
@@ -690,7 +693,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertTrue(successor.items.isEmpty)
     }
 
-    func testRuntimePublishesAssistantRevisionAndDerivedFinalizationOnce() {
+    func testRuntimePublishesAssistantRevisionAndDerivedFinalizationOnce() async {
         let f = Fixture()
         var assistantPublications: [(Int, UInt64)] = []
         var derivedPublications = 0
@@ -718,7 +721,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertEqual(derivedPublications, 1, "An already finalized tool must not republish derived state")
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Fixture {
         let store = AgentSessionRuntimeStore()
         let scope: AgentSessionRuntimeStore.Scope
@@ -736,7 +739,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionMCPRuntimeTests: XCTestCase {
     func testRecoveredEpochCancellationIsInstalledBeforeControlPublication() async throws {
         for refusal in ["cancel", "retire", "replacement", "installed"] {
@@ -1476,7 +1479,7 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
         return fixture
     }
 
-    @MainActor
+    @AgentSessionActor
     private struct Fixture {
         let scope: AgentSessionRuntimeStore.Scope
         let session: AgentTabSession
@@ -1510,7 +1513,7 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionInteractionRuntimeTests: XCTestCase {
     func testCancelledClaudeInterruptLeavesLaterApprovalsAnswerable() async {
         let session = AgentTabSession(tabID: UUID())
@@ -1526,7 +1529,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         session.runState = .waitingForApproval
         let started = expectation(description: "First provider cancel suspended")
         let (gate, release) = AsyncStream<Void>.makeStream()
-        let interrupt = Task { @MainActor in
+        let interrupt = Task { @AgentSessionActor in
             var submitted: [String] = []
             let finished = await ClaudeAgentModeCoordinator.cancelApprovalsForInterrupt(
                 session: session, listener: nil, isCurrent: { !Task.isCancelled }, changed: {},
@@ -1610,7 +1613,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
                 try await runtime.askUser(command: command, interaction: interaction)
             }
         }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             task.cancel()
             _ = await task.result
         }
@@ -1651,7 +1654,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
                 try await runtime.askUser(command: command, interaction: interaction)
             }
         }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             task.cancel()
             _ = await task.result
         }
@@ -1687,7 +1690,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
             let installed = expectation(description: "Original question installed: \(drift)")
             let attachment = observeQuestionInstallation(scope: scope, session: session, installed: installed)
             let task = Task { try await runtime.askUser(command: command, interaction: question) }
-            addTeardownBlock { @MainActor in
+            addTeardownBlock { @AgentSessionActor in
                 task.cancel()
                 _ = await task.result
                 scope.submissions.release(claim)
@@ -1709,7 +1712,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
                 let successorInstalled = expectation(description: "Successor question installed")
                 let successorAttachment = observeQuestionInstallation(scope: scope, session: successor, installed: successorInstalled)
                 let successorTask = Task { try await runtime.askUser(command: successorCommand, interaction: successorQuestion) }
-                addTeardownBlock { @MainActor in
+                addTeardownBlock { @AgentSessionActor in
                     successorTask.cancel()
                     _ = await successorTask.result
                     await runtime.drainPendingEffects(for: successor)
@@ -2067,15 +2070,18 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
     }
 
     func testRetainedInteractionRuntimeDoesNotRetainProviderCommandOwnersThroughTerminalHooks() async throws {
-        var viewModel: AgentModeViewModel? = AgentModeViewModel(
-            testWindowID: -1406, testWorkspacePath: nil, shouldManageCodexTooling: false,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                fatalError("Composing terminal hooks must not launch a provider")
-            }
-        )
-        _ = viewModel?.runService
-        let runtime = try XCTUnwrap(viewModel?.interactionRuntime)
-        weak let codex = viewModel?.codexCoordinator
+        var viewModel: AgentModeViewModel? = await MainActor.run {
+            AgentModeViewModel(
+                testWindowID: -1406, testWorkspacePath: nil, shouldManageCodexTooling: false,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    fatalError("Composing terminal hooks must not launch a provider")
+                }
+            )
+        }
+        await viewModel?.test_ensureRuntimeBootstrapped()
+        _ = viewModel?.test_execution
+        let runtime = try XCTUnwrap(viewModel?.test_interactions)
+        weak let codex = viewModel?.test_runtimeHost.codexCoordinator
         weak let claude = runtime.claudeCommands
         XCTAssertNotNil(codex)
         XCTAssertNotNil(claude)
@@ -2635,7 +2641,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let runtime = scope.interactions(routeID: 42, approvalStore: approvals)
         let gate = TestReleaseFence()
         runtime.test_beforeApprovalSyncCommit = { await gate.enterAndWait() }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             other.replaceSessions([:])
             runtime.test_beforeApprovalSyncCommit = nil
@@ -2667,7 +2673,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         await runtime.drainPendingEffects(for: session)
         let gate = TestReleaseFence()
         runtime.test_beforeApprovalSyncCommit = { await gate.enterAndWait() }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             runtime.test_beforeApprovalSyncCommit = nil
             await runtime.teardownApprovalSync(for: session, cleanupScope: true)
@@ -2697,7 +2703,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let runtime = scope.interactions(routeID: 42, approvalStore: store)
         let gate = TestReleaseFence()
         runtime.test_beforeApprovalSyncCommit = { await gate.enterAndWait() }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             runtime.test_beforeApprovalSyncCommit = nil
             await runtime.teardownApprovalSync(for: session, cleanupScope: true)
@@ -2725,7 +2731,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let runtime = scope.interactions(routeID: 42, approvalStore: store)
         let gate = TestReleaseFence()
         runtime.test_beforeApprovalSnapshot = { await gate.enterAndWait() }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             runtime.test_beforeApprovalSnapshot = nil
             await runtime.teardownApprovalSync(for: session, cleanupScope: true)
@@ -2755,7 +2761,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         await runtime.drainPendingEffects(for: session)
         let gate = TestReleaseFence()
         runtime.test_beforeAutoEditWrite = { await gate.enterAndWait() }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             runtime.test_beforeAutoEditWrite = nil
             await runtime.teardownApprovalSync(for: session, cleanupScope: true)
@@ -2798,7 +2804,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         }
         let successor = AgentTabSession(tabID: original.tabID)
         successor.autoEditEnabled = false
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             runtime.test_beforeApprovalSyncCleanup = nil
             await teardown.value
@@ -2851,7 +2857,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         session.cancelEphemeralRuntimeState()
         XCTAssertNil(session.applyEditsApprovalSubscriptionTask)
         let teardown = Task { await runtime.teardownApprovalSync(for: session, cleanupScope: true) }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             releaseListener?.resume()
             releaseListener = nil
             await teardown.value
@@ -2886,13 +2892,15 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let store = ApplyEditsApprovalStore()
         let runtime = scope.interactions(routeID: 42, approvalStore: store)
         let subscribed = expectation(description: "Initial approval projection")
-        var refreshes = 0
+        var projections = 0
         let attachment = scope.presentation.attach(session, sink: .init(
             activityChanged: { _, _ in },
-            refresh: { _, _, _ in refreshes += 1
-                if refreshes == 1 { subscribed.fulfill() }
-            },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
+            refresh: { _, _, _ in },
+            turnComplete: { _ in }, turnFailed: { _, _ in },
+            permissions: { _ in
+                projections += 1
+                if projections == 1 { subscribed.fulfill() }
+            }
         ))
         runtime.ensureApprovalSync(for: session)
         await fulfillment(of: [subscribed], timeout: 5)
@@ -2913,7 +2921,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         await store.cleanupScope(runtime.approvalScope(for: replacement))
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Observer: AgentRunInteractionStateObserving {
         var reasons: [AgentRunInteractionStateChangeReason] = []
         func runInteractionStateChanged(for session: AgentTabSession, reason: AgentRunInteractionStateChangeReason) {
@@ -2922,7 +2930,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
     #if DEBUG
         func testLateCommandOutputCannotChangeAnotherInvocationAfterTrimming() async throws {
@@ -2941,7 +2949,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
                 let controller = CodexNativeSessionController(
                     client: CodexAppServerClient(), runID: UUID(), tabID: session.tabID, windowID: -1, workspacePaths: .uniform(nil)
                 )
-                await controller.test_installThreadState(threadID: "chat", authoritativeTurnID: "old", routingTurnID: "old")
+                controller.test_installThreadState(threadID: "chat", authoritativeTurnID: "old", routingTurnID: "old")
                 if let processID {
                     await controller.test_handleNotification(method: "codex/event/exec_command_end", params: [
                         "threadId": .string("chat"), "call_id": .string(old.uuidString), "exit_code": .number(1)
@@ -2989,7 +2997,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             }
         }
 
-        func testLiveCommandKeepsLastOutputAndFinishesAfterTrimming() throws {
+        func testLiveCommandKeepsLastOutputAndFinishesAfterTrimming() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3017,7 +3025,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
         }
 
-        func testPollingAndWritingToStdinStillTargetTheOriginalCommand() throws {
+        func testPollingAndWritingToStdinStillTargetTheOriginalCommand() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3044,7 +3052,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             }
         }
 
-        func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() {
+        func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() async {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3075,7 +3083,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             XCTAssertLessThanOrEqual(added, 30, "An update must parse its own text, not the 50 finished commands")
         }
 
-        func testLiveCommandUpdatesReadAnEarlierCommandAgainOnlyAfterItChanges() throws {
+        func testLiveCommandUpdatesReadAnEarlierCommandAgainOnlyAfterItChanges() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3129,7 +3137,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             }
         }
 
-        func testACommandSearchByArgumentsReadsNoOutputAndForgetsRemovedRows() {
+        func testACommandSearchByArgumentsReadsNoOutputAndForgetsRemovedRows() async {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3193,7 +3201,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         await session.codexController?.shutdown()
     }
 
-    func testQueuedApprovalMatchingNewTurnReplacesStaleHead() {
+    func testQueuedApprovalMatchingNewTurnReplacesStaleHead() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let coordinator = makeCoordinator(scope: scope)
         let session = AgentTabSession(tabID: UUID())
@@ -3222,39 +3230,57 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         XCTAssertTrue(session.pendingApprovals.isEmpty)
     }
 
+    @MainActor
     func testProductionAttachmentPublishesNativeEffectsButRejectsRecycledTab() async {
         let viewModel = AgentModeViewModel(
             testWindowID: -902, testWorkspacePath: nil, shouldManageCodexTooling: false,
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("Event handling must not launch a controller") }
         )
-        let coordinator = viewModel.test_codexCoordinator
-        let predecessor = viewModel.session(for: UUID())
-        predecessor.selectedAgent = .codexExec
-        predecessor.codexConversationID = "presentation-thread"
-        predecessor.codexController = LifecycleNoopCodexController(recorder: LifecycleRecorder())
-        predecessor.installRunID(UUID())
-        _ = predecessor.beginRunAttempt(source: "test.runtime.presentation")
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let coordinator = await AgentSessionActor.run { viewModel.test_runtimeHost.codexCoordinator }
+        let predecessor = await viewModel.session(for: UUID())
+        let predecessorTabID = await AgentSessionActor.run {
+            predecessor.selectedAgent = .codexExec
+            predecessor.codexConversationID = "presentation-thread"
+            predecessor.codexController = LifecycleNoopCodexController(recorder: LifecycleRecorder())
+            predecessor.installRunID(UUID())
+            _ = predecessor.beginRunAttempt(source: "test.runtime.presentation")
+            return predecessor.tabID
+        }
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-one"), session: predecessor)
-        XCTAssertTrue(viewModel.tabsWithActiveAgentRun.contains(predecessor.tabID))
+        viewModel.test_drainPendingPresentationCallbacks()
+        XCTAssertTrue(viewModel.tabsWithActiveAgentRun.contains(predecessorTabID))
         viewModel.test_flushPendingUIRefresh()
         await coordinator.test_handleCodexNativeEvent(.tokenUsage(.init(modelContextWindow: 200_000, lastTotalTokens: 1200, totalTotalTokens: 1200)), session: predecessor)
-        XCTAssertEqual(viewModel.test_pendingUIRefreshScopes(for: predecessor.tabID), [.runtimeMetrics])
-        XCTAssertEqual(predecessor.contextUsageSnapshot?.used, 1200)
+        XCTAssertEqual(viewModel.test_pendingUIRefreshScopes(for: predecessorTabID), [.runtimeMetrics])
+        let initialUsed = await AgentSessionActor.run { predecessor.contextUsageSnapshot?.used }
+        XCTAssertEqual(initialUsed, 1200)
 
         viewModel.setAgentRunActive(predecessor, isActive: false)
-        viewModel.removePendingUIRefresh(for: predecessor.tabID)
-        let replacement = AgentTabSession(tabID: predecessor.tabID)
-        viewModel.test_installLiveSession(replacement)
+        viewModel.removePendingUIRefresh(for: predecessorTabID)
+        let replacement = await AgentSessionActor.run { AgentTabSession(tabID: predecessorTabID) }
+        await viewModel.test_installLiveSession(replacement)
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-one"), session: predecessor)
         await coordinator.test_handleCodexNativeEvent(.tokenUsage(.init(modelContextWindow: 200_000, lastTotalTokens: 7200, totalTotalTokens: 7200)), session: predecessor)
-        XCTAssertEqual(predecessor.contextUsageSnapshot?.used, 7200)
-        XCTAssertNotNil(predecessor.activeAgentRunStartedAt, "Originating runtime state remains independent of the replacement UI")
-        XCTAssertFalse(viewModel.tabsWithActiveAgentRun.contains(replacement.tabID))
-        XCTAssertEqual(viewModel.test_pendingUIRefreshScopes(for: replacement.tabID), [])
-        XCTAssertNil(replacement.contextUsageSnapshot)
-        XCTAssertNil(replacement.activeAgentRunStartedAt)
-        await predecessor.codexController?.shutdown()
+        viewModel.test_drainPendingPresentationCallbacks()
+        let (finalUsed, predecessorStartedAt, replacementUsed, replacementStartedAt) = await AgentSessionActor.run {
+            (predecessor.contextUsageSnapshot?.used, predecessor.activeAgentRunStartedAt, replacement.contextUsageSnapshot?.used, replacement.activeAgentRunStartedAt)
+        }
+        XCTAssertEqual(finalUsed, 7200)
+        XCTAssertNotNil(predecessorStartedAt, "Originating runtime state remains independent of the replacement UI")
+        XCTAssertFalse(viewModel.tabsWithActiveAgentRun.contains(predecessorTabID))
+        XCTAssertEqual(viewModel.test_pendingUIRefreshScopes(for: predecessorTabID), [])
+        XCTAssertNil(replacementUsed)
+        XCTAssertNil(replacementStartedAt)
+        let controller = await AgentSessionActor.run { predecessor.codexController }
+        await controller?.shutdown()
         await viewModel.test_retireAndCancelFixture()
+    }
+
+    private struct TestCodexHookApprovalSettings: CodexHookApprovalSettingsProviding {
+        func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+            GlobalSettingsStore.sharedSessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+        }
     }
 
     private func makeCoordinator(scope: AgentSessionRuntimeStore.Scope) -> CodexAgentModeCoordinator {
@@ -3262,7 +3288,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             windowID: -901, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Event handling must not launch a controller") },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+            shouldManageCodexTooling: false, codexHookApprovalSettings: TestCodexHookApprovalSettings()
         )
         coordinator.installUsageRuntime(scope.usage)
         coordinator.installPresentationRuntime(scope.presentation)
@@ -3270,9 +3296,9 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionHandoffRuntimeTests: XCTestCase {
-    func testWindowFreeRecoveryRetainsExactScopeAndDoesNotOverwriteAnotherPreparation() throws {
+    func testWindowFreeRecoveryRetainsExactScopeAndDoesNotOverwriteAnotherPreparation() async throws {
         var scope: AgentSessionRuntimeStore.Scope? = AgentSessionRuntimeStore().makeScope()
         weak let weakScope = scope
         let session = AgentTabSession(tabID: UUID())
@@ -3294,7 +3320,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         withExtendedLifetime(second) { XCTAssertNotNil(weakScope) }
     }
 
-    func testRecoveryRefusesChangedIncarnationsInputsAndHandoffABA() throws {
+    func testRecoveryRefusesChangedIncarnationsInputsAndHandoffABA() async throws {
         enum Mutation: CaseIterable { case rebind, replace, stop, retirement, handoff, handoffABA }
         for mutation in Mutation.allCases {
             let scope = AgentSessionRuntimeStore().makeScope()
@@ -3357,7 +3383,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         XCTAssertNil(weakScope, "The finished request must release its scope")
     }
 
-    func testCutoffSnapshotSurvivesLaterRowsAndModelOnlyChangeAndAdmissionIsLazy() throws {
+    func testCutoffSnapshotSurvivesLaterRowsAndModelOnlyChangeAndAdmissionIsLazy() async throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -3414,7 +3440,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         await controller.shutdown()
     }
 
-    func testConsumptionKeepsFailureMarkerAndCannotTouchRecycledTab() {
+    func testConsumptionKeepsFailureMarkerAndCannotTouchRecycledTab() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -3533,12 +3559,12 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentProviderResponseCommandTests: XCTestCase {
     private enum Kind: CaseIterable {
         case approval, permissions, elicitation, userInput
 
-        @MainActor
+        @AgentSessionActor
         func install(on session: AgentTabSession, receipt: CodexServerRequestReceipt = .fixture(.int(1)), id: UUID? = UUID()) -> UUID {
             switch self {
             case .approval:
@@ -3553,7 +3579,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
             return pendingID(on: session)!
         }
 
-        @MainActor
+        @AgentSessionActor
         func pendingID(on session: AgentTabSession) -> UUID? {
             switch self {
             case .approval: session.pendingApproval?.id
@@ -3563,7 +3589,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
             }
         }
 
-        @MainActor
+        @AgentSessionActor
         func submit(_ runtime: AgentSessionInteractionRuntime, command: AgentSessionRuntimeStore.Command, id: UUID) -> Bool {
             switch self {
             case .approval: runtime.submitApprovalDecision(command: command, requestID: id, decision: .cancel)
@@ -3715,7 +3741,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
         }
     }
 
-    func testMissingProviderDoesNotAcknowledgePermissionsOrElicitation() throws {
+    func testMissingProviderDoesNotAcknowledgePermissionsOrElicitation() async throws {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
         let session = install(in: scope)
@@ -3805,7 +3831,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
 }
 
 final class AgentSessionInteractionsOffMainTests: XCTestCase {
-    private struct OffMainOutcome: Sendable {
+    private struct OffMainOutcome {
         let answer: [String]
         let descriptorKind: AgentPendingInteractionKind?
         let snapshotSessionName: String?
@@ -3813,7 +3839,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         let extractedTaggedPaths: [String]
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func makeBoundSession(
         in scope: AgentSessionRuntimeStore.Scope,
         workspaceID: UUID = UUID(),
@@ -3828,7 +3854,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         return session
     }
 
-    @MainActor
+    @AgentSessionActor
     func testValueSuppliedFactsDriveInteractionsMCPAndPromptProtectionWithoutViewModel() async throws {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
@@ -3899,8 +3925,8 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         XCTAssertEqual(snapshot.parentIsWorktreeBound, true)
     }
 
-    @MainActor
-    func testApprovalCardsAndPromptProtectionInvariantsStayIntact() {
+    @AgentSessionActor
+    func testApprovalCardsAndPromptProtectionInvariantsStayIntact() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = Self.makeBoundSession(in: scope)
         let interactions = scope.interactions(routeID: 72, approvalStore: ApplyEditsApprovalStore())
@@ -3936,14 +3962,9 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         XCTAssertEqual(interactions.pendingInteraction(for: session).manualOnlyReason, .hookApproval)
     }
 
-    /// Blocked-main readiness check for W2-D. Skipped until W4 switches session runtimes
-    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
-    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    /// Main stays blocked until the scenario has finished.
     func testInteractionsMCPAndProviderInputCompleteWithMainThreadBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
@@ -3951,7 +3972,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 entered.resume()
-                _ = releaseMain.wait(timeout: .now() + 5)
+                XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
             }
         }
 
@@ -3966,7 +3987,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         XCTAssertEqual(outcome.extractedTaggedPaths, ["Sources/App.swift"])
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func runOffMainInteractionScenario() async throws -> OffMainOutcome {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
@@ -4048,7 +4069,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
 }
 
 final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
-    private struct OffMainOutcome: Sendable {
+    private struct OffMainOutcome {
         let bannerHasDelivery: Bool
         let bannerIsUnconfirmed: Bool
         let destinationAgentRaw: String
@@ -4058,14 +4079,9 @@ final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
         let untouchedBeforeMessage: Bool
     }
 
-    /// Blocked-main readiness check for W3-C. Skipped until W4 switches session runtimes
-    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
-    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    /// Main stays blocked until the scenario has finished.
     func testHandoffWorktreeAndAdministrationCommandsCompleteWithMainThreadBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
@@ -4073,7 +4089,7 @@ final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 entered.resume()
-                _ = releaseMain.wait(timeout: .now() + 5)
+                XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
             }
         }
 
@@ -4090,7 +4106,7 @@ final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
         XCTAssertTrue(outcome.untouchedBeforeMessage)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func runOffMainHandoffWorktreeAdminScenario() async throws -> OffMainOutcome {
         let scope = AgentSessionRuntimeStore().makeScope()
         let tabID = UUID()

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -25,11 +26,13 @@ import RepoPromptDomainRuntime
 /// label. ACP carries no verified compaction signal, so the status/system hooks are no-ops; a
 /// post-compaction usage report self-corrects the figure. Providers that emit neither signal
 /// keep a nil snapshot and report unknown.
-@MainActor
+@AgentSessionActor
 final class ACPContextUsageEstimator: ContextUsageEstimating {
     /// Representative kind only — one shared instance serves every ACP provider because all
     /// per-session state lives on the session.
     let agent: AgentProviderKind = .devin
+
+    nonisolated init() {}
 
     /// The epoch a live occupancy report belongs to — the same fields that reset the session's
     /// vouches, so a marker cannot extend a report into an epoch it was not made in.

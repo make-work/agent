@@ -494,7 +494,7 @@ final class ClaudeSDKNDJSONTranslatorTests: XCTestCase {
         }
     }
 
-    func testRoutineTelemetryIsRecognizedOnlyByExactTypeSubtypeAndShape() throws {
+    func testRoutineTelemetryIsRecognizedOnlyByExactTypeSubtypeAndShape() {
         let input = UUID().uuidString
         let cases: [(wire: String, type: String, kind: String?)] = [
             (#"{"type":"command_lifecycle","command_uuid":"\#(input)","state":"queued"}"#, "transport_activity", nil),

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -16,7 +17,7 @@ import RepoPromptDomainRuntime
 /// The card model is shared with other operations and the user UI, so the adoptee/descendant layout
 /// is recorded here when the adopt handler builds the card items, keyed by grantee, idempotency key,
 /// and the exact item set. Without a recorded layout no item IDs are rendered at all.
-@MainActor
+@AgentSessionActor
 enum SessionAdminAdoptCardProjection {
     struct Layout: Equatable {
         /// Adoptees in card order, each with its descendants (sessions that move with it).

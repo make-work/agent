@@ -5,7 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-private struct PeriodicReconcileGate: Sendable {
+private struct PeriodicReconcileGate {
     var cancelled = false
     var scheduledToken: UUID?
     var task: Task<Void, Never>?
@@ -89,8 +89,8 @@ extension AgentSessionLinkExecutionRuntime {
                             return !state.cancelled
                         }
                         guard active, !Task.isCancelled,
-                              let self, let session, self.sessions[endpoint.tabID] === session else { return }
-                        self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+                              let self, let session, sessions[endpoint.tabID] === session else { return }
+                        agentSessionLinkReconcilePeriodicWake(for: endpoint)
                     }
                     let cancelNow = gate.withLock { state -> Bool in
                         guard !state.cancelled else { return true }

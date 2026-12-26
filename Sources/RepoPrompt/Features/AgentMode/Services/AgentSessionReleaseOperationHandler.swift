@@ -1,12 +1,13 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Read + unlink access to oversight links. Unlink always goes through the bridge's
 /// `stopMonitorLink`, so the link authority stays the sole owner of link lifecycle (and the durable
 /// intent removal and Auto-wake target cleanup that path performs).
-@MainActor
+@AgentSessionActor
 protocol AgentSessionLinkReleasing: AnyObject {
     func oversightInventory() async -> (
         live: [DomainAgentSessionLinkInventoryItem],
@@ -14,10 +15,10 @@ protocol AgentSessionLinkReleasing: AnyObject {
     )
     /// Links of this session that have ended although their removal is not saved.
     func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent]
-    func stopLink(_ item: DomainAgentSessionLinkInventoryItem, isStillAuthorized: @escaping @MainActor () -> Bool) async -> AgentMonitorStopOutcome
+    func stopLink(_ item: DomainAgentSessionLinkInventoryItem, isStillAuthorized: @escaping @AgentSessionActor () -> Bool) async -> AgentMonitorStopOutcome
 }
 
-@MainActor
+@AgentSessionActor
 final class BridgeAgentSessionLinkReleaser: AgentSessionLinkReleasing {
     func oversightInventory() async -> (
         live: [DomainAgentSessionLinkInventoryItem],
@@ -30,7 +31,7 @@ final class BridgeAgentSessionLinkReleaser: AgentSessionLinkReleasing {
         await AgentSessionLinkRuntimeBridge.shared.unsavedRemovals(touching: sessionID)
     }
 
-    func stopLink(_ item: DomainAgentSessionLinkInventoryItem, isStillAuthorized: @escaping @MainActor () -> Bool) async -> AgentMonitorStopOutcome {
+    func stopLink(_ item: DomainAgentSessionLinkInventoryItem, isStillAuthorized: @escaping @AgentSessionActor () -> Bool) async -> AgentMonitorStopOutcome {
         await AgentSessionLinkRuntimeBridge.shared.stopMonitorLink(
             observerSessionID: item.observerSessionID,
             targetSessionID: item.targetSessionID,
@@ -48,24 +49,24 @@ final class BridgeAgentSessionLinkReleaser: AgentSessionLinkReleasing {
 /// among its members and never reaches past them. Auto-wake for an unlinked pair is cleared by the
 /// Stop path itself; the observer's Auto-wake preference is inert once it oversees nothing.
 /// Durable intents with no live link are reported, never removed here.
-@MainActor
+@AgentSessionActor
 final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOperationHandler {
     let operations: Set<DomainAgentSessionTargetOperation> = [.adminRelease, .adminRetire]
 
     private let backend: any AgentSessionOrganizingBackend
     private let links: any AgentSessionLinkReleasing
-    private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
+    private let isLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool
     /// Whether a session is a member of the scope (and every ancestor of an attenuated scope).
-    private let isMember: @MainActor (UUID, DomainDelegationScopeRecord) -> Bool
+    private let isMember: @AgentSessionActor (UUID, DomainDelegationScopeRecord) -> Bool
     /// Whether the scope is still live and its whole chain holds `control`.
-    private let holdsControl: @MainActor (DomainDelegationScopeRecord) -> Bool
+    private let holdsControl: @AgentSessionActor (DomainDelegationScopeRecord) -> Bool
 
     init(
         backend: any AgentSessionOrganizingBackend,
         links: any AgentSessionLinkReleasing,
-        isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
-        isMember: @escaping @MainActor (UUID, DomainDelegationScopeRecord) -> Bool,
-        holdsControl: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool
+        isLeaseCurrent: @escaping @AgentSessionActor (DomainDelegationScopeLease) -> Bool,
+        isMember: @escaping @AgentSessionActor (UUID, DomainDelegationScopeRecord) -> Bool,
+        holdsControl: @escaping @AgentSessionActor (DomainDelegationScopeRecord) -> Bool
     ) {
         self.backend = backend
         self.links = links

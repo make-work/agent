@@ -26,17 +26,21 @@ struct AgentComposerActions {
         case rejected(AgentSessionComposerSubmitClaimRejection)
     }
 
-    var queueMessage: (AgentComposerSubmitTarget, String, AgentQueuedComposerTurn.Delivery) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
-    var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
-    var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
+    /// Takes the text at once. False leaves it in the editor, which shows a chat that this tab no longer has.
+    var queueMessage: (
+        _ target: AgentComposerSubmitTarget, _ text: String, _ acknowledgedSequence: UInt64
+    ) -> Bool = { _, _, _ in false }
+    var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) async -> Bool = { _, _ in false }
+    var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) async -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
     let storeDraft: (_ tabID: UUID, _ text: String, _ acknowledgedSequence: UInt64) -> Void
     let loadDraft: (_ tabID: UUID) -> AgentComposerDraftSnapshot
-    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String) -> Submission
+    /// `waits` says that Return has to wait for the agent.
+    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String, _ acknowledgedSequence: UInt64, _ waits: Bool) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
-    var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
-    let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
+    /// The result holds messages back from its call on, until its task has read the files.
+    let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) -> Task<Void, Never>)?
     var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let commitTaggedFile: (_ tabID: UUID, _ suggestion: MentionSuggestion, _ displayName: String) -> Void

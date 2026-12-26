@@ -158,7 +158,7 @@ final class AgentTranscriptNoopConclusionFoldingTests: XCTestCase {
         XCTAssertFalse((localProjection.workingRows + localProjection.archivedRows).contains { $0.text == "[rp:noop]" })
     }
 
-    func testLaterRealAnswerSupersedesPreservedConclusionAndOrdinaryToolTailStaysNil() throws {
+    func testLaterRealAnswerSupersedesPreservedConclusionAndOrdinaryToolTailStaysNil() {
         let request = AgentChatItem(id: UUID(), timestamp: Date(timeIntervalSince1970: 1), kind: .user, text: "Run", sequenceIndex: 0)
         let first = AgentChatItem(id: UUID(), timestamp: Date(timeIntervalSince1970: 2), kind: .assistant, text: "Build 79 is out.", sequenceIndex: 1)
         let noop = AgentChatItem(id: UUID(), timestamp: Date(timeIntervalSince1970: 3), kind: .assistant, text: "[rp:noop]", sequenceIndex: 2)

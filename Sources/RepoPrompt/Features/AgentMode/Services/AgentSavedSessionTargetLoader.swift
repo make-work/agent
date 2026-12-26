@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 
 /// Exact saved-carrier lookup, independent of window/prompt/workspace view models.
 /// The result is evidence, not a writer or permission. The host revalidates it at
 /// mutation admission and supplies live metadata without retaining a census across IO.
-@MainActor
+@AgentSessionActor
 enum AgentSavedSessionTargetLoader {
     enum Failure: Error, Equatable {
         case missing, ambiguous, changed, unreadable, catalogIncomplete, providerSettingsUnavailable
@@ -67,10 +68,10 @@ enum AgentSavedSessionTargetLoader {
         sessionID: UUID,
         workspaces: [WorkspaceModel],
         readRecord: (UUID, WorkspaceModel) async throws -> AgentSessionMetadataRecord?,
-        currentMetadata: (UUID) -> LiveMetadata?,
-        currentWorkspace: (UUID) -> WorkspaceModel?,
-        isAvailable: () -> Bool,
-        isCurrent: (Target) -> Bool
+        currentMetadata: @AgentSessionActor (UUID) -> LiveMetadata?,
+        currentWorkspace: @AgentSessionActor (UUID) -> WorkspaceModel?,
+        isAvailable: @AgentSessionActor () -> Bool,
+        isCurrent: @AgentSessionActor (Target) -> Bool
     ) async -> Result<Target, Failure> {
         guard !Task.isCancelled else { return .failure(.changed) }
         guard isAvailable() else { return .failure(.missing) }

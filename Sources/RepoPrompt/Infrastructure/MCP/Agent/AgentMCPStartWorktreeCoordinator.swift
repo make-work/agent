@@ -81,7 +81,7 @@ struct AgentMCPStartWorktreeCoordinator {
         let logicalRoot: WorkspaceRootRef
     }
 
-    let operationName: String
+    nonisolated let operationName: String
     let vcsService: VCSService
     let gitTargetResolver: GitRepoTargetResolver
     private let transitionObserver: TransitionObserver?
@@ -104,11 +104,19 @@ struct AgentMCPStartWorktreeCoordinator {
         self.startupPhaseEventSink = startupPhaseEventSink
     }
 
-    func containsArguments(_ args: [String: Value]) -> Bool {
+    nonisolated static func containsArguments(_ args: [String: Value]) -> Bool {
         Request.argumentKeys.contains { args[$0] != nil }
     }
 
-    func parseRequest(args: [String: Value]) throws -> Request {
+    nonisolated func containsArguments(_ args: [String: Value]) -> Bool {
+        Self.containsArguments(args)
+    }
+
+    nonisolated func parseRequest(args: [String: Value]) throws -> Request {
+        try Self.parseRequest(args: args, operationName: operationName)
+    }
+
+    nonisolated static func parseRequest(args: [String: Value], operationName: String) throws -> Request {
         let worktree = AgentMCPToolHelpers.normalizedString(args["worktree"])
         let worktreeID = AgentMCPToolHelpers.normalizedString(args["worktree_id"])
         let create = AgentMCPToolHelpers.parseBool(args["worktree_create"]) ?? false
@@ -131,7 +139,7 @@ struct AgentMCPStartWorktreeCoordinator {
         if let color, !GlobalSettingsStore.isValidWorktreeColorHex(color) {
             throw MCPError.invalidParams("worktree_color must be a valid #RRGGBB value.")
         }
-        let path = try explicitWorktreePath(from: args["worktree_path"])
+        let path = try explicitWorktreePath(from: args["worktree_path"], operationName: operationName)
         let selector: String? = if let worktreeID {
             "@id:\(worktreeID)"
         } else {
@@ -198,7 +206,7 @@ struct AgentMCPStartWorktreeCoordinator {
         let files = targetWindow.promptManager.workspaceFileContextStore
         let authority = PreparationTarget(
             sessionID: targetSessionID, files: files,
-            requireCurrent: { try agentModeVM.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: expectedWorkspaceID) },
+            requireCurrent: { try await agentModeVM.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: expectedWorkspaceID) },
             roots: {
                 guard let workspace = targetWindow.workspaceManager.workspace(withID: expectedWorkspaceID) else {
                     throw MCPError.invalidParams("The captured workspace is no longer available for \(operationName) worktree binding.")
@@ -488,7 +496,7 @@ struct AgentMCPStartWorktreeCoordinator {
         )
     }
 
-    private func parseOptionalBool(_ value: Value?, name: String) throws -> Bool? {
+    private nonisolated static func parseOptionalBool(_ value: Value?, name: String) throws -> Bool? {
         guard let value else { return nil }
         switch value {
         case .null:
@@ -852,7 +860,7 @@ struct AgentMCPStartWorktreeCoordinator {
         return ordered
     }
 
-    private func explicitWorktreePath(from value: Value?) throws -> URL? {
+    private nonisolated static func explicitWorktreePath(from value: Value?, operationName: String) throws -> URL? {
         guard let raw = AgentMCPToolHelpers.normalizedString(value) else { return nil }
         let expanded = (raw as NSString).expandingTildeInPath
         let standardized = (expanded as NSString).standardizingPath

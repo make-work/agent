@@ -95,7 +95,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var needsLiveStateRepublish = false
     private(set) var pairingExpiryTask: Task<Void, Never>?
     private var lastPublishedSnapshot: RemoteSnapshot?
-    private var lastIdleInputs: IdlePollInputs?
     private var deferredIdleRefresh = false
     #if DEBUG
         private(set) var test_snapshotBuildCount = 0
@@ -270,7 +269,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         finishLivePublication()
         needsLiveStateRepublish = false
         lastPublishedSnapshot = nil
-        lastIdleInputs = nil
         deferredIdleRefresh = false
         irohGeneration &+= 1
         isStarting = false
@@ -564,6 +562,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private func makeWorkspaceVoiceAccess(
         workspaceID: UUID,
         deviceID: String,
+        bypassRunningCheck: Bool = false,
         isCallAuthorized: @escaping @MainActor () -> Bool
     ) throws -> RemoteWorkspaceVoiceAccess {
         guard let workspace = voiceWindows(workspaceID).first?.workspaceManager.activeWorkspace else {
@@ -580,10 +579,14 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 workspaceScope: workspaceID
             )
         }
-        let liveSessions = { [weak self] in
-            self?.lastPublishedSnapshot?.sessions.filter {
+        // A call can outlast the phone's control connection, when the poll defers snapshots.
+        let liveSessions = { [weak self] () async throws -> [RemoteSessionSummary] in
+            guard let self, await refreshBeforeRemoteRead(bypassRunningCheck: bypassRunningCheck), let lastPublishedSnapshot else {
+                throw RemoteWorkspaceVoiceError.unavailable
+            }
+            return lastPublishedSnapshot.sessions.filter {
                 $0.isLive && UUID(uuidString: $0.workspaceID) == workspaceID
-            } ?? []
+            }
         }
         return RemoteWorkspaceVoiceAccess(
             workspaceID: workspaceID,
@@ -591,9 +594,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             isAuthorized: isAuthorized,
             liveSessions: liveSessions,
             history: { request in
-                try await readService().history(
+                let live = try await liveSessions()
+                return try await readService().history(
                     request,
-                    including: liveSessions().map(RemoteWorkspaceVoiceChatTools.historyEntry(for:))
+                    including: live.map(RemoteWorkspaceVoiceChatTools.historyEntry(for:))
                 )
             },
             transcript: { sessionID, before in
@@ -636,71 +640,9 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         )
     }
 
-    /// Only a disconnected timer tick may defer the catalog and transcript work.
-    /// Preserve every input to run-state selection, including persisted owners
-    /// and the timestamps used to choose between multiple windows.
-    private struct IdlePollInputs: Equatable {
-        struct Run: Equatable {
-            let owner: ObjectIdentifier
-            let sessionID: UUID?
-            let state: AgentSessionRunState
-            let startedAt: Date?
-
-            init(
-                owner: ObjectIdentifier,
-                sessionID: UUID?,
-                state: AgentSessionRunState,
-                startedAt: Date?
-            ) {
-                self.owner = owner
-                self.sessionID = sessionID
-                self.state = state
-                self.startedAt = startedAt
-            }
-
-            @MainActor
-            init(_ session: AgentTabSession) {
-                self.init(
-                    owner: ObjectIdentifier(session),
-                    sessionID: session.activeAgentSessionID,
-                    state: session.runState,
-                    startedAt: session.activeAgentRunStartedAt
-                )
-            }
-        }
-
-        struct Window: Equatable {
-            let windowID: Int
-            let workspaceID: UUID?
-            let index: [UUID: AgentSessionIndexEntry]
-            let live: [UUID: Run]
-        }
-
-        let authorization: RemoteAuthorizationState
-        let windows: [Window]
-        let detached: [UUID: Run]
-    }
-
-    private var mayDeferIdlePoll: Bool {
-        irohDiagnostics.peers.isEmpty && pairingCode == nil && !availabilityController.preventsIdleSleepForActiveRun
-    }
-
-    private func idlePollInputs() -> IdlePollInputs {
-        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let writers = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
-        return IdlePollInputs(
-            authorization: authorizationState,
-            windows: windows.map { window in
-                let agent = window.agentModeViewModel
-                return IdlePollInputs.Window(
-                    windowID: window.windowID,
-                    workspaceID: agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID,
-                    index: agent.sessionIndex,
-                    live: agent.sessions.mapValues { IdlePollInputs.Run($0) }
-                )
-            },
-            detached: Dictionary(uniqueKeysWithValues: writers.map { ($0.sessionID, IdlePollInputs.Run($0.session)) })
-        )
+    /// Only a phone reads snapshots and events, and each read refreshes first.
+    private var mayDeferSnapshot: Bool {
+        irohDiagnostics.peers.isEmpty && pairingCode == nil
     }
 
     /// A peer can bootstrap or replay before the timer notices the connection.
@@ -736,18 +678,22 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     private func startEventPolling() {
         runtimeStoreObserver?.cancel()
-        runtimeStoreObserver = AgentSessionRuntimeStore.shared.writerRunStateChanges
-            .sink { [weak self] _ in
-                guard let self, isRunning else { return }
+        let observerTask = Task { [weak self] in
+            let stream = await AgentSessionRuntimeStore.shared.w25ObserveWriterRunStateChanges()
+            for await _ in stream {
+                guard let self, isRunning else { break }
                 let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-                guard RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: windows) else { return }
+                guard await RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: windows) else { continue }
                 scheduleDetachedObservationPublish()
             }
+        }
+        runtimeStoreObserver = AnyCancellable { observerTask.cancel() }
         eventPollTask?.cancel()
         eventPollTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
-                let pollIntervalNanoseconds: UInt64 = mayDeferIdlePoll ? 3_000_000_000 : 1_000_000_000
+                let isIdle = mayDeferSnapshot && !availabilityController.preventsIdleSleepForActiveRun
+                let pollIntervalNanoseconds: UInt64 = isIdle ? 3_000_000_000 : 1_000_000_000
                 try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
                 guard !Task.isCancelled else { return }
                 refreshPairingStatus()
@@ -786,12 +732,17 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private func publishLiveStateChangesPass(bypassRunningCheck: Bool, timerPoll: Bool) async {
         guard bypassRunningCheck || isRunning else { return }
         let generation = irohGeneration
-        syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
-        let inputs = timerPoll && mayDeferIdlePoll ? idlePollInputs() : nil
-        if let inputs, inputs == lastIdleInputs, let previous = lastPublishedSnapshot {
-            // A live tab is not necessarily the indexed owner. Reuse the same
-            // authoritative sleep decision that the preceding projection made.
-            availabilityController.update(snapshot: previous)
+        let detached = await syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
+        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
+        let hasActiveRun = await AgentSessionRuntimeStore.shared.w25RemoteHasActiveRun(
+            windows: windows.map { (scope: $0.agentModeViewModel.runtimeSessionStore, index: $0.agentModeViewModel.sessionIndex) },
+            detached: detached
+        )
+        guard generation == irohGeneration, !Task.isCancelled else { return }
+        availabilityController.update(hasActiveRun: hasActiveRun)
+        // The first pass builds, so a phone resuming from an older cursor has a baseline. So does a
+        // pass that a phone started waiting for.
+        if timerPoll, mayDeferSnapshot, lastPublishedSnapshot != nil, baselineReaders.isEmpty {
             deferredIdleRefresh = true
             return
         }
@@ -800,10 +751,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         #endif
         let current = await snapshot()
         guard generation == irohGeneration, !Task.isCancelled else { return }
-        availabilityController.update(snapshot: current)
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
-            lastIdleInputs = inputs
             deferredIdleRefresh = false
             return
         }
@@ -921,7 +870,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
         guard generation == irohGeneration, !Task.isCancelled else { return }
         lastPublishedSnapshot = current
-        lastIdleInputs = inputs
         deferredIdleRefresh = false
     }
 
@@ -985,29 +933,43 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         }
     }
 
-    private func syncDetachedSessionObservations(bypassRunningCheck: Bool = false) {
+    private func syncDetachedSessionObservations(
+        bypassRunningCheck: Bool = false
+    ) async -> [RemoteDetachedCanonicalHostResolver.ResolvedWriter] {
         guard bypassRunningCheck || isRunning else {
             detachedSessionObservations.removeAll()
-            return
+            return []
         }
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let detached = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
-        let activeIDs = Set(detached.map { ObjectIdentifier($0.session) })
+        let detached = await RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        guard bypassRunningCheck || isRunning else {
+            detachedSessionObservations.removeAll()
+            return []
+        }
+        let activeIDs = Set(detached.map(\.ownerIdentity))
         detachedSessionObservations = detachedSessionObservations.filter { activeIDs.contains($0.key) }
         for resolved in detached {
-            let session = resolved.session
-            let key = ObjectIdentifier(session)
+            let key = resolved.ownerIdentity
             guard detachedSessionObservations[key] == nil else { continue }
-            detachedSessionObservations[key] = session.stateChangeSignal
-                .merge(with: session.monitorReadinessChangePublisher)
-                .sink { [weak self] _ in
-                    self?.scheduleDetachedObservationPublish()
+            let session = resolved.session
+            let task = Task { [weak self, session] in
+                let stream = await AgentSessionRuntimeStore.shared.w25ObserveDetachedSessionChanges(session: session)
+                for await _ in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    scheduleDetachedObservationPublish()
                 }
+            }
+            detachedSessionObservations[key] = AnyCancellable { task.cancel() }
         }
+        return detached
     }
 
     private func scheduleDetachedObservationPublish() {
         guard isRunning, detachedObservationPublishTask == nil else { return }
+        guard !mayDeferSnapshot else {
+            deferredIdleRefresh = true
+            return
+        }
         let generation = irohGeneration
         detachedObservationPublishTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -1046,7 +1008,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         #endif
         let authorization = authorizationState
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        if windows.isEmpty, !RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: []) {
+        if windows.isEmpty, await !RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: []) {
             return await RemoteSnapshot(
                 desktop: desktopSummary,
                 connection: irohDiagnostics.connectionSummary(deviceID: deviceID),
@@ -1093,6 +1055,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         @discardableResult
         func test_refreshBeforeRemoteRead() async -> Bool {
             await refreshBeforeRemoteRead(bypassRunningCheck: true)
+        }
+
+        func test_workspaceVoiceAccess(workspaceID: UUID) throws -> RemoteWorkspaceVoiceAccess {
+            try makeWorkspaceVoiceAccess(workspaceID: workspaceID, deviceID: "test", bypassRunningCheck: true) { true }
         }
 
         func test_replayEvents(after cursor: UInt64) async -> [RemoteEvent] {

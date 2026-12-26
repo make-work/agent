@@ -1,11 +1,12 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkLaneBoardTests: XCTestCase {
     private func candidate(
         tabID: UUID,
@@ -45,7 +46,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         )
     }
 
-    func testRunOutcomeKeepsTerminalStatesDistinctWhileLinkStatusStaysIdle() {
+    func testRunOutcomeKeepsTerminalStatesDistinctWhileLinkStatusStaysIdle() async {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.hasLoadedPersistedState = true
@@ -70,7 +71,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         }
     }
 
-    func testFailureReasonUsesOnlyStampedTerminalClassification() {
+    func testFailureReasonUsesOnlyStampedTerminalClassification() async {
         XCTAssertEqual(
             AgentModeViewModel.laneFailureReason(for: .failed, stamped: .timeout),
             .timeout
@@ -90,7 +91,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertEqual(snapshot(for: session, candidate: candidate(tabID: tabID)).board.failureReason, .cancelled)
     }
 
-    func testFailedTerminalCommitRetainsStampedReasonAfterProviderClearsRunID() {
+    func testFailedTerminalCommitRetainsStampedReasonAfterProviderClearsRunID() async {
         for reason in [DomainAgentRunSnapshot.FailureReason.timeout, .resumeTimedOut] {
             let tabID = UUID()
             let session = AgentModeViewModel.TabSession(tabID: tabID)
@@ -129,7 +130,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         }
     }
 
-    func testEveryNamedReadinessConditionProducesItsOwnBlocker() {
+    func testEveryNamedReadinessConditionProducesItsOwnBlocker() async {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.hasLoadedPersistedState = true
@@ -166,14 +167,17 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertEqual(AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue, "session_unavailable")
     }
 
-    func testUnavailableSessionUsesTheSharedBlockerVocabulary() {
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Lane-board tests must not start a provider")
-            }
-        )
-        let observed = viewModel.agentSessionLinkObservationSnapshot(for: candidate(tabID: UUID()))
+    func testUnavailableSessionUsesTheSharedBlockerVocabulary() async {
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Lane-board tests must not start a provider")
+                }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let observed = await viewModel.agentSessionLinkObservationSnapshot(for: candidate(tabID: UUID()))
         XCTAssertFalse(observed.idleForSend)
         XCTAssertEqual(observed.board.sendBlockers, [AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue])
         XCTAssertNil(observed.board.directRunningHelperCount)
@@ -181,29 +185,38 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
 
     func testSupplementalNeedsUserRequiresHookOrCompleteInstructionWait() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
-            preconditionFailure("Wait evidence tests must not start a provider")
-        })
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Wait evidence")
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
+                preconditionFailure("Wait evidence tests must not start a provider")
+            })
+        }
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(on: viewModel, tabID: tabID, name: "Wait evidence")
         defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
+        let session = await viewModel.session(for: tabID)
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedBinding)
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.markCurrentBindingHydrated()
-        let target = try XCTUnwrap(viewModel.agentSessionLinkCandidates(isWindowClosing: false).first { $0.sessionID == sessionID })
-        _ = try viewModel.linkExecutionRuntime.transcriptWriter(for: target).get()
+        viewModel.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        if let snapshot = viewModel.test_runtimeHost.w25_tabSessionSnapshotSync(forTabID: tabID) {
+            await MainActor.run { viewModel.w25_applyTabSessionSnapshot(snapshot) }
+        }
+        let candidates = await viewModel.agentSessionLinkCandidates(isWindowClosing: false)
+        let target = try XCTUnwrap(candidates.first { $0.sessionID == sessionID })
+        _ = try viewModel.test_linkExecution.transcriptWriter(for: target).get()
         XCTAssertTrue(session.permitsBoundOperationAndSave)
         XCTAssertNotNil(session.quietRunFacts(capturedState: .waitingForUser))
         func evidence() -> Bool? {
-            viewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
+            viewModel.test_linkExecution.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
         }
         XCTAssertEqual(evidence(), false)
         var publishedEvidence: [Bool] = []
-        let observation = try XCTUnwrap(viewModel.agentSessionLinkInstallObservation(for: target) {
+        let installedObservation = await viewModel.agentSessionLinkInstallObservation(for: target) {
             if let value = evidence() { publishedEvidence.append(value) }
-        })
+        }
+        let observation = try XCTUnwrap(installedObservation)
         defer { observation.invalidate() }
         try await AsyncTestWait.waitUntil("initial wait evidence observed") { publishedEvidence.last == false }
         session.runState = .waitingForUser
@@ -214,7 +227,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertNil(session.instructionWaitID)
         XCTAssertNil(session.instructionContinuation)
         XCTAssertEqual(evidence(), false)
-        let runtime = viewModel.linkExecutionRuntime
+        let runtime = viewModel.test_linkExecution
         let command = try XCTUnwrap(runtime.admit(target))
         let wait = Task<UserInstructionResponse, Error> {
             try await withCheckedThrowingContinuation {
@@ -243,32 +256,48 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertNil(evidence(), "unknown proof must never be replaced with zero counters")
     }
 
-    func testCachedCensusDistinguishesUnavailableFromKnownZeroWithoutChangingPollWire() throws {
+    func testCachedCensusDistinguishesUnavailableFromKnownZeroWithoutChangingPollWire() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
-            preconditionFailure("Census tests must not start a provider")
-        })
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Census availability")
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
+                preconditionFailure("Census tests must not start a provider")
+            })
+        }
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(on: viewModel, tabID: tabID, name: "Census availability")
         defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
-        let sessionID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(session))
-        let target = try candidate(tabID: tabID, sessionID: sessionID, workspaceID: XCTUnwrap(workspaceManager.activeWorkspace?.id))
-        viewModel.agentSessionLinkCensusWorkspaceID = nil
-        let unknown = viewModel.agentSessionLinkObservationSnapshot(for: target)
+        let session = await viewModel.session(for: tabID)
+        let boundSessionID = await viewModel.test_ensureSessionBoundToTab(session)
+        let sessionID = try XCTUnwrap(boundSessionID)
+        let activeWorkspaceID = await MainActor.run { workspaceManager.activeWorkspace?.id }
+        let workspaceID = try XCTUnwrap(activeWorkspaceID)
+        let target = candidate(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
+        try await AsyncTestWait.waitUntil("initial census settled before clearing workspace ID") {
+            await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID == workspaceID }
+        }
+        await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID = nil }
+        let unknown = await viewModel.agentSessionLinkObservationSnapshot(for: target)
         XCTAssertNil(unknown.board.directRunningHelperCount)
         var changedParents: Set<UUID> = []
-        let subscription = viewModel.agentSessionLinkSubagentCensusChanged.sink { changedParents.formUnion($0) }
+        let subscription = await MainActor.run {
+            viewModel.agentSessionLinkSubagentCensusChanged.sink { changed in
+                Task { @AgentSessionActor in changedParents.formUnion(changed) }
+            }
+        }
         defer { subscription.cancel() }
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        let known = viewModel.agentSessionLinkObservationSnapshot(for: target)
+        await MainActor.run { viewModel.rebuildAgentSessionLinkSubagentCensus() }
+        try await AsyncTestWait.waitUntil("census workspace populated") {
+            await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID == workspaceID }
+        }
+        let known = await viewModel.agentSessionLinkObservationSnapshot(for: target)
         XCTAssertEqual(known.board.directRunningHelperCount, 0)
         XCTAssertTrue(changedParents.isEmpty, "availability decorates the next existing observation; it creates no new notification")
         XCTAssertEqual(AgentSessionLinkResponseRenderer.laneBoardValue(unknown.board), AgentSessionLinkResponseRenderer.laneBoardValue(known.board))
         let wrongWorkspace = candidate(tabID: tabID, sessionID: sessionID, workspaceID: UUID())
-        XCTAssertNil(viewModel.agentSessionLinkObservationSnapshot(for: wrongWorkspace).board.directRunningHelperCount)
+        let wrongSnapshot = await viewModel.agentSessionLinkObservationSnapshot(for: wrongWorkspace)
+        XCTAssertNil(wrongSnapshot.board.directRunningHelperCount)
     }
 
-    func testPublishedBlockersAndIdleForSendShareTheSameEvaluation() {
+    func testPublishedBlockersAndIdleForSendShareTheSameEvaluation() async {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.hasLoadedPersistedState = true
@@ -296,7 +325,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         )
     }
 
-    func testSelfCompactHoldSharesBoardAndSendReadinessUntilNoteIsParked() {
+    func testSelfCompactHoldSharesBoardAndSendReadinessUntilNoteIsParked() async {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.hasLoadedPersistedState = true
@@ -314,7 +343,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         }
     }
 
-    func testCensusMergesLiveIndexAndPersistedBySessionIDThenDropsCleanedUpChildren() {
+    func testCensusMergesLiveIndexAndPersistedBySessionIDThenDropsCleanedUpChildren() async {
         typealias Record = AgentSessionLinkSubagentCensus.Record
         let parentID = UUID()
         let unrelatedID = UUID()
@@ -351,46 +380,53 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertEqual(afterCleanup.changedParents(comparedTo: census), [parentID])
     }
 
-    func testLiveAndPersistedChildrenAppearOnParentsActualObservationSnapshot() throws {
+    func testLiveAndPersistedChildrenAppearOnParentsActualObservationSnapshot() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Lane-board tests must not start a provider")
-            }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Lane-board tests must not start a provider")
+                }
+            )
+        }
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel, tabID: tabID, name: "Lane board census"
         )
         defer { withExtendedLifetime(workspaceManager) {} }
-        let parent = viewModel.session(for: tabID)
+        let parent = await viewModel.session(for: tabID)
         parent.hasLoadedPersistedState = true
-        let parentID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(parent))
-        let target = try candidate(
+        let boundParentID = await viewModel.test_ensureSessionBoundToTab(parent)
+        let parentID = try XCTUnwrap(boundParentID)
+        let activeWorkspaceID = await MainActor.run { workspaceManager.activeWorkspace?.id }
+        let workspaceID = try XCTUnwrap(activeWorkspaceID)
+        let target = candidate(
             tabID: tabID,
             sessionID: parentID,
-            workspaceID: XCTUnwrap(workspaceManager.activeWorkspace?.id)
+            workspaceID: workspaceID
         )
 
         let runningChild = AgentModeViewModel.TabSession(tabID: UUID())
         runningChild.parentSessionID = parentID
         runningChild.runState = .running
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: runningChild))
-        viewModel.test_installLiveSession(runningChild)
+        let runningBinding = await viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: runningChild)
+        XCTAssertNotNil(runningBinding)
+        await viewModel.test_installLiveSession(runningChild)
         let finishedChild = AgentModeViewModel.TabSession(tabID: UUID())
         finishedChild.parentSessionID = parentID
         finishedChild.runState = .completed
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: finishedChild))
-        viewModel.test_installLiveSession(finishedChild)
+        let finishedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: finishedChild)
+        XCTAssertNotNil(finishedBinding)
+        await viewModel.test_installLiveSession(finishedChild)
         let unrelated = AgentModeViewModel.TabSession(tabID: UUID())
         unrelated.parentSessionID = UUID()
         unrelated.runState = .running
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: unrelated))
-        viewModel.test_installLiveSession(unrelated)
+        let unrelatedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: unrelated)
+        XCTAssertNotNil(unrelatedBinding)
+        await viewModel.test_installLiveSession(unrelated)
 
         let persistedID = UUID()
-        viewModel.agentSessionLinkPersistedSubagentWorkspaceID = workspaceManager.activeWorkspace?.id
-        viewModel.agentSessionLinkPersistedSubagentMeta = [AgentSessionMeta(
+        let persistedMeta = [AgentSessionMeta(
             id: persistedID,
             composeTabID: nil,
             name: "Finished child",
@@ -406,59 +442,93 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             worktreeBindingSummaries: [],
             activeWorktreeMergeSummaries: []
         )]
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        var board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run {
+            viewModel.agentSessionLinkPersistedSubagentWorkspaceID = workspaceID
+            viewModel.agentSessionLinkPersistedSubagentMeta = persistedMeta
+            viewModel.rebuildAgentSessionLinkSubagentCensus()
+        }
+        try await AsyncTestWait.waitUntil("initial census rebuilt with live and persisted children") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return board.subagentRunning == 1 && board.subagentFinished == 2
+        }
+        var board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 1)
         XCTAssertEqual(board.subagentFinished, 2)
 
         runningChild.runState = .waitingForApproval
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run {
+            viewModel.agentSessionLinkCensusWorkspaceID = nil
+            viewModel.rebuildAgentSessionLinkSubagentCensus()
+        }
+        try await AsyncTestWait.waitUntil("census rebuilt for waitingForApproval") {
+            await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID == workspaceID }
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 1)
         XCTAssertEqual(board.subagentFinished, 2)
 
         runningChild.runState = .idle
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run { viewModel.rebuildAgentSessionLinkSubagentCensus() }
+        try await AsyncTestWait.waitUntil("census rebuilt for idle child") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return board.subagentRunning == 0 && board.subagentFinished == 3
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 0)
         XCTAssertEqual(board.subagentFinished, 3)
 
         runningChild.runState = .failed
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run {
+            viewModel.agentSessionLinkCensusWorkspaceID = nil
+            viewModel.rebuildAgentSessionLinkSubagentCensus()
+        }
+        try await AsyncTestWait.waitUntil("census rebuilt for failed child") {
+            await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID == workspaceID }
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 0)
         XCTAssertEqual(board.subagentFinished, 3)
 
-        viewModel.test_removeSession(tabID: finishedChild.tabID)
-        viewModel.agentSessionLinkPersistedSubagentMeta = []
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run {
+            viewModel.test_removeSession(tabID: finishedChild.tabID)
+            viewModel.agentSessionLinkPersistedSubagentMeta = []
+            viewModel.rebuildAgentSessionLinkSubagentCensus()
+        }
+        try await AsyncTestWait.waitUntil("census rebuilt after child removal") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return board.subagentRunning == 0 && board.subagentFinished == 1
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 0)
         XCTAssertEqual(board.subagentFinished, 1)
     }
 
-    func testUnhydratedLiveChildKeepsPersistedParentAndInPlaceUnbindRebuildsCensus() throws {
+    func testUnhydratedLiveChildKeepsPersistedParentAndInPlaceUnbindRebuildsCensus() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Lane-board tests must not start a provider")
-            }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Lane-board tests must not start a provider")
+                }
+            )
+        }
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel, tabID: tabID, name: "Lane board unhydrated child"
         )
         defer { withExtendedLifetime(workspaceManager) {} }
-        let parent = viewModel.session(for: tabID)
-        let parentID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(parent))
-        let target = try candidate(
+        let parent = await viewModel.session(for: tabID)
+        let boundParentID = await viewModel.test_ensureSessionBoundToTab(parent)
+        let parentID = try XCTUnwrap(boundParentID)
+        let activeWorkspaceID = await MainActor.run { workspaceManager.activeWorkspace?.id }
+        let workspaceID = try XCTUnwrap(activeWorkspaceID)
+        let target = candidate(
             tabID: tabID,
             sessionID: parentID,
-            workspaceID: XCTUnwrap(workspaceManager.activeWorkspace?.id)
+            workspaceID: workspaceID
         )
         let childID = UUID()
-        viewModel.agentSessionLinkPersistedSubagentWorkspaceID = workspaceManager.activeWorkspace?.id
-        viewModel.agentSessionLinkPersistedSubagentMeta = [AgentSessionMeta(
+        let persistedMeta = [AgentSessionMeta(
             id: childID,
             composeTabID: nil,
             name: "Restoring child",
@@ -474,70 +544,107 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             worktreeBindingSummaries: [],
             activeWorktreeMergeSummaries: []
         )]
+        await MainActor.run {
+            viewModel.agentSessionLinkPersistedSubagentWorkspaceID = workspaceID
+            viewModel.agentSessionLinkPersistedSubagentMeta = persistedMeta
+        }
         let child = AgentModeViewModel.TabSession(tabID: UUID())
         XCTAssertFalse(child.hasLoadedPersistedState)
         XCTAssertNil(child.parentSessionID)
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: childID, on: child))
-        viewModel.test_installLiveSession(child)
-        var board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        let childBinding = await viewModel.test_installPersistentSessionBinding(sessionID: childID, on: child)
+        XCTAssertNotNil(childBinding)
+        await viewModel.test_installLiveSession(child)
+        try await AsyncTestWait.waitUntil("unhydrated live child census settled") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return board.subagentRunning == 0 && board.subagentFinished == 1
+        }
+        var board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 0, "an idle unhydrated tab is not in flight")
         XCTAssertEqual(board.subagentFinished, 1, "unhydrated live state must retain known persisted parentage")
 
-        _ = viewModel.test_installPersistentSessionBinding(sessionID: nil, on: child)
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID = nil }
+        _ = await viewModel.test_installPersistentSessionBinding(sessionID: nil, on: child)
+        try await AsyncTestWait.waitUntil("unbind census rebuilt") {
+            await MainActor.run { viewModel.agentSessionLinkCensusWorkspaceID == workspaceID }
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 0)
         XCTAssertEqual(board.subagentFinished, 1, "old persisted identity remains known after unbind")
 
-        viewModel.agentSessionLinkPersistedSubagentMeta = []
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        await MainActor.run {
+            viewModel.agentSessionLinkPersistedSubagentMeta = []
+            viewModel.rebuildAgentSessionLinkSubagentCensus()
+        }
+        try await AsyncTestWait.waitUntil("cleared persisted meta census rebuilt") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return board.subagentRunning == 0 && board.subagentFinished == 0
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 0)
         XCTAssertEqual(board.subagentFinished, 0)
 
         child.parentSessionID = parentID
         child.runState = .running
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child))
-        board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        let reboundChild = await viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child)
+        XCTAssertNotNil(reboundChild)
+        try await AsyncTestWait.waitUntil("in-place rebind rebuilt census") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return board.subagentRunning == 1
+        }
+        board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(board.subagentRunning, 1, "in-place rebind must rebuild without a sessions dictionary mutation")
     }
 
     func testChildRunAndCleanupRepublishParentBoardWithoutManualRebuild() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Lane-board tests must not start a provider")
-            }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Lane-board tests must not start a provider")
+                }
+            )
+        }
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel, tabID: tabID, name: "Lane board observation"
         )
         defer { withExtendedLifetime(workspaceManager) {} }
-        let parent = viewModel.session(for: tabID)
-        let parentID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(parent))
-        let target = try candidate(
+        let parent = await viewModel.session(for: tabID)
+        let boundParentID = await viewModel.test_ensureSessionBoundToTab(parent)
+        let parentID = try XCTUnwrap(boundParentID)
+        let activeWorkspaceID = await MainActor.run { workspaceManager.activeWorkspace?.id }
+        let workspaceID = try XCTUnwrap(activeWorkspaceID)
+        let target = candidate(
             tabID: tabID,
             sessionID: parentID,
-            workspaceID: XCTUnwrap(workspaceManager.activeWorkspace?.id)
+            workspaceID: workspaceID
         )
         let child = AgentModeViewModel.TabSession(tabID: UUID())
         child.parentSessionID = parentID
         child.runState = .running
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child))
-        viewModel.test_installLiveSession(child)
-        XCTAssertEqual(viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentRunning, 1)
+        let childBinding = await viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child)
+        XCTAssertNotNil(childBinding)
+        await viewModel.test_installLiveSession(child)
+        try await AsyncTestWait.waitUntil("child running observed on parent board") {
+            await viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentRunning == 1
+        }
+        let initialBoard = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        XCTAssertEqual(initialBoard.subagentRunning, 1)
 
         var observedFinished = false
         var observedEmpty = false
-        let token = try XCTUnwrap(viewModel.agentSessionLinkInstallObservation(for: target) {
-            let board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
-            observedFinished = observedFinished || (board.subagentRunning == 0 && board.subagentFinished == 1)
-            observedEmpty = observedEmpty || (board.subagentRunning == 0 && board.subagentFinished == 0)
-        })
+        let installedToken = await viewModel.agentSessionLinkInstallObservation(for: target) {
+            Task { @AgentSessionActor in
+                let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+                observedFinished = observedFinished || (board.subagentRunning == 0 && board.subagentFinished == 1)
+                observedEmpty = observedEmpty || (board.subagentRunning == 0 && board.subagentFinished == 0)
+            }
+        }
+        let token = try XCTUnwrap(installedToken)
         defer { token.invalidate() }
         child.runState = .completed
         try await AsyncTestWait.waitUntil("parent board observed child completion") { observedFinished }
-        viewModel.test_removeSession(tabID: child.tabID)
+        await MainActor.run { viewModel.test_removeSession(tabID: child.tabID) }
         try await AsyncTestWait.waitUntil("parent board observed child cleanup") { observedEmpty }
     }
 
@@ -545,7 +652,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID())
         var updates = 0
         var observed: (items: Int, state: AgentSessionRunState)?
-        let token = WindowStatesManager.makeSessionObservationToken(for: session) {
+        let token = AgentSessionLinksHostCoordinator.makeSessionObservationToken(for: session) {
             updates += 1
             observed = (session.items.count, session.runState)
         }
@@ -567,30 +674,40 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         try await AsyncTestWait.waitUntil("last streamed change delivered") { observed?.items == 51 }
     }
 
-    func testWindowCensusAdmitsOnlyLocalCarrierlessChildrenAlongsideWorkspaceWriters() throws {
-        let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
-            preconditionFailure("Census tests must not start a provider")
-        })
+    func testWindowCensusAdmitsOnlyLocalCarrierlessChildrenAlongsideWorkspaceWriters() async throws {
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
+                preconditionFailure("Census tests must not start a provider")
+            })
+        }
         let tabID = UUID()
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Local census")
+        let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(on: viewModel, tabID: tabID, name: "Local census")
         defer { withExtendedLifetime(manager) {} }
-        let workspace = try XCTUnwrap(manager.activeWorkspace)
-        let parent = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(viewModel.session(for: tabID)))
+        let activeWorkspace = await MainActor.run { manager.activeWorkspace }
+        let workspace = try XCTUnwrap(activeWorkspace)
+        let parentSession = await viewModel.session(for: tabID)
+        let boundParent = await viewModel.test_ensureSessionBoundToTab(parentSession)
+        let parent = try XCTUnwrap(boundParent)
         let target = candidate(tabID: tabID, sessionID: parent, workspaceID: workspace.id)
         let sharedTab = UUID()
-        manager.workspaces += ["A", "B"].map {
-            WorkspaceModel(name: $0, repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: sharedTab, name: $0)])
+        let carrierCount = await MainActor.run {
+            manager.workspaces += ["A", "B"].map {
+                WorkspaceModel(name: $0, repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: sharedTab, name: $0)])
+            }
+            return manager.sessionCarriers(sessionIDs: [], tabIDs: [sharedTab]).count
         }
-        XCTAssertEqual(manager.sessionCarriers(sessionIDs: [], tabIDs: [sharedTab]).count, 2)
-        let store = viewModel.runtimeSessionStore.store
+        await viewModel.test_syncWorkspaceInputsToRuntime()
+        XCTAssertEqual(carrierCount, 2)
+        let store = viewModel.test_runtimeScope.store
         let detached = store.makeScope()
         defer { detached.removeAllSessions() }
         let local = AgentTabSession(tabID: UUID())
         for child in [local, AgentTabSession(tabID: sharedTab)] {
             child.parentSessionID = parent
-            let binding = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child))
+            let installedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child)
+            let binding = try XCTUnwrap(installedBinding)
             XCTAssertNil(binding.workspaceID)
-            viewModel.test_installLiveSession(child)
+            await viewModel.test_installLiveSession(child)
         }
         let writerID = UUID()
         for id in [writerID, UUID()] {
@@ -599,9 +716,13 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: id, workspaceID: id == writerID ? workspace.id : nil))
             detached.installSession(child)
         }
-        viewModel.rebuildAgentSessionLinkSubagentCensus()
-        let board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
         let localID = try XCTUnwrap(local.activeAgentSessionID)
+        await MainActor.run { viewModel.rebuildAgentSessionLinkSubagentCensus() }
+        try await AsyncTestWait.waitUntil("window census settled with local and detached writer") {
+            let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+            return Set(board.children.map(\.sessionID)) == [localID, writerID]
+        }
+        let board = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(Set(board.children.map(\.sessionID)), [localID, writerID])
         XCTAssertFalse(store.censusSessions(workspaceID: workspace.id).contains { $0 === local })
     }
@@ -647,7 +768,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertEqual(census().counts(for: parent), .init(running: 1))
     }
 
-    func testStashedChildrenDoNotConsumeActiveSummaryBudget() throws {
+    func testStashedChildrenDoNotConsumeActiveSummaryBudget() async throws {
         let parent = UUID()
         let children = (0 ..< 65).map { index in
             AgentSessionMeta(
@@ -673,7 +794,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertEqual(census.childrenByParent[parent]?.map(\.sessionID), [active.id])
     }
 
-    func testManagedChildDetailsAreBoundedIdleFirstAndDoNotAdvancePublishedState() throws {
+    func testManagedChildDetailsAreBoundedIdleFirstAndDoNotAdvancePublishedState() async throws {
         typealias Census = AgentSessionLinkSubagentCensus
         let parent = UUID()
         let start = Date(timeIntervalSince1970: 100)
@@ -722,7 +843,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
     }
 
     /// Measures only the in-memory census build plus projection, not metadata I/O or bridge refresh.
-    func testThirtyTwoTargetProjectionsFromOneLargeInMemoryCensusStayBounded() {
+    func testThirtyTwoTargetProjectionsFromOneLargeInMemoryCensusStayBounded() async {
         typealias Record = AgentSessionLinkSubagentCensus.Record
         let parentIDs = (0 ..< 32).map { _ in UUID() }
         let targetSessions = parentIDs.map { parentID -> (AgentModeViewModel.TabSession, AgentSessionLinkEndpointCandidate) in
@@ -757,61 +878,79 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
 
     func testCensusRefreshKeepsLastGoodPersistedListWhenMetadataIsUnavailable() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Lane-board tests must not start a provider")
-            }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Lane-board tests must not start a provider")
+                }
+            )
+        }
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel, tabID: tabID, name: "Lane board refresh"
         )
         defer { withExtendedLifetime(workspaceManager) {} }
-        let workspace = try XCTUnwrap(workspaceManager.activeWorkspace)
-        let parent = viewModel.session(for: tabID)
-        let parentID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(parent))
+        let activeWorkspace = await MainActor.run { workspaceManager.activeWorkspace }
+        let workspace = try XCTUnwrap(activeWorkspace)
+        let parent = await viewModel.session(for: tabID)
+        let boundParentID = await viewModel.test_ensureSessionBoundToTab(parent)
+        let parentID = try XCTUnwrap(boundParentID)
         let target = candidate(tabID: tabID, sessionID: parentID, workspaceID: workspace.id)
 
+        @MainActor
         final class LoaderStub {
             var result: [AgentSessionMeta]?
             var calls = 0
         }
-        let stub = LoaderStub()
-        stub.result = [AgentSessionMeta(
-            id: UUID(),
-            composeTabID: nil,
-            name: "Persisted child",
-            lastModified: Date(),
-            itemCount: 0,
-            agentKind: nil,
-            agentModel: nil,
-            lastRunState: AgentSessionRunState.completed.rawValue,
-            acpModelParameterSelections: [],
-            parentSessionID: parentID,
-            createdByOverseerSessionID: nil,
-            isMCPOriginated: true,
-            worktreeBindingSummaries: [],
-            activeWorktreeMergeSummaries: []
-        )]
-        viewModel.agentSessionLinkPersistedSubagentMetaLoader = { _ in
-            stub.calls += 1
-            return stub.result
+        let stub = await MainActor.run {
+            let stub = LoaderStub()
+            stub.result = [AgentSessionMeta(
+                id: UUID(),
+                composeTabID: nil,
+                name: "Persisted child",
+                lastModified: Date(),
+                itemCount: 0,
+                agentKind: nil,
+                agentModel: nil,
+                lastRunState: AgentSessionRunState.completed.rawValue,
+                acpModelParameterSelections: [],
+                parentSessionID: parentID,
+                createdByOverseerSessionID: nil,
+                isMCPOriginated: true,
+                worktreeBindingSummaries: [],
+                activeWorktreeMergeSummaries: []
+            )]
+            viewModel.agentSessionLinkPersistedSubagentMetaLoader = { _ in
+                stub.calls += 1
+                return stub.result
+            }
+            return stub
         }
 
         await viewModel.agentSessionLinkRefreshSubagentCensus(for: workspace)
-        XCTAssertEqual(viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentFinished, 1)
+        try await AsyncTestWait.waitUntil("census refresh populated persisted child") {
+            await viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentFinished == 1
+        }
+        let firstBoard = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        XCTAssertEqual(firstBoard.subagentFinished, 1)
 
-        stub.result = nil
+        await MainActor.run { stub.result = nil }
         await viewModel.agentSessionLinkRefreshSubagentCensus(for: workspace)
+        let keptBoard = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
         XCTAssertEqual(
-            viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentFinished, 1,
+            keptBoard.subagentFinished, 1,
             "an unavailable metadata index must keep the last good list rather than flap the count"
         )
 
-        stub.result = []
+        await MainActor.run { stub.result = [] }
         await viewModel.agentSessionLinkRefreshSubagentCensus(for: workspace)
-        XCTAssertEqual(viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentFinished, 0)
-        XCTAssertEqual(stub.calls, 3, "one metadata load per refresh")
+        try await AsyncTestWait.waitUntil("census refresh cleared persisted child") {
+            await viewModel.agentSessionLinkObservationSnapshot(for: target).board.subagentFinished == 0
+        }
+        let clearedBoard = await viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        XCTAssertEqual(clearedBoard.subagentFinished, 0)
+        let calls = await MainActor.run { stub.calls }
+        XCTAssertEqual(calls, 3, "one metadata load per refresh")
     }
 
     func testDefaultCensusLoaderReadsCachedIndexWithoutBackfill() async throws {
@@ -823,12 +962,16 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             await AgentSessionDataService.shared.test_setWorkspaceRootOverride(nil)
             try? FileManager.default.removeItem(at: root)
         }
-        let viewModel = AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Lane-board tests must not start a provider")
-            }
-        )
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Lane-board tests must not start a provider")
+                }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let loader = await MainActor.run { viewModel.agentSessionLinkPersistedSubagentMetaLoader }
         let workspace = WorkspaceModel(name: "Lane board loader", repoPaths: [root.path])
         func indexFileExists() -> Bool {
             let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
@@ -841,7 +984,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         let descriptor = AgentSessionWorkspaceDescriptor(workspace)
         let empty = try await AgentSessionDataService.shared.linkCensusMetadata(for: descriptor)
         XCTAssertEqual(empty?.count, 0)
-        let missing = await viewModel.agentSessionLinkPersistedSubagentMetaLoader(workspace)
+        let missing = await loader(workspace)
         XCTAssertNil(missing, "a missing index reads as unavailable")
         XCTAssertFalse(indexFileExists(), "the poll/wait census path must never backfill the index")
 
@@ -855,7 +998,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertFalse(indexFileExists())
 
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let unindexed = await viewModel.agentSessionLinkPersistedSubagentMetaLoader(workspace)
+        let unindexed = await loader(workspace)
         XCTAssertNil(unindexed)
         let unavailable = try await AgentSessionDataService.shared.linkCensusMetadata(for: descriptor)
         XCTAssertNil(unavailable)
@@ -864,12 +1007,12 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         // Only the full listing path backfills the explicitly seeded empty store.
         _ = try await AgentSessionDataService.shared.listAgentSessionsMeta(for: workspace)
         XCTAssertTrue(indexFileExists())
-        let cached = await viewModel.agentSessionLinkPersistedSubagentMetaLoader(workspace)
+        let cached = await loader(workspace)
         XCTAssertEqual(cached?.count, 0, "an existing index is served, not reported unavailable")
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkManagedMetadataTests: XCTestCase {
     private typealias Notices = AgentSessionLinkPassiveStatusNotices
     private let at = Date(timeIntervalSince1970: 1000)
@@ -920,7 +1063,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
         })
     }
 
-    func testBothRowKindsRenderCachedFactsAndIndependentUnknowns() {
+    func testBothRowKindsRenderCachedFactsAndIndependentUnknowns() async {
         let contexts: [(DomainAgentSessionContextLoad?, String, String)] = [
             (nil, "unknown", "unknown"),
             (.init(usedTokens: nil, windowTokens: 100, confidence: .exact), "unknown", "unknown"),
@@ -958,7 +1101,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
         XCTAssertFalse(unmanaged.fragment.contains("Managed metadata"))
     }
 
-    func testSupplementalRefreshPreservesWakeIdentityAndFrozenReceipt() throws {
+    func testSupplementalRefreshPreservesWakeIdentityAndFrozenReceipt() async throws {
         let initial = Notices.ManagedMetadata(observation())
         let updated = Notices.ManagedMetadata(observation(context: .init(usedTokens: 90, windowTokens: 100, confidence: .exact), outcome: .failed, pending: true, helpers: 2))
         var reducer = notices(metadata: initial)
@@ -1094,7 +1237,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
         XCTAssertTrue(try store.isPending(XCTUnwrap(released.claim)), "handoff does not pay the receipt")
     }
 
-    func testMetadataIsExcludedFromSampleIdentityAndNondeliverableRevision() {
+    func testMetadataIsExcludedFromSampleIdentityAndNondeliverableRevision() async {
         let old = sample(.idle, metadata: .init(observation()))
         let new = sample(.idle, metadata: .init(observation(outcome: .failed, helpers: 0)))
         XCTAssertEqual(old, new)
@@ -1162,7 +1305,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
         XCTAssertNil(refused.claim)
     }
 
-    func testRenderedBudgetAndClaimsFenceOnlyTheRenderedManagedSubset() throws {
+    func testRenderedBudgetAndClaimsFenceOnlyTheRenderedManagedSubset() async throws {
         let metadata = Notices.ManagedMetadata(observation(helpers: 0))
         let snapshot = notices(metadata: metadata, count: 16, preview: String(repeating: "<&\"", count: 500)).snapshot
         let store = AgentSessionLinkOutboundPromptClaimStore()
@@ -1184,7 +1327,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
         XCTAssertEqual(reducer.snapshot.attentionRequests.count, 16 - batch.attentionRequests.count)
     }
 
-    func testStaleManagedSnapshotCannotBeClaimedAgainstWatchOnlyInventory() {
+    func testStaleManagedSnapshotCannotBeClaimedAgainstWatchOnlyInventory() async {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let outcome = store.claimOutcome(dispatchID: .autoWake(wakeID: id(200)), epoch: .init(endpoint: endpoint(0), allowsSupplement: true, providerContext: .codexExec), inventory: inventory(managed: false), passiveNotices: notices(metadata: .init(observation())).snapshot, render: AgentSessionLinkPrompts.rendered)
         XCTAssertTrue(outcome.mustAbortDispatch)

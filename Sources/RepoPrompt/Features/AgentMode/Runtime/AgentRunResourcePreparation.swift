@@ -5,18 +5,18 @@ import RepoPromptAIContracts
 
 /// A one-shot resource handoff, not a run owner. The originating runner supplies its existing
 /// attempt/Stop fence; only that authority decides whether construction or installation is current.
-@MainActor
+@AgentSessionActor
 final class AgentRunResourcePreparation<Resource> {
     private enum State { case pending, constructing, refused, finished }
     private var state = State.pending
-    private let isCurrent: @MainActor () -> Bool
-    private let refused: @MainActor () async -> Void
-    private let receive: @MainActor (Resource) async -> AgentRunResourceRequest?
+    private let isCurrent: @AgentSessionActor () -> Bool
+    private let refused: @AgentSessionActor () async -> Void
+    private let receive: @AgentSessionActor (Resource) async -> AgentRunResourceRequest?
 
     init(
-        isCurrent: @escaping @MainActor () -> Bool,
-        refused: @escaping @MainActor () async -> Void,
-        receive: @escaping @MainActor (Resource) async -> AgentRunResourceRequest?
+        isCurrent: @escaping @AgentSessionActor () -> Bool,
+        refused: @escaping @AgentSessionActor () async -> Void,
+        receive: @escaping @AgentSessionActor (Resource) async -> AgentRunResourceRequest?
     ) {
         self.isCurrent = isCurrent
         self.refused = refused
@@ -48,7 +48,7 @@ final class AgentRunResourcePreparation<Resource> {
 
 /// Immutable construction inputs leave execution; neither factories nor a mutable session enter
 /// the composition operation. Result errors return to the originating runner's terminal barrier.
-@MainActor
+@AgentSessionActor
 enum AgentRunResourceRequest {
     case headless(
         agent: AgentProviderKind, model: String?,

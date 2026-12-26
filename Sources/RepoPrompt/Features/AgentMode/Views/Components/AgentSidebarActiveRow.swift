@@ -55,7 +55,7 @@ struct AgentSidebarActiveRowModel: Equatable {
     @MainActor
     enum AgentSidebarRowRenderProbe {
         static var onTitlebarToolbarBody: (() -> Void)?
-        static var onCollapseAllButtonBody: ((AgentSidebarTab, AgentModeViewModel.SidebarCollapseAllState) -> Void)?
+        static var onCollapseAllButtonBody: ((AgentModeViewModel.SidebarCollapseAllState) -> Void)?
         static var onSessionRowBody: ((String) -> Void)?
         /// Reports the model each active row body renders.
         static var onActiveRowBody: ((AgentSidebarActiveRowModel) -> Void)?
@@ -137,14 +137,19 @@ final class AgentSidebarActiveRowActions {
     ) -> AgentSidebarOversightPreparationKey? {
         guard agentModeVM.agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: sessionID) == nil
         else { return nil }
-        let live = agentModeVM.sessions[tabID]
+        let live = agentModeVM.w25_liveTabSnapshot(for: tabID)
+        let entry = AgentSessionRuntimeStore.shared.directory.entry(
+            scopeID: agentModeVM.runtimeSessionStore.id,
+            tabID: tabID
+        )
         return AgentSidebarOversightPreparationKey(
             sessionID: sessionID,
-            hasLiveSession: live != nil,
-            hasLoadedPersistedState: live?.hasLoadedPersistedState ?? false,
-            isLoading: live?.persistedLoadTask != nil,
-            bindingTransitionInProgress: live?.bindingTransitionInProgress ?? false,
-            isDirty: live?.isDirty ?? false
+            hasLiveSession: live != nil || entry != nil,
+            hasLoadedPersistedState: live?.hasLoadedPersistedState ?? entry?.hasLoadedPersistedState ?? false,
+            isLoading: live?.hasPersistedLoadTask ?? entry?.isAwaitingWorkspaceAdoption ?? false,
+            bindingTransitionInProgress: live?.bindingTransitionInProgress
+                ?? ((entry?.bindingTransitionGeneration ?? 0) != 0 && entry?.bindingGeneration == nil),
+            isDirty: live?.isDirty ?? entry?.isUnsentForegroundDraft ?? false
         )
     }
 

@@ -837,9 +837,22 @@ extension AgentComposerView {
             return
         }
         setLocalInputText(rawDraftSnapshot)
-        actions.storeDraft(submitTarget.tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
-        if manual, submitTarget.route == .existingAgentSession,
-           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, delivery: .steerWhenReady) { return }
+        dispatchValidatedSubmission(
+            submitTarget: submitTarget,
+            rawDraftSnapshot: rawDraftSnapshot,
+            trimmed: trimmed,
+            manual: manual,
+            restoreFocus: restoreFocus
+        )
+    }
+
+    private func dispatchValidatedSubmission(
+        submitTarget: AgentComposerSubmitTarget,
+        rawDraftSnapshot: String,
+        trimmed: String,
+        manual: Bool,
+        restoreFocus: Bool
+    ) {
         guard let attempt = submissionLatch.begin(
             target: submitTarget,
             rawDraftSnapshot: rawDraftSnapshot
@@ -849,13 +862,13 @@ extension AgentComposerView {
         }
 
         let generation = manual ? displayedPresence(for: submitTarget.tabID)?.generation : nil
-        switch actions.send(attempt, trimmed) {
+        let mustWait = manual && submitTarget.route == .existingAgentSession && props.returnMustWait
+        switch actions.send(attempt, trimmed, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0, mustWait) {
         case let .accepted(submission):
             // The claim exists now; its main-actor executor hasn't run yet. Admission can still fail.
             if let generation { pendingSubmissionStore.pendingSubmissions[attempt.id]?.manualPresenceGeneration = generation }
             // The editor only observes this submission after handing off its input.
-            setLocalInputText("", isExternalUpdate: true)
-            resetTextFieldTrigger.toggle()
+            clearTakenInput(tabID: submitTarget.tabID)
             if restoreFocus { composerFocusRestoreRequest = UUID() }
             Task { @MainActor in
                 let submissionResult = await submission.value
@@ -952,7 +965,7 @@ extension AgentComposerView {
                 message: "Attach one or more files for the next turn.",
                 attachedTo: targetWindow
             )
-            await attach(urls)
+            _ = attach(urls)
         }
     }
 
@@ -996,22 +1009,13 @@ extension AgentComposerView {
         guard !prepared.isEmpty else {
             return false
         }
-        attachPreparedAttachments(prepared, tabID: tabID, attach: attach)
-        return true
-    }
-
-    func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID, attach: @escaping ([URL]) async -> Void) {
-        let urls = prepared.map(\.url)
+        let fileImport = attach(prepared.map(\.url))
         let intake = attachmentIntake
-        let hold = actions.beginAttachmentPaste(tabID)
         Task { @MainActor in
-            defer {
-                intake.cleanupTemporaryFiles(prepared)
-                hold?.cancel()
-            }
-            guard canMutateAttachments(tabID: tabID) else { return }
-            await attach(urls)
+            await fileImport.value
+            intake.cleanupTemporaryFiles(prepared)
         }
+        return true
     }
 
     func normalizedServerToggleKey(_ value: String) -> String {
@@ -1033,6 +1037,12 @@ extension AgentComposerView {
         submissionLatch.advanceInputRevision()
         localInputText = newValue
         isInputEmpty = newValue.isEmpty
+    }
+
+    func loadReplacedDraft() {
+        guard let tabID = currentTabID,
+              (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < props.draftReplacementSequence else { return }
+        loadDraftFromSession(for: tabID)
     }
 
     func loadDraftFromSession(for tabID: UUID) {

@@ -1025,8 +1025,8 @@ import XCTest
 
         // MARK: - Settings changes during active runs (#810)
 
-        // The stored UI question preference disagrees with the MCP one in both values, so a run
-        // that read it would capture the wrong permission.
+        /// The stored UI question preference disagrees with the MCP one in both values, so a run
+        /// that read it would capture the wrong permission.
         private static let desiredSettingsA = ContextBuilderBehaviorSettings(
             contextTokenBudget: 70000,
             analysisTokenBudget: 90000,
@@ -1426,13 +1426,18 @@ import XCTest
                             )
                         case "ownership": driver.manager.activeWorkspace = nil
                         default:
+                            // Deletion is refused while the window is still taking over the workspace.
+                            let adopted = await driver.window.agentModeViewModel
+                                .awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: driver.fixture.workspace.id)
+                            XCTAssertTrue(adopted)
                             await driver.manager.debugDrainScheduledSaves()
                             await driver.manager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: driver.fixture.workspace.id)
                             try await driver.fixture.settle()
                             // Ordinary app deletion protects active workspaces; deactivate before deleting.
                             driver.manager.activeWorkspace = nil
                             let deleted = await driver.manager.deleteWorkspaceAsync(driver.fixture.workspace)
-                            XCTAssertTrue(deleted)
+                            // No issue means the deletion was not admitted; a conflicting save reports one.
+                            XCTAssertTrue(deleted, String(describing: driver.manager.domainWorkspaceAuthorityIssue))
                         }
                     }
                     let authority = try await driver.fixture.perform("provider validation mutation " + mutation) {

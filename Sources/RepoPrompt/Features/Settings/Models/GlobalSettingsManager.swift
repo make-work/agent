@@ -401,6 +401,12 @@ extension GlobalSettingsStore {
         }
     }
 
+    /// Idempotent one-time guard for app-module entry points reached when unit tests bypass
+    /// `RepoPromptApplication.main()`.
+    nonisolated static func ensureApplicationModelIdentityPolicyInstalled() {
+        _ = ApplicationModelIdentityPolicyBootstrap.installed
+    }
+
     static func installProcessApplicationEventBridge(notificationCenter: NotificationCenter = .default) {
         applicationEventHandler = applicationEventAdapter(notificationCenter: notificationCenter)
     }
@@ -419,7 +425,7 @@ extension GlobalSettingsStore {
                     userInfo: AgentModelsSettingsNotification.userInfo(scope: scope)
                 )
             case .worktreeLocationLabelsChanged:
-                AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: nil)
+                Task { await AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: nil) }
             }
         }
     }
@@ -452,6 +458,12 @@ extension GlobalScalarPreferences.NotificationSettings {
             ?? defaults.mcpAskUserNotifyInsteadOfActivate
         return preferences
     }
+}
+
+private enum ApplicationModelIdentityPolicyBootstrap {
+    static let installed: Void = {
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+    }()
 }
 
 extension AgentModelsSettingsProfile {

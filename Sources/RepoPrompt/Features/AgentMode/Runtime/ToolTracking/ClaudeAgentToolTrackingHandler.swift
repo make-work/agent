@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptMCPServer
 
@@ -17,7 +18,7 @@ import RepoPromptMCPServer
 /// - ClaudeAgentModeCoordinator: /RepoPrompt/Services/AgentMode/Claude/ClaudeAgentModeCoordinator.swift
 /// - AgentToolTrackingController: /RepoPrompt/Services/AI/Agents/AgentToolTracker.swift
 /// - AgentToolTrackingContracts: /RepoPrompt/Services/AgentMode/ToolTracking/AgentToolTrackingContracts.swift
-@MainActor
+@AgentSessionActor
 final class ClaudeAgentToolTrackingHandler {
     struct ExplicitProviderToolResultAckObservation: Equatable {
         let timestamp: Date

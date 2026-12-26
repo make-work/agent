@@ -79,7 +79,7 @@ private actor StubNativeController: NativeAgentRuntimeControlling {
     func respondToPermissionRequest(id _: String, decision _: AgentApprovalDecision) async {}
 }
 
-@MainActor
+@AgentSessionActor
 private final class FakeClaudeCoordinatorSession: ClaudeCoordinatorSession {
     let tabID: UUID
     var runID: UUID?
@@ -329,7 +329,7 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     func testControllerEventListenerHandoffReserveCloseAndInputPause() async {
         let listener = ClaudeControllerEventListener(isCurrent: { true })
         let token = DummyRoutingCleanupToken(id: UUID())
@@ -406,7 +406,7 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         XCTAssertEqual(listener.pendingProviderTurnID, followUpTurnID)
 
         var publicationCompleted = false
-        let waiterTask = Task { @MainActor in
+        let waiterTask = Task { @AgentSessionActor in
             await listener.awaitTerminalPublication()
             publicationCompleted = true
         }
@@ -421,7 +421,7 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         XCTAssertNil(listener.pendingProviderTurnID)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testControllerEventListenerStreamInstallAndEnd() async {
         let controller = StubNativeController()
         let listener = ClaudeControllerEventListener(isCurrent: { true })
@@ -446,7 +446,7 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         XCTAssertEqual(endedInstallation, witness)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testNativeSessionIntentAndLifecycleStateEpochFencing() async {
         let session = FakeClaudeCoordinatorSession()
         let runID = UUID()

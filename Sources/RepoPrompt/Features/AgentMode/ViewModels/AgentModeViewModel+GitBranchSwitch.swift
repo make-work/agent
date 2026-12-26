@@ -7,10 +7,19 @@ import RepoPromptVCS
 @MainActor
 extension AgentModeViewModel {
     func isAgentRunActive(tabID: UUID?) -> Bool {
-        guard let tabID,
-              let session = sessions[tabID]
-        else { return false }
-        return session.runState.isActive || tabsWithActiveAgentRun.contains(tabID)
+        guard let tabID else { return false }
+        if tabsWithActiveAgentRun.contains(tabID) {
+            return true
+        }
+        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID] {
+            return snapshot.runState.isActive
+        }
+        if let scopeID = w25_runtimeScopeID,
+           let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID)
+        {
+            return entry.runState.isActive
+        }
+        return false
     }
 
     func switchGitBranchFromWorkspaceRoot(
@@ -31,7 +40,7 @@ extension AgentModeViewModel {
         )
         guard result.didSwitch else { return result }
         _ = await workspaceManager?.refreshAfterCheckoutMutation(rootPath: result.rootPath)
-        recordSuccessfulInAppGitBranchSwitch(
+        await recordSuccessfulInAppGitBranchSwitch(
             row: row,
             result: result,
             currentTabID: currentTabID,
@@ -45,7 +54,7 @@ extension AgentModeViewModel {
         result: GitBranchSwitchResult,
         currentTabID: UUID?,
         activeRunAtSwitchStart: Bool
-    ) {
+    ) async {
         guard let currentTabID else { return }
 
         // Captured before the metadata update: the new branch can become the effective location
@@ -56,7 +65,7 @@ extension AgentModeViewModel {
             result: result,
             activeRunAtSwitchStart: activeRunAtSwitchStart
         )
-        guard let outcome = runtimeSessionStore.worktrees.recordInAppGitBranchSwitch(
+        guard let outcome = await runtimeHost.w25_recordInAppGitBranchSwitch(
             tabID: currentTabID,
             isPrimaryRoot: row.isPrimary,
             candidatePaths: branchSwitchCandidatePaths(row: row, result: result),
@@ -66,13 +75,16 @@ extension AgentModeViewModel {
             activeRunAtSwitchStart: activeRunAtSwitchStart
         ) else { return }
 
+        if let snapshot = outcome.snapshot {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
         if outcome.didAppendNote, let session = sessions[currentTabID] {
             updateBindingsFromSession(session)
         }
         if outcome.didAppendNote || outcome.didUpdateBinding {
             updateWorktreeBindingSummariesInIndex(
-                sessionID: outcome.change.sessionID,
-                summaries: outcome.change.bindingSummaries
+                sessionID: outcome.sessionID,
+                summaries: outcome.bindingSummaries
             )
             syncSidebarUIState(refresh: true, reason: .metadataUpdated)
             ui.statusPills.update(makeStatusPillsSnapshot())
@@ -95,12 +107,37 @@ extension AgentModeViewModel {
             currentTabID: UUID?,
             activeRunAtSwitchStart: Bool = false
         ) {
-            recordSuccessfulInAppGitBranchSwitch(
-                row: row,
-                result: result,
-                currentTabID: currentTabID,
-                activeRunAtSwitchStart: activeRunAtSwitchStart
-            )
+            guard let currentTabID else { return }
+            let previousLocation = agentSessionLinkLocationProjection(forTabID: currentTabID)
+            let candidatePaths = branchSwitchCandidatePaths(row: row, result: result)
+            if var snapshot = w25_tabSessionSnapshotsByTabID[currentTabID] {
+                let updated = Self.updatedWorktreeBindingsAfterBranchSwitch(
+                    snapshot.worktreeBindings,
+                    switchedCheckoutCandidatePaths: candidatePaths,
+                    branch: result.newBranch,
+                    head: result.newHead
+                )
+                if updated.didUpdate {
+                    snapshot.worktreeBindings = updated.bindings
+                    w25_tabSessionSnapshotsByTabID[currentTabID] = snapshot
+                    updateWorktreeBindingSummariesInIndex(
+                        sessionID: snapshot.activeAgentSessionID,
+                        summaries: updated.bindings.worktreeBindingSummaries
+                    )
+                    syncSidebarUIState(refresh: true, reason: .metadataUpdated)
+                    ui.statusPills.update(makeStatusPillsSnapshot())
+                    requestUIRefresh(tabID: currentTabID, urgent: true)
+                    notifyAgentSessionLinkLocationChange(forTabID: currentTabID, from: previousLocation)
+                }
+            }
+            Task { [weak self] in
+                await self?.recordSuccessfulInAppGitBranchSwitch(
+                    row: row,
+                    result: result,
+                    currentTabID: currentTabID,
+                    activeRunAtSwitchStart: activeRunAtSwitchStart
+                )
+            }
         }
     #endif
 

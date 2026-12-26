@@ -91,7 +91,9 @@ struct AgentComposerView: View, Equatable {
         }
         let store = viewModel.ui.runInteraction
         store.clearPendingCardFocus()
-        guard viewModel.hasPendingQuestionForFocus(tabID: tabID) else {
+        // First show can precede the normal interaction callback. Focus the card we publish.
+        viewModel.syncRunInteractionUIState()
+        guard store.snapshot.currentTabID == tabID, store.snapshot.pendingQuestionFocusKey != nil else {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
@@ -159,6 +161,7 @@ struct AgentComposerView: View, Equatable {
     @State var isInputEmpty: Bool = true
     @State var chromeOcclusion: CGFloat = 0
     @State var isSyncingDraftFromSession: Bool = false
+    @State private var inputWasTaken = false
     @State var showCodexToolsPopover: Bool = false
     @State var showPermissionPopover: Bool = false
     @State var showClaudeToolsPopover: Bool = false
@@ -244,7 +247,7 @@ struct AgentComposerView: View, Equatable {
         if let viewModel, let tabID = currentTabID {
             // Cancel releases admission immediately, even if the old backend call is settling.
             return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
-                || viewModel.sessions[tabID]?.activeComposerSubmitAttempt != nil
+                || viewModel.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID != nil
         }
         return submissionLatch.isLatched(for: currentTabID)
             || pendingSubmissionStore.hasPendingSubmission(tabID: currentTabID)
@@ -253,7 +256,7 @@ struct AgentComposerView: View, Equatable {
     func retireUnownedSubmissionLatch() {
         guard let viewModel, let tabID = currentTabID,
               !isSubmissionPending, let attempt = submissionLatch.activeAttemptsByTabID[tabID],
-              viewModel.sessions[tabID]?.activeComposerSubmitAttempt?.id != attempt.id else { return }
+              viewModel.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID != attempt.id else { return }
         submissionLatch.cancel(attempt)
     }
 
@@ -466,13 +469,15 @@ struct AgentComposerView: View, Equatable {
         .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
-            guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
+            // The message took the draft with it. By now this tab can have another chat's draft.
+            let isTakenInput = newValue.isEmpty && inputWasTaken
+            inputWasTaken = false
+            guard let tabID = currentTabID, !isSyncingDraftFromSession, !isTakenInput else { return }
             actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
         }
-        .onChange(of: props.draftReplacementSequence) { _, replacement in
-            guard let tabID = currentTabID, (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < replacement else { return }
-            loadDraftFromSession(for: tabID)
-        }
+        .onChange(of: props.draftReplacementSequence) { _, _ in loadReplacedDraft() }
+        // Two tabs can have the same number.
+        .onChange(of: props.currentTabID) { _, _ in loadReplacedDraft() }
         .onChange(of: props.draftText) { _, text in
             guard !subject.isCurrent, let text, text != localInputText, let tabID = currentTabID else { return }
             loadDraftFromSession(for: tabID)
@@ -784,34 +789,29 @@ struct AgentComposerView: View, Equatable {
     }
 
     private func queueComposerMessageFromEditor() -> Bool {
-        guard let target = renderedSubmitTarget, !isSubmissionPending else { return false }
+        guard props.canQueueWhileRunning, let target = renderedSubmitTarget, !isSubmissionPending else { return false }
         let tabID = target.tabID
         let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))
         guard native?.hasMarkedText != true else { return true }
         let liveText = native?.text ?? localInputText
-        setLocalInputText(liveText)
-        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        return queueComposerSnapshot(target, text: liveText, delivery: .afterTurn)
+        guard !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || hasPendingAttachments || props.hasSelectedWorkflow
+        else { return false }
+        guard actions.queueMessage(target, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) else {
+            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
+            return true
+        }
+        clearTakenInput(tabID: tabID)
+        return true
     }
 
-    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, delivery: AgentQueuedComposerTurn.Delivery) -> Bool {
-        let revision = submissionLatch.inputRevision
-        switch actions.queueMessage(target, text, delivery) {
-        case .queued:
-            if delivery == .steerWhenReady { displayedPresence(for: target.tabID)?.setHere(true) }
-            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
-                setLocalInputText("", isExternalUpdate: true)
-                resetTextFieldTrigger = true
-            }
-            return true
-        case let .refused(message):
-            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
-                loadDraftFromSession(for: target.tabID)
-            }
-            showSteeringUnsupportedNotice(message)
-            return true
-        case .notEligible:
-            return false
+    /// The message has the input now. The next key starts a new draft, even before the next redraw.
+    func clearTakenInput(tabID: UUID) {
+        inputWasTaken = !localInputText.isEmpty
+        let isCleared = nativeComposerEditor.clear(matching: AnyHashable(tabID))
+        setLocalInputText("", isExternalUpdate: !isCleared)
+        if !isCleared {
+            resetTextFieldTrigger.toggle()
         }
     }
 
@@ -824,15 +824,19 @@ struct AgentComposerView: View, Equatable {
 
     private func cancelQueuedMessage(_ id: UUID) {
         guard let tabID = currentTabID else { return }
-        _ = actions.cancelQueuedMessage(tabID, id)
+        Task { @MainActor in
+            _ = await actions.cancelQueuedMessage(tabID, id)
+        }
     }
 
     private func promoteQueuedMessage(_ id: UUID) {
         guard let tabID = currentTabID else { return }
-        let result = actions.promoteQueuedMessage(tabID, id)
-        if case .submitted = result { displayedPresence(for: tabID)?.setHere(true) }
-        if case let .blocked(message) = result, !message.isEmpty {
-            showSteeringUnsupportedNotice(message)
+        Task { @MainActor in
+            let result = await actions.promoteQueuedMessage(tabID, id)
+            if case .submitted = result { displayedPresence(for: tabID)?.setHere(true) }
+            if case let .blocked(message) = result, !message.isEmpty {
+                showSteeringUnsupportedNotice(message)
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,11 +9,11 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - One pending send per link generation
 
-    @MainActor
+    @AgentSessionActor
     final class PendingSendState {
         /// At most one pre-authorized send per **current link generation**.
         ///
@@ -75,7 +76,7 @@ extension AgentSessionLinkRuntimeBridge {
             case install(replaced: Bool)
             case settled(QueueOutcome)
         }
-        @MainActor func arbitrateSlot() async -> SlotArbitration {
+        @AgentSessionActor func arbitrateSlot() async -> SlotArbitration {
             switch AgentSessionLinkPendingSend.slotDecision(
                 current: pendingSendState.entries[reference],
                 idempotencyKey: idempotencyKey,
@@ -132,7 +133,7 @@ extension AgentSessionLinkRuntimeBridge {
         // in full before installing it.
         var workflow: AgentWorkflowDefinition?
         if let workflowReference {
-            guard let resolved = workflowReference.resolved() else {
+            guard let resolved = await MainActor.run(body: { workflowReference.resolved() }) else {
                 return .send(.workflowUnavailable(reference: workflowReference.reference))
             }
             workflow = resolved
@@ -450,7 +451,8 @@ extension AgentSessionLinkRuntimeBridge {
                 park(.turnBudgetHold, failure: failure)
             case .turnBudgetUnavailable:
                 clear(.failed(failure))
-            case .workflowUnavailable, .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
+            case .targetBusy, .targetStopped, .workflowUnavailable, .persistenceFailed, .persistenceIndeterminate,
+                 .targetRestoreUnavailable, .targetCreationIncomplete,
                  .providerHandoverDoesNotFit, .providerHandoverNeedsReview, .targetSubscriptionReadOnly:
                 // Terminal for this entry. `persistence_failed` is retryable by the caller, but only
                 // by explicitly queuing again — never by a background loop over failing storage.
@@ -458,8 +460,7 @@ extension AgentSessionLinkRuntimeBridge {
             case .notSupported, .noProviderSession:
                 assertionFailure("A queued send cannot produce a compaction-only outcome.")
                 clear(.failed(failure))
-            case .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
-                 .steerUnavailable, .steerNotAccepted, .steerUnconfirmed:
+            case .managementRevoked, .targetAwaitingInteraction, .steerUnavailable, .steerNotAccepted, .steerUnconfirmed:
                 // Steer-only outcomes: a queued `send` never produces them. Settle rather than loop.
                 clear(.failed(failure))
             case .endpointClaim:

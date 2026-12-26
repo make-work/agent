@@ -1,4 +1,5 @@
 import Cocoa
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -484,10 +485,12 @@ final class SavedConversationReadTests: XCTestCase {
         let index = file.deletingLastPathComponent().appendingPathComponent("AgentSessionIndex.json")
         let indexBefore = try Data(contentsOf: index)
         let windows = WindowStatesManager.shared.allWindows.map(\.windowID)
-        XCTAssertNil(SessionAdminWindows.runtimeOwner(for: saved.id))
+        let ownerBefore = await AgentSessionActor.run { SessionAdminWindows.runtimeOwner(for: saved.id) }
+        XCTAssertNil(ownerBefore)
         let loaded = try await service.readSavedConversation(id: saved.id, for: workspace)
         XCTAssertEqual(try texts(XCTUnwrap(loaded)), ["Saved question", "Saved answer"])
-        XCTAssertNil(SessionAdminWindows.runtimeOwner(for: saved.id))
+        let ownerAfter = await AgentSessionActor.run { SessionAdminWindows.runtimeOwner(for: saved.id) }
+        XCTAssertNil(ownerAfter)
         XCTAssertEqual(WindowStatesManager.shared.allWindows.map(\.windowID), windows)
         XCTAssertEqual(try Data(contentsOf: file), before)
         XCTAssertEqual(try Data(contentsOf: index), indexBefore)

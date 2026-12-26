@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Provider-only, process-local reservation/acceptance. No transcript row, disk read or wake.
-@MainActor
+@AgentSessionActor
 package final class OracleBackgroundAwareness {
     private nonisolated static func text(open: Int, ready: Int, groupID: UUID, turnID: UUID) -> String {
         AgentSessionLinkPromptBudgets.oracleAwarenessText(open: open, ready: ready, groupID: groupID, turnID: turnID)

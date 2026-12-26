@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -179,9 +180,9 @@ protocol CodexSessionControlling: AnyObject {
     func setThreadName(_ name: String, threadID: String?) async throws
     /// Complete permission-store I/O before the caller proves and releases provider input.
     func prepareUserTurnPermissions() async
-    /// The alternate-style write must requalify released input on the caller's actor. A nil
+    /// The alternate-style write must requalify released input on the session actor. A nil
     /// replacement keeps unprotected input unchanged; throwing cancels the second write.
-    @MainActor func startUserTurnWithPreparedPermissions(
+    @AgentSessionActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
@@ -229,6 +230,8 @@ protocol CodexSessionControlling: AnyObject {
     /// Retain originating MCP cleanup through actual controller shutdown, not merely one turn.
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool
     func revokeComputerUseAutoApproval()
+    /// False once Computer Use was switched off after this controller was made, even if it is on again.
+    var computerUseStayedOn: Bool { get }
     @discardableResult
     func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery
 }
@@ -243,7 +246,7 @@ enum CodexServerResponseDelivery: Equatable {
 extension CodexSessionControlling {
     func prepareUserTurnPermissions() async {}
 
-    @MainActor func startUserTurnWithPreparedPermissions(
+    @AgentSessionActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
@@ -263,6 +266,10 @@ extension CodexSessionControlling {
     }
 
     func revokeComputerUseAutoApproval() {}
+
+    var computerUseStayedOn: Bool {
+        true
+    }
 
     var currentSessionReference: CodexNativeSessionController.SessionRef? {
         nil

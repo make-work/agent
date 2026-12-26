@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
 extension MCPBootstrapLeaseSpec {
-    @MainActor
+    @AgentSessionActor
     static func agentMode(
         tabID: UUID,
         runID: UUID,

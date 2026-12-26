@@ -22,7 +22,7 @@ struct OverseerWorkspaceOpen {
         metadata: MCPRequestMetadata
     ) async throws -> Value {
         let ineligible = Self.ineligible
-        let fullAccess = OverseerAuthorizationEngine.current.mayOpenWorkspaceWithoutApproval
+        let fullAccess = await AgentSessionMCPBridge.mayOpenWorkspaceWithoutApproval()
         let attachedWindow = window?.nsWindow
         let livePresenter: @MainActor @Sendable () -> WindowState? = {
             guard let window, !window.isClosing, let attachedWindow, window.nsWindow === attachedWindow,
@@ -36,20 +36,25 @@ struct OverseerWorkspaceOpen {
               let token = await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
                   runID: run, windowID: routeID, tabID: endpoint.tabID
               ), token.observerEndpoint == endpoint, token.connectionID == connection else { return ineligible }
-        let canDispatch: @MainActor @Sendable () -> Bool = {
+        let canDispatchSync: @MainActor @Sendable () -> Bool = {
             guard !route.isClosing, callerIsCurrent(endpoint) else { return false }
-            if fullAccess {
-                guard OverseerAuthorizationEngine.current.mayOpenWorkspaceWithoutApproval else { return false }
-            } else {
+            if !fullAccess {
                 guard livePresenter() != nil else { return false }
             }
             return bindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
                 && ServerNetworkManager.shared.claimWorkspaceOpenDispatch(token: token) { true }
                 && ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
                 && ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin)
-                && AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint) != nil
         }
-        guard canDispatch() else { return ineligible }
+        func canDispatchAsync() async -> Bool {
+            guard canDispatchSync() else { return false }
+            let state = await AgentSessionMCPBridge.overseerWorkspaceOpenSessionState(
+                endpoint: endpoint,
+                requireFullAccess: fullAccess
+            )
+            return state.fullAccess && state.hasBootstrap && canDispatchSync()
+        }
+        guard await canDispatchAsync() else { return ineligible }
         let routing = WindowState.sharedMCPWindowRouting
         let destination: WorkspaceModel.AgentOpenDestination
         let folderPlan: DomainWorkspaceAuthorityClient.AgentFolderPlan?
@@ -61,7 +66,7 @@ struct OverseerWorkspaceOpen {
         case let .folder(raw):
             guard let client else { return unavailable }
             let result = await client.planAgentFolder(raw)
-            guard canDispatch() else { return ineligible }
+            guard await canDispatchAsync() else { return ineligible }
             switch result {
             case let .failure(refusal): return try Self.folderPlanRefusal(refusal)
             case let .success(plan):
@@ -72,7 +77,7 @@ struct OverseerWorkspaceOpen {
                 destination = choice
             }
         }
-        guard canDispatch() else { return ineligible }
+        guard await canDispatchAsync() else { return ineligible }
         try Task.checkCancellation()
         if !fullAccess {
             guard let window = livePresenter() else { return ineligible }
@@ -82,9 +87,9 @@ struct OverseerWorkspaceOpen {
                 folderPath: folderPlan?.creation == nil ? nil : folderPlan?.folder.path,
                 workspaceRoots: destination.repoPaths, windowID: window.windowID
             )
-            let result = await awaitWorkspaceOpenApproval(request, eligible: canDispatch)
+            let result = await awaitWorkspaceOpenApproval(request, eligible: canDispatchAsync)
             try Task.checkCancellation()
-            guard canDispatch(), let result else { return ineligible }
+            guard await canDispatchAsync(), let result else { return ineligible }
             switch result {
             case .approved(alwaysAllow: false): break
             case .timeout:
@@ -99,11 +104,12 @@ struct OverseerWorkspaceOpen {
             guard await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
                 runID: run, windowID: routeID, tabID: endpoint.tabID
             ) == token else { return ineligible }
+            guard await canDispatchAsync() else { return ineligible }
             let resolution = try await client.resolveAgentFolder(folderPlan.folder.input, approved: folderPlan, fileURL: {
                 livePresenter()?.workspaceManager.workspaceFileURL(for: $0)
                     ?? WorkspaceManagerViewModel.documentURL(for: $0, baseRoot: route.workspaceStorageDirectory)
-            }, canDispatch: canDispatch)
-            guard canDispatch() else { return ineligible }
+            }, canDispatch: canDispatchSync)
+            guard await canDispatchAsync() else { return ineligible }
             switch resolution {
             case let .resolved(workspaceID) where workspaceID == id: break
             case let .ambiguous(matches): return ambiguousAgentWorkspaces(matches)
@@ -113,7 +119,7 @@ struct OverseerWorkspaceOpen {
         }
         await routing.waitForAgentWorkspaceRestore(id: id)
         try Task.checkCancellation()
-        guard canDispatch() else { return ineligible }
+        guard await canDispatchAsync() else { return ineligible }
         guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: livePresenter(), client: client),
               current.agentOpenDestination == destination else { return unavailable }
         if let folderPlan {
@@ -127,14 +133,14 @@ struct OverseerWorkspaceOpen {
             runID: run, windowID: routeID, tabID: endpoint.tabID
         ) == token else { return ineligible }
         try Task.checkCancellation()
-        guard canDispatch() else { return ineligible }
+        guard await canDispatchAsync() else { return ineligible }
         guard rootsExist else { return try Self.folderPlanRefusal(.folderUnavailable) }
         let result = try await routing.ensureAgentWorkspaceWindow(
-            current, sourceWindowID: livePresenter()?.windowID, agentFolder: folderPlan?.folder, canDispatch: canDispatch
+            current, sourceWindowID: livePresenter()?.windowID, agentFolder: folderPlan?.folder, canDispatch: canDispatchSync
         ) { claim in
             ServerNetworkManager.shared.claimWorkspaceOpenDispatch(token: token, claim: claim)
         }
-        guard canDispatch() else { return ineligible }
+        guard await canDispatchAsync() else { return ineligible }
         let status: String
         let windowID: Int
         switch result {
@@ -185,7 +191,7 @@ struct OverseerWorkspaceOpen {
 
     private func awaitWorkspaceOpenApproval(
         _ request: WorkspaceApprovalRequest,
-        eligible: @escaping @MainActor @Sendable () -> Bool
+        eligible: @escaping @MainActor @Sendable () async -> Bool
     ) async -> WorkspaceApprovalResult? {
         let deadline = ContinuousClock.now + .seconds(WorkspaceApprovalManager.approvalBudgetSeconds)
         return await withTaskGroup(of: WorkspaceApprovalResult?.self) { group in

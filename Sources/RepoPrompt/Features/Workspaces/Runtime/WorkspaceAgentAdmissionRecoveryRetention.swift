@@ -33,7 +33,7 @@ enum WorkspaceAgentAdmissionRecoveryRetention {
         case let .failed(category) where category.isRetryableAgentAdmissionRecoveryFailure:
             (start, initial) = (.automatic, outcome)
         case let .failed(category), let .blockedManual(category):
-            claim.markBlockedForManualRecovery(category)
+            await claim.markBlockedForManualRecovery(category)
             adapters.recordBlocked(category, 0)
             (start, initial) = (.blockedManual(category), .blockedManual(category))
         }
@@ -52,7 +52,8 @@ enum WorkspaceAgentAdmissionRecoveryRetention {
     private static func retry(
         claim: AgentProvisionalAdmissionClaim, initial: AgentAdmissionRecoveryOutcome, adapters: Adapters
     ) async -> AgentAdmissionRetainedRecoverySettlement {
-        if case .blockedManual = claim.state, !claim.resumeBlockedWorkspaceRecovery() {
+        let currentState = await claim.state
+        if case .blockedManual = currentState, await !claim.resumeBlockedWorkspaceRecovery() {
             return .blockedManual(.durabilityUncertain)
         }
         var prior = initial
@@ -67,8 +68,8 @@ enum WorkspaceAgentAdmissionRecoveryRetention {
             }
             switch outcome {
             case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
-                if outcome != .ownershipChanged { claim.markWorkspaceRecovered() }
-                claim.markComplete()
+                if outcome != .ownershipChanged { await claim.markWorkspaceRecovered() }
+                await claim.markComplete()
                 await adapters.rollbackProjection()
                 await adapters.didRecover(outcome)
                 return .complete(outcome)
@@ -92,7 +93,7 @@ enum WorkspaceAgentAdmissionRecoveryRetention {
         _ category: WorkspacePersistenceFailureCategory, attempts: Int,
         claim: AgentProvisionalAdmissionClaim, adapters: Adapters
     ) async -> AgentAdmissionRetainedRecoverySettlement {
-        claim.markBlockedForManualRecovery(category)
+        await claim.markBlockedForManualRecovery(category)
         adapters.recordBlocked(category, attempts)
         await adapters.didRecover(.blockedManual(category))
         return .blockedManual(category)

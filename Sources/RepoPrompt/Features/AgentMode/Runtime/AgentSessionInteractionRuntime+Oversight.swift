@@ -1,11 +1,12 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Request-scoped managed responses. Endpoint and grant proofs are supplied separately;
 /// the runtime owns parsing, exact-object checks and the synchronous submission boundary.
-@MainActor
+@AgentSessionActor
 extension AgentSessionInteractionRuntime {
     /// Approval decisions an observer may submit. Each one affects only the current request.
     nonisolated static let overseerApprovalDecisionLabels: Set<String> = ["accept", "decline", "cancel"]
@@ -43,16 +44,16 @@ extension AgentSessionInteractionRuntime {
 
     func respondToPendingInteraction(
         session: AgentTabSession,
-        isCurrent endpointIsCurrent: @escaping @MainActor () -> Bool,
+        isCurrent endpointIsCurrent: @escaping @AgentSessionActor () -> Bool,
         request: AgentSessionLinkInteractionResponseRequest,
-        authorize: @escaping @MainActor @Sendable () async -> Bool
+        authorize: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome {
         guard let owner = scope, owns(session), endpointIsCurrent(),
               let command = try? owner.admit(session: session) else { return .unavailable }
         defer { withExtendedLifetime(owner) {} }
         let binding = session.persistentSessionBindingIdentity
         let transition = session.bindingTransitionGeneration
-        let isCurrent: @MainActor () -> Bool = { [weak self, weak session] in
+        let isCurrent: @AgentSessionActor () -> Bool = { [weak self, weak session] in
             guard let self, let session else { return false }
             return command.isCurrent && owns(session) && session.persistentSessionBindingIdentity == binding
                 && session.bindingTransitionGeneration == transition && endpointIsCurrent()
@@ -307,12 +308,12 @@ extension AgentSessionInteractionRuntime {
     // MARK: - Helpers
 
     private func respondToOverseenACPPermission(
-        isCurrent: @escaping @MainActor () -> Bool,
+        isCurrent: @escaping @AgentSessionActor () -> Bool,
         session: AgentTabSession,
         approval: AgentApprovalRequest,
         requestID: String,
         decision: AgentApprovalDecision,
-        authorize: @escaping @MainActor @Sendable () async -> Bool,
+        authorize: @escaping @AgentSessionActor @Sendable () async -> Bool,
         decisionLabel: String?
     ) async -> AgentSessionLinkInteractionResponseOutcome {
         // Refuse accept before touching the provider when no genuine one-time allow option was

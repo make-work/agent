@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -455,7 +456,7 @@ struct AgentSessionInventoryRead {
 }
 
 /// Produces snapshots over loaded sessions, the history index, and live/durable links.
-@MainActor
+@AgentSessionActor
 protocol AgentSessionInventorySource: AnyObject {
     func snapshot() async -> DomainAgentSessionInventorySnapshot
     func snapshot(read: AgentSessionInventoryRead) async throws -> DomainAgentSessionInventorySnapshot
@@ -471,21 +472,21 @@ extension AgentSessionInventorySource {
 }
 
 /// Production inventory over open windows, the cross-workspace history index, and the bridge.
-@MainActor
+@AgentSessionActor
 final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     private let scanner: any HistorySessionScanning
     private let runtimeStore: AgentSessionRuntimeStore
     /// Optional suspension seam for deterministic capture-invalidation tests; never tool-configured.
     private let loadedProjectionCheckpoint: (@MainActor () async throws -> Void)?
-    private let windows: @MainActor () -> [WindowState]
-    private let links: @MainActor () async -> (live: [DomainAgentSessionLinkInventoryItem], persisted: [AgentSessionOversightIntent])
+    private let windows: (@MainActor () -> [WindowState])?
+    private let links: @AgentSessionActor () async -> (live: [DomainAgentSessionLinkInventoryItem], persisted: [AgentSessionOversightIntent])
 
     init(
         scanner: any HistorySessionScanning = HistorySessionScanner(),
         runtimeStore: AgentSessionRuntimeStore = .shared,
-        windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows },
+        windows: (@MainActor () -> [WindowState])? = nil,
         loadedProjectionCheckpoint: (@MainActor () async throws -> Void)? = nil,
-        links: @escaping @MainActor () async -> (
+        links: @escaping @AgentSessionActor () async -> (
             live: [DomainAgentSessionLinkInventoryItem],
             persisted: [AgentSessionOversightIntent]
         ) = { await AgentSessionLinkRuntimeBridge.shared.oversightInventory(includeLocation: false) }
@@ -826,7 +827,12 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         historyByID: [UUID: (AgentSessionMetadataRecord, String)], read: AgentSessionInventoryRead
     ) async throws -> (records: [DomainAgentSessionInventoryRecord], unresolved: [UUID: String], details: [UUID: String]) {
         try await Self.projectionCheckpoint(projected: 0, budget: read.budget)
-        let capture = AgentSessionCarrierResolver.capture(windows: windows(), sessionIDs: read.sessionIDs)
+        let currentWindows: [WindowState] = if let windows {
+            await windows()
+        } else {
+            await MainActor.run { WindowStatesManager.shared.allWindows }
+        }
+        let capture = await AgentSessionCarrierResolver.captureAsync(windows: currentWindows, sessionIDs: read.sessionIDs)
         let rows = capture.rows.filter { read.workspaceID == nil || $0.workspaceID == read.workspaceID }
         var affectedIDs = read.sessionIDs ?? Set(rows.map(\.sessionID))
         if read.sessionIDs == nil {
@@ -839,12 +845,30 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             ($0, AgentSessionInventoryReadFailure.Reason.ambiguousBinding.rawValue)
         })
         let rowsByWindow = Dictionary(grouping: rows) { ObjectIdentifier($0.window) }
-        var bindingStates: [ObjectIdentifier: [UUID: AgentModeViewModel.AuthoritativeLiveSessionState]] = [:]
-        for (windowID, windowRows) in rowsByWindow {
-            guard let window = windowRows.first?.window else { continue }
-            bindingStates[windowID] = window.agentModeViewModel.authoritativeLiveSessionStates(
-                for: Set(windowRows.filter { $0.stashedTabID == nil }.map(\.sessionID))
-            )
+        let mainWindowSnapshots: [ObjectIdentifier: (states: [UUID: Int], sessions: [UUID: AgentTabSession])] = await MainActor.run {
+            var result: [ObjectIdentifier: (states: [UUID: Int], sessions: [UUID: AgentTabSession])] = [:]
+            for (windowID, windowRows) in rowsByWindow {
+                guard let window = windowRows.first?.window else { continue }
+                let liveIDs = Set(windowRows.filter { $0.stashedTabID == nil }.map(\.sessionID))
+                let rawStates = window.agentModeViewModel.authoritativeLiveSessionStates(for: liveIDs)
+                let encodedStates: [UUID: Int] = rawStates.mapValues { state in
+                    switch state {
+                    case .notFound: 0
+                    case .idle: 1
+                    case .running: 2
+                    case .ambiguous: 3
+                    }
+                }
+                let tabIDs = Set(windowRows.filter { $0.stashedTabID == nil }.map(\.tab.id))
+                var sessionsByTab: [UUID: AgentTabSession] = [:]
+                for tabID in tabIDs {
+                    if let session = window.agentModeViewModel.sessions[tabID] {
+                        sessionsByTab[tabID] = session
+                    }
+                }
+                result[windowID] = (encodedStates, sessionsByTab)
+            }
+            return result
         }
         // Capture runtime beside the synchronous physical/binding capture. A replacement live
         // object after a yield must never inherit the earlier object's binding proof.
@@ -858,10 +882,11 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             if row.stashedTabID != nil {
                 return stashedRuntimeObservation(for: row, fallback: fallback)
             }
-            let state = bindingStates[ObjectIdentifier(row.window)]?[row.sessionID]
-            if state == .ambiguous { return .bindingConflict }
-            if state == .idle || state == .running {
-                guard let session = row.window.agentModeViewModel.sessions[row.tab.id], session.activeAgentSessionID == row.sessionID else {
+            let windowSnapshot = mainWindowSnapshots[ObjectIdentifier(row.window)]
+            let stateCode = windowSnapshot?.states[row.sessionID]
+            if stateCode == 3 { return .bindingConflict }
+            if stateCode == 1 || stateCode == 2 {
+                guard let session = windowSnapshot?.sessions[row.tab.id], session.activeAgentSessionID == row.sessionID else {
                     return .fallback(row.hasCurrentMetadataOwner ? .unknown : nil)
                 }
                 return .live(.classify(rawValue: session.runState.rawValue))
@@ -873,7 +898,10 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         var projected = 0
         for (row, observation) in zip(rows, observations) {
             try await Self.projectionCheckpoint(projected: projected, budget: read.budget)
-            guard capture.isCurrent() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
+            // Validate against the same window state as captureAsync, once per projection batch.
+            if projected.isMultiple(of: 64) {
+                guard await capture.isCurrentAsync() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
+            }
             projected += 1
             let sessionID = row.sessionID
             if case .bindingConflict = observation {
@@ -928,7 +956,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             }
         }
         try await Self.projectionCheckpoint(projected: 0, budget: read.budget)
-        guard capture.isCurrent() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
+        guard await capture.isCurrentAsync() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
         let details = Dictionary(uniqueKeysWithValues: unresolved.keys.compactMap { id in
             capture.bindingConflictDetail(for: id).map { (id, $0) }
         })

@@ -238,6 +238,10 @@ final class AgentNotificationCoordinator {
     func shouldPresentWhileActive(_ payload: AppNotificationPayload?) -> Bool {
         let preferences = preferences.currentNotificationPreferences
         guard let payload else { return false }
+        // Nothing in the chat shows the result of a background action.
+        if payload.kind == .feedback {
+            return true
+        }
         if let route = payload.route,
            visibility.isAgentSessionVisible(windowID: route.windowID ?? -1, tabID: route.tabID, sessionID: route.sessionID)
         {

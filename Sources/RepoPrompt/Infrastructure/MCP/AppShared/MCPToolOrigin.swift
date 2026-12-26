@@ -209,13 +209,13 @@ extension MCPHostRouteResources {
         }
         guard isUndone else { return }
         // Not awaited, because the main actor may be what the call waited for too long.
-        Task { @MainActor in
+        Task {
             if let clientName, runRouteBindings.lastContextByClientAndWindow[clientName]?[identity.routeID]?.bindingGeneration == moved.bindingGeneration {
                 runRouteBindings.lastContextByClientAndWindow[clientName]?[identity.routeID] = connection.tab
             }
             guard let current = runRouteBindings.tabContextByConnectionID[id], current.runID == nil,
                   current.tabID == connection.tab.tabID else { return }
-            publishBinding(connectionID: id, context: current)
+            enqueueBindingPublication(connectionID: id, context: current)
         }
     }
 

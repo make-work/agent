@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -6,7 +7,7 @@ import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
     func testServiceStartedTurnsKeepWaitingSteerCurrentAfterRestoreAndProviderInit() async throws {
         try await assertWaitingSteer(agents: [.codexExec, .claudeCode, .openCode])
@@ -18,16 +19,21 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
 
     func testInstructionTimeoutClaimsOwnedAndUnownedWaitsBeforeTerminalJoin() async throws {
         for mode in ["unownedTimer", "owned", "terminalInProgress"] {
-            let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+            let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
             let host = harness.host
             let tabID = UUID()
-            let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Instruction timeout")
-            let session = host.session(for: tabID)
-            _ = try XCTUnwrap(host.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+            let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: host, tabID: tabID, name: "Instruction timeout"
+            )
+            let session = await host.session(for: tabID)
+            let installedBinding = await host.test_installPersistentSessionBinding(
+                sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+            )
+            _ = try XCTUnwrap(installedBinding)
             session.hasLoadedPersistedState = true
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             session.selectedAgent = .openCode
-            let execution = host.test_initializeRunService()
+            let execution = await host.test_initializeRunService()
             if mode != "unownedTimer" {
                 session.installRunID(UUID())
                 _ = session.beginRunAttempt(source: "instruction timeout fixture")
@@ -35,7 +41,7 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 XCTAssertNil(session.activeRunOwnership)
                 XCTAssertNil(session.runID)
             }
-            let runtime = host.linkExecutionRuntime
+            let runtime = host.test_linkExecution
             let command = try XCTUnwrap(runtime.instructionCommand(for: session))
             let scope = command.writer.scope
             // This fixture exercises the instruction/terminal owners, not the independent
@@ -61,7 +67,7 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 }
             }
             var returned = false
-            let waiting = Task {
+            let waiting = Task { @AgentSessionActor in
                 let response = try await runtime.waitForInstruction(
                     command: command, waitID: waitID, prompt: "Next?",
                     timeoutSeconds: mode == "unownedTimer" ? 0.001 : nil
@@ -90,13 +96,13 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 XCTAssertEqual(session.runState, .waitingForUser, "The in-flight terminal owner owns its state transition")
                 session.runLifecycle.completeTerminalCommit()
             } else {
-                let expiry = mode == "owned" ? Task { await runtime.expireInstructionWait(session: session, waitID: waitID, timeout: 2) } : nil
+                let expiry = mode == "owned" ? Task { @AgentSessionActor in await runtime.expireInstructionWait(session: session, waitID: waitID, timeout: 2) } : nil
                 try await fulfillment(of: [XCTUnwrap(committing)], timeout: 3)
                 XCTAssertFalse(returned, "Timeout response must join terminal publication")
                 XCTAssertEqual(cancellationCommits, 1)
                 // The ordinary explicit-Stop preparation cannot resume a wait already taken by
                 // the timeout's cancellation claim, even while its terminal publication is held.
-                host.prepareAgentRunCancellation(session: session, intent: .userStop, origin: .explicitStop)
+                _ = await host.prepareAgentRunCancellation(session: session, intent: .userStop, origin: .explicitStop)
                 XCTAssertFalse(returned)
                 release?.resume()
                 release = nil
@@ -114,32 +120,40 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
     }
 
     func testCheckoutChangeRestoresQueuedDirectMessagesBelowOlderQueuedDrafts() async throws {
-        let harness = AgentSessionLinkRunnerHarness(
+        let harness = await AgentSessionLinkRunnerHarness(
             headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }
         )
         let host = harness.host
         let tabID = UUID()
-        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Checkout queue order")
-        let session = host.session(for: tabID)
-        _ = try XCTUnwrap(host.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+        let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+            on: host, tabID: tabID, name: "Checkout queue order"
+        )
+        let session = await host.session(for: tabID)
+        let installedBinding = await host.test_installPersistentSessionBinding(
+            sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+        )
+        _ = try XCTUnwrap(installedBinding)
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.selectedAgent = .antigravity
         session.installRunID(UUID())
         _ = session.beginRunAttempt(source: "checkout-queue-order")
         session.runState = .running
-        let execution = host.test_initializeRunService()
+        let execution = await host.test_initializeRunService()
         defer {
             session.saveDebounceTask?.cancel()
             withExtendedLifetime(workspace) {}
         }
 
-        host.storeDraftText(for: tabID, "Unsent draft")
+        await MainActor.run { host.storeDraftText(for: tabID, "Unsent draft") }
+        try await AsyncTestWait.waitUntil("unsent draft stored") {
+            host.test_drafts.text(for: tabID) == "Unsent draft"
+        }
         session.pendingInstructions.append(
             AgentRunPendingInstruction(providerText: "From chat", localDraftText: "From chat")
         )
 
-        @MainActor
+        @AgentSessionActor
         final class SubmitSpy {
             var triggered = false
         }
@@ -156,8 +170,8 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 linkID: UUID()
             )
         )
-        XCTAssertTrue(session.enqueueDirectFollowUp(directMessage) { @MainActor in spy.triggered = true })
-        XCTAssertTrue(session.enqueueDirectFollowUp(peerMessage) { @MainActor in spy.triggered = true })
+        XCTAssertTrue(session.enqueueDirectFollowUp(directMessage) { @AgentSessionActor in spy.triggered = true })
+        XCTAssertTrue(session.enqueueDirectFollowUp(peerMessage) { @AgentSessionActor in spy.triggered = true })
         XCTAssertTrue(session.hasDirectFollowUps)
 
         await execution.cancelRun(
@@ -169,7 +183,7 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
 
         XCTAssertFalse(session.hasDirectFollowUps)
         XCTAssertFalse(spy.triggered)
-        XCTAssertEqual(host.draftRuntime.text(for: tabID), "From chat\nFrom Map\nUnsent draft")
+        XCTAssertEqual(host.test_drafts.text(for: tabID), "From chat\nFrom Map\nUnsent draft")
     }
 
     private func assertWaitingSteer(agents: [AgentProviderKind], delayCodexTurnStarted: Bool = false) async throws {
@@ -184,17 +198,19 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
             ])
             let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
             let claude = MonitorFakeNativeController()
-            let harness = AgentSessionLinkRunnerHarness(
+            let harness = await AgentSessionLinkRunnerHarness(
                 headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
                 acpProviderFactory: { _, _ in provider }, workspacePath: directory.path,
                 codexController: codex, claudeControllerFactory: { _, _, _, _ in claude }
             )
             let host = harness.host
             let tabID = UUID()
-            let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Waiting ownership")
-            let session = host.session(for: tabID)
-            addTeardownBlock { @MainActor in
-                host.prepareAgentRunCancellation(session: session, intent: .userStop, origin: .internalLifecycle)
+            let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: host, tabID: tabID, name: "Waiting ownership"
+            )
+            let session = await host.session(for: tabID)
+            addTeardownBlock { @AgentSessionActor in
+                _ = await host.prepareAgentRunCancellation(session: session, intent: .userStop, origin: .internalLifecycle)
                 await session.acpController?.shutdown()
                 await session.claudeController?.shutdown()
                 await session.codexController?.shutdown()
@@ -202,7 +218,10 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 session.saveDebounceTask?.cancel()
             }
             session.selectedAgent = agent
-            _ = try XCTUnwrap(host.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+            let installedBinding = await host.test_installPersistentSessionBinding(
+                sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+            )
+            _ = try XCTUnwrap(installedBinding)
             session.hasLoadedPersistedState = true
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             XCTAssertNil(session.runID)
@@ -232,41 +251,48 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 }
                 XCTAssertEqual(session.currentRestorationBindingToken, binding)
                 if turn == 2 {
-                    host.storeDraftText(for: tabID, "untouched local draft")
+                    await MainActor.run { host.storeDraftText(for: tabID, "untouched local draft") }
+                    try await AsyncTestWait.waitUntil("local draft stored") {
+                        host.test_drafts.text(for: tabID) == "untouched local draft"
+                    }
                     let waiting = Task { @MainActor in try await host.waitForNextUserInstruction(tabID: tabID, prompt: "Next?", timeoutSeconds: 10) }
                     try await AsyncTestWait.waitUntil("real instruction wait is parked") {
-                        host.agentSessionLinkManagedSteerRoute(for: session) == .waitingInstruction
+                        await host.agentSessionLinkManagedSteerRoute(for: session) == .waitingInstruction
                     }
                     if delayCodexTurnStarted {
                         // Apply the first start notification only after the MCP wait has parked.
                         // Await the handler itself, so a route assertion cannot pass before ingress.
-                        await host.test_codexCoordinator.test_handleCodexNativeEvent(
+                        let codexCoordinator = await MainActor.run { host.test_codexCoordinator }
+                        await codexCoordinator.test_handleCodexNativeEvent(
                             .turnStarted(turnID: "turn-\(turn)"), session: session, sourceController: codex
                         )
                         XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, "turn-\(turn)")
                         XCTAssertEqual(session.runState, .waitingForUser)
-                        XCTAssertEqual(host.agentSessionLinkManagedSteerRoute(for: session), .waitingInstruction)
+                        let routeAfterStart = await host.agentSessionLinkManagedSteerRoute(for: session)
+                        XCTAssertEqual(routeAfterStart, .waitingInstruction)
                     }
                     XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(owner))
                     XCTAssertTrue(session.quietLedger.isOpen(owner: owner))
-                    let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(host, tabID: tabID)
+                    let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(host, tabID: tabID)
                     let sink = AgentSessionLinkManagedSteerSink()
                     let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")
                     let frame = AgentModeViewModel.externalClientMessageFrame("next instruction", context: metadata.context)
                     let input = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, externalInputMetadata: metadata, sink: sink)
-                    XCTAssertTrue(host.submitNoncomposerSteer(tabID: tabID, session: session, displayText: "next instruction", turn: input, route: .waitingInstruction))
+                    let submitted = await host.submitNoncomposerSteer(tabID: tabID, session: session, displayText: "next instruction", turn: input, route: .waitingInstruction)
+                    XCTAssertTrue(submitted)
                     let outcome = await sink.awaitOutcome(timeoutSeconds: 10)
                     guard case .delivered(.deliveredToWaitingInstruction) = outcome else { return XCTFail("\(agent): \(outcome)") }
                     let response = try await waiting.value
                     XCTAssertEqual(response.text, frame)
                     XCTAssertFalse(response.timedOut)
-                    XCTAssertEqual(host.draftRuntime.text(for: tabID), "untouched local draft")
+                    XCTAssertEqual(host.test_drafts.text(for: tabID), "untouched local draft")
                     XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == "next instruction" && $0.externalInputMetadata == metadata && $0.dispatchedProviderText == frame }), 1)
                     XCTAssertNil(session.instructionContinuation)
                     XCTAssertEqual(session.activeRunOwnership, owner)
                 }
                 if agent == .claudeCode {
-                    try await claude.emit(.turnCompleted(turnID: XCTUnwrap(session.claudeExpectedTurnIDs.first), status: .completed))
+                    let turnID = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+                    await claude.emit(.turnCompleted(turnID: turnID, status: .completed))
                 } else if agent == .openCode {
                     if turn == 1 { gate.release() }
                     else {

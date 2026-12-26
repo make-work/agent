@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -10,8 +11,8 @@ extension AgentSessionHandoffRuntime {
     func switchProviderAutomatically(
         to selection: AgentModelCatalogRuntime.Selection,
         command: AgentSessionRuntimeStore.Command,
-        recheck: @escaping @MainActor () -> AgentSessionLinkModelOutcome?,
-        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        recheck: @escaping @AgentSessionActor () -> AgentSessionLinkModelOutcome?,
+        reauthorize: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         let session = command.writer.session
         let owner = command.writer.scope
@@ -153,7 +154,7 @@ extension AgentSessionHandoffRuntime {
             bindings.permissionProfileForMCPActivation(isSubagent: true, provider: agent.providerBindingID)
         }
         var policies = [(session.permissionProfile, host.permissionProfile(for: session, switchingTo: agent))]
-        if !AgentModeViewModel.isMCPResidentAppOwned(session) {
+        if !AgentSessionMCPRuntime.isMCPResidentAppOwned(session) {
             // MCP control can end, or resume on a later steer, and swap which policy applies. Neither
             // moment asks again, so the switch must be safe under both.
             policies += [(.userConfigured, .userConfigured), (subagentProfile(session.selectedAgent), subagentProfile(agent))]
@@ -201,7 +202,7 @@ extension AgentSessionHandoffRuntime {
         let controlGeneration: UInt64
         let controlActivationID: UUID?
 
-        @MainActor
+        @AgentSessionActor
         init(_ session: AgentTabSession) {
             agent = session.selectedAgent
             model = session.selectedModelRaw

@@ -68,6 +68,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         .showMCPSettingsTab: .mcp,
         .showCLIProvidersTab: .cliProviders,
         .showAgentModeSettingsTab: .agentMode,
+        .showAgentsMapSettingsTab: .agentsMap,
         .showModelPresetsTab: .modelPresets,
         .showChatPresetsTab: .chatPresets,
         .showContextBuilderSettingsTab: .contextBuilder,

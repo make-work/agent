@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package enum AgentDerivedTranscriptRefreshReason: String, Sendable {
+package enum AgentDerivedTranscriptRefreshReason: String {
     case liveMutation
     case saveSession
     case coldLoad
@@ -12,7 +13,7 @@ package enum AgentDerivedTranscriptRefreshReason: String, Sendable {
 
 /// Runtime transcript refresh and save snapshots. Optional publication is composed by the
 /// caller after this synchronous state transition; no selected tab controls owned state.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionTranscriptRefreshRuntime {
     package nonisolated static let pendingToolFinalizationNonToolBoundary = 200
 
@@ -184,7 +185,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
     }
 
     /// Everything one rebuild reads, copied on the main actor.
-    struct RebuildInput: Sendable {
+    struct RebuildInput {
         let tabID: UUID
         let reason: AgentDerivedTranscriptRefreshReason
         let items: [AgentChatItem]
@@ -211,7 +212,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let signpost: EditFlowPerf.IntervalState?
     }
 
-    struct RebuildOutput: Sendable {
+    struct RebuildOutput {
         let presentation: AgentBuiltTranscriptPresentation
         let fullDetailTurnEnvelopeChanged: Bool
         let containsExcludedLegacyItems: Bool

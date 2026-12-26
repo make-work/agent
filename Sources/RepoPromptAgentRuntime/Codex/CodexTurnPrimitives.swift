@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 package enum CodexTurnKind: String, Equatable {
     case user
@@ -85,7 +86,7 @@ package enum CodexFallbackOrigin: Equatable {
 }
 
 /// MainActor-serialized FIFO ticket gate for Codex turn dispatches.
-@MainActor
+@AgentSessionActor
 package final class CodexDispatchSerialGate {
     private var nextTicket: UInt64 = 0
     private var servingTicket: UInt64 = 0

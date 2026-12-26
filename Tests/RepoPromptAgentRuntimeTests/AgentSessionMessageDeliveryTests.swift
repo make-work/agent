@@ -1,8 +1,9 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import XCTest
 
 final class AgentSessionMessageDeliveryTests: XCTestCase {
-    @MainActor
+    @AgentSessionActor
     func testPublicationTransfersInputBeforeObservation() async {
         let delivery = AgentSessionMessageDelivery()
         let session = NSObject()
@@ -37,8 +38,8 @@ final class AgentSessionMessageDeliveryTests: XCTestCase {
         XCTAssertFalse(delivery.hasPending())
     }
 
-    @MainActor
-    func testUncertainDeliveryNeverRestoresDraftAndSettlesOnlyOnce() {
+    @AgentSessionActor
+    func testUncertainDeliveryNeverRestoresDraftAndSettlesOnlyOnce() async {
         let delivery = AgentSessionMessageDelivery()
         var receipt: AgentSessionMessageDelivery.Receipt?
         var diagnostics: [String] = []
@@ -63,8 +64,8 @@ final class AgentSessionMessageDeliveryTests: XCTestCase {
         XCTAssertEqual(diagnostics, ["deliveryUncertain: connection closed"])
     }
 
-    @MainActor
-    func testTransferRefusalRestoresFirstAndPublishesNoAcceptance() {
+    @AgentSessionActor
+    func testTransferRefusalRestoresFirstAndPublishesNoAcceptance() async {
         let delivery = AgentSessionMessageDelivery()
         var restored: [String] = []
 

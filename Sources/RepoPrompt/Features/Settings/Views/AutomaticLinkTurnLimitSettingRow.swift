@@ -20,8 +20,8 @@ struct AutomaticLinkTurnLimitSettingRow: View {
 
     private var statusSummary: String {
         committedLimit == 0
-            ? "0 — Unlimited"
-            : "\(committedLimit) automatic \(committedLimit == 1 ? "turn" : "turns") per pair"
+            ? "Unlimited"
+            : "\(committedLimit) per pair"
     }
 
     private var hasUncommittedEdit: Bool {
@@ -41,11 +41,11 @@ struct AutomaticLinkTurnLimitSettingRow: View {
 
                 Spacer(minLength: 8)
 
-                TextField("0 — Unlimited", text: $draftText)
+                TextField("0", text: $draftText)
                     .textFieldStyle(.roundedBorder)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .monospacedDigit()
-                    .frame(width: 112)
+                    .frame(width: 84)
                     .onSubmit {
                         commitDraft()
                     }
@@ -106,8 +106,8 @@ struct AutomaticLinkTurnLimitSettingRow: View {
     }
 
     static let validationErrorText =
-        "Enter 0 for unlimited or a whole positive number. Negative, fractional, or out-of-range values are not saved."
+        "Enter 0 for unlimited or a positive whole number."
 
     static let helpText =
-        "0 — Unlimited leaves automatic exchanges uncapped; two active sessions that keep producing new events can continue exchanging turns and incurring provider usage. When set to a positive number, both directions of a linked pair share that budget (including managed tasks), and linked starts or inputs that continue work count toward it. Raising or lowering the limit updates remaining capacity live without resetting retained usage; turning it off removes holds, turning it back on compares against retained usage, and activity while off is not backfilled."
+        "Caps automatic back-and-forth turns between linked agents (0 = unlimited)."
 }

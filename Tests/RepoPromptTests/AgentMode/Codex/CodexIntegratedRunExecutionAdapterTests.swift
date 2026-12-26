@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -11,19 +12,25 @@ import XCTest
 
 private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
 
+private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettingsProviding {
+    func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        GlobalSettingsStore.sharedSessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+    }
+}
+
 #if DEBUG
-    @MainActor
+    @AgentSessionActor
     final class CodexAssistantStreamingNormalizationTests: XCTestCase {
         private func makeCoordinator() -> CodexAgentModeCoordinator {
             CodexAgentModeCoordinator(
                 windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
                 codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Streaming fixtures require no controller") },
                 connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-                shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+                shouldManageCodexTooling: false, codexHookApprovalSettings: SharedSessionCodexHookApprovalSettings()
             )
         }
 
-        func testSplitWordFlushAndSameSizeRowReplacements() {
+        func testSplitWordFlushAndSameSizeRowReplacements() async {
             let coordinator = makeCoordinator()
             let session = AgentTabSession(tabID: UUID())
             session.appendItem(.assistant(" done.", isStreaming: true))
@@ -42,7 +49,7 @@ private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
             XCTAssertEqual(session.items.first?.text, " done.\nThe end.\nNext")
         }
 
-        func testPendingReplacementClearAndScopeSwitch() {
+        func testPendingReplacementClearAndScopeSwitch() async {
             let coordinator = makeCoordinator()
             let session = AgentTabSession(tabID: UUID())
             let first = CodexItemScope(turnID: "turn", itemID: "first")
@@ -64,7 +71,7 @@ private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
             XCTAssertEqual(session.items.map(\.text), ["```done.Next end.After", "done.\nNext"])
         }
 
-        func testLinearCodeScanAcrossEnqueueAndFlush() {
+        func testLinearCodeScanAcrossEnqueueAndFlush() async {
             let coordinator = makeCoordinator()
             let ordinary = String(repeating: "word ", count: 12) + "word"
             let sentence = "Word " + String(repeating: "word ", count: 11) + "end."
@@ -95,7 +102,7 @@ private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
     }
 #endif
 
-@MainActor
+@AgentSessionActor
 final class CodexIntegratedRunExecutionAdapterTests: XCTestCase {
     func testDeferredAuthRefreshAndErrorRepliesKeepIngressTransport() async throws {
         let frames = OSAllocatedUnfairLock(initialState: [Data]())
@@ -269,6 +276,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertNotNil(CodexComputerUseWorkflow.runtimeUnavailableMessage(executableURL: URL(fileURLWithPath: "/nonexistent/codex")))
     }
 
+    @AgentSessionActor
     func testAdmissionCoalescesAsyncChecksCachesSuccessAndRetriesOnlyExplicitly() async throws {
         struct LoadState {
             var loads = 0
@@ -369,39 +377,44 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertNil(message, "Cached official Codex must pass the production static-code validator")
     }
 
-    func testRuntimeRequirementRejectsArmingEvenWithCompanionPresent() async throws {
+    func testRuntimeRequirementRejectsArmingEvenWithCompanionPresent() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
-        let (viewModel, session) = makeAdmissionFixture()
+        let (viewModel, session) = await makeAdmissionFixture()
         let message = CodexComputerUseWorkflow.runtimeRequirementMessage
-        var controllerCreated = false
-        let coordinator = CodexAgentModeCoordinator(
-            windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
-            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in
-                controllerCreated = true
-                XCTFail("Rejected runtime must not launch")
-                return self.makeController(options: .agentModeDefault())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            shouldManageCodexTooling: false,
-            computerUseRuntimeUnavailableMessage: { message },
-            computerUseCompanionReady: { true }, computerUseReservedEntryExists: { false },
-            codexHookApprovalSettings: GlobalSettingsStore.shared
-        )
-        viewModel.configureCodexRuntime(coordinator)
-        XCTAssertEqual(coordinator.nativeSlashCommandAvailabilityMessage(.computerUse, argumentsText: "", session: session), message)
-        let requestID = UUID()
-        session.codexComputerUseArmingRequestID = requestID
-        do {
-            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) {
-                viewModel.currentTabID == session.tabID && viewModel.sessions[session.tabID] === session
-            }
-            XCTFail("Unverified Codex must be refused before arming")
-        } catch {
-            XCTAssertEqual(error.localizedDescription, message)
+        let controllerCreated = OSAllocatedUnfairLock(initialState: false)
+        let coordinator = await AgentSessionActor.run {
+            CodexAgentModeCoordinator(
+                windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                codexControllerFactory: { _, _, _, _, _, _, _, _, _ in
+                    controllerCreated.withLock { $0 = true }
+                    XCTFail("Rejected runtime must not launch")
+                    return self.makeController(options: .agentModeDefault())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                shouldManageCodexTooling: false,
+                computerUseRuntimeUnavailableMessage: { message },
+                computerUseCompanionReady: { true }, computerUseReservedEntryExists: { false },
+                codexHookApprovalSettings: SharedSessionCodexHookApprovalSettings()
+            )
         }
-        XCTAssertNil(session.pendingCodexComputerUseActivation)
-        XCTAssertNil(session.codexController)
-        XCTAssertFalse(controllerCreated)
+        await viewModel.configureCodexRuntime(coordinator)
+        let currentTabID = viewModel.currentTabID
+        await { @AgentSessionActor in
+            XCTAssertEqual(coordinator.nativeSlashCommandAvailabilityMessage(.computerUse, argumentsText: "", session: session), message)
+            let requestID = UUID()
+            session.codexComputerUseArmingRequestID = requestID
+            do {
+                try await coordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                    currentTabID == session.tabID && viewModel.test_session(for: session.tabID) === session
+                }
+                XCTFail("Unverified Codex must be refused before arming")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, message)
+            }
+            XCTAssertNil(session.pendingCodexComputerUseActivation)
+            XCTAssertNil(session.codexController)
+        }()
+        XCTAssertFalse(controllerCreated.withLock { $0 })
     }
 
     func testDefaultsOptInAndDisable() throws {
@@ -491,19 +504,29 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        let cases: [(Bool, String?, String, Bool, Bool, Bool)] = [
-            (true, ownServer, "apply_edits", true, true, false),
-            (false, ownServer, "apply_edits", true, true, false),
-            (true, "computer-use", "apply_edits", true, true, false),
-            (true, "computer-use", "apply_edits", false, true, true),
-            (true, "computer-use", "apply_edits", false, false, false),
-            (false, "computer-use", "apply_edits", false, true, false),
-            (true, "computer-use", "mcp__OtherServer__apply_edits", false, true, false),
-            (true, "Not\(ownServer)", "mcp__\(ownServer)__apply_edits", false, true, false),
-            (true, nil, "apply_edits", false, true, false),
-            (true, ownServer, "mcp__OtherServer__apply_edits", false, true, false)
+        let settings = GlobalSettingsStore.shared
+        let wasEnabled = settings.codexComputerUseEnabled()
+        defer { settings.setCodexComputerUseEnabled(wasEnabled, commit: false) }
+        // No host owns these controllers, so the revocation it queues never reaches them.
+        enum Change { case none, revoked, off, offThenOn }
+        let cases: [(Bool, String?, String, Bool, Bool, Change)] = [
+            (true, ownServer, "apply_edits", true, true, .none),
+            (false, ownServer, "apply_edits", true, true, .none),
+            (true, "computer-use", "apply_edits", true, true, .none),
+            (true, "computer-use", "apply_edits", false, true, .revoked),
+            (true, "computer-use", "apply_edits", false, true, .off),
+            (true, "computer-use", "apply_edits", false, true, .offThenOn),
+            // A controller made after the setting came back approves again.
+            (true, "computer-use", "apply_edits", true, true, .none),
+            (true, "computer-use", "apply_edits", false, false, .none),
+            (false, "computer-use", "apply_edits", false, true, .none),
+            (true, "computer-use", "mcp__OtherServer__apply_edits", false, true, .none),
+            (true, "Not\(ownServer)", "mcp__\(ownServer)__apply_edits", false, true, .none),
+            (true, nil, "apply_edits", false, true, .none),
+            (true, ownServer, "mcp__OtherServer__apply_edits", false, true, .none)
         ]
-        for (enabled, server, tool, autoApproved, fullAccess, revoked) in cases {
+        for (enabled, server, tool, autoApproved, fullAccess, change) in cases {
+            settings.setCodexComputerUseEnabled(true, commit: false)
             let recorder = MCPApprovalWireRecorder()
             let environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
             let client = CodexAppServerClient(
@@ -522,7 +545,14 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: enabled, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            if revoked { controller.revokeComputerUseAutoApproval() }
+            switch change {
+            case .none: break
+            case .revoked: controller.revokeComputerUseAutoApproval()
+            case .off, .offThenOn:
+                settings.setCodexComputerUseEnabled(false, commit: false)
+                if change == .offThenOn { settings.setCodexComputerUseEnabled(true, commit: false) }
+                XCTAssertFalse(controller.computerUseAutoApprovalRevoked)
+            }
             var params: [String: CodexJSONValue] = ["toolName": .string(tool), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Approve app tool call?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])]
             if let server { params["serverName"] = .string(server) }
             await controller.test_handleServerRequest(receipt: .fixture(.int(42), generation: client.debugTransportGeneration(), clientID: client.instanceID), method: "mcpServer/elicitation/request", params: params)
@@ -569,6 +599,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         }
     }
 
+    @AgentSessionActor
     func testArmedProductionElicitationEnvelopePreservesHostAndForeignConsent() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -646,7 +677,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
                     await coordinator.test_handleCodexNativeEvent(event, session: session, sourceController: controller)
                 }
             }
-            addTeardownBlock { @MainActor in
+            addTeardownBlock {
                 await controller.shutdown()
                 dispatch.cancel()
                 await dispatch.value
@@ -702,6 +733,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         }
     }
 
+    @AgentSessionActor
     func testPermissionRequestIsSurfacedAndCannotBeRememberedOrSurviveTeardown() async throws {
         let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: true, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
         _ = try await controller.test_computerUseApprovalPolicy()
@@ -739,23 +771,29 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
 
     func testMissingCompanionAndOrdinaryTurnNeverAdmit() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
-        let (viewModel, session) = makeAdmissionFixture(ready: false)
-        let ordinary = await makeCoordinator().test_computerUseForNextTurn(session: session)
-        XCTAssertFalse(ordinary)
-        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
-        let missing = await viewModel.test_codexCoordinator.test_computerUseForNextTurn(session: session)
-        XCTAssertFalse(missing)
-        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        let (viewModel, session) = await makeAdmissionFixture(ready: false)
+        let coordinator = viewModel.test_codexCoordinator
+        await { @AgentSessionActor in
+            let ordinary = await makeCoordinator().test_computerUseForNextTurn(session: session)
+            XCTAssertFalse(ordinary)
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            let missing = await coordinator.test_computerUseForNextTurn(session: session)
+            XCTAssertFalse(missing)
+            XCTAssertNil(session.pendingCodexComputerUseActivation)
+        }()
         withExtendedLifetime(viewModel) {}
     }
 
     func testReservedCollisionFailsClosedWithoutMutatingSavedDefinition() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
-        let (viewModel, session) = makeAdmissionFixture(collision: true)
-        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
-        let admitted = await viewModel.test_codexCoordinator.test_computerUseForNextTurn(session: session)
-        XCTAssertFalse(admitted)
-        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        let (viewModel, session) = await makeAdmissionFixture(collision: true)
+        let coordinator = viewModel.test_codexCoordinator
+        await { @AgentSessionActor in
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            let admitted = await coordinator.test_computerUseForNextTurn(session: session)
+            XCTAssertFalse(admitted)
+            XCTAssertNil(session.pendingCodexComputerUseActivation)
+        }()
         let saved: [String: Any] = ["command": "/user/custom", "env": ["TOKEN": "not-a-secret-fixture"], "tools": ["click": ["approval_mode": "approve"]]]
         let effective: [String: Any] = ["config": ["mcp_servers": ["computer-use": saved]]]
         XCTAssertThrowsError(try CodexNativeSessionController.validateComputerUseConfiguration(effective))
@@ -776,7 +814,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertFalse(ordinary.keys.contains { $0.contains("computer-use") })
     }
 
-    private func makeController(options: CodexNativeSessionController.Options, requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])? = nil) -> CodexNativeSessionController {
+    private nonisolated func makeController(options: CodexNativeSessionController.Options, requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])? = nil) -> CodexNativeSessionController {
         CodexNativeSessionController(client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: options, requestExecutor: requestExecutor)
     }
 
@@ -962,6 +1000,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         await frozen.shutdown()
     }
 
+    @AgentSessionActor
     func testRejectedExplicitTurnDoesNotStartOrdinaryController() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         let session = AgentTabSession(tabID: UUID())
@@ -973,6 +1012,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertEqual(session.items.last?.kind, .error)
     }
 
+    @AgentSessionActor
     func testMissingNativeEndpointFailsClosedWithoutTestInjection() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         let session = AgentTabSession(tabID: UUID())
@@ -983,20 +1023,24 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertNil(session.pendingCodexComputerUseActivation)
     }
 
-    private func makeAdmissionFixture(ready: Bool = true, collision: Bool = false) -> (AgentModeViewModel, AgentTabSession) {
+    private func makeAdmissionFixture(ready: Bool = true, collision: Bool = false) async -> (AgentModeViewModel, AgentTabSession) {
         let viewModel = AgentModeViewModel(
             testWindowID: 1, testWorkspacePath: FileManager.default.temporaryDirectory.path,
             shouldManageCodexTooling: false,
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("Admission must not launch") },
             testCodexComputerUseCompanionReady: { ready }, testCodexComputerUseReservedEntryExists: { collision }
         )
-        let session = viewModel.session(for: UUID())
-        session.selectedAgent = .codexExec
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: UUID())
+        await AgentSessionActor.run {
+            session.selectedAgent = .codexExec
+        }
         return (viewModel, session)
     }
 
+    @AgentSessionActor
     private func makeCoordinator(ready: Bool = true, collision: Bool = false) -> CodexAgentModeCoordinator {
-        CodexAgentModeCoordinator(windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) }, codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Admission tests must not launch a controller") }, connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in }, shouldManageCodexTooling: false, computerUseRuntimeUnavailableMessage: { nil }, computerUseCompanionReady: { ready }, computerUseReservedEntryExists: { collision }, codexHookApprovalSettings: GlobalSettingsStore.shared)
+        CodexAgentModeCoordinator(windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) }, codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Admission tests must not launch a controller") }, connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in }, shouldManageCodexTooling: false, computerUseRuntimeUnavailableMessage: { nil }, computerUseCompanionReady: { ready }, computerUseReservedEntryExists: { collision }, codexHookApprovalSettings: SharedSessionCodexHookApprovalSettings())
     }
 }
 
@@ -1086,8 +1130,8 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: key), "unknown")
     }
 
-    @MainActor
-    func testBindingFollowsGlobalUnlessExplicitlyOverridden() {
+    @AgentSessionActor
+    func testBindingFollowsGlobalUnlessExplicitlyOverridden() async {
         let session = AgentTabSession(tabID: UUID())
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens500K), .tokens500K)
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)

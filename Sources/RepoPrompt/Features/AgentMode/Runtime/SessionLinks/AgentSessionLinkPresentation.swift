@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -129,22 +131,38 @@ final class AgentSessionLinkPresentation: ObservableObject {
         let eligibleCountBySession: [UUID: Int]
     }
 
-    @Published private(set) var scopeSnapshot: ScopeSnapshot
-    @Published private(set) var confirmationSnapshot: ConfirmationSnapshot
-    @Published private(set) var linkSnapshot: LinkSnapshot
+    @Published private(set) var scopeSnapshot = ScopeSnapshot()
+    @Published private(set) var confirmationSnapshot = ConfirmationSnapshot()
+    @Published private(set) var linkSnapshot = LinkSnapshot()
     private(set) var sidebarOversightSnapshot: SidebarOversightSnapshot
     private var sidebarObserverIndex: SidebarObserverIndex?
+    private nonisolated let sidebarOversightSnapshotLock: OSAllocatedUnfairLock<SidebarOversightSnapshot>
 
-    init(
-        scopeSnapshot: ScopeSnapshot = ScopeSnapshot(),
-        confirmationSnapshot: ConfirmationSnapshot = ConfirmationSnapshot(),
-        linkSnapshot: LinkSnapshot = LinkSnapshot(),
-        sidebarOversightSnapshot: SidebarOversightSnapshot = SidebarOversightSnapshot()
-    ) {
-        self.scopeSnapshot = scopeSnapshot
-        self.confirmationSnapshot = confirmationSnapshot
-        self.linkSnapshot = linkSnapshot
+    nonisolated var latestSidebarOversightSnapshot: SidebarOversightSnapshot {
+        sidebarOversightSnapshotLock.withLock { $0 }
+    }
+
+    nonisolated init(sidebarOversightSnapshot: SidebarOversightSnapshot = SidebarOversightSnapshot()) {
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
+        sidebarOversightSnapshotLock = OSAllocatedUnfairLock(initialState: sidebarOversightSnapshot)
+    }
+
+    nonisolated func apply(scopeSnapshot: ScopeSnapshot) {
+        Task { @MainActor in self.update(scopeSnapshot: scopeSnapshot) }
+    }
+
+    nonisolated func apply(confirmationSnapshot: ConfirmationSnapshot) {
+        Task { @MainActor in self.update(confirmationSnapshot: confirmationSnapshot) }
+    }
+
+    nonisolated func apply(linkSnapshot: LinkSnapshot) {
+        Task { @MainActor in self.update(linkSnapshot: linkSnapshot) }
+    }
+
+    @AgentSessionActor
+    func apply(sidebarOversightSnapshot: SidebarOversightSnapshot) {
+        sidebarOversightSnapshotLock.withLock { $0 = sidebarOversightSnapshot }
+        Task { @MainActor in self.update(sidebarOversightSnapshot: self.latestSidebarOversightSnapshot) }
     }
 
     func update(scopeSnapshot: ScopeSnapshot) {
@@ -162,6 +180,7 @@ final class AgentSessionLinkPresentation: ObservableObject {
         self.linkSnapshot = linkSnapshot
     }
 
+    /// Sparse runtime changes merge into the locked snapshot. UI delivery can lag behind it.
     func update(sidebarOversightSnapshot: SidebarOversightSnapshot) {
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
         sidebarObserverIndex = nil
@@ -363,7 +382,7 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func publishLinkPresentation() {
-        presentation.update(linkSnapshot: AgentSessionLinkPresentation.LinkSnapshot(
+        presentation.apply(linkSnapshot: AgentSessionLinkPresentation.LinkSnapshot(
             persistencePresentation: persistencePresentation,
             creatorNames: creatorNames.snapshot,
             isFrozenForTermination: isFrozenForTermination
@@ -372,7 +391,7 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func syncSidebarOversightMetadataToPresentation() {
-        var snapshot = presentation.sidebarOversightSnapshot
+        var snapshot = presentation.latestSidebarOversightSnapshot
         snapshot.menuCatalog = menuCatalog
         snapshot.creatorNames = creatorNames.snapshot
         snapshot.cachedMessagesPeersByEndpoint = cachedMessagesPeersByEndpoint
@@ -388,7 +407,7 @@ extension AgentSessionLinkRuntimeBridge {
             snapshot.laneProvenanceByEndpoint.removeAll()
             snapshot.laneCreatorLabelsByEndpoint.removeAll()
         }
-        presentation.update(sidebarOversightSnapshot: snapshot)
+        presentation.apply(sidebarOversightSnapshot: snapshot)
     }
 
     func publishSidebarOversightPresentation(
@@ -396,7 +415,7 @@ extension AgentSessionLinkRuntimeBridge {
         mergingCandidates merged: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:],
         removingEndpoints removed: Set<DomainAgentSessionLinkEndpointIdentity> = []
     ) {
-        var snapshot = presentation.sidebarOversightSnapshot
+        var snapshot = presentation.latestSidebarOversightSnapshot
         let previousCandidates = snapshot.candidatesByEndpoint
         if let candidates {
             var next: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
@@ -470,6 +489,6 @@ extension AgentSessionLinkRuntimeBridge {
         #else
             snapshot.isMenuCatalogUnavailable = false
         #endif
-        presentation.update(sidebarOversightSnapshot: snapshot)
+        presentation.apply(sidebarOversightSnapshot: snapshot)
     }
 }

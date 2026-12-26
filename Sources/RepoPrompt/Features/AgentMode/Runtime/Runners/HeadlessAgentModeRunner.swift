@@ -3,7 +3,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 final class HeadlessAgentModeRunner {
     private let hooks: AgentModeRunService.Hooks
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
@@ -152,7 +152,7 @@ final class HeadlessAgentModeRunner {
         attachmentReservationID: UUID?,
         lease: MCPBootstrapLease,
         providerLaunchInput: AgentProviderLaunchInput?,
-        startupIsCurrent: @escaping @MainActor () -> Bool,
+        startupIsCurrent: @escaping @AgentSessionActor () -> Bool,
         localComposerCandidate: UUID?,
         opening: AgentRunOpeningInput?
     ) {
@@ -267,7 +267,7 @@ final class HeadlessAgentModeRunner {
         attachmentReservationID: UUID?,
         lease: MCPBootstrapLease,
         providerLaunchInput: AgentProviderLaunchInput?,
-        startupIsCurrent: @escaping @MainActor () -> Bool,
+        startupIsCurrent: @escaping @AgentSessionActor () -> Bool,
         localComposerCandidate: UUID?
     ) async {
         let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -16,7 +17,7 @@ extension CodexServerRequestReceipt {
 
 /// Fixture installation still requires the real restored writer; a missing origin fails the test
 /// and releases its continuation rather than manufacturing a legacy bypass.
-@MainActor
+@AgentSessionActor
 func installInstructionWaitForTest(
     session: AgentTabSession, runtime: AgentSessionLinkExecutionRuntime,
     continuation: CheckedContinuation<UserInstructionResponse, Error>, waitID: UUID = UUID(),

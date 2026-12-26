@@ -1,10 +1,11 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-import RepoPromptDomainRuntime
 
 private enum AppDomainRuntimeMetrics {
     static let editFlowSink = DomainRuntimeMetricsSink { metric in
@@ -69,7 +70,14 @@ final class AppDomainRuntimeComposition: Sendable {
     @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
 
     /// Skill lists shared by every window and background chat. Entries live only while one uses them.
-    @MainActor private(set) lazy var skillCatalogEntries = AgentSkillCatalog.Entries()
+    /// Owned by `AgentSessionRuntimeHost.w25SharedSkillCatalogEntries` so W4 flips storage with `Runtime/`.
+    @AgentSessionActor var skillCatalogEntries: AgentSkillCatalog.Entries {
+        AgentSessionRuntimeHost.w25SharedSkillCatalogEntries
+    }
+
+    func loadSkillCatalogEntries() async -> AgentSkillCatalog.Entries {
+        await AgentSessionRuntimeHost.w25SharedSkillCatalogEntries
+    }
 
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
@@ -221,7 +229,7 @@ final class AppDomainRuntimeComposition: Sendable {
 
     private init() {
         let locations = AppProfileLocations.current
-        let root = locations.applicationSupportRoot
+        let root = AppProfileLocations.currentDomainRuntimeStorageDirectory
         let defaults = UserDefaults.standard
         let customStoragePath = WorkspaceStoragePreference.customStoragePath(
             key: locations.identity.customStoragePreferenceKey, defaults: defaults
@@ -238,7 +246,7 @@ final class AppDomainRuntimeComposition: Sendable {
         }
         let workspaceStorageDirectory = customStoragePath.map {
             locations.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: $0, isDirectory: true))
-        } ?? root.appendingPathComponent("Workspaces", isDirectory: true)
+        } ?? AppProfileLocations.currentDomainRuntimeWorkspaceDirectory
         let runtime = MCPDomainRuntime(
             configuration: DomainRuntimeConfiguration(
                 mode: .app,

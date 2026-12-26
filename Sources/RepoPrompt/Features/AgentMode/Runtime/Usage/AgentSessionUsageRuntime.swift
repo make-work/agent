@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -7,7 +8,7 @@ import RepoPromptWorkspaceContext
 
 /// Provider usage accounting has no presentation or persistence owner. Mutations that append a
 /// durable turn report return that fact so the caller can schedule its exact-session save.
-@MainActor
+@AgentSessionActor
 final class AgentSessionUsageRuntime {
     let claudeContextUsageEstimator = ClaudeContextUsageEstimator(
         tokenEstimator: { AgentSessionUsageRuntime.estimateRuntimeTokens(for: $0) },
@@ -18,13 +19,15 @@ final class AgentSessionUsageRuntime {
     let codexContextUsageEstimator = CodexContextUsageEstimator()
     let acpContextUsageEstimator = ACPContextUsageEstimator()
 
+    nonisolated init() {}
+
     nonisolated static func estimateRuntimeTokens(for text: String) -> Int {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return 0 }
         return TokenCalculationService.estimateTokens(for: trimmed)
     }
 
-    func makeRunHooks(scheduleSave: @escaping @MainActor (AgentTabSession) -> Void) -> AgentModeRunService.UsageAccountingHooks {
+    func makeRunHooks(scheduleSave: @escaping @AgentSessionActor (AgentTabSession) -> Void) -> AgentModeRunService.UsageAccountingHooks {
         .init(
             estimateRuntimeTokens: { Self.estimateRuntimeTokens(for: $0) },
             addUserInputTokensToActiveNonCodexTurn: { [self] tokens, session in

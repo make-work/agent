@@ -589,7 +589,6 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertEqual(version.version, "2.1.20")
         XCTAssertEqual(version.buildNumber, "320")
         XCTAssertEqual(version.title, "Tip build 320 · v2.1.20 · commit abc1234def56")
-        XCTAssertEqual(AvailableUpdateNotice.marketingVersion(fromTipTitle: version.title), "2.1.20")
         XCTAssertEqual(AvailableUpdateNotice.shortCommitSHA(fromTipTitle: version.title), "abc1234def56")
         XCTAssertEqual(version.releaseNotesURL, "https://example.com/release-notes.html")
         XCTAssertEqual(version.downloadURL, "https://example.com/RepoPrompt-2.1.20.zip")
@@ -737,133 +736,52 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertEqual(SparkleUpdaterManager.updateCheckMenuTitle(checkState: .failed), "Check for Updates… (Last Check Failed)")
     }
 
-    func testStableUpdateNoticeUsesExplicitUpdateAndRelaunchWording() {
+    func testStableUpdateNoticeUsesBuildAndRelaunchWording() {
         let notice = AvailableUpdateNotice(
-            channel: .stable,
-            version: "v1.0.29",
-            buildNumber: "46",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil
+            channel: .stable, version: "1.10.0", buildNumber: " 81 ", shortCommitSHA: nil,
+            date: nil, releaseNotes: nil, downloadURL: nil
         )
-
-        XCTAssertEqual(notice.toolbarLabel, "Update v1.0.29")
-        XCTAssertEqual(notice.availabilityStatus, "Version v1.0.29 · Build 46 is available")
-        XCTAssertEqual(notice.menuInstallTitle, "Update & Relaunch to v1.0.29 (build 46)…")
-        XCTAssertEqual(notice.installButtonTitle, "Update & Relaunch to v1.0.29 (build 46)…")
-        XCTAssertTrue(notice.availableTooltip.localizedCaseInsensitiveContains("relaunch"))
+        XCTAssertEqual(notice.toolbarLabel, "Update to build 81")
+        XCTAssertEqual(notice.availabilityStatus, "Build 81 is available")
+        XCTAssertEqual(notice.menuInstallTitle, "Update & Relaunch to build 81…")
+        XCTAssertEqual(notice.installButtonTitle, "Update & Relaunch to build 81…")
+        XCTAssertEqual(notice.availableTooltip, "Build 81 is available — click to update and relaunch")
+        XCTAssertEqual(notice.notReadyTooltip, "Build 81 is available, but updates are not ready yet")
+        XCTAssertEqual(notice.accessibilityLabel, "Build 81 is available")
         XCTAssertTrue(notice.accessibilityHint.localizedCaseInsensitiveContains("relaunch"))
-        XCTAssertFalse(notice.availabilityStatus.contains("Tip"))
     }
 
-    func testAvailableUpdateNoticeToolbarLabelDistinguishesSameMarketingVersionBuilds() {
-        let sameMarketing = AvailableUpdateNotice(
-            channel: .stable,
-            version: "1.10.0",
-            buildNumber: "64",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: "1.10.0"
-        )
-        XCTAssertEqual(sameMarketing.toolbarLabel, "Update v1.10.0 (64)")
-
-        let sameMarketingPrefixed = AvailableUpdateNotice(
-            channel: .stable,
-            version: " v1.10.0 ",
-            buildNumber: " 65 ",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: "1.10.0"
-        )
-        XCTAssertEqual(sameMarketingPrefixed.toolbarLabel, "Update v1.10.0 (65)")
-
-        let sameMarketingWithoutBuild = AvailableUpdateNotice(
-            channel: .stable,
-            version: "1.10.0",
-            buildNumber: "   ",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: "1.10.0"
-        )
-        XCTAssertEqual(sameMarketingWithoutBuild.toolbarLabel, "Update v1.10.0")
-
-        let newerMarketing = AvailableUpdateNotice(
-            channel: .stable,
-            version: "1.11.0",
-            buildNumber: "65",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: "1.10.0"
-        )
-        XCTAssertEqual(newerMarketing.toolbarLabel, "Update v1.11.0")
-        XCTAssertEqual(newerMarketing.toolbarLabel(installedMarketingVersion: "v1.11.0"), "Update v1.11.0 (65)")
-
-        let unknownInstalled = AvailableUpdateNotice(
-            channel: .stable,
-            version: "1.10.0",
-            buildNumber: "64",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil
-        )
-        XCTAssertEqual(unknownInstalled.toolbarLabel, "Update v1.10.0")
-
-        let emptyVersion = AvailableUpdateNotice(
-            channel: .stable,
-            version: "",
-            buildNumber: "64",
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: ""
-        )
-        XCTAssertEqual(emptyVersion.toolbarLabel, "Update Unknown")
-
-        let tipSameMarketing = AvailableUpdateNotice(
-            channel: .tip,
-            version: "1.10.0",
-            buildNumber: "64",
-            shortCommitSHA: "abcdef1",
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: "1.10.0"
-        )
-        XCTAssertEqual(tipSameMarketing.toolbarLabel, "Tip build 64")
-
-        let tipWithoutBuild = AvailableUpdateNotice(
-            channel: .tip,
-            version: "1.10.0",
-            buildNumber: nil,
-            shortCommitSHA: nil,
-            date: nil,
-            releaseNotes: nil,
-            installedVersion: "1.10.0"
-        )
-        XCTAssertEqual(tipWithoutBuild.toolbarLabel, "Tip v1.10.0")
+    func testTipAndMissingBuildLabelsDoNotFallBackToMarketingVersions() {
+        func notice(_ channel: UpdateChannel, _ build: String?) -> AvailableUpdateNotice {
+            AvailableUpdateNotice(
+                channel: channel, version: "1.10.0", buildNumber: build, shortCommitSHA: "abcdef1",
+                date: nil, releaseNotes: nil, downloadURL: nil
+            )
+        }
+        let tip = notice(.tip, "81")
+        XCTAssertEqual(tip.toolbarLabel, "Tip build 81")
+        XCTAssertEqual(tip.menuInstallTitle, "Install Tip Build 81…")
+        XCTAssertEqual(tip.availabilityStatus, "Tip build 81 is available")
+        XCTAssertEqual(notice(.tip, nil).toolbarLabel, "Tip update")
+        XCTAssertEqual(notice(.stable, " ").toolbarLabel, "Update")
+        XCTAssertEqual(notice(.stable, nil).installButtonTitle, "Update & Relaunch…")
     }
 
-    func testSparkleVersionDisplayFormatsIdentities() {
-        let stableIdentities = SparkleVersionDisplay.formattedIdentities(
-            availableDisplayVersion: "1.2.0",
-            availableBuildNumber: "46",
-            availableTitle: "Make Work Agent 1.2.0 (46)",
-            installedDisplayVersion: "1.1.0",
-            installedBuildNumber: "45"
-        )
-        XCTAssertEqual(stableIdentities.available, "v1.2.0 (46)")
-        XCTAssertEqual(stableIdentities.installed, "1.1.0 (45)")
+    @MainActor
+    func testSparkleUpToDateDialogUsesInstalledBuild() {
+        let display = SparkleVersionDisplay()
+        XCTAssertTrue(display.responds(to: NSSelectorFromString("formatBundleDisplayVersion:withBundleVersion:matchingUpdate:")))
+        XCTAssertEqual(display.formatBundleDisplayVersion("1.10.0", withBundleVersion: "81", matchingUpdate: nil), "build 81")
+    }
 
-        var installedDisplayVersion: NSString = "1.1.0"
-        let availableDisplayVersion = SparkleVersionDisplay.apply(
-            stableIdentities,
-            toInstalledDisplayVersion: &installedDisplayVersion
+    @MainActor
+    func testSparkleUpdateDialogUsesBothBuilds() {
+        var installed: NSString = "1.10.0"
+        let available = SparkleVersionDisplay.apply(
+            availableBuild: "82", installedBuild: "81", toInstalledDisplayVersion: &installed
         )
-        XCTAssertEqual(availableDisplayVersion, "v1.2.0 (46)")
-        XCTAssertEqual(installedDisplayVersion, "1.1.0 (45)")
+        XCTAssertEqual(available, "build 82")
+        XCTAssertEqual(installed, "build 81")
     }
 
     @MainActor
@@ -1240,8 +1158,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let sameMarketingNotice = try XCTUnwrap(manager.availableUpdate)
         XCTAssertEqual(sameMarketingNotice.version, "1.10.0")
         XCTAssertEqual(sameMarketingNotice.buildNumber, "64")
-        XCTAssertEqual(sameMarketingNotice.installedVersion, "1.10.0")
-        XCTAssertEqual(sameMarketingNotice.toolbarLabel, "Update v1.10.0 (64)")
+        XCTAssertEqual(sameMarketingNotice.toolbarLabel, "Update to build 64")
 
         try await harness.waitUntil {
             observer.snapshot == .available(notice: sameMarketingNotice, canPerformAction: true)
@@ -1261,14 +1178,14 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         }
         XCTAssertEqual(observer.snapshot, .available(notice: sameMarketingNotice, canPerformAction: true))
 
-        // A newer marketing version hides the build suffix on the stable pill.
+        // A marketing version change must leave the build visible.
         harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 65, marketing: "1.11.0")])
         XCTAssertTrue(manager.performPassiveProbe())
         try await harness.waitUntil {
             !harness.updater.sessionInProgress && manager.availableUpdate?.buildNumber == "65" && manager.canCheckForUpdates
         }
         let newerMarketingNotice = try XCTUnwrap(manager.availableUpdate)
-        XCTAssertEqual(newerMarketingNotice.toolbarLabel, "Update v1.11.0")
+        XCTAssertEqual(newerMarketingNotice.toolbarLabel, "Update to build 65")
         try await harness.waitUntil {
             observer.snapshot == .available(notice: newerMarketingNotice, canPerformAction: true)
         }

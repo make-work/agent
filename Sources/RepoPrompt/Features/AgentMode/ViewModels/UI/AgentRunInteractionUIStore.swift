@@ -171,7 +171,20 @@ final class AgentRunInteractionUIStore: ObservableObject {
         return request
     }
 
-    func update(_ snapshot: AgentRunInteractionUISnapshot) {
+    private(set) lazy var answerEdits = AgentAskUserEdits { [weak self] pending in
+        guard let self, pendingAskUser(id: pending.id) != nil else { return }
+        var next = snapshot
+        next.pendingAskUser = pending
+        update(next)
+    }
+
+    func pendingAskUser(id: UUID) -> AgentAskUserPendingState? {
+        snapshot.pendingAskUser.flatMap { $0.id == id ? $0 : nil }
+    }
+
+    func update(_ latest: AgentRunInteractionUISnapshot) {
+        var snapshot = latest
+        if let pending = latest.pendingAskUser { snapshot.pendingAskUser = answerEdits.applied(to: pending) }
         guard self.snapshot != snapshot else {
             #if DEBUG
                 perfRecorder.recordStoreUpdate("runInteraction", published: false)

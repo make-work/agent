@@ -1,18 +1,19 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 struct AgentMCPInteractionResponsePayload: Equatable {
-    enum ResponseArgument: Equatable, Sendable {
+    enum ResponseArgument: Equatable {
         case missing
         case scalar(String)
         case nonScalar
     }
 
-    enum AnswerValueShape: Equatable, Sendable {
+    enum AnswerValueShape: Equatable {
         case scalarString
         case stringArray
         case structuredObject
@@ -81,7 +82,7 @@ enum AgentPendingInteractionResolution {
     case approval(request: AgentApprovalRequest, decision: AgentApprovalDecision)
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionInteractionRuntime {
     /// Membership for observations and composite managed-response checks, not command admission.
     func owns(_ session: AgentTabSession) -> Bool {
@@ -130,6 +131,13 @@ extension AgentSessionInteractionRuntime {
     @discardableResult
     func skipAskUser(command: AgentSessionRuntimeStore.Command, interactionID: UUID) -> Bool {
         (try? resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: true)) ?? false
+    }
+
+    /// A card's Submit, with the answers it shows. The session can hold others, for example after it refused an edit;
+    /// the question then stays open, so the person never submits something they didn't see.
+    func submitShownAnswers(_ shown: [String: AgentAskUserDraft], command: AgentSessionRuntimeStore.Command, interactionID: UUID) {
+        guard command.writer.session.pendingAskUser?.draftsByQuestionID == shown else { return }
+        _ = try? resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: false)
     }
 
     @discardableResult

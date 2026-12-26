@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Identifiers & Item Types
 
-enum SpotlightWindowItemID: Hashable, Sendable {
+enum SpotlightWindowItemID: Hashable {
     static let prefix = MCPFilesystemIdentity.current.spotlightItemPrefix
     static let indexName = "OpenWindows"
 
@@ -80,7 +80,7 @@ enum SpotlightWindowItemID: Hashable, Sendable {
     }
 }
 
-struct SpotlightWindowItemRecord: Equatable, Sendable {
+struct SpotlightWindowItemRecord: Equatable {
     let id: SpotlightWindowItemID
     let title: String
     let displayName: String
@@ -88,7 +88,7 @@ struct SpotlightWindowItemRecord: Equatable, Sendable {
     let keywords: [String]?
 }
 
-struct SpotlightSearchableItemPayload: Equatable, Sendable {
+struct SpotlightSearchableItemPayload: Equatable {
     let record: SpotlightWindowItemRecord
     let domainIdentifier: String
     let expirationDate: Date
@@ -316,7 +316,7 @@ final class SpotlightSearchableIndexDelegateBridge: NSObject, CSSearchableIndexD
 
 // MARK: - Off-Main Worker
 
-struct SpotlightRawWindowSnapshot: Equatable, Sendable {
+struct SpotlightRawWindowSnapshot: Equatable {
     let windowID: Int
     let sceneID: UUID
     let workspaceID: UUID
@@ -324,7 +324,7 @@ struct SpotlightRawWindowSnapshot: Equatable, Sendable {
     let workspaceBaseName: String
 }
 
-struct SpotlightRawAgentSnapshot: Equatable, Sendable {
+struct SpotlightRawAgentSnapshot: Equatable {
     let windowID: Int
     let sceneID: UUID
     let workspaceID: UUID
@@ -335,7 +335,7 @@ struct SpotlightRawAgentSnapshot: Equatable, Sendable {
     let workspaceBaseName: String
 }
 
-struct SpotlightCaptureDelta: Sendable {
+struct SpotlightCaptureDelta {
     var updatedWindows: [Int: SpotlightRawWindowSnapshot] = [:]
     var removedWindowIDs: Set<Int> = []
     var updatedAgents: [UUID: SpotlightRawAgentSnapshot] = [:]
@@ -346,7 +346,7 @@ struct SpotlightCaptureDelta: Sendable {
     }
 }
 
-enum SpotlightExternalTrigger: Sendable {
+enum SpotlightExternalTrigger {
     case appActivated
     case systemDidWake
 }
@@ -1083,11 +1083,11 @@ private final class LiveSpotlightCaptureSource: SpotlightCaptureSource {
     }
 
     func captureSessionFacts(requests: [SpotlightSessionCaptureRequest]) async -> [UUID: SpotlightSessionCaptureFacts] {
-        owner?.captureLiveSessionFacts(requests: requests) ?? [:]
+        await owner?.captureLiveSessionFacts(requests: requests) ?? [:]
     }
 
     func syncTrackedSessionObservations(added: Set<UUID>, removed: Set<UUID>) async {
-        owner?.syncLiveDeletionObservations(added: added, removed: removed)
+        await owner?.syncLiveDeletionObservations(added: added, removed: removed)
     }
 }
 
@@ -1106,7 +1106,7 @@ protocol WindowStatesSpotlightObserving: AnyObject {
 
 @MainActor
 final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
-    static let flushDelay: TimeInterval = 0.2
+    nonisolated static let flushDelay: TimeInterval = 0.2
 
     private struct CatalogWindowState: Equatable {
         let activeWorkspaceID: UUID?
@@ -1154,7 +1154,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
     private var isFrozen = false
     private var registrationsByWindowID: [Int: WindowRegistration] = [:]
     private var windowIDsByActiveWorkspaceID: [UUID: Set<Int>] = [:]
-    private var deletionObservationsBySessionID: [UUID: AnyCancellable] = [:]
+    private var deletionObservationTokensBySessionID: [UUID: UUID] = [:]
     private var globalCancellables: Set<AnyCancellable> = []
 
     #if DEBUG
@@ -1393,10 +1393,11 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         pendingQueue.freezeAndCancelTimerSynchronously()
         if windowStatesManager?.spotlightObserver === self { windowStatesManager?.spotlightObserver = nil }
         globalCancellables.removeAll()
-        for cancellable in deletionObservationsBySessionID.values {
-            cancellable.cancel()
+        let tokens = Array(deletionObservationTokensBySessionID.values)
+        deletionObservationTokensBySessionID.removeAll()
+        if !tokens.isEmpty {
+            Task { await AgentSessionRuntimeStore.w25CancelSubscriptions(tokens) }
         }
-        deletionObservationsBySessionID.removeAll()
         for registration in registrationsByWindowID.values {
             registration.cancellables.removeAll()
             registration.window?.workspaceManager.onSpotlightCarrierChange = nil
@@ -1454,11 +1455,15 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
     }
 
     private func installGlobalObservers(manager: WindowStatesManager) {
-        manager.agentRuntimeStore.writerRunStateChanges
-            .sink { [weak self] changedSessionIDs in
-                self?.handleWriterRunStateChanges(changedSessionIDs)
+        let store = manager.agentRuntimeStore
+        let runStateTask = Task { [weak self, store] in
+            let stream = await store.w25ObserveWriterRunStateChanges()
+            for await changedSessionIDs in stream {
+                guard let self, !isFrozen else { break }
+                await handleWriterRunStateChanges(changedSessionIDs, store: store)
             }
-            .store(in: &globalCancellables)
+        }
+        AnyCancellable { runStateTask.cancel() }.store(in: &globalCancellables)
         notificationCenter.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 guard let self, !isFrozen else { return }
@@ -1576,13 +1581,19 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         }
     }
 
-    private func handleWriterRunStateChanges(_ changedSessionIDs: Set<UUID>) {
+    private func handleWriterRunStateChanges(
+        _ changedSessionIDs: Set<UUID>,
+        store: AgentSessionRuntimeStore
+    ) async {
         guard !isFrozen, hasSettledLaunchRestore else { return }
         let tracked = pendingQueue.readMirror { mirror in
             changedSessionIDs.filter { mirror.windowIDsBySessionID[$0]?.isEmpty == false }
         }
+        guard !tracked.isEmpty else { return }
+        let states = await store.w25SpotlightWriterStates(for: tracked)
+        guard !isFrozen, hasSettledLaunchRestore else { return }
         var dirty: Set<UUID> = []
-        for sessionID in tracked where pendingQueue.noteObservedWriter(observeWriterState(for: sessionID), for: sessionID) {
+        for sessionID in tracked where pendingQueue.noteObservedWriter(states[sessionID] ?? .absent, for: sessionID) {
             dirty.insert(sessionID)
         }
         pendingQueue.markSessionsDirty(dirty)
@@ -1690,19 +1701,56 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
 
     fileprivate func captureLiveSessionFacts(
         requests: [SpotlightSessionCaptureRequest]
-    ) -> [UUID: SpotlightSessionCaptureFacts] {
+    ) async -> [UUID: SpotlightSessionCaptureFacts] {
         guard !isFrozen, let manager = windowStatesManager else { return [:] }
         let isTerminating = manager.isTerminating
+        if isTerminating {
+            var terminated: [UUID: SpotlightSessionCaptureFacts] = [:]
+            terminated.reserveCapacity(requests.count)
+            for req in requests {
+                terminated[req.sessionID] = SpotlightSessionCaptureFacts(
+                    isPermanentlyDeleted: false,
+                    isTerminating: true,
+                    hasManagerPreparedRuntime: false,
+                    hasConflictingOtherWindow: false,
+                    writer: .absent,
+                    uniqueWriterOwnerWindowID: nil,
+                    candidateFactsByWindowID: [:]
+                )
+            }
+            return terminated
+        }
+
+        let runtimeRequests: [AgentSessionRuntimeStore.W25SpotlightSessionRequest] = requests.map { req in
+            var scopeByWindowID: [Int: AgentSessionRuntimeStore.Scope] = [:]
+            for windowID in req.candidateWindowIDs {
+                if let window = registrationsByWindowID[windowID]?.window {
+                    scopeByWindowID[windowID] = window.agentModeViewModel.runtimeSessionStore
+                }
+            }
+            return .init(
+                sessionID: req.sessionID,
+                agreedTabID: req.agreedTabID,
+                candidateScopeByWindowID: scopeByWindowID
+            )
+        }
+        let runtimeFactsBySessionID = await manager.agentRuntimeStore.w25CaptureSpotlightRuntimeFacts(
+            requests: runtimeRequests,
+            deletionRegistry: deletionRegistry
+        )
+        guard !isFrozen else { return [:] }
+
         var results: [UUID: SpotlightSessionCaptureFacts] = [:]
         results.reserveCapacity(requests.count)
 
         for req in requests {
             let sid = req.sessionID
-            let isDeleted = deletionRegistry.isPermanentlyDeleted(sessionID: sid)
-            if isDeleted || isTerminating {
+            let runtimeFacts = runtimeFactsBySessionID[sid]
+            let isDeleted = runtimeFacts?.isPermanentlyDeleted ?? false
+            if isDeleted || manager.isTerminating {
                 results[sid] = SpotlightSessionCaptureFacts(
                     isPermanentlyDeleted: isDeleted,
-                    isTerminating: isTerminating,
+                    isTerminating: manager.isTerminating,
                     hasManagerPreparedRuntime: false,
                     hasConflictingOtherWindow: false,
                     writer: .absent,
@@ -1711,8 +1759,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                 )
                 continue
             }
-            let resolution = manager.agentRuntimeStore.resolveWriter(sessionID: sid)
-            var ownerWindowID: Int?
+
             var candidateFacts: [Int: SpotlightSessionCaptureFacts.CandidateWindowFact] = [:]
             let candidateSet = Set(req.candidateWindowIDs)
 
@@ -1747,11 +1794,6 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                     && carriers[0].tab.activeAgentSessionID == sid
 
                 let vm = window.agentModeViewModel
-                let local = vm.sessions[req.agreedTabID]
-                if case let .unique(writer) = resolution, local === writer.session {
-                    ownerWindowID = windowID
-                }
-
                 let store = vm.sessionIndexStore
                 let validOwner = !vm.isAwaitingWorkspaceAdoption
                     && (store.sessionIndexOwner.map { $0.workspaceID == req.agreedWorkspaceID && store.isOwnerCurrent($0) } ?? false)
@@ -1759,18 +1801,19 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                 let hasMetadata = validOwner
                     && (store.ownerValidatedSessionListCacheReady || entry != nil)
                     && entry?.id == sid
-                let allowsCold = local.map {
-                    !$0.bindingTransitionInProgress
-                        && !$0.hasLoadedPersistedState
-                        && ($0.activeAgentSessionID == nil || $0.activeAgentSessionID == sid)
-                } ?? true
+                let allowsCold = runtimeFacts?.allowsColdIndexingByWindowID[windowID] ?? true
+                let hasPreparedRuntime: Bool = if let prepared = vm.preparedSessionRuntimes {
+                    await prepared.hasPreparedRuntime(sid)
+                } else {
+                    false
+                }
 
                 candidateFacts[windowID] = SpotlightSessionCaptureFacts.CandidateWindowFact(
                     hasValidUniqueCarrier: validCarrier,
                     carrierTabName: validCarrier ? unique?.tab.name : nil,
                     hasOwnerValidatedMetadata: hasMetadata,
                     allowsColdIndexing: allowsCold,
-                    hasPreparedRuntime: vm.preparedSessionRuntimes?.hasPreparedRuntime(sid) == true
+                    hasPreparedRuntime: hasPreparedRuntime
                 )
             }
 
@@ -1781,31 +1824,57 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                     || !other.workspaceManager.sessionCarriers(sessionIDs: [sid], tabIDs: [req.agreedTabID]).isEmpty
             }
 
+            let hasManagerPreparedRuntime = await manager.hasPreparedRuntime(sid)
             results[sid] = SpotlightSessionCaptureFacts(
                 isPermanentlyDeleted: false,
                 isTerminating: false,
-                hasManagerPreparedRuntime: manager.hasPreparedRuntime(sid),
+                hasManagerPreparedRuntime: hasManagerPreparedRuntime,
                 hasConflictingOtherWindow: conflictingOther,
-                writer: Self.writerState(from: resolution),
-                uniqueWriterOwnerWindowID: ownerWindowID,
+                writer: runtimeFacts?.writer ?? .absent,
+                uniqueWriterOwnerWindowID: runtimeFacts?.uniqueWriterOwnerWindowID,
                 candidateFactsByWindowID: candidateFacts
             )
         }
         return results
     }
 
-    fileprivate func syncLiveDeletionObservations(added: Set<UUID>, removed: Set<UUID>) {
-        guard !isFrozen else { return }
+    fileprivate func syncLiveDeletionObservations(added: Set<UUID>, removed: Set<UUID>) async {
+        guard !isFrozen, let manager = windowStatesManager else { return }
+        var tokensToCancel: [UUID] = []
         for sid in removed {
-            deletionObservationsBySessionID.removeValue(forKey: sid)?.cancel()
-        }
-        for sid in added where deletionObservationsBySessionID[sid] == nil {
-            deletionObservationsBySessionID[sid] = deletionRegistry.observeDeletion(of: sid) { [weak self] in
-                guard let self, !isFrozen, hasSettledLaunchRestore else { return }
-                pendingQueue.markSessionsDirty([sid])
+            if let token = deletionObservationTokensBySessionID.removeValue(forKey: sid) {
+                tokensToCancel.append(token)
             }
-            pendingQueue.seedObservedWriter(observeWriterState(for: sid), for: sid)
         }
+        if !tokensToCancel.isEmpty {
+            await AgentSessionRuntimeStore.w25CancelSubscriptions(tokensToCancel)
+        }
+        let toAdd = added.filter { deletionObservationTokensBySessionID[$0] == nil }
+        guard !toAdd.isEmpty, !isFrozen else { return }
+        let registration = await manager.agentRuntimeStore.w25RegisterSpotlightDeletionObservations(
+            sessionIDs: toAdd,
+            deletionRegistry: deletionRegistry,
+            onDeletion: { [weak self] sid in
+                Task { [weak self] in
+                    await self?.markDeletedSessionDirty(sid)
+                }
+            }
+        )
+        guard !isFrozen else {
+            await AgentSessionRuntimeStore.w25CancelSubscriptions(Array(registration.tokenBySessionID.values))
+            return
+        }
+        for (sid, token) in registration.tokenBySessionID {
+            deletionObservationTokensBySessionID[sid] = token
+        }
+        for (sid, writerState) in registration.writerStateBySessionID {
+            pendingQueue.seedObservedWriter(writerState, for: sid)
+        }
+    }
+
+    private func markDeletedSessionDirty(_ sessionID: UUID) {
+        guard !isFrozen, hasSettledLaunchRestore else { return }
+        pendingQueue.markSessionsDirty([sessionID])
     }
 
     private func captureCatalogState(for window: WindowState) -> CatalogWindowState {
@@ -1886,29 +1955,6 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         registrationsByWindowID[windowID]?.lastActiveWorkspaceID = newWorkspaceID
         if let newWorkspaceID {
             windowIDsByActiveWorkspaceID[newWorkspaceID, default: []].insert(windowID)
-        }
-    }
-
-    private func observeWriterState(for sessionID: UUID) -> SpotlightSessionCaptureFacts.WriterState {
-        windowStatesManager.map { Self.writerState(from: $0.agentRuntimeStore.resolveWriter(sessionID: sessionID)) } ?? .absent
-    }
-
-    private static func writerState(
-        from resolution: AgentSessionRuntimeStore.WriterResolution
-    ) -> SpotlightSessionCaptureFacts.WriterState {
-        switch resolution {
-        case .unavailable(.absent): .absent
-        case .unavailable(.unscopedBinding): .unavailableUnscopedBinding
-        case .unavailable(.bindingTransition): .unavailableBindingTransition
-        case .conflicting: .conflicting
-        case let .unique(writer):
-            .unique(
-                scopeID: writer.identity.scopeID,
-                incarnationID: writer.identity.incarnationID,
-                workspaceID: writer.identity.workspaceID,
-                tabID: writer.session.tabID,
-                permitsBoundOperationAndSave: writer.session.permitsBoundOperationAndSave
-            )
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -6,7 +7,7 @@ import XCTest
 
 /// Target double backed by real `AgentTabSession`s. Mutators mirror the view model's id-checked
 /// forwards: they only consume the interaction whose id they were given.
-@MainActor
+@AgentSessionActor
 private final class FakeNotificationActionTarget: AgentNotificationActionTarget {
     var sessions: [UUID: AgentTabSession] = [:]
     var mcpControlledTabIDs: Set<UUID> = []
@@ -74,7 +75,7 @@ private final class FakeNotificationActionTarget: AgentNotificationActionTarget 
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentNotificationActionResolverTests: XCTestCase {
     private var target: FakeNotificationActionTarget!
     private var session: AgentTabSession!
@@ -147,7 +148,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
 
     // MARK: Approvals
 
-    func testApproveAppliesExactlyOnce() throws {
+    func testApproveAppliesExactlyOnce() async throws {
         let id = installApproval()
         let reference = try reference()
 
@@ -159,7 +160,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertEqual(target.approvals.count, 1)
     }
 
-    func testApproveUnavailableWhenACPHasNoOneTimeOption() throws {
+    func testApproveUnavailableWhenACPHasNoOneTimeOption() async throws {
         _ = installApproval(plainApproveAvailable: false)
         let reference = try reference()
         let pending = session.pendingApproval
@@ -168,7 +169,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertTrue(target.approvals.isEmpty)
     }
 
-    func testChangedOneTimeAvailabilityInvalidatesTheNotification() throws {
+    func testChangedOneTimeAvailabilityInvalidatesTheNotification() async throws {
         let id = installApproval()
         let reference = try reference()
         _ = installApproval(id: id, plainApproveAvailable: false)
@@ -176,7 +177,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertTrue(target.approvals.isEmpty)
     }
 
-    func testApproveNeverReachesAReplacementInteraction() throws {
+    func testApproveNeverReachesAReplacementInteraction() async throws {
         _ = installApproval()
         let reference = try reference()
         _ = installApproval(command: "swift test") // new id, same text
@@ -185,7 +186,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertTrue(target.approvals.isEmpty)
     }
 
-    func testFingerprintMismatchIsStaleEvenWithSameID() throws {
+    func testFingerprintMismatchIsStaleEvenWithSameID() async throws {
         let id = installApproval(command: "ls")
         let reference = try reference()
         _ = installApproval(command: "ls -la", id: id)
@@ -194,7 +195,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertTrue(target.approvals.isEmpty)
     }
 
-    func testApproveIsReValidatedAgainstCurrentPreferencesAndRisk() throws {
+    func testApproveIsReValidatedAgainstCurrentPreferencesAndRisk() async throws {
         _ = installApproval()
         let reference = try reference()
         var noApprove = NotificationPreferences.defaults
@@ -207,25 +208,25 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertEqual(target.approvals.first?.1, .decline)
     }
 
-    func testForgedApproveOnHighRiskCommandIsIneligible() throws {
+    func testForgedApproveOnHighRiskCommandIsIneligible() async throws {
         _ = installApproval(command: "rm -rf build")
         XCTAssertEqual(try resolve(.approve, reference: reference()), .ineligible)
         XCTAssertTrue(target.approvals.isEmpty)
     }
 
-    func testMCPControlledSessionRejectsBackgroundActions() throws {
+    func testMCPControlledSessionRejectsBackgroundActions() async throws {
         _ = installApproval()
         target.mcpControlledTabIDs = [tabID]
         XCTAssertEqual(try resolve(.decline, reference: reference()), .ineligible)
         XCTAssertTrue(target.approvals.isEmpty)
     }
 
-    func testSessionIncarnationMismatchIsStale() throws {
+    func testSessionIncarnationMismatchIsStale() async throws {
         _ = installApproval()
         XCTAssertEqual(try resolve(.approve, reference: reference(), sessionID: UUID()), .stale)
     }
 
-    func testUnknownTabIsStale() {
+    func testUnknownTabIsStale() async {
         target.sessions = [:]
         XCTAssertEqual(
             resolve(.approve, reference: .init(id: UUID(), kind: .approval, fingerprint: "x")),
@@ -233,7 +234,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         )
     }
 
-    func testPermissionsOnlyAllowDecline() throws {
+    func testPermissionsOnlyAllowDecline() async throws {
         let id = UUID()
         session.pendingPermissionsRequest = AgentPermissionsRequest(
             id: id,
@@ -253,19 +254,19 @@ final class AgentNotificationActionResolverTests: XCTestCase {
 
     // MARK: Questions
 
-    func testChoiceMapsToSelectedOption() throws {
+    func testChoiceMapsToSelectedOption() async throws {
         _ = installAskUser()
         XCTAssertEqual(try resolve(.choice(index: 1), reference: reference()), .applied)
         XCTAssertEqual(target.askUserDrafts.first?["q1"], AgentAskUserDraft(selectedOptionLabels: ["No"]))
     }
 
-    func testOutOfRangeChoiceIsIneligible() throws {
+    func testOutOfRangeChoiceIsIneligible() async throws {
         _ = installAskUser()
         XCTAssertEqual(try resolve(.choice(index: 5), reference: reference()), .ineligible)
         XCTAssertTrue(target.askUserDrafts.isEmpty)
     }
 
-    func testReplyBecomesCustomResponseOrExactOption() throws {
+    func testReplyBecomesCustomResponseOrExactOption() async throws {
         _ = installAskUser()
         XCTAssertEqual(try resolve(.reply, reference: reference(), text: "  maybe later  "), .applied)
         XCTAssertEqual(target.askUserDrafts.last?["q1"], AgentAskUserDraft(customResponse: "maybe later"))
@@ -275,24 +276,24 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertEqual(target.askUserDrafts.last?["q1"], AgentAskUserDraft(selectedOptionLabels: ["Yes"]))
     }
 
-    func testEmptyReplyIsInvalidAndLeavesQuestionPending() throws {
+    func testEmptyReplyIsInvalidAndLeavesQuestionPending() async throws {
         let id = installAskUser()
         XCTAssertEqual(try resolve(.reply, reference: reference(), text: "   "), .invalidInput)
         XCTAssertEqual(session.pendingAskUser?.interaction.id, id)
     }
 
-    func testReplyNotOfferedWhenCustomAnswersAreDisallowed() throws {
+    func testReplyNotOfferedWhenCustomAnswersAreDisallowed() async throws {
         _ = installAskUser(allowsCustom: false)
         XCTAssertEqual(try resolve(.reply, reference: reference(), text: "free text"), .ineligible)
     }
 
-    func testSkip() throws {
+    func testSkip() async throws {
         let id = installAskUser()
         XCTAssertEqual(try resolve(.skip, reference: reference()), .applied)
         XCTAssertEqual(target.skippedAskUser, [id])
     }
 
-    func testUserInputChoiceAndOtherNote() throws {
+    func testUserInputChoiceAndOtherNote() async throws {
         let id = UUID()
         session.pendingUserInputRequest = AgentRequestUserInputRequest(
             id: id,
@@ -326,7 +327,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         let command = try writer.admitCommand().get()
         session.waitingPrompt = "What next?"
         session.runState = .waitingForUser
-        let wait = Task { @MainActor in
+        let wait = Task { @AgentSessionActor in
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UserInstructionResponse, Error>) in
                 session.instructionWait = AgentInstructionWait(id: UUID(), command: command, continuation: continuation)
             }
@@ -347,7 +348,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
 
     // MARK: Turn complete reply
 
-    func testTurnCompleteReplyRequiresOptInAndIdleSession() throws {
+    func testTurnCompleteReplyRequiresOptInAndIdleSession() async throws {
         let session = try XCTUnwrap(session)
         let marker = AgentNotificationTurnMarker.make(from: session)
         XCTAssertEqual(resolve(.reply, reference: nil, text: "next", kind: .turnComplete, turnMarker: marker), .ineligible)
@@ -368,7 +369,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertEqual(target.instructions, ["next"])
     }
 
-    func testTurnCompleteReplyForAnOlderTurnIsStale() throws {
+    func testTurnCompleteReplyForAnOlderTurnIsStale() async throws {
         let session = try XCTUnwrap(session)
         var optIn = NotificationPreferences.defaults
         optIn.replyFromCompletion = true
@@ -388,7 +389,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertTrue(target.instructions.isEmpty)
     }
 
-    func testFeedbackAndFailureNotificationsCannotAct() {
+    func testFeedbackAndFailureNotificationsCannotAct() async {
         XCTAssertEqual(resolve(.approve, reference: nil, kind: .turnFailed), .ineligible)
         XCTAssertEqual(resolve(.approve, reference: nil, kind: .feedback), .ineligible)
     }

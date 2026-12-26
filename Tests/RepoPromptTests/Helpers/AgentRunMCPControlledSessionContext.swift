@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -77,8 +78,11 @@ final class AgentRunMCPControlledSessionContext {
 
             let viewModel = window.agentModeViewModel
             let session = await viewModel.ensureSessionReady(tabID: tabID, reconnectActiveProviders: false)
-            guard session.activeAgentSessionID == sessionID,
-                  session.qualifiedRestorationReadiness.isAuthoritative,
+            let sessionRestoredAuthoritatively = await AgentSessionActor.run {
+                session.activeAgentSessionID == sessionID
+                    && session.qualifiedRestorationReadiness.isAuthoritative
+            }
+            guard sessionRestoredAuthoritatively,
                   viewModel.ownerValidatedSessionIndex[sessionID]?.tabID == tabID
             else {
                 throw MCPError.internalError("Expected the persisted approval session to restore with its owner-valid binding")

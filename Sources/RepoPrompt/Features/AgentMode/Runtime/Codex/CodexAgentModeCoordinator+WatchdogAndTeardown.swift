@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,9 +14,9 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
-    typealias RunBooleanQuery = @MainActor (_ runID: UUID) -> Bool
+    typealias RunBooleanQuery = @AgentSessionActor (_ runID: UUID) -> Bool
     typealias ActiveToolQuery = RunBooleanQuery
     typealias ActiveAgentRunWaitQuery = RunBooleanQuery
 
@@ -690,7 +691,7 @@ extension CodexAgentModeCoordinator {
         _ session: AgentTabSession,
         expectedRunID: UUID?,
         capturedTarget: CodexCancellationTarget?
-    ) -> (@MainActor () async -> Void)? {
+    ) -> (@AgentSessionActor () async -> Void)? {
         guard session.selectedAgent == .codexExec else { return nil }
         let controller = capturedTarget?.controller ?? session.codexController
         let includesComputerUse = session.codexControllerFeatureState?.computerUseEnabled == true
@@ -902,7 +903,7 @@ extension CodexAgentModeCoordinator {
 }
 
 #if DEBUG
-    @MainActor
+    @AgentSessionActor
     extension CodexAgentModeCoordinator {
         func testSimulateRepoPromptToolCall(
             invocationID: UUID?,

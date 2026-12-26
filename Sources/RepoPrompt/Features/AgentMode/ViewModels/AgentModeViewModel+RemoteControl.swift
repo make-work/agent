@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -17,20 +18,20 @@ import RepoPromptWorkspaceCore
 import SwiftUI
 
 extension AgentModeViewModel {
-    func remoteCodexToolBinding() -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
-        let binding = providerBindingService.topLevelSettingsControlsBinding(providerID: .codex)
-        let hasActiveCodexRun = sessions.values.contains {
-            $0.selectedAgent == .codexExec && $0.runState.isActive
-        }
-        return (binding, !hasActiveCodexRun)
+    func remoteCodexToolBinding() async -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
+        await runtimeHost.w25RemoteCodexToolBinding()
+    }
+
+    func remoteCodexToolBindingAsync() async -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
+        await runtimeHost.w25RemoteCodexToolBinding()
     }
 
     func mcpApplyRemoteCodexToolMutation(
         settingID: String,
         enabled: Bool,
         expectedRevision: Int
-    ) throws -> AgentProviderControlsBinding {
-        let current = remoteCodexToolBinding()
+    ) async throws -> AgentProviderControlsBinding {
+        let current = await remoteCodexToolBindingAsync()
         guard current.isMutable else {
             throw MCPError.invalidParams("Tool controls are locked during an active Codex run.")
         }
@@ -56,38 +57,26 @@ extension AgentModeViewModel {
             }
             mutation = .mcpServer(normalizedName: entry.normalizedName, enabled: enabled)
         }
-        applyCodexToolSettingMutation(mutation)
-        return providerBindingService.topLevelSettingsControlsBinding(providerID: .codex)
+        await applyCodexToolSettingMutationAsync(mutation)
+        return await runtimeHost.w25TopLevelCodexControlsBindingSync()
     }
 
+    @AgentSessionActor
     static func remoteSelectableDiscoveryAgent(
         for agent: AgentProviderKind,
         availability: AgentModelCatalog.AvailabilityContext,
         codexCoordinator: CodexAgentModeCoordinator,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
     ) -> AgentModelCatalog.DiscoveryAgent? {
-        guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else { return nil }
-        let options = codexCoordinator.modelOptions(
+        AgentSessionRuntimeHost.w25RemoteSelectableDiscoveryAgent(
             for: agent,
             availability: availability,
-            codexDynamicModels: codexDynamicModels,
-            includeClaudeEffortVariants: false
-        )
-        let visible = options.filter { !$0.isPlaceholderDefault }
-        let selectable = visible.isEmpty ? options : visible
-        guard !selectable.isEmpty else { return nil }
-        return AgentModelCatalog.discoveryAgent(
-            agent,
-            availability: availability,
-            modelOptions: selectable,
-            preferredModelRaw: AgentModelCatalog.defaultModelRaw(
-                for: agent,
-                availability: availability,
-                codexDynamicModels: codexDynamicModels
-            )
+            codexCoordinator: codexCoordinator,
+            codexDynamicModels: codexDynamicModels
         )
     }
 
+    @AgentSessionActor
     static func remoteDiscoveryAgents(
         availability: AgentModelCatalog.AvailabilityContext,
         codexCoordinator: CodexAgentModeCoordinator,
@@ -103,25 +92,20 @@ extension AgentModeViewModel {
         }
     }
 
+    @AgentSessionActor
     static func remoteSessionSelectionCapabilities(
         for session: TabSession,
         availability: AgentModelCatalog.AvailabilityContext,
         discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
     ) -> AgentSessionSelectionCapabilities? {
-        let allowedAgents = AgentModelCatalog.selectableAgents(availability: availability).filter {
-            discoveryAgents[$0] != nil && session.permitsMCPProviderSelection($0)
-        }
-        return buildRemoteSessionSelectionCapabilities(
-            discoveryAgent: discoveryAgents[session.selectedAgent],
-            allowedAgents: allowedAgents,
-            modelRaw: session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
-                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw,
-            isMutable: !session.runState.isActive && !hasBlockingInteraction(session)
-                && session.pendingHandoff.providerSwitchDelivery == nil
+        AgentSessionRuntimeHost.w25RemoteSessionSelectionCapabilities(
+            for: session,
+            availability: availability,
+            discoveryAgents: discoveryAgents
         )
     }
 
+    @AgentSessionActor
     static func remoteDefaultSelection(
         availability: AgentModelCatalog.AvailabilityContext,
         codexCoordinator: CodexAgentModeCoordinator,
@@ -257,17 +241,35 @@ extension AgentModeViewModel {
         sessionID: UUID,
         discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent],
         discoveryLookups: [AgentProviderKind: RemoteDiscoveryModelLookup]? = nil
-    ) -> AgentSessionSelectionCapabilities? {
-        guard let session = sessions[tabID], session.activeAgentSessionID == sessionID else { return nil }
+    ) async -> AgentSessionSelectionCapabilities? {
+        await mcpSessionSelectionCapabilitiesAsync(
+            tabID: tabID,
+            sessionID: sessionID,
+            discoveryAgents: discoveryAgents,
+            discoveryLookups: discoveryLookups
+        )
+    }
+
+    func mcpSessionSelectionCapabilitiesAsync(
+        tabID: UUID,
+        sessionID: UUID,
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent],
+        discoveryLookups: [AgentProviderKind: RemoteDiscoveryModelLookup]? = nil
+    ) async -> AgentSessionSelectionCapabilities? {
+        guard let snapshot = await runtimeHost.w25RemoteSessionSnapshot(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            availableAgents: availableAgents
+        ) else { return nil }
         return remoteSessionSelectionCapabilities(
-            discoveryAgent: discoveryAgents[session.selectedAgent],
-            discoveryLookup: discoveryLookups?[session.selectedAgent],
-            allowedAgents: availableAgents.filter { discoveryAgents[$0] != nil && canSelectAgent($0, for: session) },
-            modelRaw: session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
-                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw,
-            isMutable: !session.runState.isActive && !Self.hasBlockingInteraction(session)
-                && session.pendingHandoff.providerSwitchDelivery == nil
+            discoveryAgent: discoveryAgents[snapshot.selectedAgent],
+            discoveryLookup: discoveryLookups?[snapshot.selectedAgent],
+            allowedAgents: snapshot.allowedAgents.filter { discoveryAgents[$0] != nil },
+            modelRaw: snapshot.selectedModelRaw,
+            reasoningEffortRaw: snapshot.selectedAgent.usesClaudeNativeRuntime
+                ? snapshot.selectedClaudeEffortRaw : snapshot.selectedReasoningEffortRaw,
+            isMutable: !snapshot.isRunActive && !snapshot.hasBlockingInteraction
+                && !snapshot.hasProviderSwitchDelivery
         )
     }
 
@@ -316,7 +318,7 @@ extension AgentModeViewModel {
         )
     }
 
-    static func buildRemoteSessionSelectionCapabilities(
+    nonisolated static func buildRemoteSessionSelectionCapabilities(
         discoveryAgent: AgentModelCatalog.DiscoveryAgent?,
         discoveryLookup: RemoteDiscoveryModelLookup? = nil,
         allowedAgents: [AgentProviderKind],
@@ -345,7 +347,7 @@ extension AgentModeViewModel {
         )
     }
 
-    static func resolveRemoteReasoningEffort(
+    nonisolated static func resolveRemoteReasoningEffort(
         for model: AgentModelCatalog.DiscoveryModel,
         agent: AgentProviderKind,
         requestedEffort: String? = nil,
@@ -371,7 +373,14 @@ extension AgentModeViewModel {
         modelRaw: String?,
         reasoningEffortRaw: String?
     ) async throws -> AgentSessionResolvedConfiguration {
-        let session = await ensureSessionReady(tabID: tabID)
+        _ = await ensureSessionReady(tabID: tabID)
+        guard let snapshot = await runtimeHost.w25RemoteSessionSnapshot(
+            tabID: tabID,
+            expectedSessionID: nil,
+            availableAgents: availableAgents
+        ) else {
+            throw MCPError.invalidParams("The requested agent session is not currently available.")
+        }
         let requestedAgent: AgentProviderKind
         if let agentRaw {
             guard let exactAgent = availableAgents.first(where: {
@@ -381,14 +390,14 @@ extension AgentModeViewModel {
             }
             requestedAgent = exactAgent
         } else {
-            requestedAgent = session.selectedAgent
+            requestedAgent = snapshot.selectedAgent
         }
         guard let discoveryAgent = remoteSelectableDiscoveryAgent(for: requestedAgent) else {
             throw MCPError.invalidParams("The requested agent is unavailable on this Mac.")
         }
 
-        let currentModel = requestedAgent == session.selectedAgent
-            ? Self.discoveryModel(matching: session.selectedModelRaw, in: discoveryAgent)
+        let currentModel = requestedAgent == snapshot.selectedAgent
+            ? Self.discoveryModel(matching: snapshot.selectedModelRaw, in: discoveryAgent)
             : nil
         let requestedModel: AgentModelCatalog.DiscoveryModel
         if let modelRaw {
@@ -407,7 +416,7 @@ extension AgentModeViewModel {
         }
 
         let currentEffort: String? = if requestedModel.id == currentModel?.id {
-            requestedAgent.usesClaudeNativeRuntime ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+            requestedAgent.usesClaudeNativeRuntime ? snapshot.selectedClaudeEffortRaw : snapshot.selectedReasoningEffortRaw
         } else {
             nil
         }
@@ -422,16 +431,20 @@ extension AgentModeViewModel {
         )
     }
 
-    func currentRemoteSelection(tabID: UUID, sessionID: UUID) -> AgentSessionResolvedConfiguration? {
-        guard let session = sessions[tabID], session.activeAgentSessionID == sessionID else { return nil }
-        let model = remoteSelectableDiscoveryAgent(for: session.selectedAgent).flatMap {
-            Self.discoveryModel(matching: session.selectedModelRaw, in: $0)
+    func currentRemoteSelectionAsync(tabID: UUID, sessionID: UUID) async -> AgentSessionResolvedConfiguration? {
+        guard let snapshot = await runtimeHost.w25RemoteSessionSnapshot(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            availableAgents: []
+        ) else { return nil }
+        let model = remoteSelectableDiscoveryAgent(for: snapshot.selectedAgent).flatMap {
+            Self.discoveryModel(matching: snapshot.selectedModelRaw, in: $0)
         }
         return AgentSessionResolvedConfiguration(
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: model?.id ?? session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
-                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+            agentRaw: snapshot.selectedAgent.rawValue,
+            modelRaw: model?.id ?? snapshot.selectedModelRaw,
+            reasoningEffortRaw: snapshot.selectedAgent.usesClaudeNativeRuntime
+                ? snapshot.selectedClaudeEffortRaw : snapshot.selectedReasoningEffortRaw
         )
     }
 
@@ -444,17 +457,24 @@ extension AgentModeViewModel {
         validateDispatch: (@MainActor () throws -> Void)? = nil,
         workspaceAuthority: MCPWorkspaceTargetAuthority? = nil
     ) async throws -> AgentSessionResolvedConfiguration {
-        if let existing = sessions[tabID],
-           existing.activeAgentSessionID == sessionID,
-           existing.runState.isActive || Self.hasBlockingInteraction(existing)
+        if let existing = await runtimeHost.w25RemoteSessionSnapshot(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            availableAgents: []
+        ),
+            existing.isRunActive || existing.hasBlockingInteraction
         {
             throw MCPError.invalidParams("Model and effort controls are locked during an active run.")
         }
-        let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-        guard session.activeAgentSessionID == sessionID else {
+        _ = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+        guard let snapshot = await runtimeHost.w25RemoteSessionSnapshot(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            availableAgents: availableAgents
+        ) else {
             throw MCPError.invalidParams("The requested agent session is not currently available.")
         }
-        guard !session.runState.isActive, !Self.hasBlockingInteraction(session) else {
+        guard !snapshot.isRunActive, !snapshot.hasBlockingInteraction else {
             throw MCPError.invalidParams("Model and effort controls are locked during an active run.")
         }
 
@@ -462,19 +482,19 @@ extension AgentModeViewModel {
         if let agentRaw {
             guard let exactAgent = availableAgents.first(where: {
                 $0.rawValue.caseInsensitiveCompare(agentRaw) == .orderedSame
-            }), canSelectAgent(exactAgent, for: session) else {
+            }), snapshot.allowedAgents.contains(exactAgent) else {
                 throw MCPError.invalidParams("The provider is locked for this chat. Start a new chat to switch providers.")
             }
             requestedAgent = exactAgent
         } else {
-            requestedAgent = session.selectedAgent
+            requestedAgent = snapshot.selectedAgent
         }
         guard let discoveryAgent = remoteSelectableDiscoveryAgent(for: requestedAgent) else {
             throw MCPError.invalidParams("The requested agent is unavailable on this Mac.")
         }
 
-        let currentModel = requestedAgent == session.selectedAgent
-            ? Self.discoveryModel(matching: session.selectedModelRaw, in: discoveryAgent)
+        let currentModel = requestedAgent == snapshot.selectedAgent
+            ? Self.discoveryModel(matching: snapshot.selectedModelRaw, in: discoveryAgent)
             : nil
         let requestedModel: AgentModelCatalog.DiscoveryModel
         if let modelRaw {
@@ -493,7 +513,7 @@ extension AgentModeViewModel {
         }
 
         let currentEffort: String? = if requestedModel.id == currentModel?.id {
-            requestedAgent.usesClaudeNativeRuntime ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+            requestedAgent.usesClaudeNativeRuntime ? snapshot.selectedClaudeEffortRaw : snapshot.selectedReasoningEffortRaw
         } else {
             nil
         }
@@ -510,16 +530,21 @@ extension AgentModeViewModel {
             validateDispatch: validateDispatch,
             workspaceAuthority: workspaceAuthority
         )
-        let resolvedModel = Self.discoveryModel(matching: session.selectedModelRaw, in: discoveryAgent)
+        let updated = await runtimeHost.w25RemoteSessionSnapshot(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            availableAgents: []
+        ) ?? snapshot
+        let resolvedModel = Self.discoveryModel(matching: updated.selectedModelRaw, in: discoveryAgent)
         return AgentSessionResolvedConfiguration(
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: resolvedModel?.id ?? session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
-                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+            agentRaw: updated.selectedAgent.rawValue,
+            modelRaw: resolvedModel?.id ?? updated.selectedModelRaw,
+            reasoningEffortRaw: updated.selectedAgent.usesClaudeNativeRuntime
+                ? updated.selectedClaudeEffortRaw : updated.selectedReasoningEffortRaw
         )
     }
 
-    static func discoveryModel(
+    nonisolated static func discoveryModel(
         matching rawModel: String,
         in agent: AgentModelCatalog.DiscoveryAgent
     ) -> AgentModelCatalog.DiscoveryModel? {
@@ -539,7 +564,7 @@ extension AgentModeViewModel {
         }
     }
 
-    private static func defaultDiscoveryModel(
+    private nonisolated static func defaultDiscoveryModel(
         in agent: AgentModelCatalog.DiscoveryAgent
     ) -> AgentModelCatalog.DiscoveryModel? {
         if let defaultTargetModel = agent.models.first(where: { $0.startTargets.contains(where: \.isDefault) }) {
@@ -553,14 +578,8 @@ extension AgentModeViewModel {
         return agent.models.first(where: \.available)
     }
 
+    @AgentSessionActor
     static func hasBlockingInteraction(_ session: TabSession) -> Bool {
-        session.pendingAskUser != nil
-            || session.pendingUserInputRequest != nil
-            || session.pendingMCPElicitationRequest != nil
-            || session.pendingApproval != nil
-            || session.pendingPermissionsRequest != nil
-            || session.pendingCodexHookReview != nil
-            || session.pendingWorktreeMergeReview != nil
-            || session.pendingApplyEditsReview != nil
+        AgentSessionRuntimeHost.w25HasBlockingInteraction(session)
     }
 }

@@ -5,7 +5,7 @@ import RepoPromptFoundation
 import RepoPromptWorkspaceCore
 
 /// Snapshot of file text and modification time used as the base or target of a slice rebase.
-package struct WorkspaceSliceRebaseSourceSnapshotPayload: Equatable, Sendable {
+package struct WorkspaceSliceRebaseSourceSnapshotPayload: Equatable {
     package let text: String
     package let modificationTime: Double
 
@@ -16,7 +16,7 @@ package struct WorkspaceSliceRebaseSourceSnapshotPayload: Equatable, Sendable {
 }
 
 /// Describes one file rename whose slices were migrated by `WorkspaceSliceRebaseWorker`.
-package struct WorkspaceSliceRebasePathMove: Equatable, Sendable {
+package struct WorkspaceSliceRebasePathMove: Equatable {
     package let fromRelativePath: String
     package let toRelativePath: String
     package let fromFullPath: String
@@ -24,7 +24,7 @@ package struct WorkspaceSliceRebasePathMove: Equatable, Sendable {
 }
 
 /// Describes one modified file processed off-main by `WorkspaceSliceRebaseWorker`.
-package struct WorkspaceSliceRebaseFileChange: Equatable, Sendable {
+package struct WorkspaceSliceRebaseFileChange: Equatable {
     package let rootID: UUID
     package let rootLifetimeID: UUID?
     package let rootPath: String
@@ -36,7 +36,7 @@ package struct WorkspaceSliceRebaseFileChange: Equatable, Sendable {
 }
 
 /// Summary of one `WorkspaceAppliedIndexBatchEvent` processed off-main by `WorkspaceSliceRebaseWorker`.
-package struct WorkspaceSliceRebaseBatchSummary: Equatable, Sendable {
+package struct WorkspaceSliceRebaseBatchSummary: Equatable {
     package let rootID: UUID
     package let rootLifetimeID: UUID?
     package let generation: UInt64

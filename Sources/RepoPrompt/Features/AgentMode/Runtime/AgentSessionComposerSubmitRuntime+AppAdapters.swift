@@ -1,11 +1,12 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionComposerSubmitClaim {
     func retainPeerInput(_ peerInput: (any AgentPeerComposerInput)?) {
         cancellation.peerInput = peerInput
@@ -26,7 +27,7 @@ extension AgentSessionComposerSubmitClaim {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionComposerSubmitRuntime {
     static func beginInitialWorktreePreparation(for session: AgentTabSession) {
         session.isPreparingInitialWorktree = true
@@ -61,7 +62,7 @@ extension AgentSessionComposerSubmitRuntime {
         session.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
     }
 
-    static func beginComputerUseRevocation(for session: AgentTabSession) -> @MainActor () -> Void {
+    static func beginComputerUseRevocation(for session: AgentTabSession) -> @AgentSessionActor () -> Void {
         session.codexController?.revokeComputerUseAutoApproval()
         return session.holdCodexComputerUseAdmission()
     }
@@ -206,11 +207,18 @@ extension AgentSessionComposerSubmitRuntime {
         let changes: [ModelParameterRollback.Change] = ACPModelParameterSelection.normalized(selections).compactMap { selection in
             guard let stagedSelection = stagedByIdentity[selection.identity],
                   previousByIdentity[selection.identity] != stagedSelection else { return nil }
-            return .init(previousSelection: previousByIdentity[selection.identity], stagedSelection: stagedSelection,
-                         selectionRevision: session.acpModelParameterSelectionRevision(for: selection.identity))
+            return .init(
+                previousSelection: previousByIdentity[selection.identity],
+                stagedSelection: stagedSelection,
+                selectionRevision: session.acpModelParameterSelectionRevision(for: selection.identity)
+            )
         }
-        return .init(session: session, sessionID: session.activeAgentSessionID,
-                     persistentBinding: session.persistentSessionBindingIdentity, changes: changes)
+        return .init(
+            session: session,
+            sessionID: session.activeAgentSessionID,
+            persistentBinding: session.persistentSessionBindingIdentity,
+            changes: changes
+        )
     }
 
     static func rollbackModelParameters(_ rollback: ModelParameterRollback, for session: AgentTabSession) -> Bool {

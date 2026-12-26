@@ -104,7 +104,7 @@ class PromptViewModel: ObservableObject {
     var composeTabsWillCloseListeners: [UUID: ComposeTabsWillCloseListener] = [:]
     var composeTabsDidRemoveListeners: [UUID: ComposeTabsDidRemoveListener] = [:]
     typealias ExactStashSettlement = @MainActor () async -> [ComposeTabPostRemovalIssue]
-    typealias PrepareExactStashCleanup = @MainActor ([UUID: UUID?], UUID) -> ExactStashSettlement
+    typealias PrepareExactStashCleanup = @MainActor ([UUID: UUID?], UUID) async -> ExactStashSettlement
 
     var composeTabsRemovalPreflight: (token: UUID, hook: ComposeTabsRemovalHook, prepareExactStash: PrepareExactStashCleanup?)?
     var hasActiveContextBuilderWorkForTab: (@MainActor (UUID) -> Bool)?

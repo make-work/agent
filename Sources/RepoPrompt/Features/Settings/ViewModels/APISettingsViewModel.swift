@@ -1,4 +1,5 @@
 import Combine
+import os
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -281,10 +282,22 @@ public class APISettingsViewModel: ObservableObject {
     /// initialize correctly, and duplicate emissions are filtered by value with
     /// `removeDuplicates()` rather than by guessing on the producer side whether a
     /// notification is "needed".
-    @Published private(set) var agentAvailability: AgentModelCatalog.AvailabilityContext = .none
+    private nonisolated let agentAvailabilityLock = OSAllocatedUnfairLock<AgentModelCatalog.AvailabilityContext>(initialState: .none)
+
+    nonisolated var agentAvailabilitySnapshot: AgentModelCatalog.AvailabilityContext {
+        agentAvailabilityLock.withLock { $0 }
+    }
+
+    @Published private(set) var agentAvailability: AgentModelCatalog.AvailabilityContext = .none {
+        didSet {
+            let latest = agentAvailability
+            agentAvailabilityLock.withLock { $0 = latest }
+        }
+    }
 
     func refreshAgentAvailability() {
         let next = agentModeAvailabilityContext
+        agentAvailabilityLock.withLock { $0 = next }
         guard next != agentAvailability else { return }
         agentAvailability = next
     }
@@ -655,7 +668,7 @@ public class APISettingsViewModel: ObservableObject {
         codexModelPollingService: CodexModelPollingService = .shared,
         cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
-        codexSessionFence: CodexManagedSessionFence = .shared,
+        codexSessionFence: CodexManagedSessionFence? = nil,
         codexExecutablePreflight: @escaping @MainActor @Sendable (CLIProcessLogCollector?) async -> CodexProviderHelpers.CodexExecutableResolution = { collector in
             await CodexProviderHelpers.preflightCodexExecutable(logCollector: collector)
         },
@@ -664,18 +677,18 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
-        featureSettings: GlobalSettingsStore = .shared
+        featureSettings: GlobalSettingsStore? = nil
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
-        self.featureSettings = featureSettings
+        self.featureSettings = featureSettings ?? .shared
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery
-        self.codexSessionFence = codexSessionFence
+        self.codexSessionFence = codexSessionFence ?? .shared
         self.codexExecutablePreflight = codexExecutablePreflight
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin

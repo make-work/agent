@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,7 +12,7 @@ extension AgentHostSessionCreation {
         from source: AgentRunHostAdmission, message: String, selection: AgentMCPSelectionResolver.ResolvedSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
         reviewSource: AgentRunOracleReviewSource, expiry: AgentRunStartExpiry,
-        didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
+        didActivate: @escaping @AgentSessionActor (AgentMCPControlContext) -> Void
     ) async throws -> AgentExternalMCPRunStarter.StartOutcome {
         try await AgentRunHostStartTransaction.start(
             host: host, command: command, creatingSession: true, stopFence: stopFence, expectedParent: { source.parentSessionID },
@@ -22,7 +23,7 @@ extension AgentHostSessionCreation {
     }
 }
 
-@MainActor
+@AgentSessionActor
 enum AgentRunHostStartTransaction {
     static func requireWorkflow(_ workflow: AgentWorkflowDefinition?, on support: MCPRouteToolSupport, sessionPolicy: AgentWorkflowAvailability.SessionPolicy) throws {
         do { try AgentWorkflowAvailability.require(workflow, routeToolSupport: support, sessionPolicy: sessionPolicy) }
@@ -33,15 +34,15 @@ enum AgentRunHostStartTransaction {
     /// retains a stricter raw-tab fence for explicitly selected already-bound sessions.
     static func start(
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, creatingSession: Bool,
-        stopFence: AgentRunStartStopFence, expectedParent: @escaping @MainActor () -> UUID?,
+        stopFence: AgentRunStartStopFence, expectedParent: @escaping @AgentSessionActor () -> UUID?,
         from source: AgentRunHostAdmission, message: String, selection: AgentMCPSelectionResolver.ResolvedSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
         reviewSource: AgentRunOracleReviewSource, expiry: AgentRunStartExpiry,
-        validateCarrier: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
-        requireTarget: @escaping @MainActor () throws -> Void,
-        didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void,
-        acceptDurableInput: (@MainActor () async throws -> Void)? = nil,
-        commitConfiguration: @escaping @MainActor () async throws -> AgentSessionRuntimeStore.Command
+        validateCarrier: @escaping @AgentSessionActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
+        requireTarget: @escaping @AgentSessionActor () throws -> Void,
+        didActivate: @escaping @AgentSessionActor (AgentMCPControlContext) -> Void,
+        acceptDurableInput: (@AgentSessionActor () async throws -> Void)? = nil,
+        commitConfiguration: @escaping @AgentSessionActor () async throws -> AgentSessionRuntimeStore.Command
     ) async throws -> AgentExternalMCPRunStarter.StartOutcome {
         let scope = host.scope
         let session = command.writer.session
@@ -105,7 +106,7 @@ enum AgentRunHostStartTransaction {
                         try await requireCarrier()
                         let committed = try await commitConfiguration()
                         configured = committed
-                        WindowStatesManager.shared.retainChildControl(committed, host: host)
+                        await AgentSessionLinksHostCoordinator.resolveSharedCoordinator().retainChildControl(committed, host: host)
                     }, dispatch: { requirePendingStart in
                         try await requireCarrier()
                         try requirePendingStart()

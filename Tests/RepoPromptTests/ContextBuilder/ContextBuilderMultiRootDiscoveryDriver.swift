@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+import JSONSchema
 import MCP
+import Ontology
 import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -8,18 +10,14 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 @testable import RepoPromptMCPServer
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
-@testable import RepoPromptWorkspaceContext
-import XCTest
-import JSONSchema
-import Ontology
-import RepoPromptFoundation
-import RepoPromptMCPServer
 import RepoPromptShared
-import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
+import XCTest
 
 #if DEBUG
     @MainActor
@@ -237,12 +235,15 @@ import RepoPromptWorkspaceCore
             let runID = try XCTUnwrap(context.frozenTabContext.runID)
             let agent = AgentProviderKind.codexExec
             let name = try XCTUnwrap(agent.mcpClientNameHint)
+            let additionalTools = await AgentSessionActor.run {
+                AgentModeMCPPolicyInstaller.additionalTools(for: agent)
+            }
             // A queued frozen invoking context owns session identity. A tabID policy would
             // intentionally recapture the ordinary compose tab, which has no Agent Mode session.
             let lease = MCPBootstrapLease(spec: .headless(
                 runID: runID, gateID: UUID(), clientName: name, windowID: window.windowID,
                 restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
-                additionalTools: AgentModeMCPPolicyInstaller.additionalTools(for: agent),
+                additionalTools: additionalTools,
                 reason: "isolated invoking Agent Mode run", ttl: 30, purpose: .agentModeRun,
                 requiresExpectedAgentPID: agent.requiresExpectedPIDOwnedAgentModeMCPRouting
             ))
@@ -737,14 +738,29 @@ import RepoPromptWorkspaceCore
             var expectedOverride: String? = promptOverride
             var publishPatch = false
             var stagedFileTokens: Int?
-            let activation = try XCTUnwrap(host.workspaceActivation)
-            let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap { try? host.scope.admit(session: $0, expectedWorkspaceID: workspace.id) })
+            let workspaceID = workspace.id
+            let initialTitle = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                _ = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                return activation.savedTitle
+            }
             func carrier() async throws -> ComposeTabState {
-                let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
-                return try XCTUnwrap(activation.executionTab(in: XCTUnwrap(snapshot), command: command))
+                let authority = try await AgentSessionActor.run {
+                    try XCTUnwrap(host.workspaceActivation).authority
+                }
+                let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let resolvedSnapshot = try XCTUnwrap(snapshot)
+                return try await AgentSessionActor.run {
+                    let activation = try XCTUnwrap(host.workspaceActivation)
+                    let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                        try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                    })
+                    return try XCTUnwrap(activation.executionTab(in: resolvedSnapshot, command: command))
+                }
             }
             let initialCarrier = try await carrier()
-            let initialTitle = activation.savedTitle
             XCTAssertEqual(initialCarrier.name, "Saved target")
             let savedDiscoveryInstructions = initialCarrier.contextBuilder.instructions
             XCTAssertTrue(savedDiscoveryInstructions.contains("code review"))
@@ -791,8 +807,8 @@ import RepoPromptWorkspaceCore
                     if checkNestedSurface {
                         // Rebind the same child connection and run to a different writer incarnation.
                         // Neither its previously captured handle nor a new socket call may retain discovery access.
-                        let route = host.route
-                        let metadata = MCPRequestMetadata(connectionID: child.connectionID, clientName: nil, windowID: host.routeID)
+                        let (route, routeID) = await AgentSessionActor.run { (host.route, host.routeID) }
+                        let metadata = MCPRequestMetadata(connectionID: child.connectionID, clientName: nil, windowID: routeID)
                         let captured = try route.fileReadConnection(metadata: metadata)
                         let original = try XCTUnwrap(route.runRouteBindings.tabContextByConnectionID[child.connectionID])
                         let writer = try XCTUnwrap(captured.writerAtBinding)
@@ -801,7 +817,8 @@ import RepoPromptWorkspaceCore
                         do {
                             route.runRouteBindings.tabContextByConnectionID[child.connectionID] = rebound
                             defer { route.runRouteBindings.tabContextByConnectionID[child.connectionID] = original }
-                            XCTAssertNil(route.discoveryRun(captured))
+                            let reboundDiscoveryRun = await AgentSessionActor.run { route.discoveryRun(captured) }
+                            XCTAssertNil(reboundDiscoveryRun)
                             let reboundTools = try await child.client.listTools().tools
                             XCTAssertFalse(reboundTools.contains { $0.name == promptTool.name || $0.name == snapshotTool.name })
                             do {
@@ -809,12 +826,18 @@ import RepoPromptWorkspaceCore
                                 XCTFail("The replaced writer retained its discovery prompt")
                             } catch is MCPError {}
                         }
-                        let activation = try XCTUnwrap(host.workspaceActivation)
-                        _ = activation.activations.receiveWorkspaceSwitchNotification(WorkspaceModel(name: "Different presented workspace", repoPaths: []))
-                        _ = activation.activations.receiveWorkspaceSwitchNotification(nil)
+                        let activations = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation).activations
+                        }
+                        _ = activations.receiveWorkspaceSwitchNotification(WorkspaceModel(name: "Different presented workspace", repoPaths: []))
+                        _ = activations.receiveWorkspaceSwitchNotification(nil)
                         settings.prepareForWindowClose()
-                        XCTAssertFalse(activation.isPresenterCurrent)
-                        XCTAssertTrue(activation.owns(scope: host.scope, route: host.route))
+                        let (isPresenterCurrent, ownsScopeAndRoute) = try await AgentSessionActor.run {
+                            let activation = try XCTUnwrap(host.workspaceActivation)
+                            return (activation.isPresenterCurrent, activation.owns(scope: host.scope, route: host.route))
+                        }
+                        XCTAssertFalse(isPresenterCurrent)
+                        XCTAssertTrue(ownsScopeAndRoute)
                         let catalog = try await child.client.listTools()
                         let advertised = Set(catalog.tools.map(\.name))
                         XCTAssertTrue(advertised.isSuperset(of: ["prompt", "workspace_context", "manage_selection"]))
@@ -833,7 +856,9 @@ import RepoPromptWorkspaceCore
                                 XCTFail("Discovery invoked \(name)")
                             } catch {}
                         }
-                        let startingRevision = activation.savedContextRevision
+                        let startingRevision = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                        }
                         let slice: (String) -> Value = { .array([.object(["path": .string(witness.path), "lines": .string($0)])]) }
                         for op in ["add", "preview", "remove"] {
                             let mixed = try await json("manage_selection", ["op": .string(op), "slices": slice("1-4,bad"), "strict": .bool(true)])
@@ -896,7 +921,10 @@ import RepoPromptWorkspaceCore
                         XCTAssertGreaterThan(tokens.objectValue?["token_stats"]?.objectValue?["meta"]?.intValue ?? 0, 0)
                         XCTAssertNil(tokens.objectValue?["file_tree"])
                         XCTAssertNotNil(withTree.objectValue?["file_tree"])
-                        XCTAssertEqual(activation.savedContextRevision, startingRevision)
+                        let endingRevision = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                        }
+                        XCTAssertEqual(endingRevision, startingRevision)
                         checkNestedSurface = false
                     }
                     _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path)])])
@@ -930,9 +958,10 @@ import RepoPromptWorkspaceCore
                     if authority.configuration.runBehavior.allowClarifyingQuestions, !testedEnabledQuestion {
                         testedEnabledQuestion = true
                         drainingChild = child
-                        let session = try XCTUnwrap(host.scope.sessions.values.first)
                         question = Task { @MainActor in try await call("ask_user", ["question": .string("Which file?"), "timeout_seconds": .int(30)]) }
-                        try await AsyncTestWait.waitUntil("question accepted before provider completion", timeout: 20) { session.pendingAskUser != nil }
+                        try await AsyncTestWait.waitUntil("question accepted before provider completion", timeout: 20) {
+                            await AgentSessionActor.run { host.scope.sessions.values.first?.pendingAskUser != nil }
+                        }
                     }
                     if parkProvider {
                         parked = true
@@ -986,14 +1015,19 @@ import RepoPromptWorkspaceCore
                     args["export_response"] = .bool(true)
                 }
                 if mode == "review" {
-                    let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: host.route.workspaceStorageDirectory)
-                    let gitRoot = await activation.catalogFileLease?.resources.files.exactRootRef(path: directory.appendingPathComponent("_git_data").path, kind: .workspaceGitData)
+                    let (workspaceStorageDirectory, catalogFileLease) = await AgentSessionActor.run {
+                        (host.route.workspaceStorageDirectory, host.workspaceActivation?.catalogFileLease)
+                    }
+                    let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: workspaceStorageDirectory)
+                    let gitRoot = await catalogFileLease?.resources.files.exactRootRef(path: directory.appendingPathComponent("_git_data").path, kind: .workspaceGitData)
                     XCTAssertNil(gitRoot)
                     let text = try String(contentsOf: witness, encoding: .utf8)
                     try (text + "// nested review evidence\n").write(to: witness, atomically: true, encoding: .utf8)
                     publishPatch = true
                 }
-                let revision = try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                let revision = try await AgentSessionActor.run {
+                    try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                }
                 if mode == "clarify" { prompt = initialPrompt + " after drain" }
                 let task = Task { @MainActor in try await invoke("context_builder", args) }
                 defer { task.cancel() }
@@ -1002,16 +1036,29 @@ import RepoPromptWorkspaceCore
                         guard let snapshot = await drainingChild?.server.responseDeliverySnapshot() else { return false }
                         return snapshot.waiterCount > 0 && snapshot.pendingRequestCount > 0
                     }
-                    XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision)
-                    let session = try XCTUnwrap(host.scope.sessions.values.first)
-                    let command = try host.scope.admit(session: session, expectedWorkspaceID: workspace.id)
-                    let pending = try XCTUnwrap(session.pendingAskUser)
-                    XCTAssertTrue(host.scope.installedInteractions?.skipAskUser(command: command, interactionID: pending.interaction.id) == true)
+                    let preSkipRevision = await AgentSessionActor.run { host.workspaceActivation?.savedContextRevision }
+                    XCTAssertEqual(preSkipRevision, revision)
+                    let skipped = try await AgentSessionActor.run {
+                        let session = try XCTUnwrap(host.scope.sessions.values.first)
+                        let command = try host.scope.admit(session: session, expectedWorkspaceID: workspaceID)
+                        let pending = try XCTUnwrap(session.pendingAskUser)
+                        return host.scope.installedInteractions?.skipAskUser(command: command, interactionID: pending.interaction.id) == true
+                    }
+                    XCTAssertTrue(skipped)
                     _ = try await question?.value
                     _ = await disposalGate.waitUntilEntered()
-                    XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1)
-                    XCTAssertTrue(host.scope.settlement(for: session).blockers.contains(.provider))
-                    XCTAssertNil(host.route.discoveryRun(.init(connectionID: drainingChild?.connectionID, clientName: nil, windowID: host.routeID)))
+                    let drainingConnectionID = drainingChild?.connectionID
+                    let (postSkipRevision, hasProviderBlocker, postSkipDiscoveryRun) = try await AgentSessionActor.run {
+                        let session = try XCTUnwrap(host.scope.sessions.values.first)
+                        return (
+                            host.workspaceActivation?.savedContextRevision,
+                            host.scope.settlement(for: session).blockers.contains(.provider),
+                            host.route.discoveryRun(.init(connectionID: drainingConnectionID, clientName: nil, windowID: host.routeID))
+                        )
+                    }
+                    XCTAssertEqual(postSkipRevision, revision + 1)
+                    XCTAssertTrue(hasProviderBlocker)
+                    XCTAssertNil(postSkipDiscoveryRun)
                     disposalGate.release()
                 }
                 let result = try await task.value
@@ -1020,14 +1067,18 @@ import RepoPromptWorkspaceCore
                 XCTAssertEqual(discoveryMessage.userMessage.contains(savedDiscoveryInstructions), usesSavedInstructions)
                 XCTAssertEqual(discoveryMessage.userMessage.contains(explicitDiscoveryInstructions), !usesSavedInstructions)
                 XCTAssertEqual(discoveryMessage.systemPrompt.contains("## Review Mode"), usesSavedInstructions || mode == "review")
-                if mode == nil { XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1) }
+                if mode == nil {
+                    let updatedRevision = await AgentSessionActor.run { host.workspaceActivation?.savedContextRevision }
+                    XCTAssertEqual(updatedRevision, revision + 1)
+                }
                 let fields = try XCTUnwrap(result.objectValue)
                 XCTAssertEqual(fields["status"], .string("completed"))
                 XCTAssertEqual(fields["prompt"], .string(promptOverride))
                 let committedTab = try await carrier()
                 XCTAssertEqual(committedTab.promptText, prompt)
                 XCTAssertEqual(committedTab.name, "Saved target")
-                XCTAssertEqual(activation.savedTitle, initialTitle, "A prompt cannot rename a custom historical session")
+                let currentSavedTitle = await AgentSessionActor.run { host.workspaceActivation?.savedTitle }
+                XCTAssertEqual(currentSavedTitle, initialTitle, "A prompt cannot rename a custom historical session")
                 XCTAssertTrue(committedTab.contextOverrides.useOverridePrompt)
                 XCTAssertEqual(committedTab.contextBuilder.instructions, savedDiscoveryInstructions)
                 XCTAssertEqual(fields["total_tokens"]?.intValue, stagedFileTokens)
@@ -1076,7 +1127,9 @@ import RepoPromptWorkspaceCore
                         XCTAssertEqual(retained.objectValue?["content"]?.stringValue, plan)
                         let absolute = try XCTUnwrap(path.stringValue)
                         XCTAssertTrue(absolute.hasPrefix(witness.deletingLastPathComponent().path + "/"))
-                        let lease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+                        let lease = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+                        }
                         let rootID = try XCTUnwrap(lease.roots.first?.id)
                         let serviceValue = await lease.resources.files.fileSystemServiceForTesting(rootID: rootID)
                         let service = try XCTUnwrap(serviceValue)
@@ -1114,23 +1167,48 @@ import RepoPromptWorkspaceCore
             let afterFailure = try await carrier()
             XCTAssertEqual(beforeFailure, afterFailure)
 
-            let beforeCancel = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+            let authority = try await AgentSessionActor.run { try XCTUnwrap(host.workspaceActivation).authority }
+            let beforeCancel = await authority.canonicalWorkspaceSnapshot(workspaceID)
             let baseline = try XCTUnwrap(beforeCancel)
-            let committed = try XCTUnwrap(activation.executionTab(in: baseline, command: command))
+            let committed = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                return try XCTUnwrap(activation.executionTab(in: baseline, command: command))
+            }
             prompt = "Cancelled draft"
             parkProvider = true
             let cancelled = Task { try await invoke("context_builder", [:]) }
             defer { cancelled.cancel() }
             try await AsyncTestWait.waitUntil("nested discovery staged a prompt", timeout: 20) { parked }
-            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.promptText, committed.promptText)
-            XCTAssertTrue(host.scope.settlement(for: command.writer.session).blockers.contains(.provider))
+            let (duringCancelPrompt, hasCancelProviderBlocker) = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                return (
+                    activation.executionTab(in: baseline, command: command)?.promptText,
+                    host.scope.settlement(for: command.writer.session).blockers.contains(.provider)
+                )
+            }
+            XCTAssertEqual(duringCancelPrompt, committed.promptText)
+            XCTAssertTrue(hasCancelProviderBlocker)
             cancelled.cancel()
             do { _ = try await cancelled.value
                 XCTFail("Cancelled discovery committed")
             } catch {}
-            XCTAssertTrue(host.route.contextBuilderRuns.isEmpty)
-            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.promptText, committed.promptText)
-            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.contextOverrides, committed.contextOverrides)
+            let (runsEmpty, afterCancelPrompt, afterCancelOverrides) = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                let tab = activation.executionTab(in: baseline, command: command)
+                return (host.route.contextBuilderRuns.isEmpty, tab?.promptText, tab?.contextOverrides)
+            }
+            XCTAssertTrue(runsEmpty)
+            XCTAssertEqual(afterCancelPrompt, committed.promptText)
+            XCTAssertEqual(afterCancelOverrides, committed.contextOverrides)
             XCTAssertTrue(committed.contextOverrides.useOverridePrompt)
             parkProvider = false
             prompt = ""
@@ -1185,702 +1263,701 @@ import RepoPromptWorkspaceCore
         }
     }
 
+    /// Carries existing non-Sendable UI snapshot/DTO values through the provider's @Sendable timeline
+    /// wrappers without broadening their conformances. Each operation stores once and is fully awaited
+    /// before the owning task loads once; the lock makes that narrow handoff explicit and race-safe.
+    private final class ContextBuilderTimelinePhaseValue<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value?
 
-/// Carries existing non-Sendable UI snapshot/DTO values through the provider's @Sendable timeline
-/// wrappers without broadening their conformances. Each operation stores once and is fully awaited
-/// before the owning task loads once; the lock makes that narrow handoff explicit and race-safe.
-private final class ContextBuilderTimelinePhaseValue<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Value?
+        func store(_ value: Value) {
+            lock.lock()
+            self.value = value
+            lock.unlock()
+        }
 
-    func store(_ value: Value) {
-        lock.lock()
-        self.value = value
-        lock.unlock()
-    }
-
-    func load() -> Value? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-}
-
-@MainActor
-enum WindowContextBuilderTestService {
-    typealias Dependencies = (
-        execution: MCPAppPhysicalCapabilityAdapters.Execution,
-        context: MCPAppPhysicalCapabilityAdapters.Context,
-        files: MCPAppPhysicalCapabilityAdapters.Files
-    )
-
-    static func handler(_ dependencies: Dependencies) -> MCPContextBuilderToolProvider.Execute {
-        { request, args, invocationContext in
-            do {
-                return try await ContextBuilderExecutionService.whileSwitchedOn {
-                    try await Self.executeContextBuilder(
-                        request: request, args: args,
-                        invocationContext: invocationContext,
-                        dependencies: dependencies
-                    ).toMCPValue()
-                }
-            } catch let error as ContextBuilderWorkspaceContextError {
-                throw MCPError.invalidParams(error.localizedDescription)
-            } catch let reason as ContextBuilderReviewTargetUnavailableReason {
-                throw MCPError.invalidParams(reason.localizedDescription)
-            }
+        func load() -> Value? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
         }
     }
 
-    private static func executeContextBuilder(
-        request: MCPContextBuilderRequest, args: [String: Value],
-        invocationContext: ToolInvocationContext,
-        dependencies: Dependencies
-    ) async throws -> ContextBuilderToolResult {
-        let instructions = request.instructions
-        let responseType = request.responseType
-        let oraclePreset = request.oraclePreset
-        let exportResponse = request.exportResponse
-        let metadata = invocationContext.metadata
-        let connectionID = invocationContext.connectionID
-        let targetWindow = try dependencies.execution.requireTargetWindow()
-        #if DEBUG
-            let invokingBinding = connectionID.map { targetWindow.mcpServer.connectionBindingSnapshot(route: targetWindow.mcpServer.routeResources, forConnection: $0) }
-            let startupObservation = targetWindow.contextBuilderAgentViewModel.startupObservationForTesting(
-                workspaceID: invokingBinding?.workspaceID, tabID: invokingBinding?.tabID,
-                invokingRunID: invokingBinding?.runID
-            )
-            defer { startupObservation?.recordRequestTerminal() }
-        #endif
-        let tabResolution = try await dependencies.execution.resolveContextBuilderTab(
-            args,
-            targetWindow,
-            connectionID
+    @MainActor
+    enum WindowContextBuilderTestService {
+        typealias Dependencies = (
+            execution: MCPAppPhysicalCapabilityAdapters.Execution,
+            context: MCPAppPhysicalCapabilityAdapters.Context,
+            files: MCPAppPhysicalCapabilityAdapters.Files
         )
-        let resolvedIdentity = tabResolution.identity
-        let finalTabID = resolvedIdentity.tabID
-        guard let workspace = targetWindow.workspaceManager.workspaces.first(where: { $0.id == resolvedIdentity.workspaceID }) else {
-            throw MCPError.invalidParams("The resolved Context Builder workspace is no longer available.")
-        }
-        let workspaceContext = tabResolution.workspaceContext
-        let lookupContext = workspaceContext?.lookupContext ?? tabResolution.lookupContext
-        if workspaceContext == nil {
-            let scopedRoots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
-                scope: lookupContext.rootScope
-            )
-            try Self.validateInactiveWorkspaceProjection(
-                workspace: workspace,
-                scopedRoots: scopedRoots,
-                lookupContext: lookupContext
-            )
-        }
-        guard let initialResultTab = targetWindow.workspaceManager.composeTab(for: resolvedIdentity) else {
-            throw MCPError.internalError("Resolved Context Builder tab is unavailable in its workspace")
-        }
-        try await workspaceContext?.validateReviewTargetAvailability(
-            store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
-        )
-        let contextBuilderVM = targetWindow.contextBuilderAgentViewModel
 
-        if tabResolution.bindCaller, let connectionID {
-            let clientName = metadata.clientName
-            try dependencies.execution.bindTabForConnection(
-                connectionID,
-                clientName,
-                finalTabID,
-                resolvedIdentity.workspaceID,
-                targetWindow.windowID
-            )
+        static func handler(_ dependencies: Dependencies) -> MCPContextBuilderToolProvider.Execute {
+            { request, args, invocationContext in
+                do {
+                    return try await ContextBuilderExecutionService.whileSwitchedOn {
+                        try await Self.executeContextBuilder(
+                            request: request, args: args,
+                            invocationContext: invocationContext,
+                            dependencies: dependencies
+                        ).toMCPValue()
+                    }
+                } catch let error as ContextBuilderWorkspaceContextError {
+                    throw MCPError.invalidParams(error.localizedDescription)
+                } catch let reason as ContextBuilderReviewTargetUnavailableReason {
+                    throw MCPError.invalidParams(reason.localizedDescription)
+                }
+            }
         }
 
-        let targetMetadata = MCPRequestMetadata(
-            connectionID: connectionID ?? metadata.connectionID,
-            clientName: metadata.clientName,
-            windowID: targetWindow.windowID,
-            runPurpose: metadata.runPurpose,
-            tabContextHint: MCPTabContextHint(
-                tabID: resolvedIdentity.tabID,
-                workspaceID: resolvedIdentity.workspaceID,
-                windowID: targetWindow.windowID
-            ),
-            explicitWindowRoutingHint: metadata.explicitWindowRoutingHint,
-            invocationID: metadata.invocationID,
-            requestID: metadata.requestID
-        )
-        let runAuthority = try await ContextBuilderExecutionService.reportingModelErrors {
-            try await contextBuilderVM.resolveMCPRunAuthority(
-                identity: resolvedIdentity,
-                nestedTabContext: tabResolution.nestedTabContext,
-                workspaceContext: workspaceContext,
-                responseType: responseType?.rawValue,
-                oraclePreset: oraclePreset
+        private static func executeContextBuilder(
+            request: MCPContextBuilderRequest, args: [String: Value],
+            invocationContext: ToolInvocationContext,
+            dependencies: Dependencies
+        ) async throws -> ContextBuilderToolResult {
+            let instructions = request.instructions
+            let responseType = request.responseType
+            let oraclePreset = request.oraclePreset
+            let exportResponse = request.exportResponse
+            let metadata = invocationContext.metadata
+            let connectionID = invocationContext.connectionID
+            let targetWindow = try dependencies.execution.requireTargetWindow()
+            #if DEBUG
+                let invokingBinding = connectionID.map { targetWindow.mcpServer.connectionBindingSnapshot(route: targetWindow.mcpServer.routeResources, forConnection: $0) }
+                let startupObservation = targetWindow.contextBuilderAgentViewModel.startupObservationForTesting(
+                    workspaceID: invokingBinding?.workspaceID, tabID: invokingBinding?.tabID,
+                    invokingRunID: invokingBinding?.runID
+                )
+                defer { startupObservation?.recordRequestTerminal() }
+            #endif
+            let tabResolution = try await dependencies.execution.resolveContextBuilderTab(
+                args,
+                targetWindow,
+                connectionID
             )
-        }
-
-        try await workspaceContext?.validateStartupAvailability(workspaceManager: targetWindow.workspaceManager)
-        try Task.checkCancellation()
-
-        // swiftformat:disable conditionalAssignment
-        let capturedOracleExportDestination: OracleExportDestination?
-        if exportResponse {
-            // Export into the exact root scope selected by Context Builder's final tab resolution.
-            // Ambient request metadata may still describe a different active tab.
-            capturedOracleExportDestination = try dependencies.execution.makeOracleExportDestination(
-                workspace,
-                targetWindow.windowID,
-                finalTabID,
-                lookupContext
-            )
-        } else {
-            capturedOracleExportDestination = nil
-        }
-        // swiftformat:enable conditionalAssignment
-
-        let tabIDForCleanup = finalTabID
-        let mcpControlToken = try await MainActor.run {
-            try contextBuilderVM.beginMCPControlledRun(
-                forTabID: finalTabID,
-                workspaceID: resolvedIdentity.workspaceID,
-                responseType: responseType?.rawValue,
-                planModelName: nil
-            )
-        }
-
-        return try await AsyncScope.withCleanup({}, cleanup: {
-            await MainActor.run {
-                contextBuilderVM.clearMCPControlledRun(
-                    forTabID: tabIDForCleanup,
-                    controlToken: mcpControlToken
+            let resolvedIdentity = tabResolution.identity
+            let finalTabID = resolvedIdentity.tabID
+            guard let workspace = targetWindow.workspaceManager.workspaces.first(where: { $0.id == resolvedIdentity.workspaceID }) else {
+                throw MCPError.invalidParams("The resolved Context Builder workspace is no longer available.")
+            }
+            let workspaceContext = tabResolution.workspaceContext
+            let lookupContext = workspaceContext?.lookupContext ?? tabResolution.lookupContext
+            if workspaceContext == nil {
+                let scopedRoots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
+                    scope: lookupContext.rootScope
+                )
+                try Self.validateInactiveWorkspaceProjection(
+                    workspace: workspace,
+                    scopedRoots: scopedRoots,
+                    lookupContext: lookupContext
                 )
             }
-        }) {
-            let contextBuilderTokenBudget = runAuthority.configuration.effectiveTokenBudget
-            let planModelName = runAuthority.configuration.generatedResponseAuthority.planningModelName
+            guard let initialResultTab = targetWindow.workspaceManager.composeTab(for: resolvedIdentity) else {
+                throw MCPError.internalError("Resolved Context Builder tab is unavailable in its workspace")
+            }
+            try await workspaceContext?.validateReviewTargetAvailability(
+                store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
+            )
+            let contextBuilderVM = targetWindow.contextBuilderAgentViewModel
 
-            let sendStageProgress = dependencies.execution.sendStageProgress
-            let progressTimeline = ContextBuilderMCPProgressTimeline { event in
-                await sendStageProgress(
+            if tabResolution.bindCaller, let connectionID {
+                let clientName = metadata.clientName
+                try dependencies.execution.bindTabForConnection(
                     connectionID,
-                    MCPWindowToolName.contextBuilder,
-                    event.stage,
-                    event.message
+                    clientName,
+                    finalTabID,
+                    resolvedIdentity.workspaceID,
+                    targetWindow.windowID
                 )
             }
-            let progressReporter: ContextBuilderMCPProgressReporter = { phase in
-                await progressTimeline.transition(to: phase)
-            }
-            let activityReporter: ContextBuilderMCPActivityReporter = { phase, message in
-                await progressTimeline.reportActivity(phase: phase, message: message)
-            }
 
-            func runContextBuilderAndPlan() async throws -> ContextBuilderToolResult {
-                await dependencies.execution.sendStageProgress(
-                    connectionID,
-                    MCPWindowToolName.contextBuilder,
-                    "starting",
-                    "Starting context builder..."
-                )
-
-                await dependencies.execution.sendStageProgress(
-                    connectionID,
-                    MCPWindowToolName.contextBuilder,
-                    "discovering",
-                    "Running Context Builder agent..."
-                )
-                let snapshot = try await withTimelinePhaseCompletion(progressTimeline) {
-                    try await withHeartbeat(
-                        invocationContext: invocationContext,
-                        execution: dependencies.execution,
-                        tool: MCPWindowToolName.contextBuilder,
-                        stage: "discovering",
-                        message: "Still building context...",
-                        timeline: progressTimeline
-                    ) {
-                        try await contextBuilderVM.runContextBuilderForMCP(
-                            authority: runAuthority,
-                            instructionsOverride: instructions.isEmpty ? nil : instructions,
-                            workspaceContext: workspaceContext,
-                            mcpControlToken: mcpControlToken,
-                            discoveryDeadline: invocationContext.budget?.discoveryDeadline,
-                            progressReporter: progressReporter,
-                            activityReporter: activityReporter
-                        )
-                    }
-                }
-
-                await dependencies.execution.sendStageProgress(
-                    connectionID,
-                    MCPWindowToolName.contextBuilder,
-                    "discovered",
-                    "Context Builder run complete, building selection..."
-                )
-
-                await progressTimeline.transition(to: .selectionReplyRendering)
-                let renderedSelection = ContextBuilderTimelinePhaseValue<(
-                    resultTab: ComposeTabState,
-                    effectivePrompt: String,
-                    status: String,
-                    selection: StoredSelection,
-                    fileCount: Int,
-                    reply: ToolResultDTOs.SelectionReply,
-                    formatted: String
-                )>()
-                try await withTimelinePhaseCompletion(progressTimeline) {
-                    try await withHeartbeat(
-                        invocationContext: invocationContext,
-                        execution: dependencies.execution,
-                        tool: MCPWindowToolName.contextBuilder,
-                        stage: "processing",
-                        message: "Still rendering Context Builder selection...",
-                        timeline: progressTimeline
-                    ) {
-                        let committedResultTab: ComposeTabState?
-                        if let committedTab = snapshot.committedTab {
-                            guard committedTab.nestedRunID == snapshot.runID,
-                                  committedTab.identity == resolvedIdentity,
-                                  committedTab.tab.id == finalTabID
-                            else {
-                                throw MCPError.internalError(
-                                    "Context Builder committed tab identity does not match the completed run"
-                                )
-                            }
-                            if snapshot.terminalDisposition == .completed {
-                                let canonicalState = await MainActor.run { () -> (ComposeTabState?, UInt64) in
-                                    let manager = targetWindow.workspaceManager
-                                    return (
-                                        manager.composeTab(for: committedTab.identity),
-                                        manager.selectionRevisionForMCP(
-                                            workspaceID: committedTab.identity.workspaceID,
-                                            tabID: committedTab.identity.tabID
-                                        )
-                                    )
-                                }
-                                let committedSnapshotIsCurrent: Bool = if responseType == .review {
-                                    canonicalState.1 == committedTab.selectionRevision
-                                        && canonicalState.0?.selection == committedTab.tab.selection
-                                } else {
-                                    canonicalState.1 >= committedTab.selectionRevision
-                                        && (
-                                            canonicalState.1 != committedTab.selectionRevision
-                                                || canonicalState.0?.selection == committedTab.tab.selection
-                                        )
-                                }
-                                guard committedSnapshotIsCurrent else {
-                                    throw MCPError.internalError(
-                                        "Context Builder committed tab snapshot is no longer valid"
-                                    )
-                                }
-                            }
-                            committedResultTab = committedTab.tab
-                        } else {
-                            committedResultTab = nil
-                        }
-
-                        let resultTab: ComposeTabState
-                        switch snapshot.terminalDisposition {
-                        case .completed:
-                            guard let committedResultTab else {
-                                throw MCPError.internalError(
-                                    "Context Builder completed without an exact committed tab snapshot"
-                                )
-                            }
-                            resultTab = committedResultTab
-                        case .cancelled, .failed:
-                            // Cancellation or failure after a successful commit must report the exact
-                            // committed prompt and selection. Pre-commit outcomes retain the immutable
-                            // initial tab instead of consulting mutable active-tab state.
-                            resultTab = committedResultTab ?? initialResultTab
-                        }
-
-                        let overrides = resultTab.contextOverrides
-                        let effectivePrompt = overrides.useOverridePrompt
-                            ? overrides.overridePromptText
-                            : resultTab.promptText
-                        let status = switch snapshot.terminalDisposition {
-                        case .completed: snapshot.discoveryBudgetReached ? "completed_partial_budget" : "completed"
-                        case .cancelled: "cancelled"
-                        case let .failed(message): "failed: \(message)"
-                        }
-
-                        try await workspaceContext?.validateStartupAvailability(workspaceManager: targetWindow.workspaceManager)
-                        try Task.checkCancellation()
-                        let selection = resultTab.selection
-                        let reply = try await dependencies.execution.buildTabSelectionReply(
-                            resultTab,
-                            resolvedIdentity.workspaceID,
-                            false,
-                            .relative,
-                            lookupContext,
-                            tabResolution.reviewGitContext
-                        )
-                        renderedSelection.store((
-                            resultTab: resultTab,
-                            effectivePrompt: effectivePrompt,
-                            status: status,
-                            selection: selection,
-                            fileCount: selection.selectedPaths.count,
-                            reply: reply,
-                            formatted: ToolOutputFormatter.formatSelectionReplyToString(reply)
-                        ))
-                    }
-                }
-                guard let renderedSelection = renderedSelection.load() else {
-                    throw MCPError.internalError(
-                        "Context Builder selection reply rendering completed without a result"
-                    )
-                }
-                let resultTab = renderedSelection.resultTab
-                let effectivePrompt = renderedSelection.effectivePrompt
-                let status = renderedSelection.status
-                let sel = renderedSelection.selection
-                let fileCount = renderedSelection.fileCount
-                let selectionReply = renderedSelection.reply
-                let formattedSelection = renderedSelection.formatted
-
-                var planReply: ChatSendReply? = nil
-                var reviewReply: ChatSendReply? = nil
-                var followUpHint: String? = nil
-                var oracleExportFile: OracleExportFile? = nil
-
-                let responseDisposition = ContextBuilderExecutionService.responseDisposition(
-                    responseType: responseType,
-                    terminalDisposition: snapshot.terminalDisposition,
-                    usedAgentOutputAsPrompt: snapshot.usedAgentOutputAsPrompt,
-                    effectivePrompt: effectivePrompt,
-                    callerInstructions: instructions
-                )
-                var resultPrompt = effectivePrompt
-
-                if snapshot.discoveryBudgetReached {
-                    followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
-                        modeLabel: responseType?.generationLabel,
-                        modeName: responseType?.headlessMode?.mcpModeName,
-                        discoveryBudgetReached: true
-                    )
-                }
-                switch snapshot.discoveryBudgetReached ? .contextOnly : responseDisposition {
-                case .contextOnly:
-                    break
-                case let .failed(message):
-                    throw MCPError.internalError(message)
-                case let .generate(mode, prompt):
-                    resultPrompt = prompt
-                    try Task.checkCancellation()
-                    let finalReviewAuthorization: ContextBuilderFinalReviewAuthorization?
-                    if mode == .review, let workspaceContext {
-                        guard case .completed = snapshot.terminalDisposition,
-                              let committedTab = snapshot.committedTab
-                        else {
-                            throw MCPError.internalError(
-                                "Context Builder review requires an exact completed selection snapshot"
-                            )
-                        }
-
-                        await progressTimeline.transition(to: .reviewSelectionAuthorization)
-                        let retainedAuthorization =
-                            ContextBuilderTimelinePhaseValue<ContextBuilderFinalReviewAuthorization>()
-                        try await withTimelinePhaseCompletion(progressTimeline) {
-                            try await withHeartbeat(
-                                invocationContext: invocationContext,
-                                execution: dependencies.execution,
-                                tool: MCPWindowToolName.contextBuilder,
-                                stage: "generating",
-                                message: "Still authorizing Context Builder review selection...",
-                                timeline: progressTimeline
-                            ) {
-                                await dependencies.execution.beforeContextBuilderFinalReviewAuthorization()
-                                let preAuthorizationCanonical = await MainActor.run {
-                                    () -> (ComposeTabState?, UInt64) in
-                                    let manager = targetWindow.workspaceManager
-                                    return (
-                                        manager.composeTab(for: committedTab.identity),
-                                        manager.selectionRevisionForMCP(
-                                            workspaceID: committedTab.identity.workspaceID,
-                                            tabID: committedTab.identity.tabID
-                                        )
-                                    )
-                                }
-                                guard preAuthorizationCanonical.1 == committedTab.selectionRevision,
-                                      preAuthorizationCanonical.0?.selection == sel
-                                else {
-                                    throw MCPError.invalidParams(
-                                        "Context Builder review selection changed before final repository authorization."
-                                    )
-                                }
-
-                                let authorization = try await workspaceContext.authorizeFinalReviewSelection(
-                                    sel,
-                                    workspaceID: committedTab.identity.workspaceID,
-                                    tabID: committedTab.identity.tabID,
-                                    selectionRevision: committedTab.selectionRevision,
-                                    store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
-                                )
-                                await dependencies.execution.didFinalizeContextBuilderReview(authorization)
-
-                                let finalCanonical = await MainActor.run {
-                                    () -> (ComposeTabState?, UInt64) in
-                                    let manager = targetWindow.workspaceManager
-                                    return (
-                                        manager.composeTab(for: committedTab.identity),
-                                        manager.selectionRevisionForMCP(
-                                            workspaceID: committedTab.identity.workspaceID,
-                                            tabID: committedTab.identity.tabID
-                                        )
-                                    )
-                                }
-                                guard finalCanonical.1 == committedTab.selectionRevision,
-                                      finalCanonical.0?.selection == sel
-                                else {
-                                    throw MCPError.invalidParams(
-                                        "Context Builder review selection changed after final repository authorization."
-                                    )
-                                }
-                                retainedAuthorization.store(authorization)
-                            }
-                        }
-                        guard let authorization = retainedAuthorization.load() else {
-                            throw MCPError.internalError(
-                                "Context Builder review authorization completed without retained authority"
-                            )
-                        }
-                        finalReviewAuthorization = authorization
-                    } else {
-                        finalReviewAuthorization = nil
-                    }
-
-                    if mode == .review, workspaceContext != nil, finalReviewAuthorization == nil {
-                        throw MCPError.internalError(
-                            "Context Builder review final authorization was not retained"
-                        )
-                    }
-
-                    guard case let .generate(capturedMode, execution) =
-                        runAuthority.configuration.generatedResponseAuthority,
-                        capturedMode == mode
-                    else {
-                        throw MCPError.internalError(
-                            "Context Builder generated-response authority does not match the requested mode"
-                        )
-                    }
-
-                    let modeLabel = responseType?.generationLabel ?? "question"
-                    if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(),
-                       remainingSafe < TimeInterval(MCPTimeoutPolicy.contextBuilderMinimumOracleGenerationBudgetSeconds)
-                    {
-                        followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
-                            modeLabel: modeLabel,
-                            modeName: mode.mcpModeName,
-                            discoveryBudgetReached: false
-                        )
-                    } else {
-                        await dependencies.execution.sendStageProgress(
-                            connectionID,
-                            MCPWindowToolName.contextBuilder,
-                            "generating",
-                            "Generating \(modeLabel)..."
-                        )
-
-                        let reply = try await withTimelinePhaseCompletion(progressTimeline) {
-                            try await withHeartbeat(
-                                invocationContext: invocationContext,
-                                execution: dependencies.execution,
-                                tool: MCPWindowToolName.contextBuilder,
-                                stage: "generating",
-                                message: "Still generating \(modeLabel)...",
-                                timeline: progressTimeline
-                            ) {
-                                try await dependencies.execution.runMCPPlanOrQuestion(
-                                    contextBuilderVM,
-                                    resolvedIdentity,
-                                    tabResolution.agentModeSessionID,
-                                    tabResolution.agentModeRunID,
-                                    mode,
-                                    execution,
-                                    prompt,
-                                    sel,
-                                    lookupContext,
-                                    tabResolution.reviewGitContext,
-                                    finalReviewAuthorization,
-                                    progressReporter,
-                                    activityReporter
-                                )
-                            }
-                        }
-
-                        if mode == .review {
-                            reviewReply = reply
-                        } else {
-                            planReply = reply
-                        }
-                        followUpHint = ContextBuilderExecutionService.generatedResponseFollowUpHint(
-                            modeLabel: modeLabel,
-                            chatID: reply.shortId,
-                            oracleCount: reply.oracleGroup?.result.oracleCount
-                        )
-                    }
-                }
-
-                await dependencies.execution.sendStageProgress(
-                    connectionID,
-                    MCPWindowToolName.contextBuilder,
-                    "complete",
-                    "Context builder complete"
-                )
-
-                let normalizedTokens = selectionReply.totalTokens ?? 0
-                func makeResult(oracleExportPath: String?, oracleExportInstruction: String? = nil) -> ContextBuilderToolResult {
-                    ContextBuilderToolResult(
-                        tabID: resultTab.id.uuidString,
-                        status: status,
-                        prompt: resultPrompt,
-                        fileCount: fileCount,
-                        totalTokens: normalizedTokens,
-                        userTotalTokens: nil,
-                        tokenNote: nil,
-                        tokenBudget: contextBuilderTokenBudget,
-                        promptMode: "rewrite",
-                        agent: snapshot.agentKind?.rawValue ?? runAuthority.agentKind.rawValue,
-                        model: snapshot.modelRaw ?? runAuthority.modelRaw,
-                        planningModel: planModelName,
-                        selection: formattedSelection,
-                        responseType: responseType?.rawValue,
-                        plan: planReply,
-                        review: reviewReply,
-                        followUpHint: followUpHint,
-                        oracleExportPath: oracleExportPath,
-                        oracleExportInstruction: oracleExportInstruction
-                    )
-                }
-
-                if exportResponse,
-                   planReply != nil || reviewReply != nil
-                {
-                    let resultForExport = makeResult(oracleExportPath: nil)
-                    let markdown = ToolOutputFormatter.formatDiscoverContext(value: resultForExport.toMCPValue())
-                        .compactMap { block -> String? in
-                            switch block {
-                            case .text(text: let text, annotations: _, _meta: _):
-                                return text
-                            default:
-                                return nil
-                            }
-                        }
-                        .joined(separator: "\n")
-                    let exportMode = responseType?.rawValue ?? planReply?.mode ?? reviewReply?.mode ?? "response"
-                    let chatID = planReply?.shortId ?? reviewReply?.shortId
-                    guard let capturedOracleExportDestination else {
-                        throw MCPError.internalError("Missing captured Oracle export destination for context_builder export.")
-                    }
-                    let exportPath = try await dependencies.execution.resolveDefaultOracleExportPath(
-                        exportMode,
-                        chatID,
-                        capturedOracleExportDestination
-                    )
-                    try Task.checkCancellation()
-                    let resolvedPath = try await dependencies.execution.writeGeneratedOracleExportFile(
-                        exportPath,
-                        markdown,
-                        capturedOracleExportDestination
-                    )
-                    let exportedLaneCount = [planReply, reviewReply]
-                        .compactMap { $0?.oracleGroup?.result.oracleResults.count }
-                        .max()
-                    oracleExportFile = OracleExportFile(
-                        path: resolvedPath,
-                        instruction: AgentOracleExport.instruction(path: resolvedPath, oracleLaneCount: exportedLaneCount)
-                    )
-                }
-
-                return makeResult(
-                    oracleExportPath: oracleExportFile?.path,
-                    oracleExportInstruction: oracleExportFile?.instruction
+            let targetMetadata = MCPRequestMetadata(
+                connectionID: connectionID ?? metadata.connectionID,
+                clientName: metadata.clientName,
+                windowID: targetWindow.windowID,
+                runPurpose: metadata.runPurpose,
+                tabContextHint: MCPTabContextHint(
+                    tabID: resolvedIdentity.tabID,
+                    workspaceID: resolvedIdentity.workspaceID,
+                    windowID: targetWindow.windowID
+                ),
+                explicitWindowRoutingHint: metadata.explicitWindowRoutingHint,
+                invocationID: metadata.invocationID,
+                requestID: metadata.requestID
+            )
+            let runAuthority = try await ContextBuilderExecutionService.reportingModelErrors {
+                try await contextBuilderVM.resolveMCPRunAuthority(
+                    identity: resolvedIdentity,
+                    nestedTabContext: tabResolution.nestedTabContext,
+                    workspaceContext: workspaceContext,
+                    responseType: responseType?.rawValue,
+                    oraclePreset: oraclePreset
                 )
             }
-            return try await runContextBuilderAndPlan()
-        }
-    }
 
-    private static func withHeartbeat<T: Sendable>(
-        invocationContext: ToolInvocationContext,
-        execution: MCPAppPhysicalCapabilityAdapters.Execution,
-        tool: String,
-        stage: String,
-        message: String,
-        timeline: ContextBuilderMCPProgressTimeline? = nil,
-        interval: Duration = .seconds(30),
-        operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        guard let connectionID = invocationContext.connectionID else {
-            return try await operation()
-        }
-        let shouldSendProgress = await execution.supportsProgressNotifications(connectionID)
-        guard shouldSendProgress else {
-            return try await operation()
-        }
+            try await workspaceContext?.validateStartupAvailability(workspaceManager: targetWindow.workspaceManager)
+            try Task.checkCancellation()
 
-        return try await MCPToolHeartbeat.run(interval: interval, drainGrace: .seconds(2)) {
-            if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(), remainingSafe <= 5 {
-                return
-            }
-            let heartbeat: (stage: String, message: String) = if let timeline {
-                await timeline.heartbeat(
-                    fallbackStage: stage,
-                    fallbackMessage: message
+            // swiftformat:disable conditionalAssignment
+            let capturedOracleExportDestination: OracleExportDestination?
+            if exportResponse {
+                // Export into the exact root scope selected by Context Builder's final tab resolution.
+                // Ambient request metadata may still describe a different active tab.
+                capturedOracleExportDestination = try dependencies.execution.makeOracleExportDestination(
+                    workspace,
+                    targetWindow.windowID,
+                    finalTabID,
+                    lookupContext
                 )
             } else {
-                (stage, message)
+                capturedOracleExportDestination = nil
             }
-            await execution.sendHeartbeatProgress(
-                connectionID,
-                tool,
-                heartbeat.stage,
-                heartbeat.message
-            )
-        } operation: {
-            try await operation()
-        }
-    }
+            // swiftformat:enable conditionalAssignment
 
-    private static func withTimelinePhaseCompletion<T: Sendable>(
-        _ timeline: ContextBuilderMCPProgressTimeline,
-        operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        do {
-            let result = try await operation()
-            await timeline.finishCurrentPhase()
-            await timeline.flush()
-            return result
-        } catch {
-            await timeline.finishCurrentPhase()
-            await timeline.flush()
-            throw error
-        }
-    }
+            let tabIDForCleanup = finalTabID
+            let mcpControlToken = try await MainActor.run {
+                try contextBuilderVM.beginMCPControlledRun(
+                    forTabID: finalTabID,
+                    workspaceID: resolvedIdentity.workspaceID,
+                    responseType: responseType?.rawValue,
+                    planModelName: nil
+                )
+            }
 
-    static func validateInactiveWorkspaceProjection(
-        workspace: WorkspaceModel,
-        scopedRoots: [WorkspaceRootRef],
-        lookupContext: WorkspaceLookupContext
-    ) throws {
-        let scopedPaths = Set(scopedRoots.compactMap {
-            StandardizedPath.canonicalWorkspaceRootPath($0.fullPath)
-        })
-        let canonicalRepoPaths = StandardizedPath.canonicalWorkspaceRootPaths(
-            workspace.isSystemWorkspace ? [] : workspace.repoPaths
-        )
-        let translatedPaths = canonicalRepoPaths.map { lookupContext.translateInputPath($0) }
-        let canonicalTargetPaths = translatedPaths.compactMap {
-            StandardizedPath.canonicalWorkspaceRootPath($0)
+            return try await AsyncScope.withCleanup({}, cleanup: {
+                await MainActor.run {
+                    contextBuilderVM.clearMCPControlledRun(
+                        forTabID: tabIDForCleanup,
+                        controlToken: mcpControlToken
+                    )
+                }
+            }) {
+                let contextBuilderTokenBudget = runAuthority.configuration.effectiveTokenBudget
+                let planModelName = runAuthority.configuration.generatedResponseAuthority.planningModelName
+
+                let sendStageProgress = dependencies.execution.sendStageProgress
+                let progressTimeline = ContextBuilderMCPProgressTimeline { event in
+                    await sendStageProgress(
+                        connectionID,
+                        MCPWindowToolName.contextBuilder,
+                        event.stage,
+                        event.message
+                    )
+                }
+                let progressReporter: ContextBuilderMCPProgressReporter = { phase in
+                    await progressTimeline.transition(to: phase)
+                }
+                let activityReporter: ContextBuilderMCPActivityReporter = { phase, message in
+                    await progressTimeline.reportActivity(phase: phase, message: message)
+                }
+
+                func runContextBuilderAndPlan() async throws -> ContextBuilderToolResult {
+                    await dependencies.execution.sendStageProgress(
+                        connectionID,
+                        MCPWindowToolName.contextBuilder,
+                        "starting",
+                        "Starting context builder..."
+                    )
+
+                    await dependencies.execution.sendStageProgress(
+                        connectionID,
+                        MCPWindowToolName.contextBuilder,
+                        "discovering",
+                        "Running Context Builder agent..."
+                    )
+                    let snapshot = try await withTimelinePhaseCompletion(progressTimeline) {
+                        try await withHeartbeat(
+                            invocationContext: invocationContext,
+                            execution: dependencies.execution,
+                            tool: MCPWindowToolName.contextBuilder,
+                            stage: "discovering",
+                            message: "Still building context...",
+                            timeline: progressTimeline
+                        ) {
+                            try await contextBuilderVM.runContextBuilderForMCP(
+                                authority: runAuthority,
+                                instructionsOverride: instructions.isEmpty ? nil : instructions,
+                                workspaceContext: workspaceContext,
+                                mcpControlToken: mcpControlToken,
+                                discoveryDeadline: invocationContext.budget?.discoveryDeadline,
+                                progressReporter: progressReporter,
+                                activityReporter: activityReporter
+                            )
+                        }
+                    }
+
+                    await dependencies.execution.sendStageProgress(
+                        connectionID,
+                        MCPWindowToolName.contextBuilder,
+                        "discovered",
+                        "Context Builder run complete, building selection..."
+                    )
+
+                    await progressTimeline.transition(to: .selectionReplyRendering)
+                    let renderedSelection = ContextBuilderTimelinePhaseValue<(
+                        resultTab: ComposeTabState,
+                        effectivePrompt: String,
+                        status: String,
+                        selection: StoredSelection,
+                        fileCount: Int,
+                        reply: ToolResultDTOs.SelectionReply,
+                        formatted: String
+                    )>()
+                    try await withTimelinePhaseCompletion(progressTimeline) {
+                        try await withHeartbeat(
+                            invocationContext: invocationContext,
+                            execution: dependencies.execution,
+                            tool: MCPWindowToolName.contextBuilder,
+                            stage: "processing",
+                            message: "Still rendering Context Builder selection...",
+                            timeline: progressTimeline
+                        ) {
+                            let committedResultTab: ComposeTabState?
+                            if let committedTab = snapshot.committedTab {
+                                guard committedTab.nestedRunID == snapshot.runID,
+                                      committedTab.identity == resolvedIdentity,
+                                      committedTab.tab.id == finalTabID
+                                else {
+                                    throw MCPError.internalError(
+                                        "Context Builder committed tab identity does not match the completed run"
+                                    )
+                                }
+                                if snapshot.terminalDisposition == .completed {
+                                    let canonicalState = await MainActor.run { () -> (ComposeTabState?, UInt64) in
+                                        let manager = targetWindow.workspaceManager
+                                        return (
+                                            manager.composeTab(for: committedTab.identity),
+                                            manager.selectionRevisionForMCP(
+                                                workspaceID: committedTab.identity.workspaceID,
+                                                tabID: committedTab.identity.tabID
+                                            )
+                                        )
+                                    }
+                                    let committedSnapshotIsCurrent: Bool = if responseType == .review {
+                                        canonicalState.1 == committedTab.selectionRevision
+                                            && canonicalState.0?.selection == committedTab.tab.selection
+                                    } else {
+                                        canonicalState.1 >= committedTab.selectionRevision
+                                            && (
+                                                canonicalState.1 != committedTab.selectionRevision
+                                                    || canonicalState.0?.selection == committedTab.tab.selection
+                                            )
+                                    }
+                                    guard committedSnapshotIsCurrent else {
+                                        throw MCPError.internalError(
+                                            "Context Builder committed tab snapshot is no longer valid"
+                                        )
+                                    }
+                                }
+                                committedResultTab = committedTab.tab
+                            } else {
+                                committedResultTab = nil
+                            }
+
+                            let resultTab: ComposeTabState
+                            switch snapshot.terminalDisposition {
+                            case .completed:
+                                guard let committedResultTab else {
+                                    throw MCPError.internalError(
+                                        "Context Builder completed without an exact committed tab snapshot"
+                                    )
+                                }
+                                resultTab = committedResultTab
+                            case .cancelled, .failed:
+                                // Cancellation or failure after a successful commit must report the exact
+                                // committed prompt and selection. Pre-commit outcomes retain the immutable
+                                // initial tab instead of consulting mutable active-tab state.
+                                resultTab = committedResultTab ?? initialResultTab
+                            }
+
+                            let overrides = resultTab.contextOverrides
+                            let effectivePrompt = overrides.useOverridePrompt
+                                ? overrides.overridePromptText
+                                : resultTab.promptText
+                            let status = switch snapshot.terminalDisposition {
+                            case .completed: snapshot.discoveryBudgetReached ? "completed_partial_budget" : "completed"
+                            case .cancelled: "cancelled"
+                            case let .failed(message): "failed: \(message)"
+                            }
+
+                            try await workspaceContext?.validateStartupAvailability(workspaceManager: targetWindow.workspaceManager)
+                            try Task.checkCancellation()
+                            let selection = resultTab.selection
+                            let reply = try await dependencies.execution.buildTabSelectionReply(
+                                resultTab,
+                                resolvedIdentity.workspaceID,
+                                false,
+                                .relative,
+                                lookupContext,
+                                tabResolution.reviewGitContext
+                            )
+                            renderedSelection.store((
+                                resultTab: resultTab,
+                                effectivePrompt: effectivePrompt,
+                                status: status,
+                                selection: selection,
+                                fileCount: selection.selectedPaths.count,
+                                reply: reply,
+                                formatted: ToolOutputFormatter.formatSelectionReplyToString(reply)
+                            ))
+                        }
+                    }
+                    guard let renderedSelection = renderedSelection.load() else {
+                        throw MCPError.internalError(
+                            "Context Builder selection reply rendering completed without a result"
+                        )
+                    }
+                    let resultTab = renderedSelection.resultTab
+                    let effectivePrompt = renderedSelection.effectivePrompt
+                    let status = renderedSelection.status
+                    let sel = renderedSelection.selection
+                    let fileCount = renderedSelection.fileCount
+                    let selectionReply = renderedSelection.reply
+                    let formattedSelection = renderedSelection.formatted
+
+                    var planReply: ChatSendReply? = nil
+                    var reviewReply: ChatSendReply? = nil
+                    var followUpHint: String? = nil
+                    var oracleExportFile: OracleExportFile? = nil
+
+                    let responseDisposition = ContextBuilderExecutionService.responseDisposition(
+                        responseType: responseType,
+                        terminalDisposition: snapshot.terminalDisposition,
+                        usedAgentOutputAsPrompt: snapshot.usedAgentOutputAsPrompt,
+                        effectivePrompt: effectivePrompt,
+                        callerInstructions: instructions
+                    )
+                    var resultPrompt = effectivePrompt
+
+                    if snapshot.discoveryBudgetReached {
+                        followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                            modeLabel: responseType?.generationLabel,
+                            modeName: responseType?.headlessMode?.mcpModeName,
+                            discoveryBudgetReached: true
+                        )
+                    }
+                    switch snapshot.discoveryBudgetReached ? .contextOnly : responseDisposition {
+                    case .contextOnly:
+                        break
+                    case let .failed(message):
+                        throw MCPError.internalError(message)
+                    case let .generate(mode, prompt):
+                        resultPrompt = prompt
+                        try Task.checkCancellation()
+                        let finalReviewAuthorization: ContextBuilderFinalReviewAuthorization?
+                        if mode == .review, let workspaceContext {
+                            guard case .completed = snapshot.terminalDisposition,
+                                  let committedTab = snapshot.committedTab
+                            else {
+                                throw MCPError.internalError(
+                                    "Context Builder review requires an exact completed selection snapshot"
+                                )
+                            }
+
+                            await progressTimeline.transition(to: .reviewSelectionAuthorization)
+                            let retainedAuthorization =
+                                ContextBuilderTimelinePhaseValue<ContextBuilderFinalReviewAuthorization>()
+                            try await withTimelinePhaseCompletion(progressTimeline) {
+                                try await withHeartbeat(
+                                    invocationContext: invocationContext,
+                                    execution: dependencies.execution,
+                                    tool: MCPWindowToolName.contextBuilder,
+                                    stage: "generating",
+                                    message: "Still authorizing Context Builder review selection...",
+                                    timeline: progressTimeline
+                                ) {
+                                    await dependencies.execution.beforeContextBuilderFinalReviewAuthorization()
+                                    let preAuthorizationCanonical = await MainActor.run {
+                                        () -> (ComposeTabState?, UInt64) in
+                                        let manager = targetWindow.workspaceManager
+                                        return (
+                                            manager.composeTab(for: committedTab.identity),
+                                            manager.selectionRevisionForMCP(
+                                                workspaceID: committedTab.identity.workspaceID,
+                                                tabID: committedTab.identity.tabID
+                                            )
+                                        )
+                                    }
+                                    guard preAuthorizationCanonical.1 == committedTab.selectionRevision,
+                                          preAuthorizationCanonical.0?.selection == sel
+                                    else {
+                                        throw MCPError.invalidParams(
+                                            "Context Builder review selection changed before final repository authorization."
+                                        )
+                                    }
+
+                                    let authorization = try await workspaceContext.authorizeFinalReviewSelection(
+                                        sel,
+                                        workspaceID: committedTab.identity.workspaceID,
+                                        tabID: committedTab.identity.tabID,
+                                        selectionRevision: committedTab.selectionRevision,
+                                        store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
+                                    )
+                                    await dependencies.execution.didFinalizeContextBuilderReview(authorization)
+
+                                    let finalCanonical = await MainActor.run {
+                                        () -> (ComposeTabState?, UInt64) in
+                                        let manager = targetWindow.workspaceManager
+                                        return (
+                                            manager.composeTab(for: committedTab.identity),
+                                            manager.selectionRevisionForMCP(
+                                                workspaceID: committedTab.identity.workspaceID,
+                                                tabID: committedTab.identity.tabID
+                                            )
+                                        )
+                                    }
+                                    guard finalCanonical.1 == committedTab.selectionRevision,
+                                          finalCanonical.0?.selection == sel
+                                    else {
+                                        throw MCPError.invalidParams(
+                                            "Context Builder review selection changed after final repository authorization."
+                                        )
+                                    }
+                                    retainedAuthorization.store(authorization)
+                                }
+                            }
+                            guard let authorization = retainedAuthorization.load() else {
+                                throw MCPError.internalError(
+                                    "Context Builder review authorization completed without retained authority"
+                                )
+                            }
+                            finalReviewAuthorization = authorization
+                        } else {
+                            finalReviewAuthorization = nil
+                        }
+
+                        if mode == .review, workspaceContext != nil, finalReviewAuthorization == nil {
+                            throw MCPError.internalError(
+                                "Context Builder review final authorization was not retained"
+                            )
+                        }
+
+                        guard case let .generate(capturedMode, execution) =
+                            runAuthority.configuration.generatedResponseAuthority,
+                            capturedMode == mode
+                        else {
+                            throw MCPError.internalError(
+                                "Context Builder generated-response authority does not match the requested mode"
+                            )
+                        }
+
+                        let modeLabel = responseType?.generationLabel ?? "question"
+                        if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(),
+                           remainingSafe < TimeInterval(MCPTimeoutPolicy.contextBuilderMinimumOracleGenerationBudgetSeconds)
+                        {
+                            followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                                modeLabel: modeLabel,
+                                modeName: mode.mcpModeName,
+                                discoveryBudgetReached: false
+                            )
+                        } else {
+                            await dependencies.execution.sendStageProgress(
+                                connectionID,
+                                MCPWindowToolName.contextBuilder,
+                                "generating",
+                                "Generating \(modeLabel)..."
+                            )
+
+                            let reply = try await withTimelinePhaseCompletion(progressTimeline) {
+                                try await withHeartbeat(
+                                    invocationContext: invocationContext,
+                                    execution: dependencies.execution,
+                                    tool: MCPWindowToolName.contextBuilder,
+                                    stage: "generating",
+                                    message: "Still generating \(modeLabel)...",
+                                    timeline: progressTimeline
+                                ) {
+                                    try await dependencies.execution.runMCPPlanOrQuestion(
+                                        contextBuilderVM,
+                                        resolvedIdentity,
+                                        tabResolution.agentModeSessionID,
+                                        tabResolution.agentModeRunID,
+                                        mode,
+                                        execution,
+                                        prompt,
+                                        sel,
+                                        lookupContext,
+                                        tabResolution.reviewGitContext,
+                                        finalReviewAuthorization,
+                                        progressReporter,
+                                        activityReporter
+                                    )
+                                }
+                            }
+
+                            if mode == .review {
+                                reviewReply = reply
+                            } else {
+                                planReply = reply
+                            }
+                            followUpHint = ContextBuilderExecutionService.generatedResponseFollowUpHint(
+                                modeLabel: modeLabel,
+                                chatID: reply.shortId,
+                                oracleCount: reply.oracleGroup?.result.oracleCount
+                            )
+                        }
+                    }
+
+                    await dependencies.execution.sendStageProgress(
+                        connectionID,
+                        MCPWindowToolName.contextBuilder,
+                        "complete",
+                        "Context builder complete"
+                    )
+
+                    let normalizedTokens = selectionReply.totalTokens ?? 0
+                    func makeResult(oracleExportPath: String?, oracleExportInstruction: String? = nil) -> ContextBuilderToolResult {
+                        ContextBuilderToolResult(
+                            tabID: resultTab.id.uuidString,
+                            status: status,
+                            prompt: resultPrompt,
+                            fileCount: fileCount,
+                            totalTokens: normalizedTokens,
+                            userTotalTokens: nil,
+                            tokenNote: nil,
+                            tokenBudget: contextBuilderTokenBudget,
+                            promptMode: "rewrite",
+                            agent: snapshot.agentKind?.rawValue ?? runAuthority.agentKind.rawValue,
+                            model: snapshot.modelRaw ?? runAuthority.modelRaw,
+                            planningModel: planModelName,
+                            selection: formattedSelection,
+                            responseType: responseType?.rawValue,
+                            plan: planReply,
+                            review: reviewReply,
+                            followUpHint: followUpHint,
+                            oracleExportPath: oracleExportPath,
+                            oracleExportInstruction: oracleExportInstruction
+                        )
+                    }
+
+                    if exportResponse,
+                       planReply != nil || reviewReply != nil
+                    {
+                        let resultForExport = makeResult(oracleExportPath: nil)
+                        let markdown = ToolOutputFormatter.formatDiscoverContext(value: resultForExport.toMCPValue())
+                            .compactMap { block -> String? in
+                                switch block {
+                                case .text(text: let text, annotations: _, _meta: _):
+                                    return text
+                                default:
+                                    return nil
+                                }
+                            }
+                            .joined(separator: "\n")
+                        let exportMode = responseType?.rawValue ?? planReply?.mode ?? reviewReply?.mode ?? "response"
+                        let chatID = planReply?.shortId ?? reviewReply?.shortId
+                        guard let capturedOracleExportDestination else {
+                            throw MCPError.internalError("Missing captured Oracle export destination for context_builder export.")
+                        }
+                        let exportPath = try await dependencies.execution.resolveDefaultOracleExportPath(
+                            exportMode,
+                            chatID,
+                            capturedOracleExportDestination
+                        )
+                        try Task.checkCancellation()
+                        let resolvedPath = try await dependencies.execution.writeGeneratedOracleExportFile(
+                            exportPath,
+                            markdown,
+                            capturedOracleExportDestination
+                        )
+                        let exportedLaneCount = [planReply, reviewReply]
+                            .compactMap { $0?.oracleGroup?.result.oracleResults.count }
+                            .max()
+                        oracleExportFile = OracleExportFile(
+                            path: resolvedPath,
+                            instruction: AgentOracleExport.instruction(path: resolvedPath, oracleLaneCount: exportedLaneCount)
+                        )
+                    }
+
+                    return makeResult(
+                        oracleExportPath: oracleExportFile?.path,
+                        oracleExportInstruction: oracleExportFile?.instruction
+                    )
+                }
+                return try await runContextBuilderAndPlan()
+            }
         }
-        let targetPaths = Set(canonicalTargetPaths)
-        guard !canonicalRepoPaths.isEmpty,
-              canonicalTargetPaths.count == translatedPaths.count,
-              targetPaths.isSubset(of: scopedPaths)
-        else {
-            throw MCPError.invalidParams(
-                "The resolved Context Builder workspace projection is unavailable. Reload the target workspace before retrying."
+
+        private static func withHeartbeat<T: Sendable>(
+            invocationContext: ToolInvocationContext,
+            execution: MCPAppPhysicalCapabilityAdapters.Execution,
+            tool: String,
+            stage: String,
+            message: String,
+            timeline: ContextBuilderMCPProgressTimeline? = nil,
+            interval: Duration = .seconds(30),
+            operation: @escaping @Sendable () async throws -> T
+        ) async throws -> T {
+            guard let connectionID = invocationContext.connectionID else {
+                return try await operation()
+            }
+            let shouldSendProgress = await execution.supportsProgressNotifications(connectionID)
+            guard shouldSendProgress else {
+                return try await operation()
+            }
+
+            return try await MCPToolHeartbeat.run(interval: interval, drainGrace: .seconds(2)) {
+                if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(), remainingSafe <= 5 {
+                    return
+                }
+                let heartbeat: (stage: String, message: String) = if let timeline {
+                    await timeline.heartbeat(
+                        fallbackStage: stage,
+                        fallbackMessage: message
+                    )
+                } else {
+                    (stage, message)
+                }
+                await execution.sendHeartbeatProgress(
+                    connectionID,
+                    tool,
+                    heartbeat.stage,
+                    heartbeat.message
+                )
+            } operation: {
+                try await operation()
+            }
+        }
+
+        private static func withTimelinePhaseCompletion<T: Sendable>(
+            _ timeline: ContextBuilderMCPProgressTimeline,
+            operation: @escaping @Sendable () async throws -> T
+        ) async throws -> T {
+            do {
+                let result = try await operation()
+                await timeline.finishCurrentPhase()
+                await timeline.flush()
+                return result
+            } catch {
+                await timeline.finishCurrentPhase()
+                await timeline.flush()
+                throw error
+            }
+        }
+
+        static func validateInactiveWorkspaceProjection(
+            workspace: WorkspaceModel,
+            scopedRoots: [WorkspaceRootRef],
+            lookupContext: WorkspaceLookupContext
+        ) throws {
+            let scopedPaths = Set(scopedRoots.compactMap {
+                StandardizedPath.canonicalWorkspaceRootPath($0.fullPath)
+            })
+            let canonicalRepoPaths = StandardizedPath.canonicalWorkspaceRootPaths(
+                workspace.isSystemWorkspace ? [] : workspace.repoPaths
             )
+            let translatedPaths = canonicalRepoPaths.map { lookupContext.translateInputPath($0) }
+            let canonicalTargetPaths = translatedPaths.compactMap {
+                StandardizedPath.canonicalWorkspaceRootPath($0)
+            }
+            let targetPaths = Set(canonicalTargetPaths)
+            guard !canonicalRepoPaths.isEmpty,
+                  canonicalTargetPaths.count == translatedPaths.count,
+                  targetPaths.isSubset(of: scopedPaths)
+            else {
+                throw MCPError.invalidParams(
+                    "The resolved Context Builder workspace projection is unavailable. Reload the target workspace before retrying."
+                )
+            }
         }
     }
-}
 #endif

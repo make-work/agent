@@ -10,7 +10,7 @@ import RepoPromptSettingsCore
 import XCTest
 
 /// Save and reopen through a fresh writer. The refused text belongs only to the editable draft.
-@MainActor
+@AgentSessionActor
 func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSession, parked: Bool = false) async throws {
     XCTAssertEqual(session.draftText, parked ? "" : text)
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MapRecovery-\(UUID())")
@@ -65,7 +65,7 @@ extension AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent {
 
 /// Context fixtures must use the real admitted claim, including pending-restoration claims;
 /// a fabricated identity would hide precisely the routing failures these tests exercise.
-@MainActor
+@AgentSessionActor
 func controlWriterIdentity(
     for session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope? = nil
 ) throws -> AgentSessionRuntimeStore.WriterIdentity {
@@ -79,7 +79,7 @@ func controlWriterIdentity(
 
 /// Direct coordinator tests bypass the runner, so supply its real restored admission and
 /// attempt setup explicitly. Invalid fixtures fail rather than gaining an unfenced send path.
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     @discardableResult
     func test_sendCodexNativeMessage(
@@ -93,7 +93,7 @@ extension CodexAgentModeCoordinator {
         policyAlreadyInstalled: Bool = false,
         terminalizeRejectedSend: Bool = true,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
-        inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
+        inputResourcesAreCurrent: @escaping @AgentSessionActor () -> Bool = { true },
         file: StaticString = #filePath,
         line: UInt = #line
     ) async -> NativeSendOutcome {
@@ -122,7 +122,7 @@ extension CodexAgentModeCoordinator {
 /// writer here before exercising their existing intent/configuration assertions. This helper does
 /// not create a binding, restore a session, or synthesize an active run attempt. Older-attempt
 /// intents intentionally remain allowed here so the production stale-intent checks are exercised.
-@MainActor
+@AgentSessionActor
 extension ClaudeAgentModeCoordinator {
     private func test_hasRestoredWriter(_ session: AgentTabSession, file: StaticString, line: UInt) -> Bool {
         guard let sessionID = session.activeAgentSessionID,
@@ -155,8 +155,8 @@ extension ClaudeAgentModeCoordinator {
         allowsCatalogRouteControllerRecovery: Bool,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
-        reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
-        inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil,
+        reinstallRunRoutingPolicy: (@AgentSessionActor () async -> Bool)? = nil,
+        inputAttemptChanged: (@AgentSessionActor (Bool) -> Void)? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
@@ -183,7 +183,7 @@ extension ClaudeAgentModeCoordinator {
 /// Deliberately avoids `MCPSharedServerTestLease`, window registration, and the view model's real
 /// connection-policy installer: the lease is satisfied with a no-op installer and a granting
 /// expected-PID armer, exactly as the run-service lifecycle suite does.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkRunnerHarness {
     let service: AgentModeRunService
     let resources: AgentRunProviderComposition
@@ -210,12 +210,12 @@ final class AgentSessionLinkRunnerHarness {
     var onTurnComplete: (() -> Void)?
     /// Runs after ACP message construction but before dispatch decoration. Controller preparation
     /// and stream acquisition now precede prompt entry; this hook tests the later projection window.
-    var onAttachmentsConsumed: (@MainActor () -> Void)?
+    var onAttachmentsConsumed: (@AgentSessionActor () -> Void)?
 
-    /// Runs while the message is being built, i.e. the last synchronous MainActor point before the
+    /// Runs while the message is being built, i.e. the last synchronous session-actor point before the
     /// headless runner's lease `providerInitializationStarted` hop. A test uses it to enqueue a
     /// membership change that lands *during* that suspension.
-    var onHeadlessMessageBuilt: (@MainActor () -> Void)?
+    var onHeadlessMessageBuilt: (@AgentSessionActor () -> Void)?
 
     /// System prompt the message builder stamps, so a test can cover both Claude-compatible
     /// (`nativeSystemPrompt`) and generic (`userMessageXML`, empty system) headless shapes.
@@ -276,7 +276,7 @@ final class AgentSessionLinkRunnerHarness {
         initialWorkspaceTabID: UUID? = nil,
         attachmentHooks: AgentModeRunService.AttachmentLifecycleHooks? = nil,
         antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false }
-    ) {
+    ) async {
         self.stubSystemPrompt = stubSystemPrompt
         workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePath)
         self.headlessProviderFactory = headlessProviderFactory
@@ -297,24 +297,28 @@ final class AgentSessionLinkRunnerHarness {
             }
         }
         let serverEnabler: AgentModeViewModel.MCPServerEnabler = { true }
-        let initialWorkspace = initialWorkspaceTabID.map {
-            AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: $0, name: "Positive runner authority")
+        let (host, initialWorkspace): (AgentModeViewModel, WorkspaceManagerViewModel?) = await MainActor.run {
+            let initialWorkspace = initialWorkspaceTabID.map {
+                AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: $0, name: "Positive runner authority")
+            }
+            let host = AgentModeViewModel(
+                testWindowID: testWindowID,
+                testWorkspacePath: workspacePath,
+                codexControllerFactory: { _, _, _, _, _, _ in codexController },
+                claudeControllerFactory: claudeControllerFactory,
+                headlessProviderFactory: headlessProviderFactory,
+                acpProviderFactory: acpProviderFactory,
+                connectionPolicyInstaller: policyInstaller,
+                mcpServerEnabler: serverEnabler,
+                testMCPServer: testMCPServer,
+                testWorkspaceManager: initialWorkspace
+            )
+            if let initialWorkspaceTabID { host.test_setCurrentTabIDOverride(initialWorkspaceTabID) }
+            return (host, initialWorkspace)
         }
-        let host = AgentModeViewModel(
-            testWindowID: testWindowID,
-            testWorkspacePath: workspacePath,
-            codexControllerFactory: { _, _, _, _, _, _ in codexController },
-            claudeControllerFactory: claudeControllerFactory,
-            headlessProviderFactory: headlessProviderFactory,
-            acpProviderFactory: acpProviderFactory,
-            connectionPolicyInstaller: policyInstaller,
-            mcpServerEnabler: serverEnabler,
-            testMCPServer: testMCPServer,
-            testWorkspaceManager: initialWorkspace
-        )
+        await host.test_ensureRuntimeBootstrapped()
         self.host = host
         if let initialWorkspace { workspaces.append(initialWorkspace) }
-        if let initialWorkspaceTabID { host.test_setCurrentTabIDOverride(initialWorkspaceTabID) }
 
         resources = AgentRunProviderComposition(
             headless: headlessProviderFactory, acp: acpProviderFactory,
@@ -322,15 +326,16 @@ final class AgentSessionLinkRunnerHarness {
                 try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
             }
         )
+        let runtimeHost = host.w25_currentRuntimeHost
         let dependencies = AgentModeRunService.Dependencies(
             windowID: 1,
             connectionPolicyInstaller: policyInstaller,
             expectedPIDPolicyArmer: { _ in true },
             mcpServerEnabler: serverEnabler,
-            codexCoordinator: host.test_codexCoordinator,
-            claudeCoordinator: host.claudeCoordinator,
+            codexCoordinator: runtimeHost.codexCoordinator,
+            claudeCoordinator: runtimeHost.claudeCoordinator,
             shouldManageCodexTooling: false,
-            providerRuntimePermissionResolver: { [bindingService = host.providerBindingService] agent, profile in
+            providerRuntimePermissionResolver: { [bindingService = runtimeHost.providerBindingService] agent, profile in
                 bindingService.runtimePermission(for: agent, profile: profile)
             },
             bindPendingOracleReviewContext: { _, _ in },
@@ -353,7 +358,7 @@ final class AgentSessionLinkRunnerHarness {
             attachments: attachmentHooks ?? .init(
                 reserveAttachmentsForTurn: { _, _ in nil },
                 markAttachmentsConsumed: { _, _ in
-                    MainActor.assumeIsolated { harnessBox?.onAttachmentsConsumed?() }
+                    harnessBox?.onAttachmentsConsumed?()
                 },
                 stageConsumedAttachmentFilesForDeferredCleanup: { _, _ in },
                 consumeDeferredAttachmentCleanup: { _, _ in },
@@ -370,7 +375,7 @@ final class AgentSessionLinkRunnerHarness {
             ),
             queuedWorkRecovery: .init(
                 restoreDraftText: { _, text, _, _ in
-                    MainActor.assumeIsolated { harnessBox?.restoredDraftTexts.append(text) }
+                    harnessBox?.restoredDraftTexts.append(text)
                 },
                 restoreRouteRefusedUnsentTurn: { _, rowID, _, _ in harnessBox?.returnedRowIDs.append(rowID) }
             ),
@@ -383,86 +388,80 @@ final class AgentSessionLinkRunnerHarness {
                         await (sessionLinkHost ?? harnessBox?.host)?.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID)
                     }
                 },
-                finalizeStreamingItems: {
-                    session in if replayTranscript {
-                        (sessionLinkHost ?? harnessBox?.host)?.streamRuntime.finalizeStreamingItems(in: session)
+                finalizeStreamingItems: { session in
+                    if replayTranscript {
+                        (sessionLinkHost ?? harnessBox?.host)?.w25_currentRuntimeScope.stream.finalizeStreamingItems(in: session)
                     }
                 },
                 finalizePendingToolCalls: { _, _ in },
                 finalizePendingToolCallsWithUpperBound: { _, _, _ in },
-                flushPendingAssistantDelta: {
-                    session in if replayTranscript {
-                        (sessionLinkHost ?? harnessBox?.host)?.streamRuntime.flushPendingAssistantDelta(session)
+                flushPendingAssistantDelta: { session in
+                    if replayTranscript {
+                        (sessionLinkHost ?? harnessBox?.host)?.w25_currentRuntimeScope.stream.flushPendingAssistantDelta(session)
                     }
                 },
                 beginClaudeProviderOutputSegment: { session in
                     if replayTranscript {
-                        harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session)
-                        harnessBox?.host.streamRuntime.endActiveAssistantSegment(session)
+                        harnessBox?.host.w25_currentRuntimeScope.stream.flushPendingAssistantDelta(session)
+                        harnessBox?.host.w25_currentRuntimeScope.stream.endActiveAssistantSegment(session)
                     }
                 },
                 clearPendingAssistantDelta: { _ in }
             ),
             providerInput: .init(
                 buildHeadlessAgentMessage: { _, text, _, _ in
-                    MainActor.assumeIsolated {
-                        harnessBox?.onHeadlessMessageBuilt?()
-                        return AgentMessage(
-                            systemPrompt: harnessBox?.stubSystemPrompt ?? "",
-                            userMessage: text
-                        )
-                    }
+                    harnessBox?.onHeadlessMessageBuilt?()
+                    return AgentMessage(
+                        systemPrompt: harnessBox?.stubSystemPrompt ?? "",
+                        userMessage: text
+                    )
                 },
                 augmentUserMessageForProviderSend: { text, _, _, _, _, _ in .init(text: text) },
                 stageResumeRecoveryHandoffIfNeeded: { _ in true },
                 prependPendingHandoffIfNeeded: { text, session in
-                    sessionLinkHost?.handoffRuntime.prependPendingHandoffIfNeeded(text, session: session) ?? text
+                    sessionLinkHost?.w25_currentRuntimeScope.handoff.prependPendingHandoffIfNeeded(text, session: session) ?? text
                 },
                 recordPendingHandoffSendOutcome: { session, sent in harnessBox?.pendingHandoffSendOutcome?(session, sent) },
                 claimAgentSessionLinkPrompt: { session, dispatchID in
-                    MainActor.assumeIsolated {
-                        if let sessionLinkHost = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
-                            return sessionLinkHost.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID)
-                        }
-                        guard let harnessBox else {
-                            // Family-first, exactly like the production fence: a reserved-family
-                            // value that does not parse must never degrade to "nothing owed".
-                            return dispatchID.isAutoWakeFamily
-                                ? .requiredLaneBatchUnavailable
-                                : .nothingOwed
-                        }
-                        let effectiveDispatchID = harnessBox.forcedAutoWakeID.map {
-                            AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0)
-                        } ?? dispatchID
-                        return harnessBox.claimStore.claimOutcome(
-                            dispatchID: effectiveDispatchID,
-                            epoch: harnessBox.promptEpoch,
-                            inventory: harnessBox.inventory,
-                            passiveNotices: harnessBox.passiveNotices,
-                            routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
-                        ) { request in
-                            AgentSessionLinkPrompts.rendered(request)
-                        }
+                    if let sessionLinkHost = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
+                        return sessionLinkHost.test_linkExecution.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID)
+                    }
+                    guard let harnessBox else {
+                        // Family-first, exactly like the production fence: a reserved-family
+                        // value that does not parse must never degrade to "nothing owed".
+                        return dispatchID.isAutoWakeFamily
+                            ? .requiredLaneBatchUnavailable
+                            : .nothingOwed
+                    }
+                    let effectiveDispatchID = harnessBox.forcedAutoWakeID.map {
+                        AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0)
+                    } ?? dispatchID
+                    return harnessBox.claimStore.claimOutcome(
+                        dispatchID: effectiveDispatchID,
+                        epoch: harnessBox.promptEpoch,
+                        inventory: harnessBox.inventory,
+                        passiveNotices: harnessBox.passiveNotices,
+                        routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
+                    ) { request in
+                        AgentSessionLinkPrompts.rendered(request)
                     }
                 },
                 acquireAgentSessionLinkPhysicalDispatch: { session, dispatchID in
-                    sessionLinkHost?.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: dispatchID) ?? true
+                    sessionLinkHost?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: dispatchID) ?? true
                 },
                 recordAgentSessionLinkPhysicalDispatchNotAttempted: { session, dispatchID in
-                    MainActor.assumeIsolated { harnessBox?.physicalNotAttemptedCount += 1 }
-                    sessionLinkHost?.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
+                    harnessBox?.physicalNotAttemptedCount += 1
+                    sessionLinkHost?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
                 },
                 recordAgentSessionLinkPhysicalDispatchFailure: { session, dispatchID in
-                    sessionLinkHost?.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: dispatchID)
+                    sessionLinkHost?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: dispatchID)
                 },
                 acceptAgentSessionLinkPrompt: { session, context, claim in
-                    MainActor.assumeIsolated {
-                        harnessBox?.acceptedDispatchCount += 1
-                        (harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost)?.linkExecutionRuntime.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
-                        guard let claim else { return }
-                        harnessBox?.claimStore.accept(claim)
-                        harnessBox?.acceptedClaims.append(claim)
-                    }
+                    harnessBox?.acceptedDispatchCount += 1
+                    (harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost)?.w25_currentRuntimeScope.linkExecution?.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
+                    guard let claim else { return }
+                    harnessBox?.claimStore.accept(claim)
+                    harnessBox?.acceptedClaims.append(claim)
                 },
                 recoverUnwrittenProviderSwitch: { _, _ in
                     harnessBox?.recoverUnwrittenProviderSwitchCount += 1
@@ -470,9 +469,9 @@ final class AgentSessionLinkRunnerHarness {
                 proveAgentSessionLinkProviderInput: { session, claim in
                     await harnessBox?.beforeProviderInputProof?()
                     if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
-                        return await host.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: claim)
+                        return await host.test_linkExecution.agentSessionLinkProveProviderInput(for: session, claim: claim)
                     }
-                    let allowMessages = await MainActor.run { harnessBox?.allowsOverseerMessages ?? false }
+                    let allowMessages = harnessBox?.allowsOverseerMessages ?? false
                     return await AgentSessionLinkProviderInputRelease.prove(
                         claim,
                         overseerMessageProof: { allowMessages ? $0.fixtureWithdrawal : nil }
@@ -481,9 +480,9 @@ final class AgentSessionLinkRunnerHarness {
                 handoffAgentSessionLinkProviderInput: { session, dispatchID, claim, proof in
                     if let release = harnessBox?.providerInputReleaseOverride { return release() }
                     if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
-                        return host.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: claim, proof: proof)
+                        return host.test_linkExecution.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: claim, proof: proof)
                     }
-                    let allowMessages = MainActor.assumeIsolated { harnessBox?.allowsOverseerMessages ?? false }
+                    let allowMessages = harnessBox?.allowsOverseerMessages ?? false
                     return AgentSessionLinkProviderInputRelease.handoff(
                         original: claim,
                         proof: proof,
@@ -592,25 +591,35 @@ final class AgentSessionLinkRunnerHarness {
 
     func startCommand(for session: AgentTabSession) throws -> AgentSessionRuntimeStore.Command {
         let id = try XCTUnwrap(session.activeAgentSessionID)
-        let command = try XCTUnwrap(host.runtimeCommand(sessionID: id))
+        let command = try XCTUnwrap(try host.w25_currentRuntimeHost.w25RuntimeCommandSync(sessionID: id))
         XCTAssertTrue(command.writer.session === session)
         return command
     }
 
-    func makeBoundSession(agent: AgentProviderKind, tabID suppliedTabID: UUID? = nil) throws -> AgentModeViewModel.TabSession {
+    func makeBoundSession(agent: AgentProviderKind, tabID suppliedTabID: UUID? = nil) async throws -> AgentModeViewModel.TabSession {
         let tabID = suppliedTabID ?? UUID()
         if suppliedTabID == nil {
-            workspaces.append(AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Positive runner authority"))
+            let workspace = await MainActor.run {
+                AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Positive runner authority")
+            }
+            workspaces.append(workspace)
+            await host.test_ensureRuntimeBootstrapped()
         } else {
-            XCTAssertEqual(host.workspaceManager?.activeWorkspace?.activeComposeTabID, tabID)
-            XCTAssertEqual(host.managedInputEnvironment().workspaceID, host.workspaceManager?.activeWorkspaceID)
+            await host.test_ensureRuntimeBootstrapped()
+            let (activeTabID, activeWorkspaceID) = await MainActor.run {
+                (host.workspaceManager?.activeWorkspace?.activeComposeTabID, host.workspaceManager?.activeWorkspaceID)
+            }
+            let envWorkspaceID = await host.managedInputEnvironment().workspaceID
+            XCTAssertEqual(activeTabID, tabID)
+            XCTAssertEqual(envWorkspaceID, activeWorkspaceID)
         }
-        let session = host.session(for: tabID)
+        let session = await host.session(for: tabID)
         session.selectedAgent = agent
         session.hasLoadedPersistedState = true
-        _ = try XCTUnwrap(host.test_installPersistentSessionBinding(
+        let binding = await host.test_installPersistentSessionBinding(
             sessionID: UUID(), on: session, updateWorkspaceMetadata: true
-        ))
+        )
+        _ = try XCTUnwrap(binding)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         return session
     }

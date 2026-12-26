@@ -1,23 +1,27 @@
 #if DEBUG
     import Foundation
     import RepoPromptACPProviders
+    import RepoPromptAgentProviderContracts
     import RepoPromptAgentRuntime
     @testable import RepoPromptApp
     import XCTest
 
-    @MainActor
+    @AgentSessionActor
     final class GrokNativeEditCardRoutingReplayTests: XCTestCase {
         /// See GrokBuild1062NativeEditFixtures for recording provenance and sanitization.
         func testRecorded1062NativeEditsRemainDiffCapableAfterSaveLoad() async throws {
-            let viewModel = AgentModeViewModel(
-                testWindowID: -997,
-                testWorkspacePath: FileManager.default.currentDirectoryPath,
-                codexControllerFactory: { _, _, _, _, _, _ in
-                    preconditionFailure("Recorded replay must not start a provider")
-                },
-                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-                mcpServerEnabler: { true }
-            )
+            let viewModel = await MainActor.run {
+                AgentModeViewModel(
+                    testWindowID: -997,
+                    testWorkspacePath: FileManager.default.currentDirectoryPath,
+                    codexControllerFactory: { _, _, _, _, _, _ in
+                        preconditionFailure("Recorded replay must not start a provider")
+                    },
+                    connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                    mcpServerEnabler: { true }
+                )
+            }
+            await viewModel.test_ensureRuntimeBootstrapped()
             let session = AgentModeViewModel.TabSession(tabID: UUID())
             session.selectedAgent = .grokBuild
             session.runState = .running

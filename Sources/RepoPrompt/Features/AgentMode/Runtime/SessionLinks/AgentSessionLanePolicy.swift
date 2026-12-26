@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -19,7 +20,7 @@ enum AgentSessionLanePolicy {
         let modelParameterSelections: [ACPModelParameterSelection]
     }
 
-    @MainActor
+    @AgentSessionActor
     static func matches(
         _ selection: AgentSessionLanePolicy.RoleSelection,
         session: AgentTabSession
@@ -57,40 +58,76 @@ enum AgentSessionLanePolicy {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     static func resolveRole(
         _ rawRole: String?,
         availability: AgentModelCatalog.AvailabilityContext,
         workspaceID: UUID,
         settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) throws -> RoleSelection {
+    ) async throws -> RoleSelection {
         let normalized = rawRole?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "pair"
         guard let role = AgentModelCatalog.TaskLabelKind(rawValue: normalized) else {
             throw RoleResolutionError.roleUnavailable
         }
         let effective: AgentModelCatalog.NormalizedAgentSelection
         let modelParameters: [ACPModelParameterSelection]
-        if let resolution = MCPAgentRoleDefaultsService.effectiveSelection(
-            for: role,
-            availability: availability,
-            workspaceID: workspaceID,
-            settingsStore: settingsStore
-        ) {
-            guard !resolution.overrideUnavailable else { throw RoleResolutionError.roleUnavailable }
-            effective = resolution.effective
-            modelParameters = resolution.modelParameters
+        if let settingsStore {
+            let resolved: (AgentModelCatalog.NormalizedAgentSelection, [ACPModelParameterSelection]) = try await MainActor.run {
+                if let resolution = MCPAgentRoleDefaultsService.effectiveSelection(
+                    for: role,
+                    availability: availability,
+                    workspaceID: workspaceID,
+                    settingsStore: settingsStore
+                ) {
+                    guard !resolution.overrideUnavailable else { throw RoleResolutionError.roleUnavailable }
+                    return (resolution.effective, resolution.modelParameters)
+                }
+                guard let storedSelection = MCPAgentRoleDefaultsService.executableStoredSelection(
+                    for: role,
+                    overrides: settingsStore.mcpAgentRoleOverrides(workspaceID: workspaceID),
+                    roleModelParameters: settingsStore.mcpAgentRoleModelParameters(workspaceID: workspaceID),
+                    availability: availability
+                ) else { throw RoleResolutionError.roleUnavailable }
+                return (storedSelection.selection, storedSelection.modelParameters)
+            }
+            effective = resolved.0
+            modelParameters = resolved.1
         } else {
-            // A lane may use an executable explicit pin even when the role chain has no
-            // recommendation. Do not synthesize a recommendation row or substitute a pin.
-            let store = settingsStore ?? GlobalSettingsStore.shared
-            guard let storedSelection = MCPAgentRoleDefaultsService.executableStoredSelection(
+            let sessionSettings = GlobalSettingsStore.sharedSessionSettings()
+            let overrides = sessionSettings.mcpAgentRoleOverrides(workspaceID: workspaceID)
+            let roleModelParameters = sessionSettings.mcpAgentRoleModelParameters(workspaceID: workspaceID)
+            let storedSelection = executableStoredRoleSelection(
                 for: role,
-                overrides: store.mcpAgentRoleOverrides(workspaceID: workspaceID),
-                roleModelParameters: store.mcpAgentRoleModelParameters(workspaceID: workspaceID),
+                overrides: overrides,
+                roleModelParameters: roleModelParameters,
                 availability: availability
-            ) else { throw RoleResolutionError.roleUnavailable }
-            effective = storedSelection.selection
-            modelParameters = storedSelection.modelParameters
+            )
+            let recommended: AgentModelCatalog.NormalizedAgentSelection? =
+                if let recommendation = AgentModelCatalog.resolveTaskLabelKind(role, availability: availability) {
+                    recommendation
+                } else {
+                    {
+                        let model = AgentModelCatalog.defaultModelRaw(for: .antigravity, availability: availability)
+                        guard availability.antigravityAvailable, !model.isEmpty else { return nil }
+                        return AgentModelCatalog.NormalizedAgentSelection(agent: .antigravity, modelRaw: model)
+                    }()
+                }
+            if let recommended {
+                if let storedSelection {
+                    effective = storedSelection.selection
+                    modelParameters = storedSelection.modelParameters
+                } else if overrides?[role.rawValue] != nil {
+                    throw RoleResolutionError.roleUnavailable
+                } else {
+                    effective = recommended
+                    modelParameters = []
+                }
+            } else if let storedSelection {
+                effective = storedSelection.selection
+                modelParameters = storedSelection.modelParameters
+            } else {
+                throw RoleResolutionError.roleUnavailable
+            }
         }
         guard AgentModelCatalog.AgentSelectionSurface.general.allows(effective.agent),
               AgentModelCatalog.isValid(
@@ -115,5 +152,32 @@ enum AgentSessionLanePolicy {
             reasoningEffortRaw: effort.effort,
             modelParameterSelections: modelParameters
         )
+    }
+
+    private static func executableStoredRoleSelection(
+        for role: AgentModelCatalog.TaskLabelKind,
+        overrides: [String: String]?,
+        roleModelParameters: [String: [ACPModelParameterSelection]]?,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> (selection: AgentModelCatalog.NormalizedAgentSelection, modelParameters: [ACPModelParameterSelection])? {
+        guard let overrideRaw = overrides?[role.rawValue],
+              let parsed = AgentModelSelectionID.parse(overrideRaw),
+              let agent = AgentProviderKind(rawValue: parsed.agentRaw)
+        else { return nil }
+        let modelIsExecutable = agent == .codexExec
+            || AgentModelCatalog.isValid(rawModel: parsed.modelRaw, for: agent, availability: availability)
+        guard AgentOperationEligibility.AgentOperation.subAgent.eligibility(
+            for: agent,
+            available: AgentModelCatalog.isAgentAvailable(agent, availability: availability) && modelIsExecutable
+        ).isEligible else { return nil }
+        let selection = AgentModelCatalog.NormalizedAgentSelection(agent: agent, modelRaw: parsed.modelRaw)
+        let modelParameters: [ACPModelParameterSelection] = if let providerID = agent.acpProviderID, let bucket = roleModelParameters?[role.rawValue] {
+            ACPModelParameterSelection.selections(
+                for: providerID, activeBaseModelRaw: selection.modelRaw, from: bucket
+            )
+        } else {
+            []
+        }
+        return (selection, modelParameters)
     }
 }

@@ -11,7 +11,7 @@ package protocol ClaudeCLIConfigPreparing: Actor {
     func prepareClaudeEmptyLaunchConfig() throws -> any ClaudeCLIConfigLease
 }
 
-package struct ClaudeCLIPromptDelivery: Sendable {
+package struct ClaudeCLIPromptDelivery {
     package let sendsRepoPromptAsUserMessage: @Sendable () -> Bool
     package let nativeSystemPromptOverride: @Sendable (String) -> String?
 

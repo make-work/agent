@@ -48,7 +48,7 @@ struct OperatorPresenceSettingsView: View {
                 get: { enabled }, set: { settings.setFeatures([.operatorPresence: $0]) }
             ))
             Group {
-                Picker("Presence-aware chats", selection: $scope) {
+                Picker("Share my presence with", selection: $scope) {
                     Text("Overseers + opted-in chats").tag(OperatorPresencePreferences.Scope.overseersAndOptedIn)
                     Text("Opted-in chats only").tag(OperatorPresencePreferences.Scope.optedInOnly)
                 }
@@ -60,8 +60,8 @@ struct OperatorPresenceSettingsView: View {
                 }
                 Toggle("Auto-set presence to Here when opening/focusing a window", isOn: $autoHereOnFocus)
                 SettingToggle(
-                    title: "Announce automatic Away changes as messages",
-                    description: "Sends one message to each idle participating chat when inactivity sets it Away. Each message uses a turn. Pause all automatic wakes also pauses these messages.",
+                    title: "Wake idle agents when I go Away automatically",
+                    description: "Sends one message to each idle sharing chat when inactivity sets it Away. Each message uses a turn. Pause all automatic wakes also pauses these messages.",
                     isOn: $announcesAway
                 )
             }
@@ -72,7 +72,7 @@ struct OperatorPresenceSettingsView: View {
     private var globalActionsSection: some View {
         SettingSection(
             title: "I'm Back and I'm Away",
-            description: "Set Here or Away in every chat that shares your presence. I'm Back also shows those chats. While Operator Presence is on, find both in its menu bar item, the Dock menu, the app menu, and the presence button in a chat's composer."
+            description: "I'm Back tells every sharing chat you are Here, wakes idle agents, and brings their windows forward. I'm Away marks sharing chats Away silently without waking agents. While Operator Presence is on, find both in its menu bar item, the Dock menu, the app menu, and the presence button in a chat's composer."
         ) {
             // Shows a shortcut only while it works. An assigned shortcut with the same keys replaces it.
             Text(OperatorPresenceShortcut.title("I'm Back", .here))

@@ -571,8 +571,13 @@ enum AgentModelCatalog {
             if let discoveredOption = resolvedACPDiscoveredModels(for: agentKind)?.option(matching: raw) {
                 return discoveredOption.displayName
             }
-            if let option = options(for: agentKind, availability: availability, codexDynamicModels: codexDynamicModels)
-                .first(where: { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame })
+            if AgentSelectionSurface.general.eligibility(for: agentKind, availability: availability).isEligible,
+               let option = uncachedOptions(
+                   for: agentKind,
+                   availability: availability,
+                   codexDynamicModels: codexDynamicModels,
+                   includeClaudeEffortVariants: true
+               ).first(where: { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame })
             {
                 return option.displayName
             }

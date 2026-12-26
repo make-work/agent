@@ -67,9 +67,8 @@ enum AgentWorkflowReference: Equatable {
     /// Non-throwing so a caller that must unwind its own state first — a reserved send, say — can do
     /// that before deciding how to report the failure. `notFoundMessage` keeps that report identical
     /// to the one `agent_run` produces.
-    @MainActor
     func resolved() -> AgentWorkflowDefinition? {
-        AgentWorkflowStore.shared.resolveWorkflowReference(reference)
+        AgentWorkflowStore.resolveSharedWorkflowReference(reference)
     }
 
     /// Single-sourced wording for a reference nothing answers to.

@@ -2,78 +2,64 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-/// Notification-action capability surface. Every mutator re-checks the exact pending id and reports
-/// whether *that* interaction was consumed, and every path forwards to the same API the in-app card
-/// uses.
+/// Async notification-action convenience helpers on `AgentModeViewModel`.
+/// Live notification dispatch routes directly through `runtimeHost.w25DispatchPresentedNotificationAction`.
 @MainActor
-extension AgentModeViewModel: AgentNotificationActionTarget {
-    func notificationSession(tabID: UUID) -> AgentTabSession? {
-        sessions[tabID]
-    }
-
+extension AgentModeViewModel {
     func notificationSessionIsMCPControlled(tabID: UUID) -> Bool {
-        isMCPControlled(tabID: tabID)
+        w25_tabSessionSnapshotsByTabID[tabID]?.isMCPControlled == true
     }
 
-    func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
-        guard let session = sessions[tabID], let sessionID = session.activeAgentSessionID,
-              let command = try? runtimeCommand(sessionID: sessionID), command.writer.session === session else { return false }
-        return interactionRuntime.submitApprovalDecision(command: command, requestID: requestID, decision: decision)
+    func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) async -> Bool {
+        await runtimeHost.w25NotificationSubmitApprovalSync(
+            tabID: tabID,
+            requestID: requestID,
+            decision: decision,
+            approvalStore: applyEditsApprovalStore
+        )
     }
 
-    func notificationDeclinePermissions(tabID: UUID, requestID: UUID) -> Bool {
-        guard let session = sessions[tabID],
-              let request = session.pendingPermissionsRequest,
-              request.id == requestID
-        else {
-            return false
-        }
-        guard let sessionID = session.activeAgentSessionID,
-              let command = try? runtimeCommand(sessionID: sessionID), command.writer.session === session else { return false }
-        return interactionRuntime.submitPermissionsDecision(command: command, requestID: request.id, decision: .decline)
+    func notificationDeclinePermissions(tabID: UUID, requestID: UUID) async -> Bool {
+        await runtimeHost.w25NotificationDeclinePermissionsSync(
+            tabID: tabID,
+            requestID: requestID,
+            approvalStore: applyEditsApprovalStore
+        )
     }
 
     func notificationSubmitAskUser(
         tabID: UUID,
         interactionID: UUID,
         draftsByQuestionID: [String: AgentAskUserDraft]
-    ) throws -> Bool {
-        guard let session = sessions[tabID], session.pendingAskUser?.interaction.id == interactionID else {
-            return false
-        }
-        guard let sessionID = session.activeAgentSessionID,
-              let command = try runtimeCommand(sessionID: sessionID), command.writer.session === session else { return false }
-        return try interactionRuntime.submitAskUserResponse(command: command, interactionID: interactionID, draftsByQuestionID: draftsByQuestionID)
+    ) async throws -> Bool {
+        try await runtimeHost.w25NotificationSubmitAskUserSync(
+            tabID: tabID,
+            interactionID: interactionID,
+            draftsByQuestionID: draftsByQuestionID,
+            approvalStore: applyEditsApprovalStore
+        )
     }
 
-    func notificationSkipAskUser(tabID: UUID, interactionID: UUID) -> Bool {
-        guard let session = sessions[tabID], session.pendingAskUser?.interaction.id == interactionID else {
-            return false
-        }
-        guard let sessionID = session.activeAgentSessionID,
-              let command = try? runtimeCommand(sessionID: sessionID), command.writer.session === session else { return false }
-        return interactionRuntime.skipAskUser(command: command, interactionID: interactionID)
+    func notificationSkipAskUser(tabID: UUID, interactionID: UUID) async -> Bool {
+        await runtimeHost.w25NotificationSkipAskUserSync(
+            tabID: tabID,
+            interactionID: interactionID,
+            approvalStore: applyEditsApprovalStore
+        )
     }
 
-    func notificationSubmitUserInput(tabID: UUID, requestID: UUID, answers: [String: [String]]) -> Bool {
-        guard let session = sessions[tabID],
-              let request = session.pendingUserInputRequest,
-              request.id == requestID
-        else {
-            return false
-        }
-        guard let sessionID = session.activeAgentSessionID,
-              let command = try? runtimeCommand(sessionID: sessionID), command.writer.session === session else { return false }
-        return interactionRuntime.submitUserInputResponse(
-            command: command,
-            requestID: request.id,
-            response: AgentRequestUserInputResponse(answersByQuestionID: answers)
+    func notificationSubmitUserInput(tabID: UUID, requestID: UUID, answers: [String: [String]]) async -> Bool {
+        await runtimeHost.w25NotificationSubmitUserInputSync(
+            tabID: tabID,
+            requestID: requestID,
+            answers: answers,
+            approvalStore: applyEditsApprovalStore
         )
     }
 
     /// Sends `text` through the composer submission path, including the waiting-instruction resume.
-    func notificationSubmitInstruction(tabID: UUID, text: String) -> Bool {
+    func notificationSubmitInstruction(tabID: UUID, text: String) async -> Bool {
         // A notification reply is local user input but supplies only its own text.
-        submitUserTurn(text: text, tabID: tabID, remoteAttachments: []) == .submitted
+        await submitUserTurn(text: text, tabID: tabID, remoteAttachments: []) == .submitted
     }
 }

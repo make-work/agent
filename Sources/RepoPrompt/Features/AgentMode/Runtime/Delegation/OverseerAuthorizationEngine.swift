@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Every authorization gate an Overseer / delegation operation can meet, with its fixed class.
@@ -110,7 +111,7 @@ enum OverseerAuthorizationGate: String, CaseIterable {
 /// the delegated algorithms unchanged. **Integrity** gates hold in both modes. The administration
 /// decision (scope selection, explicit-scope fallback, card validation and carry) lives here; the
 /// remaining families consult `waives(_:)` by gate name from the files the guardrail manifest pins.
-@MainActor
+@AgentSessionActor
 final class OverseerAuthorizationEngine {
     /// The owning runtime (weak: the runtime owns the engine). Engine extension files read it.
     private(set) weak var scopes: DelegationScopeRuntime?

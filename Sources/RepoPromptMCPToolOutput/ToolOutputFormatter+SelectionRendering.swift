@@ -378,21 +378,17 @@ package extension ToolOutputFormatter {
 
             case "switch":
                 var out: [String] = []
-                // Check if this was an open_in_new_window request
-                let openedNewWindow = args["open_in_new_window"]?.boolValue ?? false
-                // Get window_id from response (new window case) or args (explicit target)
-                let responseWindowID = obj["window_id"]?.intValue
                 let argsWindowID = args["window_id"]?.intValue
 
-                if openedNewWindow, let newWindowID = responseWindowID {
-                    out.append("## Workspace Opened in New Window ✅")
+                if let newWindowID = obj["window_id"]?.intValue {
+                    out.append("## Workspace Opened ✅")
                     if let wsName = args["workspace"]?.stringValue {
                         out.append("- **Workspace**: \(wsName)")
                     }
-                    out.append("- **New Window ID**: `\(newWindowID)`")
+                    out.append("- **Window ID**: `\(newWindowID)`")
                     out.append("")
                     out.append("### Connection Binding")
-                    out.append("Your connection has been automatically bound to the new window (ID: \(newWindowID)).")
+                    out.append("Your connection has been automatically bound to this window (ID: \(newWindowID)).")
                     out.append("All subsequent tool calls will target this window.")
                     out.append("")
                     out.append("### Next Steps")
@@ -421,14 +417,14 @@ package extension ToolOutputFormatter {
                 let argsWindowID = args["window_id"]?.intValue
 
                 if openedNewWindow, let newWindowID = responseWindowID {
-                    out.append("## Workspace Created in New Window ✅")
+                    out.append("## Workspace Created ✅")
                     if let name = args["name"]?.stringValue {
                         out.append("- **Name**: \(name)")
                     }
-                    out.append("- **New Window ID**: `\(newWindowID)`")
+                    out.append("- **Window ID**: `\(newWindowID)`")
                     out.append("")
                     out.append("### Connection Binding")
-                    out.append("Your connection has been automatically bound to the new window (ID: \(newWindowID)).")
+                    out.append("Your connection has been automatically bound to this window (ID: \(newWindowID)).")
                     out.append("All subsequent tool calls will target this window.")
                 } else {
                     out.append("## Workspace Created ✅")

@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -8,11 +10,11 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
     #if DEBUG
         func testProviderSwitchRequiresOwnedTeardownAndAcceptedWorkToSettle() async throws {
-            let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+            let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
             let session = harness.makeSession(agent: .openCode)
             session.testInstallPersistentSessionBinding(sessionID: UUID())
             let runID = UUID()
@@ -39,7 +41,7 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         }
     #endif
 
-    func testCanonicalPresenceRearmsMissingWorkspaceRepair() {
+    func testCanonicalPresenceRearmsMissingWorkspaceRepair() async {
         let authority = AgentSessionLifecycleAuthority()
         let tab = ComposeTabState(isPinned: true)
         let workspace = WorkspaceModel(name: "Protected", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
@@ -56,7 +58,7 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         XCTAssertEqual(reconcile([], baseline: .absent).newlyRequiredRepairWorkspaceIDs, [workspace.id])
     }
 
-    func testAlreadySavedWorkspaceIsAdmittedWhenBindingIsCurrent() {
+    func testAlreadySavedWorkspaceIsAdmittedWhenBindingIsCurrent() async {
         let authority = AgentSessionLifecycleAuthority()
         let workspaceID = UUID()
 
@@ -70,7 +72,7 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         )
     }
 
-    func testPersistedTargetWorkspaceIsAdmittedWhenBindingIsCurrent() {
+    func testPersistedTargetWorkspaceIsAdmittedWhenBindingIsCurrent() async {
         let authority = AgentSessionLifecycleAuthority()
         let workspaceID = UUID()
 
@@ -87,7 +89,7 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         )
     }
 
-    func testRejectedPersistenceRollsBack() {
+    func testRejectedPersistenceRollsBack() async {
         let authority = AgentSessionLifecycleAuthority()
 
         XCTAssertEqual(
@@ -100,7 +102,7 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         )
     }
 
-    func testStaleBindingRollsBackAfterAcceptedPersistence() {
+    func testStaleBindingRollsBackAfterAcceptedPersistence() async {
         let authority = AgentSessionLifecycleAuthority()
         let workspaceID = UUID()
 
@@ -114,7 +116,7 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         )
     }
 
-    func testPersistedDifferentWorkspaceRollsBack() {
+    func testPersistedDifferentWorkspaceRollsBack() async {
         let authority = AgentSessionLifecycleAuthority()
         let workspaceID = UUID()
 
@@ -138,11 +140,9 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         func testUnrelatedProjectionsNotifyAndDirtyOnlyChangedRepairs() {
             var canonical = catalog(count: 2)
             let manager = makeManager(canonical, windowID: -701)
-            protect(manager, count: 1)
-            let protectedID = canonical[0].id
             var events = 0
-            AgentSessionLifecycleAuthority.setEventObserverForTesting { _ in events += 1 }
-            defer { AgentSessionLifecycleAuthority.setEventObserverForTesting(nil) }
+            protect(manager, count: 1) { _ in events += 1 }
+            let protectedID = canonical[0].id
             let initialVersion = manager.debugStateVersionForWorkspace(protectedID)
             project(canonical, to: manager, sequence: 1)
             XCTAssertEqual(events, 1)
@@ -189,16 +189,18 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
         func testRepeatedProjectionAtThreeWindowScaleStaysWithinBudget() {
             var canonical = catalog(count: 300)
             let managers = (0 ..< 3).map { makeManager(canonical, windowID: -710 - $0) }
+            var events = 0
+            var recordEvents = false
             for manager in managers {
-                protect(manager, count: 25, liveCount: 5)
+                protect(manager, count: 25, liveCount: 5) { _ in
+                    if recordEvents { events += 1 }
+                }
                 project(canonical, to: manager, sequence: 1)
             }
             let versions = managers.map { manager in
                 canonical.prefix(25).map { manager.debugStateVersionForWorkspace($0.id) }
             }
-            var events = 0
-            AgentSessionLifecycleAuthority.setEventObserverForTesting { _ in events += 1 }
-            defer { AgentSessionLifecycleAuthority.setEventObserverForTesting(nil) }
+            recordEvents = true
             let clock = ContinuousClock()
             let start = clock.now
             for sequence in 2 ... 21 {
@@ -250,17 +252,22 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             )
             agentVM.setupObservers()
             agentVM.setAgentModeActive(true)
-            let runningSession = agentVM.session(for: runningTab.id)
-            runningSession.testInstallPersistentSessionBinding(sessionID: runningSessionID)
-            runningSession.runState = .running
+            await agentVM.test_ensureRuntimeBootstrapped()
+            let runningSession = await agentVM.session(for: runningTab.id)
+            await AgentSessionActor.run {
+                runningSession.testInstallPersistentSessionBinding(sessionID: runningSessionID)
+                runningSession.runState = .running
+            }
 
             // User opens a new unsaved foreground draft session and starts typing a message.
             let creationResult = await prompt.createBlankComposeTab(
                 schedulesWorkspaceSave: false,
                 onAgentDraftCreated: { tab in
-                    let draft = agentVM.makeSession(for: tab.id)
-                    draft.initializeUnboundConversation(isForegroundDraft: true)
-                    agentVM.installRuntimeSession(draft)
+                    let draft = await agentVM.makeSession(for: tab.id)
+                    await AgentSessionActor.run {
+                        draft.initializeUnboundConversation(isForegroundDraft: true)
+                    }
+                    await agentVM.installRuntimeSessionAsync(draft)
                     return true
                 }
             )
@@ -272,7 +279,8 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
 
             let typedMessage = "Please fix the interference bug without losing this message"
             agentVM.storeDraftText(for: draftTab.id, typedMessage)
-            XCTAssertEqual(agentVM.draftRuntime.text(for: draftTab.id), typedMessage)
+            let storedDraftText = await AgentSessionActor.run { agentVM.test_drafts.text(for: draftTab.id) }
+            XCTAssertEqual(storedDraftText, typedMessage)
 
             // Meanwhile, the running session (t113) commits a canonical workspace update (e.g.
             // MCP read_file auto-selection + spawned subagent tab) that does NOT include draftTab.
@@ -284,24 +292,34 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             canonicalAfterRunningMutation.composeTabs = [runningTab, subagentTab]
             canonicalAfterRunningMutation.activeComposeTabID = runningTab.id
 
-            var repairEvents = 0
-            AgentSessionLifecycleAuthority.setEventObserverForTesting { _ in repairEvents += 1 }
-            defer { AgentSessionLifecycleAuthority.setEventObserverForTesting(nil) }
+            let repairEvents = OSAllocatedUnfairLock(initialState: 0)
+            await AgentSessionActor.run {
+                AgentSessionLifecycleAuthority.setEventObserverForTesting { _ in
+                    repairEvents.withLock { $0 += 1 }
+                }
+            }
+            defer {
+                Task { @AgentSessionActor in
+                    AgentSessionLifecycleAuthority.setEventObserverForTesting(nil)
+                }
+            }
 
             project([canonicalAfterRunningMutation], to: manager, sequence: 1)
+            await AgentSessionActor.run {}
 
             // The unsaved foreground draft tab and its active selection must survive projection.
             let projectedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
             XCTAssertTrue(projectedWorkspace.composeTabs.contains(where: { $0.id == draftTab.id }))
             XCTAssertTrue(projectedWorkspace.composeTabs.contains(where: { $0.id == subagentTab.id }))
             XCTAssertEqual(projectedWorkspace.activeComposeTabID, draftTab.id)
-            XCTAssertEqual(repairEvents, 0, "Preserving an unsaved local draft must not emit a stale-projection repair warning")
+            XCTAssertEqual(repairEvents.withLock { $0 }, 0, "Preserving an unsaved local draft must not emit a stale-projection repair warning")
 
             // Simulate periodic poll/save or background refresh syncing compose tabs into PromptViewModel.
             prompt.refreshComposeTabsFromWorkspace(projectedWorkspace)
             XCTAssertEqual(prompt.activeComposeTabID, draftTab.id, "Active tab must not be jerked back to the running session")
             XCTAssertEqual(agentVM.currentTabID, draftTab.id)
-            XCTAssertEqual(agentVM.draftRuntime.text(for: draftTab.id), typedMessage)
+            let draftAfterRefresh = await AgentSessionActor.run { agentVM.test_drafts.text(for: draftTab.id) }
+            XCTAssertEqual(draftAfterRefresh, typedMessage)
             XCTAssertNotNil(manager.composeTab(with: draftTab.id))
 
             // Even after unpublished-tab tracking is cleared (e.g. post-save), the active
@@ -358,13 +376,16 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             )
             agentVM.setupObservers()
             agentVM.setAgentModeActive(true)
+            await agentVM.test_ensureRuntimeBootstrapped()
 
             let creationResult = await prompt.createBlankComposeTab(
                 schedulesWorkspaceSave: false,
                 onAgentDraftCreated: { tab in
-                    let draft = agentVM.makeSession(for: tab.id)
-                    draft.initializeUnboundConversation(isForegroundDraft: true)
-                    agentVM.installRuntimeSession(draft)
+                    let draft = await agentVM.makeSession(for: tab.id)
+                    await AgentSessionActor.run {
+                        draft.initializeUnboundConversation(isForegroundDraft: true)
+                    }
+                    await agentVM.installRuntimeSessionAsync(draft)
                     return true
                 }
             )
@@ -374,7 +395,8 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
 
             _ = await prompt.closeComposeTab(draftTab.id)
             XCTAssertEqual(prompt.activeComposeTabID, runningTab.id)
-            XCTAssertNil(agentVM.sessions[draftTab.id])
+            let draftSessionAfterClose = await AgentSessionActor.run { agentVM.test_session(for: draftTab.id) }
+            XCTAssertNil(draftSessionAfterClose)
 
             project([workspace], to: manager, sequence: 1)
             let projectedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
@@ -414,13 +436,16 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             )
             agentVM.setupObservers()
             agentVM.setAgentModeActive(true)
+            await agentVM.test_ensureRuntimeBootstrapped()
 
             let creationResult = await prompt.createBlankComposeTab(
                 schedulesWorkspaceSave: false,
                 onAgentDraftCreated: { tab in
-                    let draft = agentVM.makeSession(for: tab.id)
-                    draft.initializeUnboundConversation(isForegroundDraft: true)
-                    agentVM.installRuntimeSession(draft)
+                    let draft = await agentVM.makeSession(for: tab.id)
+                    await AgentSessionActor.run {
+                        draft.initializeUnboundConversation(isForegroundDraft: true)
+                    }
+                    await agentVM.installRuntimeSessionAsync(draft)
                     return true
                 }
             )
@@ -538,16 +563,24 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             )
             vm.setupObservers()
             vm.setAgentModeActive(true)
+            let draftID = draft.id
             await vm.handleWorkspaceSwitch(workspace)
-            XCTAssertNil(vm.sessions[draft.id])
+            let beforeProjectSession = await AgentSessionActor.run { vm.test_session(for: draftID) }
+            XCTAssertNil(beforeProjectSession)
             var missing = workspace
-            missing.composeTabs.removeAll { $0.id == draft.id }
+            missing.composeTabs.removeAll { $0.id == draftID }
             project([missing], to: manager, sequence: 1)
-            XCTAssertEqual(manager.composeTab(with: draft.id)?.isPinned, true)
+            XCTAssertEqual(manager.composeTab(with: draftID)?.isPinned, true)
             XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, plain.id)
-            XCTAssertNil(vm.sessions[draft.id])
-            XCTAssertTrue(vm.session(for: draft.id).isUnsentForegroundComposer)
-            XCTAssertFalse(vm.session(for: plain.id).isUnsentForegroundComposer)
+            let afterProjectSession = await AgentSessionActor.run { vm.test_session(for: draftID) }
+            XCTAssertNil(afterProjectSession)
+            let draftSession = await vm.session(for: draftID)
+            let plainSession = await vm.session(for: plain.id)
+            let (draftIsUnsent, plainIsUnsent) = await AgentSessionActor.run {
+                (draftSession.isUnsentForegroundComposer, plainSession.isUnsentForegroundComposer)
+            }
+            XCTAssertTrue(draftIsUnsent)
+            XCTAssertFalse(plainIsUnsent)
             XCTAssertEqual(vm.sidebarSessions(for: workspace.composeTabs).map(\.tabID), [draft.id])
             prompt.setComposeTabPinned(false, for: draft.id)
             XCTAssertEqual(manager.composeTab(with: draft.id)?.isPinned, false)
@@ -591,12 +624,17 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             }
         }
 
-        private func protect(_ manager: WorkspaceManagerViewModel, count: Int, liveCount: Int = 0) {
+        private func protect(
+            _ manager: WorkspaceManagerViewModel,
+            count: Int,
+            liveCount: Int = 0,
+            onEvent: ((AgentSessionLifecycleAuthority.Event) -> Void)? = nil
+        ) {
             for index in 0 ..< count {
                 manager.workspaces[index].composeTabs[0].isPinned = true
                 manager.workspaces[index].composeTabs[0].lastModified = Date(timeIntervalSince1970: 200)
             }
-            let authority = AgentSessionLifecycleAuthority()
+            let reconciler = MainActorLifecycleProjectionReconciler()
             let liveIDs = Set(manager.workspaces.prefix(liveCount).map(\.id))
             manager.setAgentSessionProjectionReconciler { projected, current, repairBaselines in
                 let claims = current.flatMap { workspace in
@@ -611,7 +649,13 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
                         )
                     }
                 }
-                return authority.reconcileProjection(projectedWorkspaces: projected, currentWorkspaces: current, claims: claims, repairBaselines: repairBaselines)
+                return reconciler.reconcileProjection(
+                    projectedWorkspaces: projected,
+                    currentWorkspaces: current,
+                    claims: claims,
+                    repairBaselines: repairBaselines,
+                    recordEvent: { event in onEvent?(event) }
+                )
             }
         }
 
@@ -645,9 +689,9 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
 #endif
 
 /// Ported from b9b950516: attempt-local indexes must retain sequential repair semantics.
-@MainActor
+@AgentSessionActor
 final class AgentProjectionTabIndexTests: XCTestCase {
-    func testCarrierIndexesFollowReplacementAndInsertionBeforeLaterClaims() throws {
+    func testCarrierIndexesFollowReplacementAndInsertionBeforeLaterClaims() async throws {
         let sessionA = UUID(), sessionB = UUID(), sessionC = UUID()
         let a = ComposeTabState(activeAgentSessionID: sessionA)
         let b = ComposeTabState(activeAgentSessionID: sessionB)
@@ -677,7 +721,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         XCTAssertEqual(result.protectedWorkspaceIDs, [current.id])
     }
 
-    func testLaterClaimClearsAFormerCarrierAndDuplicateTabIDsKeepFirstMatch() throws {
+    func testLaterClaimClearsAFormerCarrierAndDuplicateTabIDsKeepFirstMatch() async throws {
         let session = UUID()
         var first = ComposeTabState(activeAgentSessionID: session)
         first.name = "Protected first"
@@ -704,7 +748,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(result.workspaces.first).composeTabs, [clearedFirst, duplicate, second])
     }
 
-    func testLargeSidebarOverlayKeepsAllProtectedPayloadsAndUnrelatedStashedTabs() throws {
+    func testLargeSidebarOverlayKeepsAllProtectedPayloadsAndUnrelatedStashedTabs() async throws {
         let tabs = (0 ..< 1500).map { index in
             ComposeTabState(name: "Protected \(index)", isPinned: true, activeAgentSessionID: UUID(), promptText: "Local payload \(index)")
         }
@@ -743,7 +787,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         #endif
     }
 
-    func testHostContextCommitProjectsThroughOnlyWhenCanonicalShowsExactlyThatCommit() throws {
+    func testHostContextCommitProjectsThroughOnlyWhenCanonicalShowsExactlyThatCommit() async throws {
         let session = UUID()
         let local = ComposeTabState(name: "Manual title", activeAgentSessionID: session, promptText: "Window payload")
         let current = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [local], activeComposeTabID: local.id)
@@ -794,7 +838,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         XCTAssertTrue(rejected.adoptedHostContextCommitIDs.isEmpty)
     }
 
-    func testHostSelectionAndDefaultRenameCanBeProjectedTogetherInEitherOrder() throws {
+    func testHostSelectionAndDefaultRenameCanBeProjectedTogetherInEitherOrder() async throws {
         let local = ComposeTabState(name: "T1", activeAgentSessionID: UUID())
         let selection = StoredSelection(selectedPaths: ["/repo/Discovery.swift"])
         for renamedFirst in [true, false] {
@@ -831,7 +875,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         }
     }
 
-    func testHostContextAdoptsOnlyFieldsTheWindowHasNotChanged() {
+    nonisolated func testHostContextAdoptsOnlyFieldsTheWindowHasNotChanged() {
         let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
         var updated = original
         updated.selection = StoredSelection(selectedPaths: ["/repo/Host.swift"])
@@ -853,7 +897,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         XCTAssertEqual(promptOnly, updated)
     }
 
-    func testRejectedOverlappingHostWriteCannotRetireASuccessfulCommit() {
+    nonisolated func testRejectedOverlappingHostWriteCannotRetireASuccessfulCommit() {
         let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
         var saved = original
         saved.promptText = "Saved"
@@ -879,7 +923,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         XCTAssertTrue(writes.isEmpty)
     }
 
-    func testConsecutiveHostProjectionsCanArriveBeforeOrAfterCompletion() throws {
+    nonisolated func testConsecutiveHostProjectionsCanArriveBeforeOrAfterCompletion() throws {
         let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
         var first = original
         first.promptText = "First"

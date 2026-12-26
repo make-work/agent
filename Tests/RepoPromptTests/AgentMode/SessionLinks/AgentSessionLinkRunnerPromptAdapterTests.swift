@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -13,20 +14,20 @@ import XCTest
 /// Assertions read the `AgentMessage` that actually crossed `streamAgentMessage`, so a regression
 /// that stops composing, composes at the wrong point, or mutates the wrong channel is caught at the
 /// provider boundary rather than in a re-implementation of it.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     private var harnesses: [AgentSessionLinkRunnerHarness] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
         harnesses.removeAll()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func makeHarness(
         provider: AgentSessionLinkCapturingHeadlessProvider,
         stubSystemPrompt: String = "BASE INSTRUCTIONS"
-    ) -> AgentSessionLinkRunnerHarness {
-        let harness = AgentSessionLinkRunnerHarness(
+    ) async -> AgentSessionLinkRunnerHarness {
+        let harness = await AgentSessionLinkRunnerHarness(
             stubSystemPrompt: stubSystemPrompt,
             headlessProviderFactory: { _, _ in provider }
         )
@@ -64,18 +65,23 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testHeadlessRunnerPostStartBudgetGuardBlocksProviderProofFlipAndAllowsPaidControl() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run { GlobalSettingsStore.shared.automaticLinkTurnLimit() }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         for isPaid in [false, true] {
-            settings.setAutomaticLinkTurnLimit(0, commit: false)
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            }
             let provider = AgentSessionLinkCapturingHeadlessProvider()
-            let harness = makeHarness(provider: provider)
-            let session = try harness.makeBoundSession(agent: .claudeCode)
+            let harness = await makeHarness(provider: provider)
+            let session = try await harness.makeBoundSession(agent: .claudeCode)
             let dispatchID: String?
             if isPaid {
                 let id = "headless:paid:\(UUID().uuidString)"
@@ -92,7 +98,9 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
             var proofReached = false
             harness.beforeProviderInputProof = {
                 proofReached = true
-                settings.setAutomaticLinkTurnLimit(1, commit: false)
+                await MainActor.run {
+                    _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+                }
             }
             await startRun(harness, session: session, message: "Headless post-start check", startOutcome: recorder)
             XCTAssertTrue(proofReached)
@@ -105,8 +113,8 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     func testHeadlessCanonicalResourcesRemainCurrentThroughFinalProviderProof() async throws {
         for change in ["current", "resourceAdmission", "resourceProof", "stopProof"] {
             let provider = AgentSessionLinkCapturingHeadlessProvider()
-            let harness = makeHarness(provider: provider)
-            let session = try harness.makeBoundSession(agent: .claudeCode)
+            let harness = await makeHarness(provider: provider)
+            let session = try await harness.makeBoundSession(agent: .claudeCode)
             let command = try harness.startCommand(for: session)
             var resourcesCurrent = true
             var validations = 0
@@ -145,7 +153,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
                 },
                 onDispose: { await disposal.enterAndWait() }
             )
-            let harness = makeHarness(provider: provider)
+            let harness = await makeHarness(provider: provider)
             let session = harness.makeSession(agent: .openCode)
             let barrier = AgentRunTerminalCommitBarrier()
             let runner = HeadlessAgentModeRunner(hooks: harness.hooks, terminalCommitBarrier: barrier)
@@ -170,7 +178,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
             XCTAssertTrue(terminalReceipt.ownerships.contains(ownership))
             var waiterEntered = false
             var waiterCompleted = false
-            let waiter = Task { @MainActor in
+            let waiter = Task { @AgentSessionActor in
                 waiterEntered = true
                 await terminalReceipt.waitForCompletion()
                 waiterCompleted = true
@@ -210,7 +218,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     func testLocalInputHeadlessAcceptanceAndRetainedTransportFailureSettleExactProducerOnce() async {
         for failures in [0, 1] {
             let provider = AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: failures)
-            let harness = makeHarness(provider: provider)
+            let harness = await makeHarness(provider: provider)
             let session = harness.makeSession(agent: .openCode)
             let item = AgentChatItem.user("Local retained row", sequenceIndex: 0)
             session.appendItem(item)
@@ -228,11 +236,11 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 
     func testLocalInputRealAuthorityHeadlessTransportConsumesEvenWhenStreamCreationThrows() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1)
-        let harness = makeHarness(provider: provider)
-        let session = try harness.makeBoundSession(agent: .openCode)
+        let harness = await makeHarness(provider: provider)
+        let session = try await harness.makeBoundSession(agent: .openCode)
         let input = try await AgentSessionLinkTransportLocalInputFixture.install(on: harness.host, session: session)
         harness.localInputFixture = input
-        addTeardownBlock { @MainActor in await input.cleanup() }
+        addTeardownBlock { @AgentSessionActor in await input.cleanup() }
         await input.correction("HEADLESS-AUTHORITY-CORRECTION")
         await startRun(harness, session: session, message: "existing headless task")
         let firstMessages = await provider.messages
@@ -253,7 +261,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 
     func testStreamCreationCarriesExactlyOneSupplementThenGoesQuiet() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider()
-        let harness = makeHarness(provider: provider)
+        let harness = await makeHarness(provider: provider)
         harness.publishInventory(revision: 1, targetCount: 2)
         let session = harness.makeSession(agent: .openCode)
 
@@ -283,7 +291,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 
     func testHeadlessAutoWakeWithUnavailableRequiredBatchMakesNoProviderCall() async {
         let provider = AgentSessionLinkCapturingHeadlessProvider()
-        let harness = makeHarness(provider: provider)
+        let harness = await makeHarness(provider: provider)
         harness.publishInventory(revision: 1, targetCount: 1)
         harness.forcedAutoWakeID = UUID()
         harness.passiveNotices = nil
@@ -301,7 +309,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 
     func testStreamCreationFailureLeavesTheClaimPendingForTheNextTurn() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1)
-        let harness = makeHarness(provider: provider)
+        let harness = await makeHarness(provider: provider)
         harness.publishInventory(revision: 1, targetCount: 1)
         let session = harness.makeSession(agent: .openCode)
 
@@ -341,7 +349,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     func testFrozenQuietHintWithdrawalChangesActualProviderBytesWithoutBlockingOrdinaryDelivery() async throws {
         for withdrawSupport in [false, true] {
             let provider = AgentSessionLinkCapturingHeadlessProvider()
-            let harness = makeHarness(provider: provider)
+            let harness = await makeHarness(provider: provider)
             harness.publishInventory(revision: 1, targetCount: 1)
             harness.promptEpoch = .init(endpoint: harness.promptEpoch.endpoint, allowsSupplement: true, providerContext: .claudeCode)
             let wakeID = UUID()
@@ -373,7 +381,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 
     func testMembershipChangeDuringLeaseInitializationIsReflectedAtDispatch() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider()
-        let harness = makeHarness(provider: provider)
+        let harness = await makeHarness(provider: provider)
         harness.publishInventory(revision: 1, targetCount: 1)
         let session = harness.makeSession(agent: .openCode)
 
@@ -382,7 +390,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
         // Composing before that hop would ship revision 1; composing after it ships revision 2.
         harness.onHeadlessMessageBuilt = { [weak harness] in
             harness?.onHeadlessMessageBuilt = nil
-            Task { @MainActor in harness?.publishInventory(revision: 2, targetCount: 5) }
+            Task { @AgentSessionActor in harness?.publishInventory(revision: 2, targetCount: 5) }
         }
 
         await startRun(harness, session: session, message: "headless turn")
@@ -404,7 +412,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 
     func testLastLinkRevocationDeliversOneClosingNoticeThenSilence() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider()
-        let harness = makeHarness(provider: provider)
+        let harness = await makeHarness(provider: provider)
         harness.publishInventory(revision: 1, targetCount: 1)
         let session = harness.makeSession(agent: .openCode)
 
@@ -437,7 +445,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     func testClaudeCompatibleNativeSystemModeLeavesSystemPromptUntouched() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider()
         // `nativeSystemPrompt` delivery: base instructions ride the system channel.
-        let harness = makeHarness(provider: provider, stubSystemPrompt: "CLAUDE BASE INSTRUCTIONS")
+        let harness = await makeHarness(provider: provider, stubSystemPrompt: "CLAUDE BASE INSTRUCTIONS")
         harness.publishInventory(revision: 1, targetCount: 1)
         let session = harness.makeSession(agent: .openCode)
 
@@ -456,7 +464,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
     func testGenericHeadlessEmptySystemModeLeavesSystemPromptUntouched() async throws {
         let provider = AgentSessionLinkCapturingHeadlessProvider()
         // `userMessageXML`-with-empty-system delivery: nothing may appear in the system channel.
-        let harness = makeHarness(provider: provider, stubSystemPrompt: "")
+        let harness = await makeHarness(provider: provider, stubSystemPrompt: "")
         harness.publishInventory(revision: 1, targetCount: 1)
         let session = harness.makeSession(agent: .openCode)
 
@@ -485,18 +493,18 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
 ///
 /// Capture happens in the provider's `buildPromptBlocks`, which the controller invokes inside
 /// `prompt`, so every assertion reads the message that actually reached `controller.prompt`.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     private var harnesses: [AgentSessionLinkRunnerHarness] = []
     private var temporaryURLs: [URL] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
         harnesses.removeAll()
         for url in temporaryURLs {
             try? FileManager.default.removeItem(at: url)
         }
         temporaryURLs.removeAll()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private struct Fixture {
@@ -519,7 +527,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         agentKind: AgentProviderKind = .openCode,
         providerID: ACPProviderID = .openCode,
         failPromptsContaining: String? = nil
-    ) throws -> Fixture {
+    ) async throws -> Fixture {
         let workspace = try makeTemporaryDirectory()
         let scriptURL = try AgentSessionLinkACPServerScript.write(to: workspace)
         var environment: [String: String] = [:]
@@ -531,13 +539,13 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             commandPath: scriptURL.path,
             environment: environment
         )
-        let harness = AgentSessionLinkRunnerHarness(
+        let harness = await AgentSessionLinkRunnerHarness(
             headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
             acpProviderFactory: { _, _ in provider },
             workspacePath: workspace.path
         )
         harnesses.append(harness)
-        let session = try harness.makeBoundSession(agent: agentKind)
+        let session = try await harness.makeBoundSession(agent: agentKind)
         let request = ACPRunRequest(
             agentKind: agentKind,
             modelString: nil,
@@ -589,7 +597,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testLocalWriterRevokedDuringProofReleasesInterruptedPredecessor() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let scheduler = try AgentSessionLinkACPPromptScheduler(directory: URL(fileURLWithPath: fixture.workspacePath))
         fixture.provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath]
         let session = fixture.session
@@ -623,7 +631,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testAntigravityActiveSteeringRejectsOversizeMessageBeforeWriteAndRetainsNotice() async throws {
-        let fixture = try makeFixture(agentKind: .antigravity, providerID: .antigravity)
+        let fixture = try await makeFixture(agentKind: .antigravity, providerID: .antigravity)
         let log = URL(fileURLWithPath: fixture.workspacePath).appendingPathComponent("prompts.jsonl")
         fixture.provider.environment = ["ACP_OVERLAP_FIRST_PROMPT": "hold", "ACP_PROMPT_LOG": log.path]
         let session = fixture.session
@@ -643,8 +651,9 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         }
         let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
         let note = "parked continuation after oversized steering"
+        let activeWorkspaceID = await MainActor.run { fixture.harness.host.workspaceManager?.activeWorkspaceID }
         let owner = try AgentSelfCompactOwner(
-            windowID: 1, workspaceID: XCTUnwrap(fixture.harness.host.workspaceManager?.activeWorkspaceID),
+            windowID: 1, workspaceID: XCTUnwrap(activeWorkspaceID),
             tabID: session.tabID, sessionID: binding.sessionID, persistentBindingGeneration: binding.generation,
             bindingTransitionGeneration: session.bindingTransitionGeneration,
             runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID)
@@ -713,7 +722,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testAntigravityOrdinarySendOverBudgetWithOverseerMessageFailsWithoutHandoverRecoveryOrReceipt() async throws {
-        let fixture = try makeFixture(agentKind: .antigravity, providerID: .antigravity)
+        let fixture = try await makeFixture(agentKind: .antigravity, providerID: .antigravity)
         enqueueOverseerMessage(in: fixture)
 
         // Exceeds Antigravity's 192,000-byte ceiling on an ordinary send (no provider switch staged).
@@ -757,7 +766,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
 
     func testLocalInputACPFreshAndReusedAcceptanceOrRetainedFailureCloseProducer() async throws {
         for fails in [false, true] {
-            let fixture = try makeFixture(failPromptsContaining: fails ? "Retained ACP row" : nil)
+            let fixture = try await makeFixture(failPromptsContaining: fails ? "Retained ACP row" : nil)
             let session = fixture.session
             let item = AgentChatItem.user("Retained ACP row", sequenceIndex: 0)
             session.appendItem(item)
@@ -778,10 +787,10 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testLocalInputRealAuthorityACPFreshReuseAndActiveSteeringPhysicalPrompts() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let input = try await AgentSessionLinkTransportLocalInputFixture.install(on: fixture.harness.host, session: fixture.session)
         fixture.harness.localInputFixture = input
-        addTeardownBlock { @MainActor in await input.cleanup() }
+        addTeardownBlock { @AgentSessionActor in await input.cleanup() }
         await input.correction("ACP-FRESH-CORRECTION")
         await startRun(fixture, message: "existing ACP task")
         XCTAssertTrue(try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.contains("ACP-FRESH-CORRECTION"))
@@ -817,7 +826,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     // MARK: Required lane refusal
 
     func testACPAutoWakeWithUnavailableRequiredBatchMakesNoProviderCall() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         fixture.harness.forcedAutoWakeID = UUID()
         fixture.harness.passiveNotices = nil
@@ -832,7 +841,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     // MARK: Initial, reuse, follow-up
 
     func testInitialPromptCarriesExactlyOneSupplement() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 2)
 
         await startRun(fixture, message: "acp initial")
@@ -852,7 +861,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testNonThrowingPromptReturnConsumesTheRevisionExactlyOnce() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
 
         await startRun(fixture, message: "acp initial")
@@ -868,7 +877,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testReusedSessionFollowUpDeliversTheNewMembershipRevision() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         await startRun(fixture, message: "acp initial")
 
@@ -889,7 +898,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     // MARK: Composition point
 
     func testMembershipChangeAfterMessageConstructionIsReflectedAtDispatch() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         await startRun(fixture, message: "acp initial")
         XCTAssertEqual(fixture.harness.acceptedClaims.count, 1)
@@ -920,7 +929,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     // MARK: Revocation
 
     func testLastLinkRevocationDeliversOneClosingNoticeThenSilence() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         await startRun(fixture, message: "acp linked")
 
@@ -948,7 +957,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     // MARK: Active steering
 
     func testActiveSteeringPromptCarriesExactlyOneSupplement() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         await startRun(fixture, message: "acp initial")
 
@@ -982,7 +991,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     }
 
     func testActiveSteeringDropsParkedNoteWhenCompetingTabBindsDuringInterrupt() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         await startRun(fixture, message: "acp initial")
         let session = fixture.session
         let controller = try XCTUnwrap(session.acpController)
@@ -1016,9 +1025,9 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             requestID: XCTUnwrap(state.active?.id), stage: .note
         )
         let host = fixture.harness.host
-        let isCurrent: @MainActor () -> Bool = {
+        let isCurrent: @AgentSessionActor () -> Bool = {
             owner.matchesLocalBinding(session)
-                && !host.sessions.values.contains {
+                && !host.test_sessions.values.contains {
                     $0 !== session && $0.activeAgentSessionID == owner.sessionID
                 }
         }
@@ -1048,7 +1057,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         }
         await controller.test_waitForSteeringInterruptEntry()
         let competingTabID = UUID()
-        let competing = host.session(for: competingTabID)
+        let competing = await host.session(for: competingTabID)
         competing.installPersistentSessionBinding(AgentPersistentSessionBindingIdentity(
             tabID: competingTabID, sessionID: binding.sessionID
         ))
@@ -1074,7 +1083,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
     func testFailedSteerRequeuedAsFollowUpDeliversExactlyOneFragment() async throws {
         // The scripted server rejects any prompt carrying this marker, so the steering attempt fails
         // while the later follow-up (different text) succeeds.
-        let fixture = try makeFixture(failPromptsContaining: "acp steering")
+        let fixture = try await makeFixture(failPromptsContaining: "acp steering")
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         await startRun(fixture, message: "acp initial")
         XCTAssertEqual(fixture.harness.acceptedClaims.count, 1)

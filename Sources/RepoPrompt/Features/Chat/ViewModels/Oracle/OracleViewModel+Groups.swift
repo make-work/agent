@@ -188,7 +188,7 @@ extension OracleViewModel {
         )
         try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
         guard oracleBackgroundHistoryAdmissionIsOpen(workspaceID: workspaceID, groupID: selection.group?.group.id) else { throw OracleGroupClaimError.conflict }
-        if let group = selection.group, OracleBackgroundInvocationRegistry.shared.hasLiveGroup(group.group.id) { throw OracleGroupClaimError.conflict }
+        if let group = selection.group, await OracleBackgroundInvocationRegistry.shared.hasLiveGroup(group.group.id) { throw OracleGroupClaimError.conflict }
         let beginsNewConversation: Bool = switch route {
         case .start:
             true
@@ -436,7 +436,8 @@ extension OracleViewModel {
         guard input.mode == mode, input.userMessage == message else {
             throw ChatToolError.invalidParams("Frozen Oracle input does not match the requested mode and message.")
         }
-        let invocationID = backgroundJob?.provenance.invocationID ?? UUID()
+        let jobProvenance = await backgroundJob?.provenance
+        let invocationID = jobProvenance?.invocationID ?? UUID()
         let runID = tabContext?.agentModeRunID ?? invocationID
         var retainedSessions: [UUID] = []
         defer { retainedSessions.forEach { unpinSession($0) } }
@@ -507,7 +508,7 @@ extension OracleViewModel {
                             )
                         ),
                         agentSessionID: tabContext?.agentModeSessionID,
-                        backgroundExecution: backgroundJob?.provenance
+                        backgroundExecution: jobProvenance
                     ),
                     callbacks: runtimeCallbacks
                 )
@@ -540,15 +541,15 @@ extension OracleViewModel {
                             )
                         ),
                         agentSessionID: tabContext?.agentModeSessionID,
-                        backgroundExecution: backgroundJob?.provenance
+                        backgroundExecution: jobProvenance
                     ),
                     callbacks: runtimeCallbacks
                 )
             }
-            try backgroundJob?.recordPublishedTurn(completion.terminalDocument)
+            try await backgroundJob?.recordPublishedTurn(completion.terminalDocument)
             recordOracleGroupPresentation(completion.terminalDocument)
             if let turn = completion.terminalDocument.turns.last {
-                tabContext?.toolSettlement?.settled(completion.result, turn.id, reconciliationGuidance)
+                await tabContext?.toolSettlement?.settled(completion.result, turn.id, reconciliationGuidance)
             }
             return completion
         } catch {
@@ -922,23 +923,7 @@ extension OracleViewModel {
                 resolvedExecution: execution, resolvedLaneIndex: index,
                 onQueryCreated: { id in
                     onQueryCreated(id, executionProfile?.providerID)
-                    let identity = self.backgroundOracleQueryIdentity(sessionID: member.memberID.rawValue, queryID: id)
-                    query = identity
-                    do {
-                        try job.registerQuery(
-                            laneIndex: member.laneID.index,
-                            identity: identity,
-                            isCurrent: { [weak self] in self?.backgroundOracleQueryIsCurrent($0) == true },
-                            cancel: { [self] identity in
-                                await cancelAIResponse(
-                                    in: identity.sessionID,
-                                    skipPartialParseAndSave: true,
-                                    cleanupOwnerIsCurrent: { self.backgroundOracleQueryIsCurrent(identity) },
-                                    preserveGlobalRetryTask: true
-                                )
-                            }
-                        )
-                    } catch { job.cancelExecution() }
+                    query = self.backgroundOracleQueryIdentity(sessionID: member.memberID.rawValue, queryID: id)
                 },
                 onProgress: { text, reasoning in
                     partial = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
@@ -951,17 +936,18 @@ extension OracleViewModel {
             guard let response = reply["response"]?.stringValue else {
                 throw OracleLaneFailure(code: "empty_response", message: "Oracle lane returned no response.")
             }
-            job.recordLaneOutcome(.completed, laneIndex: member.laneID.index, sequence: 1)
+            await job.recordLaneOutcome(.completed, laneIndex: member.laneID.index, sequence: 1)
             await job.joinQueryCleanup(laneIndex: member.laneID.index)
             await executionContext.emitDelta(response)
             return OracleLaneExecutionResponse(response: response, executionProfile: executionProfile)
         } catch {
-            job.cancelQuery(laneIndex: member.laneID.index)
+            await job.cancelQuery(laneIndex: member.laneID.index)
             await job.joinQueryCleanup(laneIndex: member.laneID.index)
             if let query, let response = await backgroundOracleCompletedResponse(query) {
                 return OracleLaneExecutionResponse(response: response, executionProfile: executionProfile)
             }
-            if error is CancellationError || Task.isCancelled || job.isCancellationRequested {
+            let jobCancelled = await job.isCancellationRequested
+            if error is CancellationError || Task.isCancelled || jobCancelled {
                 throw OracleLaneCancellation(partialResponse: partial, executionProfile: executionProfile)
             }
             if let failure = error as? OracleLaneFailure { throw failure }
@@ -1082,7 +1068,7 @@ extension OracleViewModel {
             expectedRevision: group.revision,
             validateDeletion: chatData.groupDeletionGuard(for: workspace)
         )
-        OracleBackgroundInvocationRegistry.shared.removeSettledGroup(group.group.id)
+        await OracleBackgroundInvocationRegistry.shared.removeSettledGroup(group.group.id)
         invalidateDeletedSnapshot.invalidate()
         // A released lane's save is an un-awaited tracked task; let it land (and record its file) before deleting files.
         if let workspaceID = session.workspaceID { await drainTrackedAutosaves(for: workspaceID) }

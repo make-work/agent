@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - Observation and serial publication
 
@@ -368,11 +369,13 @@ extension AgentSessionLinkRuntimeBridge {
         sidebarObserverIndex = nil
         guard !candidateAvailabilityNotificationPending, !isFrozenForTermination else { return }
         candidateAvailabilityNotificationPending = true
-        Task { @MainActor [weak self] in
+        Task { @AgentSessionActor [weak self] in
             guard let self else { return }
-            candidateAvailabilityNotificationPending = false
+            defer { self.candidateAvailabilityNotificationPending = false }
             guard !isFrozenForTermination else { return }
-            NotificationCenter.default.post(name: .agentSessionLinkCandidatesDidChange, object: nil)
+            await Task { @MainActor in
+                NotificationCenter.default.post(name: .agentSessionLinkCandidatesDidChange, object: nil)
+            }.value
         }
     }
 
@@ -1078,7 +1081,7 @@ extension AgentSessionLinkRuntimeBridge {
         // Queued, not inline: the settle's own publish re-signals readiness, which would nest a
         // full candidate pass on the caller's stack.
         candidatePresentationRefreshPending = true
-        Task { @MainActor [weak self] in
+        Task { @AgentSessionActor [weak self] in
             self?.performCandidatePresentationRefresh()
         }
     }
@@ -1097,7 +1100,7 @@ extension AgentSessionLinkRuntimeBridge {
 
     private func scheduleMonitorProjectionRefresh() {
         guard monitorProjectionRefreshTask == nil else { return }
-        monitorProjectionRefreshTask = Task { @MainActor [weak self] in
+        monitorProjectionRefreshTask = Task { @AgentSessionActor [weak self] in
             guard let self else { return }
             while !isFrozenForTermination,
                   !pendingMonitorTargetEndpoints.isEmpty || !pendingMonitorObserverEndpoints.isEmpty

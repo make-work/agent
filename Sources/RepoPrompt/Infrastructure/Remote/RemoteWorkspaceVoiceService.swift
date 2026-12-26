@@ -27,7 +27,7 @@ struct RemoteWorkspaceVoiceAccess {
     let workspaceID: UUID
     let name: String
     let isAuthorized: () -> Bool
-    let liveSessions: () -> [RemoteSessionSummary]
+    let liveSessions: () async throws -> [RemoteSessionSummary]
     let history: (RemoteHistoryRPCRequest) async throws -> RemoteHistoryPage
     let transcript: (UUID, RemoteTranscriptCursor?) async throws -> RemoteTranscriptPageRecord
     let dispatch: (RemoteCommandRequest, @escaping () -> Bool) async throws -> RemoteCommandResponse

@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -599,7 +600,7 @@ extension CodexNativeSessionController {
         )
     }
 
-    @MainActor func startUserTurnWithPreparedPermissions(
+    @AgentSessionActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,

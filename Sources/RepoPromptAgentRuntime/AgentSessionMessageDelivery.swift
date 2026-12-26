@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 /// Coordinates one accepted input from its source publication to the owning provider queue.
 /// The host supplies its writer and storage operations. A presenter only observes committed input.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionMessageDelivery {
     package enum Admission: Equatable {
         case queued
@@ -22,15 +23,15 @@ package final class AgentSessionMessageDelivery {
 
     /// A queue owns this receipt until it can distinguish a refusal from a possible write.
     /// Resolve before invoking recovery so a reentrant notification cannot settle twice.
-    @MainActor
+    @AgentSessionActor
     package final class Receipt {
         private var isSettled = false
-        private let restore: @MainActor (String) -> Bool
-        private let record: @MainActor (DiagnosticKind, String) -> Void
+        private let restore: @AgentSessionActor (String) -> Bool
+        private let record: @AgentSessionActor (DiagnosticKind, String) -> Void
 
         fileprivate init(
-            restore: @escaping @MainActor (String) -> Bool,
-            record: @escaping @MainActor (DiagnosticKind, String) -> Void
+            restore: @escaping @AgentSessionActor (String) -> Bool,
+            record: @escaping @AgentSessionActor (DiagnosticKind, String) -> Void
         ) {
             self.restore = restore
             self.record = record
@@ -60,8 +61,8 @@ package final class AgentSessionMessageDelivery {
     package func submit<Input>(
         publicationFailure: String,
         publish: () -> Input?,
-        restore: @escaping @MainActor (Input, String) -> Bool,
-        record: @escaping @MainActor (Input, DiagnosticKind, String) -> Void,
+        restore: @escaping @AgentSessionActor (Input, String) -> Bool,
+        record: @escaping @AgentSessionActor (Input, DiagnosticKind, String) -> Void,
         enqueue: (Input, Receipt) -> String?,
         didEnqueue: (Input) -> Void
     ) -> Admission {
@@ -80,23 +81,23 @@ package final class AgentSessionMessageDelivery {
 
     private struct PendingEffect {
         let session: ObjectIdentifier
-        let join: @MainActor () async -> Void
+        let join: @AgentSessionActor () async -> Void
     }
 
     /// Producer joins are separate from terminal and persistence joins. An input producer
     /// may await the previous turn's terminal work, so those joins must not wait on input.
     private var effects: [UUID: PendingEffect] = [:]
 
-    package init() {}
+    package nonisolated init() {}
 
     @discardableResult
     package func retain<Outcome: Sendable>(
         for session: ObjectIdentifier,
-        onSettled: @escaping @MainActor () -> Void,
-        operation: @escaping @MainActor () async -> Outcome
+        onSettled: @escaping @AgentSessionActor () -> Void,
+        operation: @escaping @AgentSessionActor () async -> Outcome
     ) -> Task<Outcome, Never> {
         let id = UUID()
-        let task = Task { @MainActor in
+        let task = Task { @AgentSessionActor in
             defer {
                 effects.removeValue(forKey: id)
                 onSettled()

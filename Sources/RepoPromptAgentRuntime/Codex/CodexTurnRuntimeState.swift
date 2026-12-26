@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
@@ -9,7 +10,7 @@ import RepoPromptDomainRuntime
 ///
 /// MainActor isolation matches the existing coordinator/session mutation order. No
 /// task is launched here and no provider, view model, or presentation is retained.
-@MainActor
+@AgentSessionActor
 package final class CodexTurnRuntimeState {
     package struct PendingAuthRetryTurn: Equatable {
         /// Overlapping sends in one run can have identical text and share a controller.
