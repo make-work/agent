@@ -398,7 +398,9 @@ extension AgentModeViewModel {
             if let movedDrafts {
                 let tabIDs = Set(movedDrafts.keys).union(typedDrafts.keys)
                 for tabID in tabIDs {
-                    let moved = movedDrafts[tabID] ?? "", typed = typedDrafts[tabID] ?? ""
+                    // Another workspace may be active by now. Its tabs say nothing about text that was moved.
+                    let cached = outgoing.w25CachedDraftText(for: tabID)
+                    let moved = movedDrafts[tabID] ?? "", typed = cached.isEmpty ? typedDrafts[tabID] ?? "" : cached
                     guard typed != moved else { continue }
                     let draft = destination.w25CachedDraftState(for: tabID)
                     storeDraftText(

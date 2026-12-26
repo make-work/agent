@@ -2334,6 +2334,39 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(moved, "X more")
         XCTAssertNil(unseen)
+
+        // The user goes on to another workspace while the text is moved. That is not the same as emptying the field.
+        try await activateVisibleLifetimeWorkspace(second, in: window)
+        let left = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(left)
+        editor().storeDraft(tabID, "ab", editor().loadDraft(tabID).restorationSequence)
+        let manager = window.workspaceManager, secondID = second.id
+        let adoptionGate = AutoWakeCatalogAuthorityGate()
+        agent.test_beforeWorkspaceSwitchAdoption = { _ in _ = await adoptionGate.requirement() }
+        let request = await manager.requestWorkspaceSwitch(to: first, reason: "draftMoveWitness", silent: true)
+        XCTAssertTrue(request.didSwitch)
+        await AgentSessionActor.run {
+            guard let session = host.scope.sessions[tabID] else { return }
+            // The move itself sends this event, so the main queue runs the block before the adoption goes on.
+            _ = host.scope.presentation.attach(session, sink: .init(
+                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+                draftChanged: { _, _ in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { manager.activeWorkspace = manager.workspace(withID: secondID) }
+                    }
+                }
+            ))
+        }
+        await adoptionGate.open()
+        try await AsyncTestWait.waitUntil("install the first workspace's host") { agent.runtimeHost === host }
+        XCTAssertEqual(manager.activeWorkspaceID, secondID, "The other workspace must be active during the move")
+        let (kept, copy) = await AgentSessionActor.run {
+            host.w25DrainPendingDraftOps()
+            left.w25DrainPendingDraftOps()
+            return (host.scope.drafts.text(for: tabID), left.scope.drafts.text(for: tabID))
+        }
+        XCTAssertEqual(kept, "X more\nab")
+        XCTAssertEqual(copy, "")
     }
 
     func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() {
