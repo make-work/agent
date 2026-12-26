@@ -83,6 +83,48 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         }
     }
 
+    func testRetainedHostReleasesSkippedWorkspaceBeforeItsNextVisit() async throws {
+        let store = AgentUnsentTextStore()
+        let a = Window(store), b = Window(store), c = Window(store), d = Window(store)
+        let workspaceA = UUID(), workspaceB = UUID(), workspaceD = UUID()
+        let tabA = UUID(), tabB = UUID(), tabC = UUID(), tabD = UUID()
+        let locateC: AgentUnsentTextStore.Locate = { @AgentSessionActor [weak self] in self?.location }
+        a.addSession(tabA, isBound: true)
+        await a.drafts.openUnsentText(in: workspaceA, workflow: { _ in nil }, locate: { nil })?.value
+
+        // A → B → C → D. B takes over while D is active, before D registers on A.
+        a.drafts.expect(tabIDs: [tabB], of: workspaceB, locate: { nil })
+        a.drafts.store(tabID: tabB, text: "for B")
+        a.drafts.expect(tabIDs: [tabC], of: workspaceID, keeping: workspaceB, locate: locateC)
+        a.drafts.store(tabID: tabC, text: "first")
+        b.drafts.write(tabID: tabB, text: a.drafts.text(for: tabB))
+        b.drafts.expect(tabIDs: [tabD], of: workspaceD, keeping: workspaceB, from: a.drafts, locate: { nil })
+        XCTAssertEqual(a.drafts.text(for: tabB), "for B", "B still needs its final editor comparison")
+        a.clearShownText(in: tabB)
+        XCTAssertNil(a.drafts.pendingTabDrafts[tabC])
+        XCTAssertEqual(b.drafts.text(for: tabB), "for B")
+
+        // D → A → C. A takes a different edit from D without having shown the first one.
+        await d.drafts.openUnsentText(in: workspaceD, workflow: { _ in nil }, locate: { nil })?.value
+        d.drafts.expect(tabIDs: [tabA], of: workspaceA, locate: { nil })
+        d.drafts.expect(tabIDs: [tabC], of: workspaceID, keeping: workspaceA, locate: locateC)
+        d.drafts.store(tabID: tabC, text: "second")
+        a.drafts.expect(tabIDs: [tabC], of: workspaceID, keeping: workspaceA, from: d.drafts, locate: locateC)
+        XCTAssertEqual(a.drafts.text(for: tabC), "second")
+        let chat = c.addSession(tabC)
+        c.drafts.write(tabID: tabC, text: a.drafts.text(for: tabC))
+        a.clearShownText(in: tabC)
+        await open(c)?.value
+        XCTAssertEqual(chat.draftText, "first\nsecond")
+        await c.save()
+        XCTAssertEqual(try saved(), [tabC: ["first\nsecond"]])
+
+        let restarted = Window(AgentUnsentTextStore())
+        let reopened = restarted.addSession(tabC)
+        await open(restarted)?.value
+        XCTAssertEqual(reopened.draftText, "first\nsecond")
+    }
+
     func testSentClearedAndDeletedTextDoesNotReturn() async throws {
         let sent = UUID(), cleared = UUID(), deleted = UUID()
         let window = Window(AgentUnsentTextStore())

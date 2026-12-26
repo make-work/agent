@@ -325,15 +325,20 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
-    /// Saves what is typed into these tabs under their own workspace, also if it can't be opened.
-    /// Text for the workspace that was being opened before stays saved there, for its next host.
-    package func expect(tabIDs: Set<UUID>, of workspaceID: UUID?, keeping installing: UUID? = nil, from previous: AgentSessionDraftRuntime? = nil, locate: @escaping AgentUnsentTextStore.Locate) {
+    /// Leave superseded input in its own workspace's store, free for the next editor to take.
+    package func releaseIncomingDrafts(except workspaceID: UUID? = nil, keeping installing: UUID?) {
         for (tabID, id) in incoming where id != workspaceID && id != installing {
             incoming[tabID] = nil
             guard pendingTabDrafts[tabID] != nil else { continue }
             pendingTabDrafts[tabID] = nil
             releaseUnsentText(tabID, in: id)
         }
+    }
+
+    /// Saves what is typed into these tabs under their own workspace, also if it can't be opened.
+    package func expect(tabIDs: Set<UUID>, of workspaceID: UUID?, keeping installing: UUID? = nil, from previous: AgentSessionDraftRuntime? = nil, locate: @escaping AgentUnsentTextStore.Locate) {
+        releaseIncomingDrafts(except: workspaceID, keeping: installing)
+        defer { previous?.releaseIncomingDrafts(keeping: installing) }
         guard let workspaceID, workspaceID != self.workspaceID else { return }
         unsentTextStore.openIfNeeded(workspaceID, locate: locate)
         tabIDs.forEach { incoming[$0] = workspaceID }

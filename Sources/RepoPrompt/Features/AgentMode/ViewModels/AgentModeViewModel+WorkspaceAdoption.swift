@@ -460,6 +460,8 @@ extension AgentModeViewModel {
             workspaceHostBinding.host = destination
             if destination !== outgoing, let waiting = workspaceManager?.activeWorkspace, waiting.id != workspace?.id {
                 expectUnsentText(of: waiting, from: outgoing)
+            } else if destination !== outgoing, workspaceAdoption?.owner != owner {
+                outgoing.w25EnqueueDraftOp { $0.scope.drafts.releaseIncomingDrafts(keeping: owner.workspaceID) }
             }
             w25_applyBootstrapSnapshot(adoptedSnapshot)
             if let movedDrafts {
