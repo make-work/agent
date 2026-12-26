@@ -282,18 +282,18 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             var observations = manager.observeAgentsMapLiveStateChanges {}
             do {
                 let cache = try XCTUnwrap(manager.agentsMapWindowCache)
-                XCTAssertTrue(cache.snapshot().contains { $0?.workspaceName == "First" })
+                XCTAssertTrue(manager.agentsMapWindowSnapshot().contains { $0?.workspaceName == "First" })
                 XCTAssertEqual(cache.refreshCount, windows.count)
-                _ = cache.snapshot()
+                _ = manager.agentsMapWindowSnapshot()
                 XCTAssertEqual(cache.refreshCount, windows.count)
                 owner.workspaces[0].name = "Second"
                 owner.workspaces[0].name = "Final"
-                XCTAssertTrue(cache.snapshot().contains { $0?.workspaceName == "Final" })
+                XCTAssertTrue(manager.agentsMapWindowSnapshot().contains { $0?.workspaceName == "Final" })
                 XCTAssertEqual(cache.refreshCount, windows.count + 1)
                 windows[1].beginClose()
-                XCTAssertFalse(cache.snapshot().contains { $0?.workspaceID == workspace.id.uuidString })
+                XCTAssertFalse(manager.agentsMapWindowSnapshot().contains { $0?.workspaceID == workspace.id.uuidString })
                 manager.unregisterWindowState(windows[1])
-                XCTAssertEqual(cache.snapshot().count, 2)
+                XCTAssertEqual(manager.agentsMapWindowSnapshot().count, 2)
             }
             observations.removeAll()
             XCTAssertNil(manager.agentsMapWindowCache)

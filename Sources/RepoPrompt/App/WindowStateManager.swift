@@ -271,7 +271,7 @@ class WindowStatesManager: ObservableObject {
     weak var agentsMapWindowCache: AgentsMapWindowCache?
 
     func observeAgentsMapWindows(_ cache: AgentsMapWindowCache) -> AnyCancellable {
-        $materializedWindows.sink { cache.replaceWindows($0) }
+        $materializedWindows.sink { [weak self] in self?.replaceAgentsMapWindows($0, in: cache) }
     }
 
     @Published private var materializedWindows: [WindowState] = [] {

@@ -487,74 +487,75 @@ extension WindowStatesManager {
 
     func captureAgentsMapLiveStateContent(observedOnly: Bool = false) async -> AgentsMapLiveStateProjection.Content? {
         guard !isTerminating, !observedOnly || agentsMapWindowCache != nil else { return nil }
-        let windows = agentsMapWindowCache?.snapshot() ?? allWindows.map { AgentsMapWindowCache.descriptor($0) }
+        let windows = agentsMapWindowSnapshot()
         return await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: windows, runtimeStore: agentRuntimeStore)
     }
 }
 
 /// The membership subscription owns this cache and its per-window observations only while enabled.
-@MainActor
 final class AgentsMapWindowCache {
-    typealias Descriptor = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor
-    private let notify: @Sendable () -> Void
-    private var observations: [ObjectIdentifier: Set<AnyCancellable>] = [:]
-    private var positions: [ObjectIdentifier: Int] = [:]
-    private var dirty: [ObjectIdentifier: WindowState] = [:]
-    private var slots: [Descriptor?] = []
+    fileprivate let notify: @Sendable () -> Void
+    fileprivate var observations: [ObjectIdentifier: Set<AnyCancellable>] = [:]
+    fileprivate var positions: [ObjectIdentifier: Int] = [:]
+    fileprivate var dirty: [ObjectIdentifier: WindowState] = [:]
+    fileprivate var slots: [AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor?] = []
     #if DEBUG
-        private(set) var refreshCount = 0
+        fileprivate(set) var refreshCount = 0
     #endif
 
     init(notify: @escaping @Sendable () -> Void) {
         self.notify = notify
     }
+}
 
-    func replaceWindows(_ windows: [WindowState]) {
-        let previous = positions
-        let oldSlots = slots
-        slots.removeAll()
-        positions.removeAll(keepingCapacity: true)
+extension WindowStatesManager {
+    func replaceAgentsMapWindows(_ windows: [WindowState], in cache: AgentsMapWindowCache) {
+        let previous = cache.positions
+        let oldSlots = cache.slots
+        cache.slots.removeAll()
+        cache.positions.removeAll(keepingCapacity: true)
         for window in windows {
             let key = ObjectIdentifier(window)
-            positions[key] = slots.count
-            slots.append(previous[key].flatMap { oldSlots[$0] })
-            guard observations[key] == nil else { continue }
-            dirty[key] = window
+            cache.positions[key] = cache.slots.count
+            cache.slots.append(previous[key].flatMap { oldSlots[$0] })
+            guard cache.observations[key] == nil else { continue }
+            cache.dirty[key] = window
             let changed = { [weak self, weak window] in
-                if let window { self?.invalidate(window) }
+                if let window { self?.invalidateAgentsMapWindow(window) }
             }
-            observations[key] = [
+            cache.observations[key] = [
                 window.workspaceManager.$workspaces.dropFirst().sink { _ in changed() },
                 window.workspaceManager.$activeWorkspaceID.dropFirst().sink { _ in changed() },
                 window.promptManager.$activeComposeTabID.dropFirst().sink { _ in changed() },
                 window.agentModeViewModel.workspaceHostBinding.sessionDescriptorChanged.sink { changed() }
             ]
         }
-        observations = observations.filter { positions[$0.key] != nil }
-        dirty = dirty.filter { positions[$0.key] != nil }
-        notify()
+        cache.observations = cache.observations.filter { cache.positions[$0.key] != nil }
+        cache.dirty = cache.dirty.filter { cache.positions[$0.key] != nil }
+        cache.notify()
     }
 
-    func invalidate(_ window: WindowState) {
+    func invalidateAgentsMapWindow(_ window: WindowState) {
         let key = ObjectIdentifier(window)
-        guard positions[key] != nil, dirty[key] == nil else { return }
-        dirty[key] = window
-        notify()
+        guard let cache = agentsMapWindowCache, cache.positions[key] != nil, cache.dirty[key] == nil else { return }
+        cache.dirty[key] = window
+        cache.notify()
     }
 
-    func snapshot() -> [Descriptor?] {
-        for (key, window) in dirty {
-            guard let offset = positions[key] else { continue }
-            slots[offset] = Self.descriptor(window)
+    func agentsMapWindowSnapshot() -> [AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor?] {
+        guard let cache = agentsMapWindowCache else { return allWindows.map { agentsMapDescriptor($0) } }
+        for (key, window) in cache.dirty {
+            guard let offset = cache.positions[key] else { continue }
+            cache.slots[offset] = agentsMapDescriptor(window)
             #if DEBUG
-                refreshCount += 1
+                cache.refreshCount += 1
             #endif
         }
-        dirty.removeAll(keepingCapacity: true)
-        return slots
+        cache.dirty.removeAll(keepingCapacity: true)
+        return cache.slots
     }
 
-    static func descriptor(_ window: WindowState) -> Descriptor? {
+    private func agentsMapDescriptor(_ window: WindowState) -> AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor? {
         guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace else { return nil }
         // Capture copy-on-write snapshots. Only the session actor knows which rows will be emitted.
         let workspaceIndex = window.workspaceManager.workspaceIndexMap[workspace.id]
@@ -566,7 +567,7 @@ final class AgentsMapWindowCache {
         }
         let vm = window.agentModeViewModel
         let index = vm.ownerValidatedSessionIndex
-        return Descriptor(
+        return .init(
             scope: vm.runtimeSessionStore,
             workspaceID: workspace.id,
             workspaceName: workspace.name,
