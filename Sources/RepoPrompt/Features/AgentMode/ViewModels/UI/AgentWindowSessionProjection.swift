@@ -458,7 +458,8 @@ final class AgentWindowSessionProjection: Identifiable {
             expectedSessionID: identity.sessionID,
             in: destination
         )
-        return true
+        return !destination.isAwaitingWorkspaceAdoption
+            && destination.runtimeHost.w25_cachedTabSnapshot(for: tabID)?.writerIdentity == identity
     }
 
     private func handleSnapshotUpdated(_ snapshot: AgentRunningSessionTranscript.Snapshot) {
