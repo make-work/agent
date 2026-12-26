@@ -146,6 +146,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         let fixture = try await makeFixture()
         let vm = fixture.viewModel
         let host = vm.runtimeHost
+        let scopeID = await host.scope.id
         let earlier = await host.w25_bootstrapSnapshot()
         let tabID = UUID()
         let sessionID = UUID()
@@ -159,12 +160,12 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         defer { vm.removeRuntimeSession(tabID: tabID) }
         vm.w25_applyBootstrapSnapshot(earlier)
         XCTAssertTrue(vm.sessions[tabID] === session)
-        XCTAssertEqual(AgentModeViewModel.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID, host.scope.id)
+        XCTAssertEqual(AgentModeViewModel.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID, scopeID)
 
         let other = try await makeFixture()
         let foreign = await other.viewModel.runtimeHost.w25_bootstrapSnapshot()
         vm.w25_applyBootstrapSnapshot(foreign)
-        XCTAssertEqual(vm.w25_runtimeScopeID, host.scope.id)
+        XCTAssertEqual(vm.w25_runtimeScopeID, scopeID)
         XCTAssertTrue(vm.sessions[tabID] === session)
         XCTAssertNil(vm.sessions[other.tabID])
     }
