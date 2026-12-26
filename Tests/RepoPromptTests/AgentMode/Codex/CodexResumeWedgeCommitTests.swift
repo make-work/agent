@@ -1128,8 +1128,29 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await assertCodexSwitchStartup(.rejected)
     }
 
-    func testCodexSwitchStartupTimeoutKeepsDeliveryUnconfirmed() async throws {
-        try await assertCodexSwitchStartup(.timeout)
+    func testCodexSwitchStartupTimeoutReturnsUnsentMessage() async throws {
+        try await assertCodexSwitchStartup(.timeout, reload: true)
+    }
+
+    func testFreshThreadTimeoutKeepsFirstMessageInComposer() async throws {
+        let fixture = try await makeCanonicalSwitchSubmissionFixture(plans: [[.startTimeout]], authRecovery: MonitorStubCodexAuthRecovery())
+        let vm = fixture.viewModel
+        let session = fixture.session
+        await MainActor.run { fixture.workspaceManager.promptViewModel.apiSettingsViewModel?.isCodexConnected = true }
+        session.selectedAgent = .codexExec
+        session.selectedModelRaw = AgentModel.gpt61SolMedium.rawValue
+        let text = "Keep this unsent"
+        vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in })
+        let claim = try await claimLocalComposerTurn(text, session: session, viewModel: vm, presented: true)
+        let result = await vm.executePresentedComposerSubmitAttempt(text: text, claim: claim)
+        XCTAssertEqual(result, .submitted)
+        try await AsyncTestWait.waitUntil("fresh start times out before the first turn") {
+            session.agentTask == nil && session.items.contains { $0.kind == .error && $0.text.contains("timed out") }
+        }
+        XCTAssertEqual(fixture.factory.controllers.map(\.startedTurnCount), [0])
+        XCTAssertEqual(session.draftText, text)
+        XCTAssertFalse(session.items.contains { $0.kind == .user })
+        XCTAssertTrue(session.items.contains { $0.text.contains("No message was sent") })
     }
 
     func testCodexSwitchRejectionCannotCrossStop() async throws {
@@ -1403,7 +1424,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(session.draftText, text)
             return
         }
-        guard losesRoute || [.rejected, .rejectedReplacement, .guidance, .routeUnavailable].contains(scenario) else {
+        guard losesRoute || [.rejected, .timeout, .rejectedReplacement, .guidance, .routeUnavailable].contains(scenario) else {
             XCTAssertNil(saveRecorder.readySave)
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
             XCTAssertTrue(session.items.contains { $0.id == rejectedID })

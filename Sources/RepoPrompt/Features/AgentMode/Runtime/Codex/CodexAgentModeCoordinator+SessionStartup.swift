@@ -1741,6 +1741,20 @@ extension CodexAgentModeCoordinator {
             if resumeTimeoutCount == nil {
                 resetCodexResumeTimeoutState(for: session)
             }
+            // Only turn/start carries the message. Return it before invalidation clears the
+            // controller generation and run identity used to prove ownership.
+            var threadTimeoutMessage: String?
+            if existingRef == nil, isControlPlaneTimeout,
+               case let CodexAppServerClient.ClientError.requestFailed(failure) = startupError,
+               failure.method == "thread/start"
+            {
+                let message = "Codex native start failed: \(failure.message). No message was sent."
+                threadTimeoutMessage = message
+                if let handoverStartup {
+                    await handoverStartup.reject(message)
+                    guard ownsFailedStart(), providerLaunchInput?.isCurrent(for: session) != false else { return }
+                }
+            }
             let invalidatedTimedOutController = (isControlPlaneTimeout || isOversizedResume)
                 ? invalidateCodexControllerForReconnect(
                     session: session,
@@ -1760,7 +1774,9 @@ extension CodexAgentModeCoordinator {
                     session.codexNativeStartupDisposition = .resumeTimedOut
                 }
                 let failureMessage: String
-                if attemptedResume, isControlPlaneTimeout {
+                if let threadTimeoutMessage {
+                    failureMessage = threadTimeoutMessage
+                } else if attemptedResume, isControlPlaneTimeout {
                     failureMessage = Self.resumeTimeoutFailureMessage(error: effectiveError, consecutiveTimeouts: resumeTimeoutCount ?? 1)
                 } else if freshStartFallbackFailure != nil, isControlPlaneTimeout {
                     let detail: String = if case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError {
