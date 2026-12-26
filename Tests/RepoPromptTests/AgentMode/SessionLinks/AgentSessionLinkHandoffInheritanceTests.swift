@@ -5253,8 +5253,107 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             try await verifyRunnerRefusal(.openCode, queued: true, refusesStartSlot: true)
         }
 
+        func testTypedHandoverMessageComesBackSendableWhenItsStartIsRefused() async throws {
+            try await verifyRunnerRefusal(.openCode, queued: false, typed: true, refusesStartSlot: true)
+            try await verifyRunnerRefusal(.claudeCode, queued: false, typed: true, refusesStartSlot: true)
+            try await verifyRunnerRefusal(.codexExec, queued: false, typed: true)
+        }
+
+        /// A wake has no message of its own, so nothing but the handover can go back.
+        func testIdleWakeWithRefusedStartSlotLeavesHandoverForTheNextMessage() async throws {
+            for periodic in [false, true] {
+                var refusals = 0
+                try await withFixture(rejectRunner: { _ in refusals += 1 }, refusesStartSlot: true) { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    try await installLinkedSwitch(fixture)
+                    var lastSave: AgentSession?
+                    vm.test_setAgentSessionSaver { saved, _, _ in
+                        lastSave = saved
+                        return fixture.rootURL.appendingPathComponent("refused-wake.json")
+                    }
+                    let (original, rows, endpoint) = try await AgentSessionActor.run {
+                        session.installRunID(UUID())
+                        let endpoint = try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                        return (session.pendingHandoff, session.items.count(where: { $0.kind == .user }), endpoint)
+                    }
+                    if periodic {
+                        await onSessionActor {
+                            vm.test_linkExecution.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+                            session.oversight.periodicIdleWakeEnabled = true
+                            session.oversight.periodicIdleWakeAllowsStandalone = true
+                            let attempt = AgentSessionLinkAutoWakeAttempt(
+                                wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                                wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                                physicalOutcome: .notAttempted, phase: .scheduled, task: nil,
+                                stopFence: .init(session: session)
+                            )
+                            session.oversight.pendingAutoWake = attempt
+                            await vm.test_linkExecution.agentSessionLinkRunPeriodicAttempt(attempt, session: session)
+                            session.oversight.periodicIdleWakeEnabled = false
+                        }
+                    } else {
+                        try await publishSwitchWake(fixture, endpoint: endpoint)
+                    }
+                    try await AsyncTestWait.waitUntil("refused wake settled", timeout: 10) {
+                        guard refusals > 0 else { return false }
+                        return await AgentSessionActor.run {
+                            guard session.activeRunOwnership == nil, session.oversight.pendingAutoWake == nil else { return false }
+                            session.oversight.autoWakeOnUpdates = false
+                            return true
+                        }
+                    }
+                    try await AsyncTestWait.waitUntil("ready handover saved", timeout: 10) {
+                        lastSave?.pendingHandoffProviderSwitchDelivery == .ready
+                    }
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(session.pendingHandoff, original)
+                        XCTAssertEqual(session.items.count(where: { $0.kind == .user }), rows)
+                    }
+                    var starts: [String] = []
+                    vm.test_providerSwitchStart = { _, user, _ in await MainActor.run { starts.append(user) } }
+                    vm.storeDraftText(for: session.tabID, "continue locally")
+                    let claim = try await composerClaim(fixture, text: "continue locally")
+                    let result = await vm.executeComposerSubmitAttempt(text: "continue locally", claim: claim)
+                    XCTAssertEqual(result, .submitted)
+                    try await AsyncTestWait.waitUntil("message after refused wake") { !starts.isEmpty }
+                    let payload = try XCTUnwrap(original.payload)
+                    XCTAssertEqual(starts, [payload + "\n\ncontinue locally"])
+                }
+            }
+        }
+
+        func testOnlyAHandoverNoProviderClaimedBecomesReadyAgain() async throws {
+            for claimed in [false, true] {
+                try await withFixture { fixture in
+                    let session = fixture.sourceSession
+                    try await installLinkedSwitch(fixture)
+                    let preparation = try await switchPreparation(fixture)
+                    fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("claim.json") }
+                    await onSessionActor {
+                        let links = fixture.viewModel.test_linkExecution
+                        let messages = await links.prepareProviderSwitchHandoverForSend(preparation, session: session, stopFence: .init(session: session))
+                        XCTAssertNotNil(messages)
+                        let runID = UUID()
+                        session.installRunID(runID)
+                        let ownership = session.beginRunAttempt(source: "test.switch.claim")
+                        if claimed {
+                            XCTAssertTrue(links.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: .headlessRun(runID: runID)))
+                        }
+                        XCTAssertFalse(session.restoreUnclaimedProviderSwitch(endedAttempt: nil), "Another start cannot restore it")
+                        XCTAssertTrue(session.endRunAttempt(ifCurrent: ownership, source: "test.switch.claim"))
+                        XCTAssertEqual(session.restoreUnclaimedProviderSwitch(endedAttempt: ownership), !claimed)
+                        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, claimed ? .sending : .ready)
+                        XCTAssertEqual(session.pendingHandoff.payload, preparation.handoff.payload)
+                    }
+                }
+            }
+        }
+
         /// The runner accepts the start before it asks for its start slot, which fails when the server cannot be enabled.
-        private func verifyRunnerRefusal(_ agent: AgentProviderKind, queued: Bool, refusesStartSlot: Bool = false) async throws {
+        private func verifyRunnerRefusal(
+            _ agent: AgentProviderKind, queued: Bool, typed: Bool = false, refusesStartSlot: Bool = false
+        ) async throws {
             var refusals: [AgentProviderKind] = []
             try await withFixture(rejectRunner: { refusals.append($0) }, refusesStartSlot: refusesStartSlot) { fixture in
                 let vm = fixture.viewModel
@@ -5280,6 +5379,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await AsyncTestWait.waitUntil("queued attempt settled") {
                         await AgentSessionActor.run { !session.hasDirectFollowUps }
                     }
+                } else if typed {
+                    vm.storeDraftText(for: session.tabID, text)
+                    let claim = try await composerClaim(fixture, text: text)
+                    let result = await vm.executeComposerSubmitAttempt(text: text, claim: claim)
+                    XCTAssertEqual(result, .submitted)
+                    try await AsyncTestWait.waitUntil("typed message back in the composer and saved", timeout: 10) {
+                        guard let lastSave, lastSave.pendingHandoffProviderSwitchDelivery == .ready,
+                              lastSave.transcript?.turns.contains(where: { $0.request?.text == text }) != true,
+                              !refusals.isEmpty else { return false }
+                        return await AgentSessionActor.run {
+                            session.draftText == text && session.activeComposerSubmitAttempt == nil && session.activeRunOwnership == nil
+                        }
+                    }
                 } else {
                     let result = try await linkedSend(fixture, message: text)
                     XCTAssertEqual(result, .blocked(.targetBusy))
@@ -5294,12 +5406,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertNil(session.activeComposerSubmitAttempt)
                     XCTAssertEqual(session.pendingHandoff, original)
                     XCTAssertFalse(session.items.contains { $0.text == text })
-                    if queued { XCTAssertEqual(session.draftText, text) }
+                    if queued || typed { XCTAssertEqual(session.draftText, text) }
                 }
                 // Only the next local turn may bypass transport.
                 var starts: [String] = []
                 vm.test_providerSwitchStart = { _, user, _ in await MainActor.run { starts.append(user) } }
-                let local = queued ? text : "continue locally"
+                let local = queued || typed ? text : "continue locally"
                 vm.storeDraftText(for: session.tabID, local)
                 let claim = try await composerClaim(fixture, text: local)
                 let result = await vm.executeComposerSubmitAttempt(text: local, claim: claim)

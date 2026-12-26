@@ -307,6 +307,7 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.bindingObservation.updateBindings(session)
             }
             if carriesSwitchHandover {
+                startOutcome?.handoverDidNotFit = true
                 let recover = startOutcome?.recoverUnwrittenProviderSwitch
                 startOutcome?.recoverUnwrittenProviderSwitch = nil
                 if let recover {

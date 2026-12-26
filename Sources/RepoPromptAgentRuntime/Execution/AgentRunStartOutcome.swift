@@ -434,6 +434,8 @@ package final class AgentRunStartOutcomeRecorder {
     /// marking the row as composer input to the composer, which can only remove an unchanged row.
     package var returnsUnsentMessage = false
     package var recoverUnwrittenProviderSwitch: (@AgentSessionActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+    /// The provider's size limit refused the prompt that carried a handover.
+    package var handoverDidNotFit = false
     package var recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String) async -> Void)?
 
     package let allowsStartup: () -> Bool
