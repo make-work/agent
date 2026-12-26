@@ -97,7 +97,7 @@ actor MCPService: Sendable {
         }
     }
 
-    private var dashboardSubscribers: [UUID: AsyncStream<DashboardSnapshot>.Continuation] = [:]
+    private var dashboardSubscribers: [UUID: (continuation: AsyncStream<DashboardSnapshot>.Continuation, needsInitial: Bool)] = [:]
     private var lastDashboard: DashboardSnapshot?
     private var dashboardRefresh: Task<Void, Never>?
     private var dashboardDirty = false
@@ -105,20 +105,19 @@ actor MCPService: Sendable {
     func subscribeToDashboardUpdates() -> (id: UUID, stream: AsyncStream<DashboardSnapshot>) {
         let id = UUID()
         let (stream, continuation) = AsyncStream<DashboardSnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        dashboardSubscribers[id] = continuation
-        if let lastDashboard {
-            continuation.yield(lastDashboard)
-        } else if dashboardRefresh == nil {
-            notifyDashboardUpdate()
-        }
+        dashboardSubscribers[id] = (continuation, true)
+        refreshDashboardIfIdle()
         return (id, stream)
+    }
+
+    /// An open status view needs current idle times. A read already underway can serve it too.
+    func refreshDashboardIfIdle() {
+        if dashboardRefresh == nil { notifyDashboardUpdate() }
     }
 
     /// Unsubscribes from dashboard updates
     func unsubscribeFromDashboardUpdates(id: UUID) {
-        if let cont = dashboardSubscribers.removeValue(forKey: id) {
-            cont.finish()
-        }
+        dashboardSubscribers.removeValue(forKey: id)?.continuation.finish()
         if dashboardSubscribers.isEmpty {
             lastDashboard = nil
             dashboardRefresh?.cancel()
@@ -455,7 +454,6 @@ actor MCPService: Sendable {
         let lastToolCallAt: Date?
         let totalToolCalls: Int
         let idleSeconds: TimeInterval?
-        let hasInFlightCalls: Bool
         let activeToolScope: ConnectionDashboardActiveToolScope?
         let activeToolScopes: [ConnectionDashboardActiveToolScope]
         var activeToolScopeCount: Int {
@@ -543,7 +541,6 @@ actor MCPService: Sendable {
                 lastToolCallAt: $0.lastToolCallAt,
                 totalToolCalls: $0.totalToolCalls,
                 idleSeconds: $0.idleSeconds?.rounded(.down),
-                hasInFlightCalls: $0.hasInFlightCalls,
                 activeToolScope: $0.activeToolScope,
                 activeToolScopes: $0.activeToolScopes,
                 sessionKey: $0.sessionKey
@@ -607,9 +604,12 @@ actor MCPService: Sendable {
                 #if DEBUG
                     dashboardReads += 1
                 #endif
-                guard next != lastDashboard else { continue }
+                let changed = next != lastDashboard
                 lastDashboard = next
-                for subscriber in dashboardSubscribers.values { subscriber.yield(next) }
+                for (id, subscriber) in dashboardSubscribers where changed || subscriber.needsInitial {
+                    if subscriber.needsInitial { dashboardSubscribers[id]?.needsInitial = false }
+                    subscriber.continuation.yield(next)
+                }
             }
             if !Task.isCancelled { dashboardRefresh = nil }
         }

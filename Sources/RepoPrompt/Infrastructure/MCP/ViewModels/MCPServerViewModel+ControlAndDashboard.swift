@@ -613,7 +613,9 @@ extension MCPServerViewModel {
 
     func setDashboardUpdatesVisible(_ visible: Bool, consumer: DashboardConsumer) {
         if visible {
-            dashboardConsumers.insert(consumer)
+            if dashboardConsumers.insert(consumer).inserted, dashboardSubscriptionID != nil {
+                Task { [service] in await service.refreshDashboardIfIdle() }
+            }
         } else {
             dashboardConsumers.remove(consumer)
         }

@@ -5225,6 +5225,31 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             await exercise(MCPService(controller: ServerController(), hostBootstrapOperation: {}))
         }
 
+        func testLateDashboardSubscribersShareOneFreshReadWithoutRepublishingEqualState() async {
+            func exercise(_ service: isolated MCPService) async {
+                let original = service.subscribeToDashboardUpdates()
+                let initial = await service.dashboardReadCountForTesting()
+                var reader = original.stream.makeAsyncIterator()
+                let first = await reader.next()
+                XCTAssertNotNil(first)
+
+                let late = (0 ..< 35).map { _ in service.subscribeToDashboardUpdates() }
+                let reads = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(reads, initial + 1)
+                service.unsubscribeFromDashboardUpdates(id: original.id)
+                let duplicate = await reader.next()
+                XCTAssertNil(duplicate)
+                for subscriber in late {
+                    service.unsubscribeFromDashboardUpdates(id: subscriber.id)
+                    var iterator = subscriber.stream.makeAsyncIterator()
+                    let seed = await iterator.next()
+                    XCTAssertEqual(seed, first)
+                }
+            }
+            let controller = ServerController(networkManager: ServerNetworkManager(), installNetworkCallbacks: false)
+            await exercise(MCPService(controller: controller, hostBootstrapOperation: {}))
+        }
+
         func testDashboardProjectionTracksSourceReplacementRemovalAndWindowMode() async throws {
             try await withFixture { fixture in
                 let server = fixture.contextA.window.mcpServer
@@ -5242,7 +5267,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                         lastToolCallAt: nil,
                         totalToolCalls: 0,
                         idleSeconds: nil,
-                        hasInFlightCalls: !scopes.isEmpty,
                         activeToolScope: scopes.first,
                         activeToolScopes: scopes,
                         sessionKey: nil
