@@ -731,7 +731,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let message = String(repeating: "'", count: room / "&apos;".utf8.count)
         XCTAssertLessThanOrEqual(message.utf8.count, DomainAgentSessionLinkTextBudget.messageMaxBytes)
         for destination in [AgentProviderKind.codexExec, .antigravity] {
-            let raw = destination == .codexExec ? AgentModel.gpt61SolMedium.rawValue : "test-native"
+            // The test server offers only `model-a`, and a start refuses a model its server does not offer.
+            let raw = destination == .codexExec ? AgentModel.gpt61SolMedium.rawValue : "model-a"
             defer { AgentModelCatalogRuntime.shared.invalidate(destination) }
             // A switched send needs dispatch proof. Supply the same transport as the visual send tests.
             let provider: AgentSessionLinkCapturingACPProvider?
