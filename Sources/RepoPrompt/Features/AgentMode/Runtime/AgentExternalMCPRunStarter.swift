@@ -32,6 +32,7 @@ enum AgentExternalMCPRunStarter {
         if let expiry {
             try await MainActor.run { try expiry.recordActivation(sessionID: sessionID, tabID: tabID) }
         }
+        try Task.checkCancellation()
         guard let session, session.activeAgentSessionID == sessionID,
               session.mcpControlContext == ownedActivation, session.mcpFollowUpRunPending
         else {

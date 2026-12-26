@@ -12,8 +12,15 @@ import XCTest
 
 @MainActor
 final class CursorModelParameterSelectionTests: XCTestCase {
+    private var savedLastUsedAgent: Any?
+    private var savedLastUsedModelsByAgent: Any?
+
     override func setUp() {
         super.setUp()
+        savedLastUsedAgent = UserDefaults.standard.object(forKey: AgentModeViewModel.lastUsedAgentKey)
+        savedLastUsedModelsByAgent = UserDefaults.standard.object(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+        UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedAgentKey)
+        UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         installCursorFixture()
     }
@@ -55,6 +62,18 @@ final class CursorModelParameterSelectionTests: XCTestCase {
 
     override func tearDown() {
         AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor)
+        if let savedLastUsedAgent {
+            UserDefaults.standard.set(savedLastUsedAgent, forKey: AgentModeViewModel.lastUsedAgentKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedAgentKey)
+        }
+        if let savedLastUsedModelsByAgent {
+            UserDefaults.standard.set(savedLastUsedModelsByAgent, forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+        }
+        savedLastUsedAgent = nil
+        savedLastUsedModelsByAgent = nil
         super.tearDown()
     }
 
@@ -1072,14 +1091,16 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
-        await viewModel.test_ensureRuntimeBootstrapped()
+        defer { viewModel.stopOpenCodeModelsSubscription() }
 
         _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
         // Drive the production resync path: switching the agent through the VM's public mutable
         // state fires the didSet hook that subscribes to the injected stream. (The direct-setter
         // picker tests bypass this subscription entirely; the lifecycle tests must not.)
+        let baseline = await recorder.registrationCount()
         viewModel.selectedAgent = .openCode
         // The test availability context lacks the demand-scoped catalog model, so the VM's didSet
         // normalizes to the resolved OpenCode default; model the observation on that resolved
@@ -1092,7 +1113,7 @@ final class CursorModelParameterSelectionTests: XCTestCase {
 
         // Deliver a normalized-key observation onto the registered subscription only after the
         // resync has registered it; bounded so a broken acceptance gate fails fast.
-        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5)
+        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5, after: baseline)
         let observation = openCodeEffortObservation(
             workspacePath: "/workspace-root",
             modelRaw: effectiveModelRaw
@@ -1129,9 +1150,10 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
-        await viewModel.test_ensureRuntimeBootstrapped()
+        defer { viewModel.stopOpenCodeModelsSubscription() }
         let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         let firstModelRaw = await AgentSessionActor.run { session.selectedModelRaw }
         let firstSubscription = try await recorder.waitForSubscription(model: firstModelRaw, seconds: 5)
@@ -1210,9 +1232,10 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
-        await viewModel.test_ensureRuntimeBootstrapped()
+        defer { viewModel.stopOpenCodeModelsSubscription() }
 
         _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
         viewModel.selectedAgent = .openCode
@@ -1280,15 +1303,17 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
-        await viewModel.test_ensureRuntimeBootstrapped()
+        defer { viewModel.stopOpenCodeModelsSubscription() }
 
         _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
+        let baseline = await recorder.registrationCount()
         viewModel.selectedAgent = .openCode
         let effectiveModelRaw = viewModel.selectedModelRaw
 
-        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5)
+        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5, after: baseline)
         await recorder.continuation(for: subscriptionID)?.yield(
             openCodeEffortObservation(workspacePath: workspacePath, modelRaw: effectiveModelRaw)
         )

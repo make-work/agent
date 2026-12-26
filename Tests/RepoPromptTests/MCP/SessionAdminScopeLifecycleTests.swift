@@ -11817,6 +11817,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             // Workspace activation can materialize the selected row. Remove only this disposable
             // runtime to reproduce the never-visited saved carrier, not a fake live endpoint.
             targetVM.test_removeSession(tabID: targetTab.id)
+            await targetVM.test_runtimeHost.w25_removeSession(tabID: targetTab.id)
             if placement == "stashed" {
                 // Exercise the real mutation owner rather than racing a caller-local stash
                 // replacement against the domain workspace projection's save preparation.
@@ -11825,6 +11826,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 XCTAssertTrue(stashedWorkspace.stashedTabs.contains { $0.tab.id == targetTab.id })
                 targetFixture.carriers = stashedWorkspace
                 targetVM.test_removeSession(tabID: targetTab.id)
+                await targetVM.test_runtimeHost.w25_removeSession(tabID: targetTab.id)
             } else if placement == "historical" {
                 var placed = workspace
                 placed.composeTabs[0].activeAgentSessionID = UUID()
@@ -11832,6 +11834,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 try await targetFixture.installCarriers()
                 _ = try await targetFixture.persistActiveCarriers()
                 targetVM.test_removeSession(tabID: targetTab.id)
+                await targetVM.test_runtimeHost.w25_removeSession(tabID: targetTab.id)
             } else if placement == "inactive" {
                 let created = try targetFixture.window.workspaceManager.createPersistentWorkspace(name: "Unrelated visible workspace", repoPaths: [])
                 let other = try await created.publishedWorkspace()
@@ -11848,7 +11851,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let windowIDsBefore = manager.allWindows.map(\.windowID)
             let focusedBefore = targetFixture.window.isCurrentlyFocused
             let selectedBefore = targetFixture.window.promptManager.activeComposeTabID
-            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+            manager.syncAgentSessionLinksHostTopologySnapshot()
+            await AgentSessionLinkRuntimeBridge.shared.attach(host: manager.agentSessionLinksHost)
             // The production test launch can suppress continuity persistence. Use the fixture's
             // directory so this journey can assert that the real store retains the pair.
             let continuityDirectory = observerFixture.directory.appendingPathComponent("continuity")
@@ -12011,7 +12015,15 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             try await AsyncTestWait.waitUntil("one approval automatically prepares, links and dispatches", timeout: 15) {
                 await AgentSessionActor.run {
-                    flowState.decisions.contains { $0.contains("task_delivered") || $0.contains("refused") || $0.contains("failed") || $0.contains("not_dispatched") }
+                    flowState.decisions.contains {
+                        $0.contains("task_delivered")
+                            || $0.contains("refused")
+                            || $0.contains("failed")
+                            || $0.contains("not_dispatched")
+                            || $0.contains("caller_changed")
+                            || $0.contains("scope_revoked")
+                            || $0.contains("continuation_cancelled")
+                    }
                 }
             }
             let delivered = await AgentSessionActor.run { flowState.decisions.contains { $0.contains("task_delivered") } }

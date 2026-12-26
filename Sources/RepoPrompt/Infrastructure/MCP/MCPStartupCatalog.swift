@@ -1,10 +1,19 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
 /// The UI-owned portion of a catalog sample. Never includes grants from the link authority.
 struct MCPCatalogRoleInputs {
+    private struct SessionActorRoleSnapshot: Sendable {
+        let bootstrapState: AgentSessionOverseerBootstrapState?
+        let transientRefusal: Bool
+        let globalOverseer: Bool
+        let holdsLiveScope: Bool
+        let wakeResolution: WindowStatesManager.SelfConfigureWakeResolution
+    }
+
     let bootstrapState: AgentSessionOverseerBootstrapState?
     let transientRefusal: Bool
     let oversightEnabled: Bool
@@ -13,17 +22,32 @@ struct MCPCatalogRoleInputs {
     let canConfigureOwnWake: Bool
 
     init(endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID, disabledTools: Set<String>? = nil) async {
-        let disabled = if let disabledTools {
-            disabledTools
-        } else {
-            await ToolAvailability.disabledTools()
-        }
-        bootstrapState = await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint)
-        transientRefusal = await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapRefusal(for: endpoint)?.isPermanent == false
+        let disabled = disabledTools ?? ToolAvailability.disabledToolsSnapshot()
         oversightEnabled = !disabled.contains(MCPWindowToolName.agentSessionLink)
-        globalOverseer = await OverseerAuthorizationEngine.current.listsFullOversightSurface
-        holdsLiveScope = await AgentSessionLinkRuntimeBridge.shared.delegationScopes.hasLiveScopeForCatalog(grantedTo: endpoint.sessionID)
-        canConfigureOwnWake = await WindowStatesManager.canListSelfConfigureWake(for: endpoint, runID: runID)
+        let sampled = await AgentSessionActor.run {
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            return SessionActorRoleSnapshot(
+                bootstrapState: bridge.overseerBootstrapState(for: endpoint),
+                transientRefusal: bridge.overseerBootstrapRefusal(for: endpoint)?.isPermanent == false,
+                globalOverseer: OverseerAuthorizationEngine.current.listsFullOversightSurface,
+                holdsLiveScope: bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: endpoint.sessionID),
+                wakeResolution: WindowStatesManager.canListSelfConfigureWakeOnSessionActor(for: endpoint, runID: runID)
+            )
+        }
+        bootstrapState = sampled.bootstrapState
+        transientRefusal = sampled.transientRefusal
+        globalOverseer = sampled.globalOverseer
+        holdsLiveScope = sampled.holdsLiveScope
+        switch sampled.wakeResolution {
+        case let .resolved(allowed):
+            canConfigureOwnWake = allowed
+        case .needsDebugFallback:
+            #if DEBUG
+                canConfigureOwnWake = await WindowStatesManager.canListSelfConfigureWakeDebugFallback(for: endpoint, runID: runID)
+            #else
+                canConfigureOwnWake = false
+            #endif
+        }
     }
 }
 

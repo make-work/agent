@@ -47,8 +47,7 @@ extension AgentModeViewModel {
             return mirror.map { overlayLiveMirror(cached, mirror: $0) } ?? cached
         }
         guard let session = liveSession else { return nil }
-        let directoryEntries = w25DirectoryEntriesByTabIDForCurrentScope()
-        if let entry = directoryEntries[tabID] {
+        if let entry = w25DirectoryEntry(forTabID: tabID, flush: true) {
             let base = AgentStatusPillsSessionSnapshot(directoryEntry: entry, sessionIdentity: ObjectIdentifier(session))
             return mirror.map { overlayLiveMirror(base, mirror: $0) } ?? base
         }
@@ -140,7 +139,7 @@ extension AgentModeViewModel {
         _ = sessionDirectory.flushPendingBatch()
         if let entry = sessionDirectory.uniqueEntry(forSessionID: endpoint.sessionID, workspaceID: endpoint.workspaceID) {
             guard !entry.isRetiring, entry.isUniqueLiveWriter else { return nil }
-        } else if let localEntry = w25DirectoryEntriesByTabIDForCurrentScope()[snapshot.tabID] {
+        } else if let localEntry = w25DirectoryEntry(forTabID: snapshot.tabID) {
             guard !localEntry.isRetiring else { return nil }
         }
         return .init(

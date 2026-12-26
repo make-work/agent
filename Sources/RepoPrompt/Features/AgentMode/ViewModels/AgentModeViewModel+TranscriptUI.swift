@@ -40,15 +40,31 @@ extension AgentModeViewModel {
         let mirror = liveSession?.liveProjectionMirror()
         func overlayingMirror(_ base: AgentW25TranscriptSessionFacts) -> AgentW25TranscriptSessionFacts {
             guard let mirror else { return base }
-            let token = mirror.persistentBinding.map {
+            let resolvedIdentity = liveSession.map(ObjectIdentifier.init) ?? base.sessionIdentity
+            let token = mirror.restorationReadiness.bindingToken ?? mirror.persistentBinding.map {
                 AgentSessionRestorationBindingToken(
                     bindingIdentity: $0,
                     bindingTransitionGeneration: mirror.bindingTransitionGeneration
                 )
             }
+            if base.sessionIdentity == resolvedIdentity,
+               base.activeAgentSessionID == mirror.activeAgentSessionID,
+               base.persistentSessionBindingIdentity == mirror.persistentBinding,
+               base.bindingTransitionGeneration == mirror.bindingTransitionGeneration,
+               base.restorationBindingToken == token,
+               base.bindingTransitionInProgress == mirror.bindingTransitionInProgress,
+               base.hasLoadedPersistedState == mirror.hasLoadedPersistedState,
+               base.qualifiedRestorationReadiness == mirror.restorationReadiness,
+               base.hasSentFirstMessage == mirror.hasSentFirstMessage,
+               base.runState == mirror.runState,
+               base.archivedTranscriptSnapshotRevision == mirror.archivedTranscriptSnapshotRevision,
+               base.quietDisplayCacheInvalidationRevision == mirror.quietDisplayCacheInvalidationRevision
+            {
+                return base
+            }
             return AgentW25TranscriptSessionFacts(
                 tabID: base.tabID,
-                sessionIdentity: liveSession.map(ObjectIdentifier.init) ?? base.sessionIdentity,
+                sessionIdentity: resolvedIdentity,
                 activeAgentSessionID: mirror.activeAgentSessionID,
                 persistentSessionBindingIdentity: mirror.persistentBinding,
                 bindingTransitionGeneration: mirror.bindingTransitionGeneration,
@@ -83,18 +99,19 @@ extension AgentModeViewModel {
             }
         }
         guard let resolvedSession = liveSession else { return nil }
-        let directoryEntry = w25DirectoryEntriesByTabIDForCurrentScope()[tabID]
+        let directoryEntry = w25DirectoryEntry(forTabID: tabID)
         let bindingIdentity = mirror?.persistentBinding ?? directoryEntry?.writerIdentity?.restoration.bindingIdentity
         let transitionGeneration = mirror?.bindingTransitionGeneration ?? directoryEntry?.bindingTransitionGeneration ?? 0
-        let restorationToken = bindingIdentity.map {
+        let restorationToken = mirror?.restorationReadiness.bindingToken ?? bindingIdentity.map {
             AgentSessionRestorationBindingToken(
                 bindingIdentity: $0,
                 bindingTransitionGeneration: transitionGeneration
             )
         } ?? directoryEntry?.writerIdentity?.restoration
+        let hasLoadedPersistedState = mirror?.hasLoadedPersistedState ?? directoryEntry?.hasLoadedPersistedState ?? false
         let readiness: AgentSessionRestorationReadiness = if let mirror {
             mirror.restorationReadiness
-        } else if let restorationToken, directoryEntry?.hasLoadedPersistedState == true {
+        } else if let restorationToken, hasLoadedPersistedState {
             .authoritative(restorationToken, .persistedPayloadApplied)
         } else if let restorationToken {
             .pending(restorationToken)
@@ -108,7 +125,7 @@ extension AgentModeViewModel {
             persistentSessionBindingIdentity: bindingIdentity,
             bindingTransitionGeneration: transitionGeneration,
             restorationBindingToken: restorationToken,
-            hasLoadedPersistedState: mirror?.hasLoadedPersistedState ?? directoryEntry?.hasLoadedPersistedState ?? false,
+            hasLoadedPersistedState: hasLoadedPersistedState,
             bindingTransitionInProgress: mirror?.bindingTransitionInProgress ?? false,
             sourceItemsRevision: 0,
             archivedTranscriptSnapshot: .empty,
@@ -276,7 +293,7 @@ extension AgentModeViewModel {
             },
             liveRunScope: facts.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
             isDiscoveryPending: isDiscoveryPending,
-            record: scope.flatMap { ui.statusPills.cachedRestorationRecord(for: $0.tabID) },
+            record: scope.flatMap { transcriptRestoration.record(for: $0.tabID) },
             runtimeUnavailable: runtimeUnavailable
         )
     }

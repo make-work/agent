@@ -975,7 +975,7 @@ extension AgentModeViewModel {
         else { return nil }
         return snapshot.observerEndpoint
             ?? agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: expectedSessionID)?
-            .monitorEndpoint(windowID: windowID)
+            .monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
     }
 
     /// Adds one exact current overseer to one exact target through the shared establishment core.
@@ -1075,7 +1075,7 @@ extension AgentModeViewModel {
             if let endpoint = snapshot.observerEndpoint { return endpoint }
             guard let sessionID = snapshot.activeAgentSessionID else { return nil }
             return agentSessionLifecycleIdentity(tabID: snapshot.tabID, expectedSessionID: sessionID)?
-                .monitorEndpoint(windowID: windowID)
+                .monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
         })
     }
 
@@ -1142,7 +1142,7 @@ extension AgentModeViewModel {
             )
         }
         let identity = agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID)
-        let endpoint = identity?.monitorEndpoint(windowID: windowID) ?? snapshot.observerEndpoint
+        let endpoint = snapshot.observerEndpoint ?? identity?.monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
         let published = endpoint.flatMap { monitorPillPropsByEndpoint[$0] }
         let eligibility = AgentSessionLinkEndpointEligibility.Input(
             hasDurableBinding: identity?.persistentBindingGeneration != nil

@@ -397,7 +397,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
                 codexHookApprovalSettings: SharedSessionCodexHookApprovalSettings()
             )
         }
-        viewModel.configureCodexRuntime(coordinator)
+        await viewModel.configureCodexRuntime(coordinator)
         let currentTabID = viewModel.currentTabID
         await { @AgentSessionActor in
             XCTAssertEqual(coordinator.nativeSlashCommandAvailabilityMessage(.computerUse, argumentsText: "", session: session), message)

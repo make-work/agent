@@ -158,7 +158,8 @@ extension AgentModeViewModel {
                 await self?.prepareSessionForRunStart(tabID: tabID, session: session)
             },
             availabilityFailure: { agent in
-                AgentModelCatalog.isAgentAvailable(agent, availability: availability)
+                if let message = agent.switchedOffMessage { return message }
+                return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
                     ? nil : (unavailableMessages[agent] ?? "\(agent.displayName) is unavailable.")
             },
             bindSession: { [weak self] session in

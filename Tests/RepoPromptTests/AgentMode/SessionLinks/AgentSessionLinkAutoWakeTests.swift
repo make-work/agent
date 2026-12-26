@@ -75,7 +75,7 @@ func displayOperatorPresence(
     let carrier = OperatorPresenceCoordinator.Carrier(
         writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: endpoint.workspaceID, restoration: .init(
             bindingIdentity: binding, bindingTransitionGeneration: bindingTransitionGeneration
-        )), endpoint: endpoint, runtime: runtime
+        )), endpoint: endpoint, runtime: runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
     )
     let index = OperatorPresenceCoordinator(defaults: defaults, now: now, sleep: sleep, grantCommit: grantCommit) {
         $0 == endpoint.sessionID ? .live(carrier) : .gone

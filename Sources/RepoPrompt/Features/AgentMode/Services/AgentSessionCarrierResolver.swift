@@ -345,12 +345,12 @@ enum AgentSessionCarrierResolver {
             carriersByWindow[key] = (direct + additional).map { carrier in
                 let tab = carrier.tab
                 let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
-                let preferredActiveID: UUID? = if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner {
+                let preferredActiveID: UUID? = if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner, tab.activeAgentSessionID == nil {
                     vm.preferredActiveSidebarEntry(for: tab.id, tabName: tab.name, workspaceID: carrier.workspaceID)?.id
                 } else {
                     nil
                 }
-                let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil, hasCurrentOwner {
+                let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil, hasCurrentOwner, tab.activeAgentSessionID == nil {
                     AgentModeSidebarSessionBuilder.preferredSidebarEntry(
                         for: tab.id, tabName: tab.name, entries: store.ownerValidatedEntries(forTabID: tab.id)
                     )?.id
@@ -429,6 +429,7 @@ enum AgentSessionCarrierResolver {
         windows: [WindowState],
         validOwnerByWindow: [ObjectIdentifier: Bool],
         activeWorkspaceIDByWindow: [ObjectIdentifier: UUID?],
+        scopesByWindow: [ObjectIdentifier: AgentSessionRuntimeStore.Scope],
         ids: Set<UUID>,
         initialTabIDs: Set<UUID>
     ) -> MainPhase3Result {
@@ -450,7 +451,8 @@ enum AgentSessionCarrierResolver {
         for window in windows {
             let key = ObjectIdentifier(window)
             guard let workspaceSnapshot = snapshotsByWindow[key] else { continue }
-            let indexEntries = window.agentModeViewModel.sessionIndexStore.w25_snapshot().ownerValidatedSessionIndex
+            let entriesByTabID = window.agentModeViewModel.sessionIndexStore.w25_snapshot().entriesByTabID
+            let runtimeScope = scopesByWindow[key] ?? window.agentModeViewModel.w25_currentRuntimeScope
             let hasCurrentOwner = validOwnerByWindow[key] ?? false
             let activeWorkspaceID = activeWorkspaceIDByWindow[key] ?? nil
             let direct = directByWindow[key] ?? []
@@ -463,16 +465,54 @@ enum AgentSessionCarrierResolver {
             carriersByWindow[key] = (direct + additional).map { carrier in
                 let tab = carrier.tab
                 let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
-                let preferredActiveID: UUID? = if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner {
-                    AgentModeSidebarSessionBuilder.preferredSidebarEntry(
-                        for: tab.id, tabName: tab.name, sessionIndex: indexEntries
-                    )?.id
+                let preferredActiveID: UUID?
+                if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner, tab.activeAgentSessionID == nil {
+                    let liveSession = runtimeScope.sessions[tab.id]
+                    let liveID = liveSession?.persistentSessionBindingIdentity?.workspaceID == carrier.workspaceID
+                        ? liveSession?.activeAgentSessionID
+                        : nil
+                    if liveID == nil, let entries = entriesByTabID[tab.id], !entries.isEmpty {
+                        let candidateIDs = Set(entries.map(\.id))
+                        var liveTabIDs: Set<UUID> = []
+                        for id in candidateIDs {
+                            liveTabIDs.formUnion(runtimeScope.liveSessionTabIDs(for: id))
+                        }
+                        let candidateCarriers = workspaceSnapshot.sessionCarriers(
+                            sessionIDs: candidateIDs,
+                            tabIDs: liveTabIDs
+                        )
+                        #if DEBUG
+                            window.workspaceManager.w25_recordDebugCarrierRowVisits(candidateCarriers.count)
+                        #endif
+                        var presentedElsewhere: Set<UUID> = []
+                        for other in candidateCarriers {
+                            guard other.workspaceID == activeWorkspaceID,
+                                  other.stashedTabID == nil,
+                                  other.tab.id != tab.id,
+                                  let sessionID = runtimeScope.sessions[other.tab.id]?.activeAgentSessionID
+                                      ?? other.tab.activeAgentSessionID,
+                                  candidateIDs.contains(sessionID)
+                            else { continue }
+                            presentedElsewhere.insert(sessionID)
+                        }
+                        let filteredEntries = presentedElsewhere.isEmpty
+                            ? entries
+                            : entries.filter { !presentedElsewhere.contains($0.id) }
+                        preferredActiveID = AgentModeSidebarSessionBuilder.preferredSidebarEntry(
+                            for: tab.id, tabName: tab.name, entries: filteredEntries
+                        )?.id
+                    } else {
+                        preferredActiveID = nil
+                    }
                 } else {
-                    nil
+                    preferredActiveID = nil
                 }
-                let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil, hasCurrentOwner {
+                let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil,
+                                                   hasCurrentOwner, tab.activeAgentSessionID == nil,
+                                                   let entries = entriesByTabID[tab.id], !entries.isEmpty
+                {
                     AgentModeSidebarSessionBuilder.preferredSidebarEntry(
-                        for: tab.id, tabName: tab.name, sessionIndex: indexEntries
+                        for: tab.id, tabName: tab.name, entries: entries
                     )?.id
                 } else {
                     nil
@@ -512,13 +552,16 @@ enum AgentSessionCarrierResolver {
             window.workspaceManager.w25_recordDebugCarrierRowVisits(direct.count)
         #endif
         let tabIDs = Set(direct.map(\.tab.id)).union(liveTabIDsBySessionID.values.flatMap { $0 })
-        let byTabs = workspaceSnapshot.sessionCarriers(sessionIDs: [], tabIDs: tabIDs)
+        let additional = workspaceSnapshot.sessionCarriers(
+            sessionIDs: [], tabIDs: tabIDs, excludingSessionIDs: sessionIDs
+        )
+        let allCarriers = direct + additional
         #if DEBUG
-            window.workspaceManager.w25_recordDebugCarrierRowVisits(byTabs.count)
-            window.agentModeViewModel.w25_recordDebugBindingClaimRowVisits(max(visitedLiveClaims, byTabs.count))
+            window.workspaceManager.w25_recordDebugCarrierRowVisits(additional.count)
+            window.agentModeViewModel.w25_recordDebugBindingClaimRowVisits(max(visitedLiveClaims, allCarriers.count))
         #endif
         var carrierTabIDsBySessionID: [UUID: Set<UUID>] = [:]
-        for carrier in byTabs {
+        for carrier in allCarriers {
             if let id = carrier.tab.activeAgentSessionID {
                 carrierTabIDsBySessionID[id, default: []].insert(carrier.tab.id)
             }
@@ -599,6 +642,7 @@ enum AgentSessionCarrierResolver {
             windows: openWindows,
             validOwnerByWindow: phase2.validOwnerByWindow,
             activeWorkspaceIDByWindow: phase2.activeWorkspaceIDByWindow,
+            scopesByWindow: phase2.scopesByWindow,
             ids: phase2.ids,
             initialTabIDs: phase2.tabIDs
         )

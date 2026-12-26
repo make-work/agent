@@ -400,8 +400,18 @@ extension AgentSessionLinkExecutionRuntime {
 
         record(.accepted)
         let becameReady = projection.isReady && !(existing?.runID == projection.runID && existing?.isReady == true)
+        let meaningfulStateChanged = existing.map {
+            $0.isReady != projection.isReady
+                || $0.runID != projection.runID
+                || $0.routeToken != projection.routeToken
+                || $0.hasAgentSessionLink != projection.hasAgentSessionLink
+                || $0.hasAnyActiveLink != projection.hasAnyActiveLink
+                || $0.hasActiveOutboundLink != projection.hasActiveOutboundLink
+                || $0.expectedSurface != projection.expectedSurface
+                || $0.returnedSurface != projection.returnedSurface
+        } ?? true
         agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
-        if projection.isReady {
+        if projection.isReady, meaningfulStateChanged {
             requestUIRefresh(tabID: endpoint.tabID, urgent: true)
         }
         if becameReady,

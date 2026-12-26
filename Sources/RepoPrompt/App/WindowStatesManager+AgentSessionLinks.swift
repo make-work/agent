@@ -1,8 +1,10 @@
 import AppKit
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import RepoPromptShared
 
 // Cross-window `@MainActor` presentation and bridge-entry surface for oversight links.
@@ -400,6 +402,87 @@ extension WindowStatesManager {
     }
 
     // MARK: - Run catalog forwarding (ServerNetworkManager -> Coordinator)
+
+    enum SelfConfigureWakeResolution: Sendable {
+        case resolved(Bool)
+        case needsDebugFallback
+    }
+
+    @AgentSessionActor
+    static func canListSelfConfigureWakeOnSessionActor(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        runID: UUID
+    ) -> SelfConfigureWakeResolution {
+        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
+              GlobalSettingsStore.sharedSessionSettings().allowsSelfWakeConfiguration()
+        else { return .resolved(false) }
+        if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: endpoint.sessionID,
+            expectedWorkspaceID: endpoint.workspaceID
+        ),
+            writer.scope.executableHost?.isCanonicalIndependentHost == true,
+            writer.scope.executableHost?.routeID == endpoint.windowID,
+            writer.scope.linkExecution != nil
+        {
+            guard let session = writer.scope.sessions[endpoint.tabID],
+                  session.runID == runID,
+                  session.activeAgentSessionID == endpoint.sessionID,
+                  session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration
+            else { return .resolved(false) }
+            return .resolved(session.parentSessionID == nil)
+        }
+        #if DEBUG
+            return .needsDebugFallback
+        #else
+            return .resolved(false)
+        #endif
+    }
+
+    #if DEBUG
+        private static func debugSelfConfigureWakeFallbackScope(
+            windowID: Int
+        ) -> (AgentSessionRuntimeStore, AgentSessionRuntimeStore.Scope?) {
+            let fallback = shared.modelRoutingWindow(withID: windowID)
+                .flatMap { $0.isClosing ? nil : $0.agentModeViewModel.runtimeSessionStore }
+            return (shared.agentRuntimeStore, fallback)
+        }
+
+        nonisolated static func canListSelfConfigureWakeDebugFallback(
+            for endpoint: DomainAgentSessionLinkEndpointIdentity,
+            runID: UUID
+        ) async -> Bool {
+            let (store, fallbackScope) = await debugSelfConfigureWakeFallbackScope(windowID: endpoint.windowID)
+            guard let fallbackScope else { return false }
+            return await store.w25CanListSelfConfigureWake(
+                endpoint: endpoint,
+                runID: runID,
+                fallbackScope: fallbackScope
+            )
+        }
+    #endif
+
+    /// Catalog visibility only. The tool revalidates the caller and route at mutation time.
+    nonisolated static func canListSelfConfigureWake(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        runID: UUID
+    ) async -> Bool {
+        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
+              GlobalSettingsStore.sharedSessionSettings().allowsSelfWakeConfiguration()
+        else { return false }
+        let resolution = await AgentSessionActor.run {
+            canListSelfConfigureWakeOnSessionActor(for: endpoint, runID: runID)
+        }
+        switch resolution {
+        case let .resolved(allowed):
+            return allowed
+        case .needsDebugFallback:
+            #if DEBUG
+                return await canListSelfConfigureWakeDebugFallback(for: endpoint, runID: runID)
+            #else
+                return false
+            #endif
+        }
+    }
 
     func agentSessionLinkPublishRunCatalogProjection(
         _ projection: AgentSessionLinkRunCatalogProjection
