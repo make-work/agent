@@ -320,6 +320,12 @@ package final class AgentRunDispatchObservation: Sendable {
         sink.resolve(.delivered(.runStarted))
     }
 
+    /// A pending or ambiguous observation cannot authorize withdrawal.
+    package var confirmedNotAttempted: Bool {
+        if case .notAccepted? = sink.outcome { return true }
+        return false
+    }
+
     /// Use only when the transport guarantees that this input did not reach its write boundary.
     package func confirmNotAttempted() {
         revokeWrite = nil

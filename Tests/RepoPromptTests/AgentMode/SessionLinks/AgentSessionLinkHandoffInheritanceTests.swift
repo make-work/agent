@@ -4876,6 +4876,61 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testStopDuringHandoverSaveReportsOnlyConfirmedWithdrawal() async throws {
+            enum Client { case resident, link, failedRemoval }
+            for client in [Client.resident, .link, .failedRemoval] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    try await installLinkedSwitch(fixture)
+                    let sessionID = try await AgentSessionActor.run { try XCTUnwrap(session.activeAgentSessionID) }
+                    let text = "stop this turn"
+                    let expected = "The session was stopped. The message was not delivered."
+                    var stopped = false
+                    var sawRemoval = false
+                    vm.test_providerSwitchStart = { _, _, _ in XCTFail("Stop must precede dispatch") }
+                    vm.test_setAgentSessionSaver { saved, _, _ in
+                        if saved.transcript?.turns.last?.request?.text == text {
+                            stopped = true
+                            await AgentSessionActor.run {
+                                session.stopState.invalidateScheduledStarts()
+                                session.stopState.invalidateQueuedDeliveries()
+                            }
+                        } else if stopped {
+                            sawRemoval = true
+                            if client == .failedRemoval { throw CocoaError(.fileWriteUnknown) }
+                        }
+                        return fixture.rootURL.appendingPathComponent("stopped.json")
+                    }
+                    if client == .resident {
+                        let resolved = try await vm.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
+                        let target = try XCTUnwrap(resolved)
+                        do {
+                            _ = try await vm.mcpSubmitResidentTask(target, text: text, workflow: nil, windowIsAvailable: { true })
+                            XCTFail("Expected a refusal")
+                        } catch let MCPError.invalidParams(detail) {
+                            XCTAssertEqual(detail, expected)
+                            XCTAssertEqual(WindowRemoteAgentControlService.remoteRejectionMessage(for: .invalidParams(detail)), expected)
+                        }
+                    } else {
+                        let result = try await linkedSend(fixture, message: text)
+                        guard case let .blocked(reason) = result else { return XCTFail("Expected a refusal") }
+                        let response = AgentSessionLinkResponseRenderer.sendBlockedValue(reason, targetSessionID: sessionID).objectValue
+                        XCTAssertEqual(response?["retryable"], .bool(false))
+                        if client == .failedRemoval {
+                            XCTAssertEqual(response?["delivered_unknown"], .bool(true))
+                            XCTAssertNotEqual(response?["detail"], .string(expected))
+                        } else {
+                            XCTAssertEqual(response?["detail"], .string(expected))
+                            XCTAssertEqual(response?["delivered"], .bool(false))
+                            XCTAssertNil(response?["delivered_unknown"])
+                        }
+                    }
+                    XCTAssertTrue(sawRemoval)
+                }
+            }
+        }
+
         func testNonLocalAcceptedRowKeepsSwitchOwnershipUntilRunAssociation() async throws {
             // Session-link and MCP sends release their composer claim before the spawned run
             // registers ownership; the durably accepted row must carry the attempt across that
@@ -5054,11 +5109,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             try await verifyHandoverUndo(.confirmationFailed)
         }
 
-        func testUncertainHandoverWriteKeepsRequestForReview() async throws {
-            try await verifyHandoverUndo(.sendingUnknown)
+        func testStagingSaveThrowsAfterWriteRestoresReadyHandover() async throws {
+            try await verifyHandoverUndo(.stagingFailed)
         }
 
-        private enum WithheldInput { case observerLost, cancelled, startupRefused, afterStaging, queued, confirmationFailed, sendingUnknown }
+        func testStagingSaveThrowsAfterWriteRestoresQueuedTextAboveDraftOnce() async throws {
+            try await verifyHandoverUndo(.queuedStagingFailed)
+        }
+
+        private enum WithheldInput { case observerLost, cancelled, startupRefused, afterStaging, queued, confirmationFailed, stagingFailed, queuedStagingFailed }
 
         private func verifyHandoverUndo(_ cause: WithheldInput) async throws {
             try await withFixture { fixture in
@@ -5067,6 +5126,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await installLinkedSwitch(fixture)
                 let original = await AgentSessionActor.run { session.pendingHandoff }
                 let text = "withdraw this request"
+                let file = fixture.rootURL.appendingPathComponent("delivery.json")
+                let failStaging = cause == .stagingFailed || cause == .queuedStagingFailed
+                let queued = cause == .queued || cause == .queuedStagingFailed
+                let recovered = cause == .queuedStagingFailed ? text + "\nexisting draft" : text
                 var starts: [String] = []
                 var sawRequest = false
                 var sawStaging = false
@@ -5081,30 +5144,43 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     await MainActor.run { starts.append(user) }
                 }
                 vm.test_setAgentSessionSaver { saved, _, _ in
+                    if failStaging {
+                        try JSONEncoder().encode(saved).write(to: file, options: .atomic)
+                    }
                     if saved.transcript?.turns.last?.request?.text == text {
-                        if !sawRequest, cause == .cancelled { cancel?() }
+                        if !sawRequest, cause == .cancelled {
+                            cancel?()
+                        }
                         sawRequest = true
                         if saved.pendingHandoffProviderSwitchDelivery == .sending {
+                            let firstStaging = !sawStaging
                             sawStaging = true
-                            if cause == .sendingUnknown { throw CocoaError(.fileWriteUnknown) }
+                            if firstStaging, failStaging {
+                                throw CocoaError(.fileWriteUnknown)
+                            }
                             if cause == .startupRefused {
                                 await AgentSessionActor.run { session.stopState.invalidateScheduledStarts() }
                             }
                         }
                     } else if sawRequest, saved.pendingHandoffProviderSwitchDelivery == .ready {
                         XCTAssertFalse(Task.isCancelled)
-                        if cause == .confirmationFailed { throw CocoaError(.fileWriteUnknown) }
-                        if cause == .queued, !confirmed {
-                            XCTAssertEqual(saved.pendingComposerQueueRecovery?.map(\.text), [text])
+                        if cause == .confirmationFailed {
+                            throw CocoaError(.fileWriteUnknown)
+                        }
+                        if queued, !confirmed {
+                            XCTAssertEqual(saved.pendingComposerQueueRecovery?.map(\.text), [recovered])
                         }
                         confirmed = true
                     }
-                    return fixture.rootURL.appendingPathComponent("delivery.json")
+                    return file
                 }
-                if cause == .queued {
-                    try await queueInputForWithdrawal(fixture, text: text)
+                if queued {
+                    if cause == .queuedStagingFailed {
+                        await AgentSessionActor.run { session.draftText = "existing draft" }
+                    }
+                    try await queueInputForWithdrawal(fixture, text: text, allowStartup: failStaging)
                     try await AsyncTestWait.waitUntil("queued input returned") {
-                        await AgentSessionActor.run { !session.hasDirectFollowUps && session.draftText == text }
+                        await AgentSessionActor.run { !session.hasDirectFollowUps && session.draftText == recovered }
                     }
                 } else {
                     let sender = Task {
@@ -5115,7 +5191,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     cancel = { sender.cancel() }
                     let result = try await sender.value
                     cancel = nil
-                    if cause == .confirmationFailed || cause == .sendingUnknown {
+                    if cause == .confirmationFailed {
                         XCTAssertEqual(result, .blocked(.persistenceIndeterminate))
                     } else if cause == .afterStaging {
                         XCTAssertEqual(result, .blocked(.targetStopped))
@@ -5124,18 +5200,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                 }
                 XCTAssertTrue(sawRequest)
-                XCTAssertEqual(sawStaging, [.startupRefused, .afterStaging, .sendingUnknown].contains(cause))
+                XCTAssertEqual(sawStaging, failStaging || [.startupRefused, .afterStaging].contains(cause))
                 XCTAssertEqual(starts, [])
-                if cause == .sendingUnknown {
-                    await AgentSessionActor.run {
-                        XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
-                        XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
-                        XCTAssertNil(session.activeComposerSubmitAttempt)
-                        let retained = session.items.last { $0.kind == .user }
-                        XCTAssertEqual(retained?.text, text)
-                        XCTAssertNil(retained?.dispatchedProviderText)
+                if failStaging {
+                    let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file))
+                    XCTAssertEqual(saved.pendingHandoffProviderSwitchDelivery, .ready)
+                    XCTAssertEqual(saved.pendingHandoffPayload, original.payload)
+                    XCTAssertFalse(saved.transcript?.turns.contains { $0.request?.text == text } == true)
+                    if queued {
+                        XCTAssertEqual(saved.pendingComposerQueueRecovery?.map(\.text), [recovered])
                     }
-                    return
                 }
                 XCTAssertEqual(confirmed, cause != .confirmationFailed)
                 await AgentSessionActor.run {
@@ -5145,8 +5219,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
                     XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session))
                 }
-                if cause == .confirmationFailed { return }
-                let local = cause == .queued ? text : "continue locally"
+                if cause == .confirmationFailed {
+                    return
+                }
+                let local = queued ? recovered : "continue locally"
                 vm.storeDraftText(for: session.tabID, local)
                 let claim = try await composerClaim(fixture, text: local)
                 let result = await vm.executeComposerSubmitAttempt(text: local, claim: claim)
@@ -5157,7 +5233,69 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        private func queueInputForWithdrawal(_ fixture: Fixture, text: String) async throws {
+        func testHandoverBootstrapRefusalAfterAttemptRestoresLocalSend() async throws {
+            try await verifyRunnerRefusal(.codexExec, queued: false)
+        }
+
+        func testHandoverFactoryFailureAfterAttemptReturnsQueuedInput() async throws {
+            try await verifyRunnerRefusal(.openCode, queued: true)
+        }
+
+        private func verifyRunnerRefusal(_ agent: AgentProviderKind, queued: Bool) async throws {
+            var refusals: [AgentProviderKind] = []
+            try await withFixture(rejectRunner: { refusals.append($0) }) { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                fixture.window.promptManager.apiSettingsViewModel?.isCodexConnected = true
+                let model = vm.defaultModelRaw(for: agent)
+                await AgentSessionActor.run {
+                    session.selectedAgent = agent
+                    session.selectedModelRaw = model
+                }
+                try await installSwitch(fixture)
+                let original = await AgentSessionActor.run { session.pendingHandoff }
+                let text = "request before transport"
+                var lastSave: AgentSession?
+                vm.test_setAgentSessionSaver { saved, _, _ in
+                    lastSave = saved
+                    return fixture.rootURL.appendingPathComponent("runner.json")
+                }
+                if queued {
+                    try await queueInputForWithdrawal(fixture, text: text, allowStartup: true)
+                    try await AsyncTestWait.waitUntil("queued attempt settled") {
+                        await AgentSessionActor.run { !session.hasDirectFollowUps }
+                    }
+                } else {
+                    let result = try await linkedSend(fixture, message: text)
+                    XCTAssertEqual(result, .blocked(.targetBusy))
+                }
+                XCTAssertEqual(refusals, [agent])
+                let saved = try XCTUnwrap(lastSave)
+                XCTAssertEqual(saved.pendingHandoffProviderSwitchDelivery, .ready)
+                XCTAssertFalse(saved.transcript?.turns.contains { $0.request?.text == text } == true)
+                if queued { XCTAssertEqual(saved.pendingComposerQueueRecovery?.map(\.text), [text]) }
+                await AgentSessionActor.run {
+                    XCTAssertNil(session.activeRunOwnership)
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                    XCTAssertEqual(session.pendingHandoff, original)
+                    XCTAssertFalse(session.items.contains { $0.text == text })
+                    if queued { XCTAssertEqual(session.draftText, text) }
+                }
+                // Only the next local turn may bypass transport.
+                var starts: [String] = []
+                vm.test_providerSwitchStart = { _, user, _ in await MainActor.run { starts.append(user) } }
+                let local = queued ? text : "continue locally"
+                vm.storeDraftText(for: session.tabID, local)
+                let claim = try await composerClaim(fixture, text: local)
+                let result = await vm.executeComposerSubmitAttempt(text: local, claim: claim)
+                XCTAssertEqual(result, .submitted)
+                try await AsyncTestWait.waitUntil("local turn after refused start") { !starts.isEmpty }
+                let payload = try XCTUnwrap(original.payload)
+                XCTAssertEqual(starts, [payload + "\n\n" + local])
+            }
+        }
+
+        private func queueInputForWithdrawal(_ fixture: Fixture, text: String, allowStartup: Bool) async throws {
             try await onSessionActor {
                 let session = fixture.sourceSession
                 let runtime = fixture.viewModel.test_linkExecution
@@ -5169,7 +5307,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     externalInputMetadata: .init(origin: .agentsMap), originatingCommand: command,
                     context: .init(environment: { runtime.commands.managedInputEnvironment(session) }, claimIdleTurn: {
                         runtime.claimEmptyComposer(sessionID: endpoint.sessionID, tabID: session.tabID, session: session)
-                    }, revalidate: { !session.items.contains { $0.text == text } }),
+                    }, revalidate: { allowStartup || !session.items.contains { $0.text == text } }),
                     when: .afterTurn, targetIsCurrent: { true }
                 )
                 session.runState = .completed
@@ -5649,6 +5787,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testOnlyKeyedSendFailuresDescribeKeyReuse() throws {
+            let failures: [(AgentSessionLinkSendFailure, Bool)] = [
+                (.targetBusy, true), (.persistenceIndeterminate, false), (.steerNotAccepted, true), (.steerUnconfirmed, false)
+            ]
+            for (failure, retryable) in failures {
+                XCTAssertFalse(failure.message.contains("idempotency_key"))
+                let response = AgentSessionLinkResponseRenderer.sendBlockedValue(failure, targetSessionID: UUID()).objectValue
+                XCTAssertEqual(response?["retryable"], .bool(retryable))
+                let detail = try XCTUnwrap(response?["detail"]?.stringValue)
+                XCTAssertTrue(detail.contains(retryable ? "same idempotency_key" : "idempotency_key is spent"))
+            }
+        }
+
         func testForceSwitchForeignHandoffStaysHardWhileSourceIsBusy() async throws {
             // Exercise the existing foreign-slot fixture with each independent live busy flag.
             // These are VM admission states, not evidence of a provider producing the overlap.
@@ -5685,6 +5836,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let chosen = try XCTUnwrap(preview.chosen)
                     XCTAssertNil(chosen.unavailable)
                     XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard(AgentSessionLinkSendFailure.targetBusy.message))
+                    XCTAssertEqual(vm.providerSwitchPreviewBlocker(preview), "The session is busy or changing.")
                     await AgentSessionActor.run {
                         XCTAssertEqual(session.pendingApproval, approval, "Admission must not resolve the pending approval")
                     }
@@ -8346,10 +8498,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
     #endif
 
-    private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, _ body: (Fixture) async throws -> Void) async throws {
+    private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil, _ body: (Fixture) async throws -> Void) async throws {
         GlobalSettingsStore.shared.setFeatures([.history: true])
         defer { GlobalSettingsStore.shared.setFeatures([.history: false]) }
-        let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository)
+        let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository, rejectRunner: rejectRunner)
         do {
             try await body(fixture)
         } catch {
@@ -8359,7 +8511,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         await cleanup(fixture)
     }
 
-    private func makeFixture(computerUseReady: Bool = false, pickerProviderConstruction: (() -> Void)? = nil, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false) async throws -> Fixture {
+    private func makeFixture(computerUseReady: Bool = false, pickerProviderConstruction: (() -> Void)? = nil, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, rejectRunner: (@MainActor @Sendable (AgentProviderKind) -> Void)? = nil) async throws -> Fixture {
         let rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionLinkHandoffInheritanceTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -8372,7 +8524,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         if previousAutoStart != nil { GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false) }
         let window: WindowState
         #if DEBUG
-            if computerUseReady || pickerProviderConstruction != nil {
+            if computerUseReady || pickerProviderConstruction != nil || rejectRunner != nil {
                 window = WindowState(agentModeViewModelFactory: { windowID, prompt, manager, server in
                     let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?
                     if let pickerProviderConstruction {
@@ -8390,6 +8542,18 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             preconditionFailure("Fixture must stop before provider transport")
                         },
                         claudeControllerFactory: claudeFactory,
+                        acpProviderFactory: { agent, model in
+                            if let rejectRunner {
+                                await rejectRunner(agent)
+                                throw CocoaError(.fileReadUnknown)
+                            }
+                            return try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: model)
+                        },
+                        mcpServerEnabler: {
+                            guard let rejectRunner else { return true }
+                            await rejectRunner(.codexExec)
+                            return false
+                        },
                         testMCPServer: server,
                         testWorkspaceFileContextStore: prompt.workspaceFileContextStore,
                         testCodexComputerUseCompanionReady: { true }, testCodexComputerUseReservedEntryExists: { false }

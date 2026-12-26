@@ -863,14 +863,7 @@ extension AgentSessionLinkExecutionRuntime {
         requestUIRefresh(tabID: tabID, urgent: true)
 
         func undo(_ failure: AgentSessionLinkSendFailure) async -> AgentSessionLinkSendTransactionOutcome {
-            if failure == .persistenceIndeterminate {
-                // Preserve the uncertain write for Review, without implying a provider received it.
-                if let index = liveSession.items.firstIndex(where: { $0.id == userItem.id }) {
-                    liveSession.mutateItem(at: index) { $0.dispatchedProviderText = nil }
-                }
-            } else {
-                rollbackNoncomposerStagedRow(session: liveSession, anchorRollback: anchorRollback)
-            }
+            rollbackNoncomposerStagedRow(session: liveSession, anchorRollback: anchorRollback)
             if let checkout {
                 // Save the recovered draft together with removal, before the queue can lose its writer.
                 let moved = liveSession.worktreeBindings != checkout
@@ -949,9 +942,9 @@ extension AgentSessionLinkExecutionRuntime {
             deliveryState: .persisted,
             resultingRunState: liveSession.runState.rawValue
         )
-        // A linked row after a pending handover's cutoff blocks the user's next send.
-        // Keep the claim until its removal is durable, even when the caller was cancelled.
-        func withheld(_ check: String) async -> AgentSessionLinkSendTransactionOutcome {
+        /// A linked row after a pending handover's cutoff blocks the user's next send.
+        /// Keep the claim until its removal is durable, even when the caller was cancelled.
+        func withheld(_ check: String, unwrittenAttempt: AgentRunOwnership? = nil) async -> AgentSessionLinkSendTransactionOutcome {
             defer { releaseComposerSubmitClaim(claim) }
             deliveryLog.notice("Start withheld check=\(check, privacy: .public) item=\(savedItemID.uuidString, privacy: .private(mask: .hash))")
             guard let preparation = providerSwitchPreparation, let undo else { return .delivered(persistedOnly) }
@@ -962,17 +955,21 @@ extension AgentSessionLinkExecutionRuntime {
                   preparation.acceptedInputID == savedItemID,
                   handoff.createdAt == preparation.handoff.createdAt, handoff.payload == preparation.handoff.payload,
                   handoff.sourceItemID == preparation.handoff.sourceItemID,
-                  handoff.providerSwitchDispatch == nil || handoff.providerSwitchDispatch == preparation.handoff.providerSwitchDispatch,
                   !liveSession.runState.isActive, liveSession.activeRunOwnership == nil
             else { return .blocked(.persistenceIndeterminate) }
-            if handoff.providerSwitchDelivery == .sending {
-                // Uncertain staging writes already dropped the proof. Only our still-unbound
-                // staging can return to ready together with the row removal in one save.
-                guard handoff.isStagedForSend, handoff.providerSwitchDispatch != nil else {
-                    liveSession.pendingHandoff.isStagedForSend = false
-                    liveSession.pendingHandoff.providerSwitchDispatch = nil
-                    return await undo(.persistenceIndeterminate)
+            let original = preparation.handoff.providerSwitchDispatch
+            if let unwrittenAttempt {
+                // Direct teardown leaves the associated proof. Terminal publication clears it.
+                if let proof = handoff.providerSwitchDispatch {
+                    guard proof == original?.associatingRun(unwrittenAttempt) else { return .blocked(.persistenceIndeterminate) }
+                } else if liveSession.lastTerminalCommitRevision?.ownership != unwrittenAttempt {
+                    return .blocked(.persistenceIndeterminate)
                 }
+            } else if let proof = handoff.providerSwitchDispatch, proof != original {
+                return .blocked(.persistenceIndeterminate)
+            }
+            if handoff.providerSwitchDelivery == .sending {
+                // Confirm ready and the row removal in the same write.
                 liveSession.pendingHandoff.providerSwitchDelivery = .ready
                 liveSession.pendingHandoff.isStagedForSend = false
             }
@@ -1044,17 +1041,17 @@ extension AgentSessionLinkExecutionRuntime {
         }
         // The run service's `nil` return is "not a Codex native send", not "started", so the
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
-        var startupTransferred = false
+        var startedAttempt: AgentRunOwnership?
         let startRecorder = AgentRunStartOutcomeRecorder(
             allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
             allowsPostStartDispatch: { managedStart?.isRevoked != true && startupIsCurrent() },
             attemptStarted: {
-                startupTransferred = true
+                startedAttempt = $0
                 managedStart?.ownership = $0
             }
         )
         if providerSwitchPreparation != nil { startRecorder.refusedInputOwner = .caller }
-        let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
+        let dispatchObservation = externalInputFence != nil || providerSwitchPreparation != nil ? AgentRunDispatchObservation() : nil
         startRecorder.dispatchObservation = dispatchObservation
         var options = directStartOptions ?? AgentDirectRunStartOptions(ignoresPendingHandoff: true)
         options.stopFence = stopFence
@@ -1069,10 +1066,11 @@ extension AgentSessionLinkExecutionRuntime {
             startOutcome: startRecorder,
             providerSwitchPreparation: providerSwitchPreparation
         )
-        let queued: Bool = if case .queuedFallback = nativeOutcome { true } else { false }
-        if !startRecorder.outcome.didStart, providerSwitchPreparation != nil, !queued {
-            if startupTransferred {
-                // An attempt took ownership. Its terminal path alone can settle the proof.
+        if !startRecorder.outcome.didStart, providerSwitchPreparation != nil {
+            if let startedAttempt {
+                if dispatchObservation?.confirmedNotAttempted == true {
+                    return await withheld("beforeWrite", unwrittenAttempt: startedAttempt)
+                }
                 deliveryLog.notice("Start withheld check=attemptUnconfirmed item=\(savedItemID.uuidString, privacy: .private(mask: .hash))")
                 releaseComposerSubmitClaim(claim)
                 return .blocked(.persistenceIndeterminate)

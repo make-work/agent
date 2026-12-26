@@ -260,7 +260,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
     /// A managed `steer` found the target between states (committing its last turn, saving, changing
     /// where it runs, or taking a local submission). Nothing was delivered.
     case targetBusy = "target_busy"
-    /// A queued inbound send was withdrawn when its exact target endpoint was stopped.
+    /// Stop withdrew this message before delivery.
     case targetStopped = "target_stopped"
     /// The target is running on a provider path that cannot take live steering. Nothing was
     /// delivered; the message can be queued with `send` and `delivery: "when_sendable"`.
@@ -386,7 +386,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
         case .persistenceFailed:
             "The message could not be durably saved to the overseen session, so no turn was started."
         case .persistenceIndeterminate:
-            "The message may still be recorded. This idempotency_key is spent. Check the session before sending again."
+            "The save could not be confirmed. Check the session before trying again."
         case .shuttingDown:
             "RepoPrompt is shutting down."
         case .workflowUnavailable:
@@ -404,19 +404,17 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
                 + "it with respond, or leave it for the session's user if it is manual-only. Nothing "
                 + "was delivered."
         case .targetBusy:
-            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
+            "The session is busy or changing."
         case .targetStopped:
-            "The queued message was withdrawn because the target was stopped and was not delivered."
+            "The session was stopped. The message was not delivered."
         case .steerUnavailable:
             "This session's provider cannot take live steering while it runs. Nothing was "
                 + "delivered. Steer again once it is idle, or queue a message with send and "
                 + "delivery: \"when_sendable\"."
         case .steerNotAccepted:
-            "The provider did not accept the steer, and RepoPrompt withdrew it. Nothing was "
-                + "delivered; the same idempotency_key may be retried."
+            "The provider did not accept the steer, and RepoPrompt withdrew it. Nothing was delivered."
         case .steerUnconfirmed:
-            "RepoPrompt could not confirm whether the provider accepted the steer. This "
-                + "idempotency_key is spent. Read the session before steering again."
+            "RepoPrompt could not confirm whether the provider accepted the steer. Read the session before steering again."
         case .turnBudgetExhausted:
             "This linked pair reached its automatic turn limit and is on hold. Wait for the user "
                 + "to click Resume in either session's link inspector or send a message before trying again."

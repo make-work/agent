@@ -583,17 +583,27 @@ enum AgentSessionLinkResponseRenderer {
         ])
     }
 
-    /// The transaction ran and refused. Nothing was appended, persisted, or dispatched.
+    /// Only link requests own a delivery key. Keep retry instructions on their wire responses.
     static func sendBlockedValue(
         _ failure: AgentSessionLinkSendFailure,
         targetSessionID: UUID
     ) -> Value {
+        let detail = switch failure {
+        case .targetBusy:
+            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
+        case .steerNotAccepted:
+            failure.message + " You can retry with the same idempotency_key."
+        case .persistenceIndeterminate, .steerUnconfirmed:
+            failure.message + " This idempotency_key is spent."
+        default:
+            failure.message
+        }
         var payload: [String: Value] = [
             "result": .string(failure.wireResult),
             "session_id": .string(targetSessionID.uuidString),
             "delivered": .bool(false),
             "retryable": .bool(failure.isRetryable),
-            "detail": .string(failure.message)
+            "detail": .string(detail)
         ]
         if let subreason = failure.subreason { payload["subreason"] = .string(subreason) }
         if failure.isDeliveryIndeterminate {
