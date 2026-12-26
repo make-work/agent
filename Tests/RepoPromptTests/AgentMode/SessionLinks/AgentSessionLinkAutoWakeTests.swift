@@ -1973,11 +1973,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         // Quit can fence first, before its shared-deadline driver begins observing.
         let quitDrain = host.beginFinalShutdown()
         let drain = host.beginAuthorizedRetirement()
+        // A hop to the main actor would let the drain finish before we inspect it.
+        XCTAssertTrue(AgentSessionRuntimeStore.sharedHasUnsettledAgentExecutionSnapshot(), "The drain, not the presenter, owns the pending teardown")
         XCTAssertTrue(drain === quitDrain)
         XCTAssertFalse(fence.permitsStart(of: f.session))
         XCTAssertTrue(host.beginAuthorizedRetirement() === drain)
-        let unsettledAfterDrain = await MainActor.run { AppDelegate.hasUnsettledAgentExecution() }
-        XCTAssertTrue(unsettledAfterDrain, "The drain, not the presenter, owns the pending teardown")
         let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
         guard result == .released else { return XCTFail("Authorized retirement must complete: \(result)") }
         await originalTask.value
