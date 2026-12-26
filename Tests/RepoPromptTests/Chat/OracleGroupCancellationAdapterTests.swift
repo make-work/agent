@@ -808,6 +808,10 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(windows[1].workspaceManager.isChatBusy)
         let snapshot = await runtime.workspaceStore.snapshot()
         XCTAssertFalse(snapshot.workspaces.contains { $0.document.workspaceID == workspace.id })
+
+        let otherResult = await windows[0].workspaceManager.deleteWorkspacesAsync(workspaceIDs: [other.id], closeOpenWorkspaces: true)
+        XCTAssertEqual(otherResult.deletedWorkspaceIDs, [other.id], "\(otherResult)")
+        XCTAssertFalse(windows[1].workspaceManager.isChatBusy)
     }
 
     func testBackgroundRegistrySharesProcessIdentityAcrossProductionAccessPaths() async {
