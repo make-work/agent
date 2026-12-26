@@ -10093,8 +10093,18 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
             // Moving the grant lookup after Read is insufficient: an accepted replay can also
             // lose its grant after proof, without any visible change in the local inventory.
-            let accepted = try XCTUnwrap(released.claim).baselineOnly
-            runtime.agentSessionLinkPromptClaimStore.accept(accepted)
+            let original = try XCTUnwrap(released.claim)
+            let store = runtime.agentSessionLinkPromptClaimStore
+            XCTAssertNotNil(original.localInput)
+            XCTAssertTrue(store.isPending(original))
+            let accepted = try XCTUnwrap(runtime.agentSessionLinkRetryPendingBaseline(
+                for: session, dispatchID: id, claim: original, proof: proof
+            ))
+            XCTAssertEqual(accepted, original.baselineOnly)
+            XCTAssertFalse(store.isPending(original))
+            XCTAssertNil(store.test_lastAcceptedRevision(observerSessionID: observer.sessionID))
+            store.accept(accepted)
+            XCTAssertEqual(store.test_lastAcceptedRevision(observerSessionID: observer.sessionID), inventory.linkSetRevision)
             let replayProof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: accepted)
             func replay() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
                 runtime.agentSessionLinkHandoffAcceptedReplay(

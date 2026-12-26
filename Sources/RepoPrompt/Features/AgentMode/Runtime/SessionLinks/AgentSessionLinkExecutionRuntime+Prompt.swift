@@ -1425,6 +1425,8 @@ extension AgentSessionLinkExecutionRuntime {
             requiresLaneBatch: requiresLaneBatch, accepted: false, retrying: dispatchID
         )
         guard !released.mustAbortDispatch else { throw CancellationError() }
+        // The retry will settle only the bytes it carries. Retire the original without paying its receipt.
+        if released.claim != claim { agentSessionLinkPromptClaimStore.abandon(claim) }
         retainsMessage = released.claim?.overseerMessage != nil
         return released.claim
     }
