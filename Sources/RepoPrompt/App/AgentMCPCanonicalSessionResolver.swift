@@ -470,7 +470,7 @@ enum AgentMCPCanonicalSessionResolver {
         attachments: [AgentFileAttachment] = [],
         resident: Bool,
         ownsPendingStart: Bool,
-        prePersistIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
+        appendIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
         isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
         revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
@@ -502,7 +502,7 @@ enum AgentMCPCanonicalSessionResolver {
         func deliver() async throws -> AgentMCPInstructionDispatch {
             try await requireAdmission()
             guard stopFence.permitsStart(of: session),
-                  !session.runState.isActive, prePersistIsCurrent?() != false,
+                  !session.runState.isActive, appendIsCurrent?() != false,
                   let claim = executor.claimComposerSubmitAttempt(.init(
                       id: UUID(),
                       target: programmatic,
@@ -531,7 +531,7 @@ enum AgentMCPCanonicalSessionResolver {
                 stopFence: stopFence,
                 attachments: attachments,
                 revalidateBeforeDispatch: { try await requireAdmission() },
-                prePersistIsCurrent: prePersistIsCurrent,
+                appendIsCurrent: appendIsCurrent,
                 startupIsCurrent: isTargetCurrent,
                 dispatchIsCurrent: {
                     isTargetCurrent()

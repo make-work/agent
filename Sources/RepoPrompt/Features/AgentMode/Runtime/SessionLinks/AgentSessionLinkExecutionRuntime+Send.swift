@@ -747,6 +747,9 @@ extension AgentSessionLinkExecutionRuntime {
         linkReference: DomainAgentSessionLinkReference? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
         revalidateBeforeDispatch: (@AgentSessionActor () async throws -> Void)? = nil,
+        // Asked only before the row is appended, because the row itself can change the answer.
+        appendIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
+        // Asked before the row is appended and again until the provider has the input.
         prePersistIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
         noteAppended: (@AgentSessionActor (UUID) -> Void)? = nil,
         startupIsCurrent: @escaping @AgentSessionActor () -> Bool = { true },
@@ -813,7 +816,7 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.providerHandoverNeedsReview)
         }
-        guard command.isCurrent, prePersistIsCurrent?() != false else {
+        guard command.isCurrent, appendIsCurrent?() != false, prePersistIsCurrent?() != false else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointPostSession)
         }

@@ -28,6 +28,20 @@ private final class CompositionSessionActorBox<Value> {
     }
 }
 
+@MainActor
+private final class NotificationReplyLog {
+    private(set) var inputs: [String] = []
+    private(set) var failures = 0
+
+    func recordInput(_ text: String) {
+        inputs.append(text)
+    }
+
+    func recordFailure() {
+        failures += 1
+    }
+}
+
 final class AppDomainRuntimeCompositionTests: XCTestCase {
     @MainActor
     func testVisibleClaudeCompletesInvestigationThroughItsRegisteredRoute() async throws {
@@ -2975,12 +2989,13 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
     /// A live host that no window presents, as left behind when its last window closes.
     @MainActor
-    private func makeDetachedNotificationFixture() async throws -> (
+    private func makeDetachedNotificationFixture(savesSessions: Bool = false) async throws -> (
         fixture: VisibleHostPreparationFixture, host: AgentSessionRuntimeHost,
         session: AgentTabSession, command: AgentSessionRuntimeStore.Command, route: AgentSessionDeepLinkRoute
     ) {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        fixture.apiSettings.isOpenCodeConnected = true
         let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
         let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
             workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
@@ -2989,7 +3004,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         ) { host, roots in
             try await self.installTestVisibleExecution(
                 host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
-                suppressesSessionPersistence: true
+                suppressesSessionPersistence: !savesSessions
             )
         }
         await AgentSessionActor.run { host.scope.retainExecutableHost() }
@@ -3100,6 +3115,49 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let declineOutcome = await dispatch(declineRequest)
         XCTAssertEqual(declineOutcome, .applied)
         await AgentSessionActor.run { XCTAssertNil(session.pendingApproval) }
+    }
+
+    /// The reply's own row changes the turn the notification described. That must not stop its launch.
+    @MainActor
+    func testReplyToAnUnchangedCompletionStartsOneTurnOnBothRoutes() async throws {
+        for isPresented in [true, false] {
+            let (_, host, session, _, route) = try await makeDetachedNotificationFixture(savesSessions: true)
+            let log = NotificationReplyLog()
+            host.w25_setProviderSwitchStartOverrideSync { _, text, _ in await log.recordInput(text) }
+            let marker = await AgentSessionActor.run {
+                session.selectedAgent = .openCode
+                session.runState = .completed
+                host.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+                return AgentNotificationTurnMarker.make(from: session)
+            }
+            let request = AgentNotificationActionRequest(
+                notificationKind: .turnComplete, tabID: route.tabID, sessionID: route.sessionID,
+                interaction: nil, action: .reply, userText: "carry on", turnMarker: marker
+            )
+            var preferences = NotificationPreferences.defaults
+            preferences.replyFromCompletion = true
+            let outcome: AgentNotificationActionOutcome
+            if isPresented {
+                outcome = await host.w25DispatchPresentedNotificationAction(
+                    request, preferences: preferences, approvalStore: ApplyEditsApprovalStore(),
+                    isTerminating: { false }, replyWasNotConfirmed: { await log.recordFailure() }
+                )
+            } else {
+                let dispatcher = LiveAgentNotificationActionDispatcher(postFeedback: { _, _, _ in log.recordFailure() })
+                outcome = await dispatcher.dispatch(request, route: route, preferences: preferences)
+            }
+            XCTAssertEqual(outcome, .applied)
+            try await AsyncTestWait.waitUntil("reply settled", timeout: 10) {
+                let hasClaim = await AgentSessionActor.run { session.activeComposerSubmitAttempt != nil }
+                return !hasClaim && (!log.inputs.isEmpty || log.failures > 0)
+            }
+            XCTAssertEqual(log.inputs.count, 1, "presented: \(isPresented)")
+            XCTAssertTrue(log.inputs.first?.contains("carry on") == true)
+            XCTAssertEqual(log.failures, 0, "presented: \(isPresented)")
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["carry on"])
+            }
+        }
     }
 
     @MainActor

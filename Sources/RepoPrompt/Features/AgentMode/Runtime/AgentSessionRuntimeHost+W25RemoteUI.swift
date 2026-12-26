@@ -983,7 +983,7 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
                     _ = try await AgentMCPCanonicalSessionResolver.submitDetachedIdleInput(
                         writer: writer, host: host, command: command, text: text, workflow: nil,
                         resident: true, ownsPendingStart: false,
-                        prePersistIsCurrent: {
+                        appendIsCurrent: {
                             isCurrent() && !session.runState.isActive && pendingInteractionID(for: session) == nil
                                 && AgentNotificationTurnMarker.make(from: session) == turnMarker
                         },
