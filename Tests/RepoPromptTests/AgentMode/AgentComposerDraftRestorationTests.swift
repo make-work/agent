@@ -231,6 +231,22 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
+    func testTabThatOutlivesItsChatContinuesTheCountTheEditorHasSeen() async throws {
+        let viewModel = await makeViewModel()
+        defer { withExtendedLifetime(viewModel) {} }
+        let host = viewModel.runtimeHost, tab = UUID()
+        let (seen, isFinished, returned) = await AgentSessionActor.run {
+            host.scope.drafts.restore(tabID: tab, text: "Seen", message: "", strategy: .prependAlways)
+            let seen = host.scope.drafts.loadSnapshot(tabID: tab).restorationSequence
+            host.scope.drafts.store(tabID: tab, text: "", acknowledgingThrough: seen)
+            let isFinished = host.w25FinishDeletedSessionDraft(tabID: tab, session: nil)
+            return (seen, isFinished, host.scope.drafts.restore(tabID: tab, text: "X", message: "", strategy: .prependAlways).operation)
+        }
+        XCTAssertTrue(isFinished)
+        let operation = try XCTUnwrap(returned)
+        XCTAssertEqual(AgentComposerDraftRestorationReducer.apply(operation, to: "", acknowledgedSequence: seen), "X")
+    }
+
     func testLoadingDraftBetweenTwoRefusalsPreservesBothRecoverySequences() async throws {
         let vm = await makeViewModel()
         let tab = UUID(), other = UUID()
