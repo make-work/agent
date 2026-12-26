@@ -629,6 +629,18 @@ class CatalogTests(unittest.TestCase):
         self.assertIsInstance(ceiling, int)
         self.assertGreaterEqual(ceiling, 0)
 
+    def test_new_isolation_warning_fails_and_known_one_passes(self) -> None:
+        line = ("/checkout/Sources/Core/X.swift:3:4: warning: actor-isolated property 'x' can not be referenced "
+                "from a nonisolated context; this is an error in the Swift 6 language mode")
+        known = ci_build.first_party_warning(line, Path('/checkout'))
+        second_place = ci_build.first_party_warning(line.replace(':3:4:', ':9:4:'), Path('/checkout'))
+        with tempfile.TemporaryDirectory() as directory:
+            entries = Path(directory) / 'known.txt'
+            entries.write_text(f"# reason\n{known[0]}: {known[3].split(';')[0]}\n", encoding='utf-8')
+            with mock.patch.object(ci_build, 'KNOWN_ISOLATION', entries), mock.patch('builtins.print'):
+                self.assertFalse(ci_build.report_isolation_warnings({known}))
+                self.assertTrue(ci_build.report_isolation_warnings({known, second_place}))
+
 
 if __name__ == '__main__':
     unittest.main()
