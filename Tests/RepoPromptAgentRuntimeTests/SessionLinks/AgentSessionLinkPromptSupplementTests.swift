@@ -1779,6 +1779,24 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
         )
     }
 
+    func testLateReceiptAndAbandonmentDoNotDropSameEpochReplacement() async throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let dispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: UUID())
+        let older = try XCTUnwrap(claim(store, dispatchID: dispatchID, inventory: inventory(revision: 1, targetCount: 1)))
+        let newer = try XCTUnwrap(claim(store, dispatchID: dispatchID, inventory: inventory(revision: 2, targetCount: 2)))
+        XCTAssertEqual(older.epochToken, newer.epochToken)
+
+        store.abandon(older)
+        XCTAssertTrue(store.isPending(newer))
+        store.accept(older)
+        XCTAssertTrue(store.isPending(newer))
+        XCTAssertEqual(store.test_lastAcceptedRevision(observerSessionID: observerSessionID), 1)
+        XCTAssertEqual(store.test_possiblyDeliveredLinkRevision(observerSessionID: observerSessionID), 2)
+        store.accept(newer)
+        XCTAssertFalse(store.isPending(newer))
+        XCTAssertEqual(store.test_lastAcceptedRevision(observerSessionID: observerSessionID), 2)
+    }
+
     func testLateAcceptanceNeverRegressesTheAcknowledgedRevision() async throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let stale = AgentSessionLinkPromptDispatchID.headlessRun(runID: UUID())
