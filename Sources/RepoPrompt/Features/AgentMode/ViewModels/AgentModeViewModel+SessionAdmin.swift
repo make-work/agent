@@ -917,7 +917,7 @@ extension AgentModeViewModel {
                 }
                 guard isCurrent() else { return false }
                 await host.w25InitializeUnboundForegroundDraftSync(draft)
-                await installRuntimeSessionAsync(draft, ifCurrent: isCurrent)
+                await installRuntimeSessionAsync(draft, ifCurrent: { isCurrent() })
                 guard isCurrent(), sessions[tab.id] === draft else {
                     if runtimeHost === host, sessions[tab.id] === draft { removeRuntimeSession(tabID: tab.id) }
                     else { await host.w25_removeSession(tabID: tab.id, matching: draft) }

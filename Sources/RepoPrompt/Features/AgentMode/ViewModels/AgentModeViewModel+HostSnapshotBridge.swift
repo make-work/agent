@@ -80,7 +80,7 @@ extension AgentModeViewModel {
         }
     }
 
-    func installRuntimeSessionAsync(_ session: TabSession, ifCurrent: @MainActor () -> Bool = { true }) async {
+    func installRuntimeSessionAsync(_ session: TabSession, ifCurrent: () -> Bool = { true }) async {
         await w25_sessionMutationTailTask?.value
         guard ifCurrent() else { return }
         let host = runtimeHost
