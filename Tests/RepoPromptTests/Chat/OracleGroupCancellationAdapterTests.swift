@@ -156,6 +156,37 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(fresh.historyIsOpen())
     }
 
+    func testDeletingPinnedRowOnlyChangesTheDisplayedChatFile() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        let row = AIChatMessage(content: "Shared", isUser: true)
+        func saved(_ name: String) async throws -> ChatSession {
+            let chat = ChatSession(
+                workspaceID: workspace.id, composeTabID: context.tabID, name: name,
+                messages: [StoredMessage(id: row.id, isUser: true, rawText: row.content)], messageCount: 1
+            )
+            return try await oracle.chatData.saveOracleSession(chat, for: workspace, requireCurrent: {})
+        }
+        let original = try await saved("Original")
+        let fork = try await saved("Fork")
+        oracle.sessions = [original, fork]
+        oracle.currentSessionID = fork.id
+        oracle.pinSession(original.id)
+        defer { oracle.unpinSession(original.id) }
+        oracle.withSessionMessages(original.id) { $0 = [row] }
+        oracle.withSessionMessages(fork.id) { $0 = [row] }
+        oracle.registerMessage(row.id, sessionID: fork.id)
+
+        await oracle.removeMessage(row.id, from: original.id)
+        await oracle.drainTrackedAutosaves(for: workspace.id)
+        XCTAssertTrue(oracle.messagesSnapshot(for: original.id).isEmpty)
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork.id).map(\.id), [row.id])
+        XCTAssertEqual(oracle.sessionIDByMessageId[row.id], fork.id)
+        let savedOriginal = try await oracle.chatData.oracleSession(id: original.id, workspace: workspace)
+        let savedFork = try await oracle.chatData.oracleSession(id: fork.id, workspace: workspace)
+        XCTAssertEqual(savedOriginal?.messages.map(\.id), [])
+        XCTAssertEqual(savedFork?.messages.map(\.id), [row.id])
+    }
+
     func testStandaloneDeletionFencesPreparedAndIncomingRequestsBeforeJoiningWorker() async throws {
         let (oracle, context, workspace) = try await conversationFixture()
         let seed = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Deleting")
