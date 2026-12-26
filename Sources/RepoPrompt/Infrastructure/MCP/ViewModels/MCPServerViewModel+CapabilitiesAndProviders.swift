@@ -548,7 +548,7 @@ extension MCPServerViewModel {
                 let (windowIdentity, scope) = resolved
                 return .init { patch, settings, outbound in
                     guard let links = scope.linkExecution else { return nil }
-                    return await links.agentSelfConfigureWakeMCPAdmission(
+                    return await links.agentSelfConfigureWake(
                         patch: patch, origin: origin, settings: settings, outbound: outbound
                     ) {
                         let inventory = MCPRoutingInventory.shared.snapshot

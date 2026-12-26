@@ -185,16 +185,13 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25CommitDelegationPlacement(
-        sessionID: UUID, organizationalParentID: UUID?, delegationScopeID: UUID?,
-        projectWriter: @MainActor @Sendable (AgentSessionRuntimeStore.Writer) -> Void
-    ) async throws -> DelegationPlacementCommit? {
+        sessionID: UUID, organizationalParentID: UUID?, delegationScopeID: UUID?
+    ) throws -> (commit: DelegationPlacementCommit, writer: AgentSessionRuntimeStore.Writer)? {
         guard let command = try w25RuntimeCommandSync(sessionID: sessionID) else { return nil }
         let commit = try command.commitDelegationPlacement(
             organizationalParentID: organizationalParentID, delegationScopeID: delegationScopeID, project: { _ in }
         )
-        // The window list and its session index belong to the main actor.
-        await projectWriter(command.writer)
-        return commit
+        return (commit, command.writer)
     }
 
     func w25DelegationSpawnTargetPlacement(

@@ -340,7 +340,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeBooleanPreference.swift": {
-      "main_actor_run": 1
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+SessionRecovery.swift": {
       "main_actor": 2
@@ -561,6 +561,9 @@
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/SessionLinks/AgentModeViewModel+SessionLinks.swift": {
       "main_actor": 1
     },
+    "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentAskUserEdits.swift": {
+      "main_actor": 3
+    },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentComposerPresentation.swift": {
       "main_actor": 1
     },
@@ -738,7 +741,7 @@
       "main_actor_run": 8
     },
     "Sources/RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel.swift": {
-      "main_actor": 15,
+      "main_actor": 14,
       "main_actor_run": 5,
       "main_queue": 4
     },
