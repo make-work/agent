@@ -832,7 +832,7 @@ enum AgentsMapDirectSendRouting {
     }
 
     static func captureLiveStateContent(
-        openWindows: [OpenWindowLiveStateDescriptor],
+        openWindows: [OpenWindowLiveStateDescriptor?],
         runtimeStore: AgentSessionRuntimeStore
     ) async -> AgentsMapLiveStateProjection.Content {
         var windows: [AgentsMapLiveStateProjection.WindowEntry] = []
@@ -841,7 +841,7 @@ enum AgentsMapDirectSendRouting {
         var busyParents: Set<UUID> = []
 
         // 1. Open windows and their loaded sessions.
-        for window in openWindows {
+        for case let window? in openWindows {
             openWorkspaceIDs.insert(window.workspaceID)
             let activeSessionID: UUID? = window.activeTabID.flatMap { tabID in
                 window.scope.sessions[tabID]?.activeAgentSessionID ?? window.fallbackActiveSessionID

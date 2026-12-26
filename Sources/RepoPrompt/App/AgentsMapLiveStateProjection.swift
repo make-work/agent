@@ -458,17 +458,11 @@ extension WindowStatesManager {
             .sink { _ in notify() }
     }
 
-    private nonisolated static func subscribeObjectWillChange(
-        _ publisher: ObservableObjectPublisher,
-        notify: @escaping @Sendable () -> Void
-    ) -> AnyCancellable {
-        publisher.sink { _ in notify() }
-    }
-
     func observeAgentsMapLiveStateChanges(notify: @escaping @Sendable () -> Void) -> Set<AnyCancellable> {
         var cancellables: Set<AnyCancellable> = []
-        Self.subscribeObjectWillChange(objectWillChange, notify: notify)
-            .store(in: &cancellables)
+        let cache = AgentsMapWindowCache(notify: notify)
+        agentsMapWindowCache = cache
+        observeAgentsMapWindows(cache).store(in: &cancellables)
         let directoryChanges = agentRuntimeStore.directory.observeChanges()
         let directoryTask = Task {
             for await _ in directoryChanges {
@@ -491,44 +485,103 @@ extension WindowStatesManager {
         return cancellables
     }
 
-    func captureAgentsMapLiveStateContent() async -> AgentsMapLiveStateProjection.Content? {
-        guard !isTerminating else { return nil }
+    func captureAgentsMapLiveStateContent(observedOnly: Bool = false) async -> AgentsMapLiveStateProjection.Content? {
+        guard !isTerminating, !observedOnly || agentsMapWindowCache != nil else { return nil }
+        let windows = agentsMapWindowCache?.snapshot() ?? allWindows.map { AgentsMapWindowCache.descriptor($0) }
+        return await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: windows, runtimeStore: agentRuntimeStore)
+    }
+}
 
-        var openWindows: [AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor] = []
-        for window in allWindows where !window.isClosing {
-            guard let workspace = window.workspaceManager.activeWorkspace else { continue }
-            // Capture copy-on-write snapshots. Only the session actor knows which rows will be emitted.
-            let workspaceIndex = window.workspaceManager.workspaceIndexMap[workspace.id]
-            let positions = window.workspaceManager.sessionCarrierPositionsByTabID
-            let tabs = workspace.composeTabs
-            let activeTabID = window.promptManager.activeComposeTabID
-            let fallbackActiveSessionID = activeTabID.flatMap { tabID in
-                window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
+/// The membership subscription owns this cache and its per-window observations only while enabled.
+@MainActor
+final class AgentsMapWindowCache {
+    typealias Descriptor = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor
+    private let notify: @Sendable () -> Void
+    private var observations: [ObjectIdentifier: Set<AnyCancellable>] = [:]
+    private var positions: [ObjectIdentifier: Int] = [:]
+    private var dirty: [ObjectIdentifier: WindowState] = [:]
+    private var slots: [Descriptor?] = []
+    #if DEBUG
+        private(set) var refreshCount = 0
+    #endif
+
+    init(notify: @escaping @Sendable () -> Void) {
+        self.notify = notify
+    }
+
+    func replaceWindows(_ windows: [WindowState]) {
+        let previous = positions
+        let oldSlots = slots
+        slots.removeAll()
+        positions.removeAll(keepingCapacity: true)
+        for window in windows {
+            let key = ObjectIdentifier(window)
+            positions[key] = slots.count
+            slots.append(previous[key].flatMap { oldSlots[$0] })
+            guard observations[key] == nil else { continue }
+            dirty[key] = window
+            let changed = { [weak self, weak window] in
+                if let window { self?.invalidate(window) }
             }
-            let vm = window.agentModeViewModel
-            let index = vm.ownerValidatedSessionIndex
-            openWindows.append(.init(
-                scope: vm.runtimeSessionStore,
-                workspaceID: workspace.id,
-                workspaceName: workspace.name,
-                primaryRepoPath: workspace.repoPaths.first.map { ($0 as NSString).expandingTildeInPath },
-                isSystemWorkspace: workspace.isSystemWorkspace,
-                activeTabID: activeTabID,
-                fallbackActiveSessionID: fallbackActiveSessionID,
-                tabName: { tabID in
-                    // Preserve first-in-array order for duplicate IDs and exclude stashes.
-                    guard let offset = positions[tabID]?.lazy
-                        .filter({ !$0.isStashed && $0.workspace == workspaceIndex })
-                        .map(\.tab).min(), tabs.indices.contains(offset), tabs[offset].id == tabID else { return nil }
-                    return tabs[offset].name
-                },
-                savedName: { index[$0]?.name }
-            ))
+            observations[key] = [
+                window.workspaceManager.$workspaces.dropFirst().sink { _ in changed() },
+                window.workspaceManager.$activeWorkspaceID.dropFirst().sink { _ in changed() },
+                window.promptManager.$activeComposeTabID.dropFirst().sink { _ in changed() },
+                window.agentModeViewModel.workspaceHostBinding.sessionDescriptorChanged.sink { changed() }
+            ]
         }
+        observations = observations.filter { positions[$0.key] != nil }
+        dirty = dirty.filter { positions[$0.key] != nil }
+        notify()
+    }
 
-        return await AgentsMapDirectSendRouting.captureLiveStateContent(
-            openWindows: openWindows,
-            runtimeStore: agentRuntimeStore
+    func invalidate(_ window: WindowState) {
+        let key = ObjectIdentifier(window)
+        guard positions[key] != nil, dirty[key] == nil else { return }
+        dirty[key] = window
+        notify()
+    }
+
+    func snapshot() -> [Descriptor?] {
+        for (key, window) in dirty {
+            guard let offset = positions[key] else { continue }
+            slots[offset] = Self.descriptor(window)
+            #if DEBUG
+                refreshCount += 1
+            #endif
+        }
+        dirty.removeAll(keepingCapacity: true)
+        return slots
+    }
+
+    static func descriptor(_ window: WindowState) -> Descriptor? {
+        guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace else { return nil }
+        // Capture copy-on-write snapshots. Only the session actor knows which rows will be emitted.
+        let workspaceIndex = window.workspaceManager.workspaceIndexMap[workspace.id]
+        let positions = window.workspaceManager.sessionCarrierPositionsByTabID
+        let tabs = workspace.composeTabs
+        let activeTabID = window.promptManager.activeComposeTabID
+        let fallbackActiveSessionID = activeTabID.flatMap { tabID in
+            window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
+        }
+        let vm = window.agentModeViewModel
+        let index = vm.ownerValidatedSessionIndex
+        return Descriptor(
+            scope: vm.runtimeSessionStore,
+            workspaceID: workspace.id,
+            workspaceName: workspace.name,
+            primaryRepoPath: workspace.repoPaths.first.map { ($0 as NSString).expandingTildeInPath },
+            isSystemWorkspace: workspace.isSystemWorkspace,
+            activeTabID: activeTabID,
+            fallbackActiveSessionID: fallbackActiveSessionID,
+            tabName: { tabID in
+                // Preserve first-in-array order for duplicate IDs and exclude stashes.
+                guard let offset = positions[tabID]?.lazy
+                    .filter({ !$0.isStashed && $0.workspace == workspaceIndex })
+                    .map(\.tab).min(), tabs.indices.contains(offset), tabs[offset].id == tabID else { return nil }
+                return tabs[offset].name
+            },
+            savedName: { index[$0]?.name }
         )
     }
 }

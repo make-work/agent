@@ -266,6 +266,50 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(savedReads.withLock { $0 }, 150)
     }
 
+    #if DEBUG
+        func testWindowDescriptorsRefreshOnlyChangedWindowsAndStopObserving() async throws {
+            let dir = try makeTempDirectory()
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: dir.appendingPathComponent("session.json"))
+            let windows = (0 ..< 3).map { _ in WindowState(windowStatesManager: manager) }
+            for window in windows {
+                manager.registerWindowState(window)
+                await window.workspaceManager.awaitInitialized()
+            }
+            let owner = windows[1].workspaceManager
+            let workspace = WorkspaceModel(name: "First", repoPaths: [], ephemeralFlag: true)
+            owner.workspaces = [workspace]
+            owner.activeWorkspace = workspace
+            var observations = manager.observeAgentsMapLiveStateChanges {}
+            do {
+                let cache = try XCTUnwrap(manager.agentsMapWindowCache)
+                XCTAssertTrue(cache.snapshot().contains { $0?.workspaceName == "First" })
+                XCTAssertEqual(cache.refreshCount, windows.count)
+                _ = cache.snapshot()
+                XCTAssertEqual(cache.refreshCount, windows.count)
+                owner.workspaces[0].name = "Second"
+                owner.workspaces[0].name = "Final"
+                XCTAssertTrue(cache.snapshot().contains { $0?.workspaceName == "Final" })
+                XCTAssertEqual(cache.refreshCount, windows.count + 1)
+                windows[1].beginClose()
+                XCTAssertFalse(cache.snapshot().contains { $0?.workspaceID == workspace.id.uuidString })
+                manager.unregisterWindowState(windows[1])
+                XCTAssertEqual(cache.snapshot().count, 2)
+            }
+            observations.removeAll()
+            XCTAssertNil(manager.agentsMapWindowCache)
+            let stopped = await manager.captureAgentsMapLiveStateContent(observedOnly: true)
+            XCTAssertNil(stopped)
+            manager.setTerminatingForTesting(true)
+            for window in windows {
+                if !window.isClosing {
+                    window.beginClose()
+                    manager.unregisterWindowState(window)
+                }
+                await window.tearDown()
+            }
+        }
+    #endif
+
     /// The same names through a real window: an open tab's name comes before the saved one.
     func testWindowCaptureNamesOnlyLoadedChatsAndPrefersTheirTabs() async throws {
         let dir = try makeTempDirectory()

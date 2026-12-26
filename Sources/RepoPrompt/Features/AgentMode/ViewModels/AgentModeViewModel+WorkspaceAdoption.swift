@@ -25,11 +25,13 @@ extension AgentModeViewModel {
     @MainActor
     final class WorkspaceHostBinding {
         private nonisolated let hostLock: OSAllocatedUnfairLock<AgentSessionRuntimeHost>
+        let sessionDescriptorChanged = PassthroughSubject<Void, Never>()
 
         fileprivate(set) var host: AgentSessionRuntimeHost {
             didSet {
                 let updated = host
                 hostLock.withLock { $0 = updated }
+                sessionDescriptorChanged.send(())
             }
         }
 
@@ -1441,6 +1443,12 @@ extension AgentModeViewModel: AgentWorkspaceSessionIndexStoreDelegate {
         _ store: AgentWorkspaceSessionIndexStore,
         didChangeStateWithReason reason: SessionIndexStateChangeReason
     ) {
+        switch reason {
+        case .sessionIndex, .sessionMetadata, .restoreProjection:
+            workspaceHostBinding.sessionDescriptorChanged.send(())
+        case .sortDates, .sessionList:
+            break
+        }
         switch reason {
         case .sessionIndex:
             rebuildAgentSessionLinkSubagentCensus()
