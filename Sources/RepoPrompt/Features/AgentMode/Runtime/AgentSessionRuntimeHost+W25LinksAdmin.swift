@@ -540,7 +540,7 @@ extension AgentSessionRuntimeHost {
         guard scope.sessions[tabID] === session else { return false }
         w25DrainPendingDraftOps()
         if scope.drafts.pendingTabDrafts[tabID] == nil {
-            scope.drafts.ledger.remove(tabID: tabID)
+            scope.drafts.ledger.reset(tabID: tabID)
         }
         return true
     }
