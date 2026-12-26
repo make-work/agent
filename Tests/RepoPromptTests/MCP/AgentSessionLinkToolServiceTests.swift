@@ -5194,6 +5194,37 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             }
         }
 
+        func testDashboardSharesReadsAcrossWindowsAndKeepsOnlyNewestChange() async {
+            func exercise(_ service: isolated MCPService) async {
+                let windows = (0 ..< 35).map { _ in service.subscribeToDashboardUpdates() }
+                for _ in 0 ..< 100 { service.notifyDashboardUpdate() }
+                let initial = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(initial, 1)
+                for index in 1 ... 2 {
+                    service.updateDiagnostics(.init(listenerStateDescription: "Update \(index)"))
+                    let count = await service.dashboardReadCountForTesting()
+                    XCTAssertEqual(count, initial + index)
+                }
+                var iterators = windows.map { $0.stream.makeAsyncIterator() }
+                for index in iterators.indices {
+                    let latest = await iterators[index].next()
+                    XCTAssertEqual(latest?.diagnostics.listenerStateDescription, "Update 2")
+                }
+                service.notifyDashboardUpdate()
+                let reads = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(reads, initial + 3)
+                for (index, window) in windows.enumerated() {
+                    service.unsubscribeFromDashboardUpdates(id: window.id)
+                    let duplicate = await iterators[index].next()
+                    XCTAssertNil(duplicate)
+                }
+                service.notifyDashboardUpdate()
+                let stopped = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(stopped, reads)
+            }
+            await exercise(MCPService(controller: ServerController(), hostBootstrapOperation: {}))
+        }
+
         func testDashboardProjectionTracksSourceReplacementRemovalAndWindowMode() async throws {
             try await withFixture { fixture in
                 let server = fixture.contextA.window.mcpServer

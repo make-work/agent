@@ -894,13 +894,8 @@ final class MCPServerViewModel: ObservableObject {
         // Show the approval overlay when a client is waiting
         isApprovalOverlayVisible = (snap.pendingClientID != nil)
 
-        if shouldObserveDashboardUpdates {
-            let latestDashboard = await service.dashboardSnapshot()
-            guard !Task.isCancelled else { return }
-            dashboard = latestDashboard
-        } else if !windowToolsEnabled {
-            dashboard = nil
-        }
+        updateDashboardSubscriptionIfNeeded()
+        recomputeCloseSafetyState()
     }
 
     private func humanReadableError(from issue: MCPServerIssue) -> String? {
@@ -951,6 +946,7 @@ final class MCPServerViewModel: ObservableObject {
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
 
     func setDashboard(_ snapshot: MCPService.DashboardSnapshot?) {
+        guard snapshot != nil || dashboard != nil else { return }
         dashboard = snapshot
     }
 

@@ -669,16 +669,7 @@ extension MCPServerViewModel {
             dashboardSubscriptionID = subscriptionID
             guard shouldObserveDashboardUpdates else { return }
 
-            let initialSnap = await service.dashboardSnapshot()
-            guard !Task.isCancelled, dashboardTaskID == taskID,
-                  shouldObserveDashboardUpdates else { return }
-            setDashboard(initialSnap)
-
-            for await _ in stream {
-                guard !Task.isCancelled else { break }
-                mcpServerViewModelDebugLog("Dashboard update notification received, fetching snapshot...")
-                let snap = await service.dashboardSnapshot()
-                mcpServerViewModelDebugLog("Dashboard snapshot fetched with \(snap.connections.count) connection(s)")
+            for await snap in stream {
                 guard !Task.isCancelled, dashboardTaskID == taskID,
                       shouldObserveDashboardUpdates else { return }
                 setDashboard(snap)
