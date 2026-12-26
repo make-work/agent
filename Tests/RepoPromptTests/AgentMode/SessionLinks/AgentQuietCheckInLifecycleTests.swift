@@ -1453,13 +1453,9 @@ extension AgentQuietCheckInLifecycleTests {
         }
     }
 
-    /// Prepared blocked-main test for M4 3B quiet-check accounting (`[rp:noop]`).
-    /// Skipped until W4 switches sessions and links from `@MainActor` to `@AgentSessionActor`.
+    /// Quiet check-in accounting (`[rp:noop]`) finishes while main is blocked.
     func testOffMainQuietCheckInAccountingWhileMainThreadIsBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Enabled at the W4 @AgentSessionActor switch commit"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let harness = await AgentSessionLinkRunnerHarness(
             headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
@@ -1485,7 +1481,7 @@ extension AgentQuietCheckInLifecycleTests {
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async {
                     continuation.resume()
-                    releaseMain.wait()
+                    XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
                 }
             }
             defer { releaseMain.signal() }

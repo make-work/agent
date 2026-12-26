@@ -483,12 +483,8 @@ final class AgentSessionDirectoryTests: XCTestCase {
     }
 
     /// Blocked-main runtime store test (Part 2 common step 5).
-    /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
     func testRuntimeStoreMutationAndCommandAdmissionCompleteWhileMainThreadIsBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RP_TEST_AGENT_SESSION_OFF_MAIN"] == "1",
-            "Blocked-main runtime store test runs once W4 moves session actors off @MainActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
         let directory = AgentSessionDirectory()
         let workspaceID = UUID()
         let sessionID = UUID()

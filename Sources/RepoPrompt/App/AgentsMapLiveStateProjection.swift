@@ -8,6 +8,7 @@ import RepoPromptShared
 /// Off-main debounced atomic writer for `AgentsMap/live-state.json`.
 /// Carries only structured status metadata for external observers (e.g. Atlas) — never transcript text.
 actor AgentsMapLiveStateProjection {
+    private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "AgentsMapLiveState")
     static let schemaVersion = 1
     static let defaultDebounceNanoseconds: UInt64 = 250_000_000
     static let maxCurrentStepBytes = 160
@@ -273,9 +274,12 @@ actor AgentsMapLiveStateProjection {
         guard gate.withLock({ !$0.isStarted }) else { return }
         do {
             try profileLocations.validateMetadataFile(fileURL)
-            try FileManager.default.removeItem(at: fileURL)
+            // Removes a file only, never a directory. Often nothing was written yet.
+            guard unlink(fileURL.path) == 0 || errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         } catch {
-            // Usually nothing was written yet. The next start writes a new document either way.
+            Self.logger.error("Live state was not removed: \(error.localizedDescription, privacy: .public)")
         }
     }
 

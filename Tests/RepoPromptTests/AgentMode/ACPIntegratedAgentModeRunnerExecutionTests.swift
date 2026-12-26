@@ -1279,6 +1279,12 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
                 session.selfCompactState = state
                 message = AgentSelfCompactNoteEnvelope.frame("dedicated note")
             } else { message = "turn" }
+            var typedRow: AgentChatItem?
+            if rejectPreparation, drift == .none, !dedicatedNote {
+                let row = AgentChatItem.user(message, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                typedRow = row
+            }
             let barrier = AgentRunTerminalCommitBarrier()
             let runner = ACPIntegratedAgentModeRunner(hooks: harness.hooks, terminalCommitBarrier: barrier, toolTrackingHooks: .noOp)
             let conflicting = AgentSessionRuntimeStore.shared.makeScope()
@@ -1350,7 +1356,8 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
                     )
                     lease = value
                     return value
-                }
+                },
+                initialUserItemID: typedRow?.id
             )
             XCTAssertNil(prepared, "A warm controller requires no provider construction")
             XCTAssertNotNil(lease, "Reused fixture needs a deferred lease")
@@ -1363,6 +1370,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             let gate = await HeadlessAgentConnectionGate.snapshot()
             XCTAssertNotEqual(gate.activeConnectionID, gateID)
             let sent = drift == .none && !rejectPreparation
+            XCTAssertEqual(harness.returnedRowIDs, typedRow.map { [$0.id] } ?? [], "An unsent message goes back once")
             XCTAssertEqual(consumers, sent ? 1 : 0)
             XCTAssertEqual(consumedAttachments, sent ? 1 : 0)
             if !sent { XCTAssertEqual(session.pendingHandoff.payload, "unsent handoff") }
@@ -2686,9 +2694,7 @@ final class AgentToolResultPayloadRetentionTests: XCTestCase {
 
 final class ACPRunnerOffMainReadinessTests: XCTestCase {
     func testACPStreamToolResultAndFinalizeCompleteWhileMainThreadIsBlocked() async throws {
-        guard ProcessInfo.processInfo.environment["RP_RUN_W4_OFF_MAIN_TESTS"] == "1" else {
-            throw XCTSkip("Enabled in W4 once ACPIntegratedAgentModeRunner moves off @MainActor.")
-        }
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let runID = UUID()
         let invocationID = UUID()
@@ -2721,7 +2727,7 @@ final class ACPRunnerOffMainReadinessTests: XCTestCase {
         let releaseMain = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
             mainBlocked.signal()
-            releaseMain.wait()
+            XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
         }
         var mainReleased = false
         func unblockMainIfNeeded() {

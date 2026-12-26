@@ -26,7 +26,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let owner = scope, !owner.hasReleasedWriterClaims else { return .failure(.targetStopped) }
         defer { withExtendedLifetime(owner) {} }
         guard commands.isAvailable(), owner.sessions[session.tabID] === session else { return .failure(.targetStopped) }
-        guard let delivery = session.pendingHandoff.providerSwitchDelivery else { return .success(nil) }
+        guard let delivery = Self.providerSwitchDelivery(session) else { return .success(nil) }
         guard delivery == .ready else {
             guard Self.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.providerSwitchUnconfirmed) }
             return .failure(Self.providerSwitchNeedsReview(session) ? .providerHandoverNeedsReview : .targetNotIdle)
@@ -474,7 +474,9 @@ extension AgentSessionLinkExecutionRuntime {
               let proof = session.pendingHandoff.providerSwitchDispatch,
               proof.binding == session.currentRestorationBindingToken,
               proof.runOwnership == revision.ownership,
-              proof.runID == nil || proof.runID == revision.expectedRunID
+              proof.runID == nil || proof.runID == revision.expectedRunID,
+              // An unclaimed proof stays after a failed run. It shows that nothing was written.
+              proof.dispatchID != nil || revision.terminalState == .completed
         else { return }
         session.pendingHandoff.providerSwitchDispatch = nil
     }
@@ -954,7 +956,7 @@ extension AgentSessionLinkExecutionRuntime {
             else { return .blocked(.persistenceIndeterminate) }
             let original = preparation.handoff.providerSwitchDispatch
             if let unwrittenAttempt {
-                // Direct teardown leaves the associated proof. Terminal publication clears it.
+                // An unclaimed proof stays associated. Terminal publication clears a claimed one.
                 if let proof = handoff.providerSwitchDispatch {
                     guard proof == original?.associatingRun(unwrittenAttempt) else { return .blocked(.persistenceIndeterminate) }
                 } else if liveSession.lastTerminalCommitRevision?.ownership != unwrittenAttempt {
@@ -1167,7 +1169,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     static func providerSwitchStartRefusal(_ session: TabSession) -> AgentSessionLinkSendFailure {
-        session.pendingHandoff.providerSwitchDelivery == .ready ? .providerHandoverNeedsReview : .providerSwitchUnconfirmed
+        providerSwitchDelivery(session) == .ready ? .providerHandoverNeedsReview : .providerSwitchUnconfirmed
     }
 
     private func rollbackNoncomposerStagedRow(

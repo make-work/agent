@@ -1155,9 +1155,17 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await assertCodexSwitchStartup(.replacedDuringRefresh)
     }
 
+    func testCodexSwitchRouteRefusalLeavesHandoverForTheNextSend() async throws {
+        try await assertCodexSwitchStartup(.routeUnavailable)
+    }
+
+    func testCodexSwitchRouteLossDuringHookDiscoveryReturnsTheMessage() async throws {
+        try await assertCodexSwitchStartup(.routeLostInHookDiscovery, reload: true)
+    }
+
     private enum SwitchStartup {
         case rejected, timeout, stopped, staleGeneration, newerDraft, replacedWriter, saveFailure
-        case rejectedReplacement, guidance, replacedDuringRefresh
+        case rejectedReplacement, guidance, replacedDuringRefresh, routeUnavailable, routeLostInHookDiscovery
     }
 
     private struct SwitchRefresh: CodexManagedAuthRecovering {
@@ -1199,12 +1207,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         case .timeout: .startTimeout
         case .stopped, .staleGeneration, .newerDraft, .replacedWriter: .suspendedDiscoveryFailure(gate)
         case .rejectedReplacement, .guidance, .replacedDuringRefresh: .startupAuthFailure
+        case .routeUnavailable: .success("unrouted-thread")
+        case .routeLostInHookDiscovery: .successHoldingHookDiscovery("routed-thread", gate)
         }
+        let losesRoute = scenario == .routeLostInHookDiscovery
         let guidance = scenario == .guidance ? "Fixture requires an explicit sign-in." : nil
         let refresh = SwitchRefresh(gate: scenario == .replacedDuringRefresh ? gate : nil, guidance: guidance)
         let retry = WedgeFakeCodexController.Response.success("retried-thread")
         let fixture = try await makeCanonicalSwitchSubmissionFixture(
-            plans: scenario == .rejectedReplacement ? [[response], [.discoveryFailure, retry], [retry]] : [[response, retry], [retry]],
+            plans: scenario == .rejectedReplacement ? [[response], [.discoveryFailure, retry], [retry]] : [[response, retry, retry], [retry, retry], [retry]],
             authRecovery: refresh
         )
         let vm = fixture.viewModel
@@ -1281,8 +1292,31 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             let submission = await vm.executePresentedComposerSubmitAttempt(text: draft, claim: claim)
             XCTAssertEqual(submission, .submitted)
         }
+        let links = vm.test_linkExecution
+        func installRoute() throws {
+            let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            links.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            links.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, _, _ in
+                .init(
+                    runID: runID, observerEndpoint: endpoint, connectionID: UUID(),
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                )
+            }
+            links.test_agentSessionLinkCurrentRunCatalogRouteToken = { _, _ in true }
+        }
+        if scenario == .routeUnavailable {
+            links.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            links.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in nil }
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("unsent-\(UUID()).png")
+        if losesRoute {
+            try installRoute()
+            try Data("unsent".utf8).write(to: file)
+            addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+            session.pendingFileAttachments = [AgentFileAttachment(source: .localFile(path: file.path), title: "Unsent")]
+        }
         try await submitDraft()
-        if [.newerDraft, .stopped, .staleGeneration, .replacedWriter, .replacedDuringRefresh].contains(scenario) {
+        if losesRoute || [.newerDraft, .stopped, .staleGeneration, .replacedWriter, .replacedDuringRefresh].contains(scenario) {
             guard await gate.waitUntilEntered(timeout: 4) else { return XCTFail("Startup did not reach the rejection gate") }
             let task = try XCTUnwrap(session.agentTask)
             var successor: WedgeFakeCodexController?
@@ -1299,6 +1333,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: "Newer draft", acknowledgingThrough: 0, publish: { _, _ in })
             } else if scenario == .stopped {
                 session.stopState.invalidateScheduledStarts()
+            } else if losesRoute {
+                XCTAssertNil(session.pendingHandoff.providerSwitchDispatch?.dispatchID)
+                links.test_agentSessionLinkCurrentRunCatalogRouteToken = { _, _ in false }
             } else {
                 // Reinstall the same controller so only the generation distinguishes the stale result.
                 let controller = try XCTUnwrap(session.codexController)
@@ -1324,7 +1361,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 XCTAssertNil(session.agentTask)
             }
         } else {
-            let detail = guidance ?? (scenario == .timeout ? "timed out" : "Tool catalog not ready")
+            let detail = guidance ?? (scenario == .timeout ? "timed out" : scenario == .routeUnavailable ? "route qualification" : "Tool catalog not ready")
             try await AsyncTestWait.waitUntil("Fresh startup failure settles", timeout: 10) {
                 session.items.contains { $0.kind == .error && $0.text.contains(detail) }
                     && session.activeRunOwnership == nil && session.agentTask == nil
@@ -1349,7 +1386,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(session.draftText, text)
             return
         }
-        guard [.rejected, .rejectedReplacement, .guidance].contains(scenario) else {
+        guard losesRoute || [.rejected, .rejectedReplacement, .guidance, .routeUnavailable].contains(scenario) else {
             XCTAssertNil(saveRecorder.readySave)
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
             XCTAssertTrue(session.items.contains { $0.id == rejectedID })
@@ -1358,6 +1395,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
         XCTAssertEqual(session.draftText, text)
+        if losesRoute {
+            XCTAssertEqual(session.pendingFileAttachments.map(\.title), ["Unsent"])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        }
         let saved = try XCTUnwrap(saveRecorder.readySave)
         XCTAssertEqual(saved.pendingHandoffPayload, payload)
         XCTAssertFalse(try XCTUnwrap(saved.transcript).turns.contains { $0.request?.id == rejectedID })
@@ -1377,11 +1418,25 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(session.items.prefix(historyIDs.count).map(\.id), historyIDs)
         XCTAssertFalse(session.items.contains { $0.id == rejectedID })
         XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+        if losesRoute { try installRoute() }
+        if scenario == .routeUnavailable {
+            // Like a wake, this start has no message to give back.
+            guard case let .success(preparation) = await links.providerSwitchSendAdmission(session: session, input: "wake") else {
+                return XCTFail("A returned handover must be sendable")
+            }
+            _ = await vm.startAgentRun(tabID: session.tabID, initialMessage: "wake", providerSwitchPreparation: preparation)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertEqual(AgentSessionLinkExecutionRuntime.providerSwitchDelivery(session), .ready)
+            XCTAssertTrue(fixture.factory.controllers.allSatisfy { $0.startedTurnCount == 0 })
+            links.test_agentSessionLinkHasActiveOutboundLink = { _ in false }
+        }
         try await submitDraft()
         try await AsyncTestWait.waitUntil("Explicit retry clears the handover", timeout: 10) {
             session.pendingHandoff.providerSwitchDelivery == nil && fixture.factory.controllers.contains { $0.startedTurnCount > 0 }
         }
-        XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), Array(repeating: nil, count: starts + 1))
+        if scenario != .routeUnavailable, !losesRoute {
+            XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), Array(repeating: nil, count: starts + 1))
+        }
         XCTAssertEqual(fixture.factory.controllers.reduce(0) { $0 + $1.startedTurnCount }, 1)
         let turns = fixture.factory.controllers.flatMap(\.startedTexts)
         XCTAssertEqual(turns.count, 1)
@@ -4215,9 +4270,11 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
         case suspendedSuccess(String, TestReleaseFence)
         case suspendedMissingRollout(TestReleaseFence)
         case success(String)
+        case successHoldingHookDiscovery(String, TestReleaseFence)
     }
 
     let runID: UUID
+    private var hookDiscoveryGate: TestReleaseFence?
     private let lock = NSLock()
     private var responses: [Response]
     private var existingIDs: [String?] = []
@@ -4371,7 +4428,8 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     }
 
     func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
-        let trust = lock.withLock { projectHookTrust }
+        let (trust, gate) = lock.withLock { (projectHookTrust, hookDiscoveryGate) }
+        await gate?.enterAndWait()
         let hooks = try trust.map {
             try [CodexHookMetadata(
                 eventName: "Stop", source: "project", sourcePath: "/tmp/.codex/config.toml",
@@ -4512,8 +4570,11 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
                 model: model,
                 reasoningEffort: reasoningEffort
             )
-        case let .success(threadID):
-            lock.withLock { active = true }
+        case let .success(threadID), let .successHoldingHookDiscovery(threadID, _):
+            lock.withLock {
+                active = true
+                if case let .successHoldingHookDiscovery(_, gate) = response { hookDiscoveryGate = gate }
+            }
             // Mirrors the real controller on a supported runtime: a start records its mode, a
             // resume keeps the existing one.
             return CodexNativeSessionController.SessionRef(

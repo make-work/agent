@@ -551,14 +551,9 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         XCTAssertFalse(bridge.latchFreezeForTermination())
     }
 
-    /// Blocked-main readiness check for W3-A. Skipped until W4 switches session runtimes
-    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
-    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    /// Main stays blocked until the scenario has finished.
     func testRunOwnerHostDrainAndContinuationCompleteWithMainThreadBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
@@ -566,7 +561,7 @@ final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 entered.resume()
-                _ = releaseMain.wait(timeout: .now() + 5)
+                XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
             }
         }
 

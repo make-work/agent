@@ -4507,8 +4507,4 @@ final class SpotlightOffMainTests: XCTestCase {
         await cleanup.value
         await MainActor.run { manager.setTerminatingForTesting(true) }
     }
-
-    func testLiveSpotlightCaptureRunsWithBlockedMainActor() throws {
-        throw XCTSkip("Skipped until W4 switches session actors off @MainActor")
-    }
 }

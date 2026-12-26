@@ -625,6 +625,114 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         stoppedDuringWrite.withLock { $0 = nil }
     }
 
+    func testSwitchingOffNeverRemovesADirectoryAtTheFilePath() async throws {
+        let fileURL = try makeTempDirectory().appendingPathComponent("AgentsMap/live-state.json")
+        let kept = fileURL.appendingPathComponent("kept.txt")
+        try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
+        try Data("kept".utf8).write(to: kept)
+        let projection = AgentsMapLiveStateProjection(
+            fileURL: fileURL,
+            registerAsActive: false,
+            captureSnapshot: { AgentsMapLiveStateProjection.Content(windows: [], sessions: [:]) }
+        )
+
+        projection.start()
+        projection.stop()
+        await projection.finishStop(throughGeneration: .max)
+        XCTAssertEqual(try Data(contentsOf: kept), Data("kept".utf8))
+
+        // Nothing at the path is fine, and the next start still writes there.
+        try FileManager.default.removeItem(at: fileURL)
+        await projection.finishStop(throughGeneration: .max)
+        let wrote = await projection.flushNow()
+        XCTAssertTrue(wrote)
+    }
+
+    /// The live state used to be gathered chat by chat on the main thread, up to four times a second.
+    func testLoadedChatsAddNoMainThreadWorkToACaptureAndUnchangedStateWritesNothing() async throws {
+        let dir = try makeTempDirectory()
+        let project = dir.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("AgentsMap/live-state.json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: dir.appendingPathComponent("windowSessions.json"))
+        let projection = AgentsMapLiveStateProjection(
+            fileURL: fileURL,
+            registerAsActive: false,
+            captureSnapshot: { [weak manager] in await manager?.captureAgentsMapLiveStateContent() }
+        )
+        var windows: [WindowState] = []
+        for index in 0 ..< 35 {
+            let window = WindowState(windowStatesManager: manager)
+            manager.registerWindowState(window)
+            await window.workspaceManager.awaitInitialized()
+            let workspace = window.workspaceManager.createWorkspace(
+                name: "Project \(index)", repoPaths: [project.path], ephemeral: true
+            )
+            await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "liveStateLoadTest")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
+            windows.append(window)
+        }
+        /// CPU time of the main thread for one capture. The best of ten leaves out unrelated main-thread work.
+        func mainThreadTimeOfOneCapture() async -> UInt64 {
+            var best = UInt64.max
+            for _ in 0 ..< 10 {
+                let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                await projection.flushNow()
+                best = min(best, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start)
+            }
+            return best
+        }
+        func waitUntilNothingChanges() async throws {
+            try await AsyncTestWait.waitUntil("a capture without a write", timeout: 30) { await !projection.flushNow() }
+        }
+
+        try await waitUntilNothingChanges()
+        let withoutChats = await mainThreadTimeOfOneCapture()
+
+        var chatIDs: Set<String> = []
+        for (index, window) in windows.enumerated() {
+            let viewModel = window.agentModeViewModel
+            let workspaceID = window.workspaceManager.activeWorkspaceID
+            let added = await AgentSessionActor.run { () -> [String] in
+                let scope = viewModel.test_runtimeScope
+                var sessions = scope.sessions
+                var added: [String] = []
+                for _ in 0 ..< (index < 20 ? 9 : 8) {
+                    let tabID = UUID(), sessionID = UUID()
+                    let session = scope.makeSession(tabID: tabID)
+                    session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+                    session.items = [.assistant("Done", sequenceIndex: 0)]
+                    sessions[tabID] = session
+                    added.append(sessionID.uuidString)
+                }
+                scope.replaceSessions(sessions)
+                return added
+            }
+            chatIDs.formUnion(added)
+        }
+        XCTAssertEqual(chatIDs.count, 300)
+        try await waitUntilNothingChanges()
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        XCTAssertGreaterThanOrEqual((raw["windows"] as? [Any])?.count ?? 0, 35)
+        let written = try XCTUnwrap(raw["sessions"] as? [String: Any])
+        XCTAssertTrue(chatIDs.isSubset(of: written.keys))
+
+        let writes = await projection.recordedWriteCount()
+        let withChats = await mainThreadTimeOfOneCapture()
+        let writesAfterwards = await projection.recordedWriteCount()
+        XCTAssertEqual(writesAfterwards, writes)
+        // The main thread only looks at the windows. Compared with itself, a slow machine needs no other limit.
+        XCTAssertLessThan(withChats, withoutChats * 3, "300 chats cost the main thread \(withChats) ns, none cost \(withoutChats) ns")
+
+        manager.setTerminatingForTesting(true)
+        for window in windows {
+            window.beginClose()
+            manager.unregisterWindowState(window)
+            await window.tearDown()
+        }
+    }
+
     func testLiveStateProjectionAndDirectSendShareProcessAppEpoch() {
         let projection = AgentsMapLiveStateProjection(registerAsActive: false, captureSnapshot: { nil })
         let service = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()

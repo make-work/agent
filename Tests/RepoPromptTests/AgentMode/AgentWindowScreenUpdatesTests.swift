@@ -142,6 +142,35 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertNil(payload)
     }
 
+    func testFinishedPerTabTasksRemoveOnlyTheirOwnEntry() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let newer = (id: UUID(), task: Task<Void, Never> {})
+
+        let tabID = fixture.tabID
+        vm.renameSession(tabID: tabID, to: "First name")
+        try await XCTUnwrap(vm.w25_renamePersistenceTasksByTabID[tabID]).task.value
+        XCTAssertNil(vm.w25_renamePersistenceTasksByTabID[tabID])
+        vm.renameSession(tabID: tabID, to: "Second name")
+        let olderRename = try XCTUnwrap(vm.w25_renamePersistenceTasksByTabID[tabID])
+        vm.w25_renamePersistenceTasksByTabID[tabID] = newer
+        await olderRename.task.value
+        XCTAssertEqual(vm.w25_renamePersistenceTasksByTabID[tabID]?.id, newer.id)
+
+        // Only a chat that has not started can choose a start location, so each check uses a new one.
+        let firstTabID = UUID(), secondTabID = UUID()
+        vm.test_setCurrentTabIDOverride(firstTabID)
+        vm.selectInitialStartLocation(.newWorktree, for: firstTabID)
+        try await XCTUnwrap(vm.w25_pendingInitialStartLocationTasks[firstTabID]).task.value
+        XCTAssertNil(vm.w25_pendingInitialStartLocationTasks[firstTabID])
+        vm.test_setCurrentTabIDOverride(secondTabID)
+        vm.selectInitialStartLocation(.newWorktree, for: secondTabID)
+        let olderSelection = try XCTUnwrap(vm.w25_pendingInitialStartLocationTasks[secondTabID])
+        vm.w25_pendingInitialStartLocationTasks[secondTabID] = newer
+        await olderSelection.task.value
+        XCTAssertEqual(vm.w25_pendingInitialStartLocationTasks[secondTabID]?.id, newer.id)
+    }
+
     func testLateFullSnapshotCannotHideNewSessionOrReplaceItsHost() async throws {
         let fixture = try await makeFixture()
         let vm = fixture.viewModel

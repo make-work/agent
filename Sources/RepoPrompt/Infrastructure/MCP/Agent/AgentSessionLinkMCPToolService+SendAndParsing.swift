@@ -256,7 +256,8 @@ extension AgentSessionLinkMCPToolService {
     /// all three are the same delivery reported the same way.
     static func sendOutcomeValue(
         _ outcome: AgentSessionLinkRuntimeBridge.SendOutcome,
-        targetSessionID: UUID
+        targetSessionID: UUID,
+        isSteer: Bool = false
     ) throws -> Value {
         switch outcome {
         case let .receipt(receipt):
@@ -264,7 +265,8 @@ extension AgentSessionLinkMCPToolService {
         case let .blocked(failure):
             return AgentSessionLinkResponseRenderer.sendBlockedValue(
                 failure,
-                targetSessionID: targetSessionID
+                targetSessionID: targetSessionID,
+                isSteer: isSteer
             )
         case let .workflowUnavailable(reference):
             // Same wording `agent_run` produces for the same mistake, and deliberately an error

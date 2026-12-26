@@ -404,12 +404,15 @@ extension CodexAgentModeCoordinator {
                 )
             }
             if terminalizeRejectedSend {
+                // An unclaimed message can only go back before the error row changes the chat.
+                await recoverRejectedCodexStart?(ownership, message)
                 await finalizeCodexRun(
                     session,
                     turnStatus: .failed,
                     reason: reason,
                     errorMessage: message,
-                    notifyOnCompleted: false
+                    notifyOnCompleted: false,
+                    expectedOwnership: ownership
                 )
             } else {
                 if !unconfirmedSteerRetry {
@@ -510,14 +513,7 @@ extension CodexAgentModeCoordinator {
                 return .stale(reason: message)
             }
             if terminalizeRejectedSend {
-                await finalizeCodexRun(
-                    session,
-                    turnStatus: .failed,
-                    reason: "send-route-unavailable",
-                    errorMessage: message,
-                    notifyOnCompleted: false,
-                    deleteDeferredFilesWhenFailureHasNoInFlight: false
-                )
+                await finalizeRejectedSend(message: message, reason: "send-route-unavailable")
             }
             return .preDispatchRejected(message: message)
         }
@@ -558,14 +554,7 @@ extension CodexAgentModeCoordinator {
                 return .stale(reason: message)
             }
             if terminalizeRejectedSend {
-                await finalizeCodexRun(
-                    session,
-                    turnStatus: .failed,
-                    reason: inputRouteIsCurrent ? "send-route-changed" : "send-mcp-route-changed",
-                    errorMessage: message,
-                    notifyOnCompleted: false,
-                    deleteDeferredFilesWhenFailureHasNoInFlight: false
-                )
+                await finalizeRejectedSend(message: message, reason: inputRouteIsCurrent ? "send-route-changed" : "send-mcp-route-changed")
             }
             return .preDispatchRejected(message: message)
         }
@@ -638,14 +627,7 @@ extension CodexAgentModeCoordinator {
                     return .stale(reason: message)
                 }
                 if terminalizeRejectedSend {
-                    await self.finalizeCodexRun(
-                        session,
-                        turnStatus: .failed,
-                        reason: inputRouteIsCurrent ? "send-route-changed" : "send-mcp-route-changed",
-                        errorMessage: message,
-                        notifyOnCompleted: false,
-                        deleteDeferredFilesWhenFailureHasNoInFlight: false
-                    )
+                    await finalizeRejectedSend(message: message, reason: inputRouteIsCurrent ? "send-route-changed" : "send-mcp-route-changed")
                 }
                 return .preDispatchRejected(message: message)
             }

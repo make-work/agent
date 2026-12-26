@@ -3468,6 +3468,14 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(blocked["result"]?.stringValue, "target_awaiting_interaction")
         XCTAssertEqual(blocked["delivered"], .bool(false))
         XCTAssertEqual(blocked["retryable"], .bool(true))
+        // A steer can find a running session busy, which is not a failed start.
+        fixture.host.steerOutcome = .blocked(.targetBusy)
+        let busy = try await steer("Keep going.", key: "steer-2")
+        XCTAssertEqual(busy["result"]?.stringValue, "target_busy")
+        XCTAssertEqual(
+            busy["detail"]?.stringValue,
+            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
+        )
         // The key was released, so the same instruction can be retried once the prompt is answered.
         fixture.host.steerOutcome = .delivered(AgentSessionLinkSendDelivery(
             targetItemID: UUID(),

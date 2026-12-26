@@ -37,6 +37,13 @@ package enum AgentSessionPayloadBuilder {
         return entries.isEmpty ? nil : entries
     }
 
+    /// A new start must save "sending" before it can write, so only an ended run attempt saves "ready" again.
+    private static func savedProviderSwitchDelivery(_ session: AgentTabSession) -> AgentProviderSwitchDelivery? {
+        session.pendingHandoff.providerSwitchDispatch?.runOwnership == nil
+            ? session.pendingHandoff.providerSwitchDelivery
+            : AgentSessionLinkDeliveryReadiness.providerSwitchDelivery(session)
+    }
+
     package static func makePayload(
         session: AgentTabSession, sessionID: UUID, workspaceID: UUID,
         name: String, snapshot: AgentPersistableTranscriptSnapshot
@@ -83,7 +90,7 @@ package enum AgentSessionPayloadBuilder {
             ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,
             delegationScopeID: session.delegationScopeID,
-            pendingHandoffProviderSwitchDelivery: session.pendingHandoff.providerSwitchDelivery,
+            pendingHandoffProviderSwitchDelivery: savedProviderSwitchDelivery(session),
             pendingHandoffPayload: session.pendingHandoff.payload,
             pendingHandoffAwaitsLocalClaudeOverflowInput: session.pendingHandoff.awaitsLocalClaudeOverflowInput ? true : nil,
             pendingHandoffCreatedAt: session.pendingHandoff.createdAt,
@@ -162,7 +169,7 @@ package enum AgentSessionPayloadBuilder {
         payload.lastRunStartedAt = session.lastRunStartedAt
         payload.worktreeBindings = session.worktreeBindings
         payload.worktreeMergeOperations = session.worktreeMergeOperations
-        payload.pendingHandoffProviderSwitchDelivery = session.pendingHandoff.providerSwitchDelivery
+        payload.pendingHandoffProviderSwitchDelivery = savedProviderSwitchDelivery(session)
         payload.pendingHandoffPayload = session.pendingHandoff.payload
         payload.pendingHandoffAwaitsLocalClaudeOverflowInput = session.pendingHandoff.awaitsLocalClaudeOverflowInput ? true : nil
         payload.pendingHandoffCreatedAt = session.pendingHandoff.createdAt
