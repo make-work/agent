@@ -367,8 +367,10 @@ extension AgentSessionRuntimeHost {
 
     func w25RestoreComposerDraft(
         tabID: UUID, text: String, message: String, strategy: AgentDraftRestorationStrategy, operation: AgentComposerDraftRestorationOperation?,
+        onlyIn chat: (sessionID: UUID, workspaceID: UUID)? = nil,
         publish: @Sendable (UUID, String, AgentComposerDraftRestorationEvent) -> Void
     ) {
+        if let chat, !w25TabHolds(chat.sessionID, in: chat.workspaceID, tabID: tabID) { return }
         let outcome = scope.drafts.performRestoreDraft(
             tabID: tabID, text: text, message: message, strategy: .init(strategy), operation: operation.map(AgentSessionDraftRuntime.RestorationOperationPayload.init)
         )

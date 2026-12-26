@@ -722,14 +722,6 @@ extension AgentModeViewModel {
                     session: liveSession,
                     skipsSlashExpansion: skipsSlashExpansion
                 )
-            },
-            restoreComposerDraft: { [weak self] draft in
-                self?.restoreComposerDraft(
-                    tabID: tabID,
-                    text: draft,
-                    message: "Restored local queued instruction after refused preparation",
-                    strategy: .prependAlways
-                )
             }
         )
     }

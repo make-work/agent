@@ -576,11 +576,14 @@ extension AgentSessionRuntimeHost {
     func w25ConfirmRestoredDraftHasPrefix(
         tabID: UUID, expectedSessionID: UUID, expectedWorkspaceID: UUID, prefix: String
     ) async -> Bool {
-        guard let session = scope.sessions[tabID], session.activeAgentSessionID == expectedSessionID,
-              case let .unique(writer) = scope.resolveWriter(sessionID: expectedSessionID, expectedWorkspaceID: expectedWorkspaceID),
-              writer.scope === scope, writer.session === session, writer.isCurrent
+        w25TabHolds(expectedSessionID, in: expectedWorkspaceID, tabID: tabID) && scope.drafts.text(for: tabID).hasPrefix(prefix)
+    }
+
+    func w25TabHolds(_ sessionID: UUID, in workspaceID: UUID, tabID: UUID) -> Bool {
+        guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID,
+              case let .unique(writer) = scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID)
         else { return false }
-        return scope.drafts.text(for: tabID).hasPrefix(prefix)
+        return writer.scope === scope && writer.session === session && writer.isCurrent
     }
 
     // MARK: Context Usage

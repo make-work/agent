@@ -1565,7 +1565,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await AsyncTestWait.waitUntil("target draft stored") {
             await AgentSessionActor.run { vm.test_drafts.text(for: targetID) == "newer typing" }
         }
-        vm.restoreComposerDraft(tabID: targetID, text: "rejected message\nnewer typing", message: "attachment refused", strategy: .replaceAlways)
+        await vm.restoreComposerDraftAsync(tabID: targetID, text: "rejected message\nnewer typing", message: "attachment refused", strategy: .replaceAlways)
         try await AsyncTestWait.waitUntil("target draft restored") {
             vm.draftRestorationEvent?.tabID == targetID
         }
@@ -1597,7 +1597,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await AsyncTestWait.waitUntil("target draft updated") {
             AgentComposerProjection.props(vm: vm, subject: subject).draftText == "rejected message\nnewer typing\nmore typing"
         }
-        vm.restoreComposerDraft(tabID: foregroundID, text: "foreground rejection", message: "other tab", strategy: .replaceAlways)
+        await vm.restoreComposerDraftAsync(tabID: foregroundID, text: "foreground rejection", message: "other tab", strategy: .replaceAlways)
         try await AsyncTestWait.waitUntil("foreground restoration superseded window signal") {
             vm.draftRestorationEvent?.tabID == foregroundID
         }
