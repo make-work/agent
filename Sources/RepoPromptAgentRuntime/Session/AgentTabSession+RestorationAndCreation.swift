@@ -76,6 +76,7 @@ package extension AgentTabSession {
     func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
         precondition(binding == nil || binding?.tabID == tabID)
         if persistentSessionBindingIdentity != binding {
+            storageCache = nil
             invalidateLocalInputStructure()
             oversight.overseerActivation = nil
             oversight.clearWakeSuppression()

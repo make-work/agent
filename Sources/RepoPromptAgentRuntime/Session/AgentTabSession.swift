@@ -229,6 +229,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     var stampedPeerAssistantPositions: [UUID: IndexSet] = [:]
     package internal(set) var stagedPeerAssistantPosition: (startKey: Int, position: Int?)?
 
+    var storageCache: AgentToolResultPersistencePolicy.StorageCache?
     package var transcript: AgentTranscript = .empty {
         didSet {
             // Reconcile stamped peer preview visibility against the current full-tier carriers

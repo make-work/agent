@@ -103,6 +103,8 @@ package enum AgentSessionPayloadBuilder {
             worktreeBindings: session.worktreeBindings,
             worktreeMergeOperations: session.worktreeMergeOperations
         )
+        if session.storageCache == nil { session.storageCache = AgentToolResultPersistencePolicy.StorageCache() }
+        agentSession.storageCache = session.storageCache
         agentSession.pendingComposerQueueRecovery = savedQueue(session, beside: snapshot.transcript)
         applyCodexPersistence(from: session, to: &agentSession)
         return agentSession
