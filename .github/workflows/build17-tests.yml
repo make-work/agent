@@ -1,0 +1,173 @@
+name: Build 17 tests
+
+on:
+  push:
+    branches: ['ci/build17-*']
+
+concurrency:
+  group: build17-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  build:
+    name: Build (${{ matrix.variant }})
+    runs-on: macos-26
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: plain
+            flags: ''
+          - variant: minibrain
+            flags: -Xswiftc -DMINIBRAIN_AGENT
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Resolve packages
+        run: python3 Scripts/ci_resolve_packages.py
+      - name: Build test bundles
+        env:
+          FLAGS: ${{ matrix.flags }}
+        run: |
+          set -o pipefail
+          # Nothing here reads debug information, and it dominates the size of the transferred build.
+          swift build --build-tests -Xswiftc -gnone $FLAGS 2>&1 | tee build.log
+      - name: List compile errors
+        if: failure()
+        run: grep -E 'error:' build.log | sort -u | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Pack test bundles
+        run: |
+          set -euo pipefail
+          swift test list --skip-build > tests.txt
+          python3 - <<'PY' > products.txt
+          import sys
+          sys.path.insert(0, 'Scripts')
+          from modularization_ci_artifact import ROOT, product_directory
+          for path in sorted(product_directory(ROOT).iterdir()):
+              if path.suffix in ('.xctest', '.bundle', '.framework', '.dylib'):
+                  print(path.relative_to(ROOT))
+          PY
+          wc -l tests.txt products.txt
+          tar --options gzip:compression-level=1 -czf products.tgz -T products.txt
+          ls -lh products.tgz
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: build-${{ matrix.variant }}
+          path: |
+            products.tgz
+            tests.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: list-${{ matrix.variant }}
+          path: tests.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Test (${{ matrix.variant }}, ${{ matrix.shard }})
+    needs: build
+    # One variant that does not compile must not hide the other one's results.
+    if: ${{ !cancelled() }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, minibrain]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-${{ matrix.variant }}
+      - name: Run shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          mkdir -p .build/modularization
+          mv tests.txt .build/modularization/ci-test-list.txt
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import product_directory
+          # The build comes from this same run, so the release gates' attestations are not needed.
+          runner.validate_ci_artifact = product_directory
+          sys.exit(runner.main(['--skip-build', '--shard-count', '4', '--shard-index', os.environ['SHARD'], '--jobs', '2']))
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: log-${{ matrix.variant }}-${{ matrix.shard }}
+          path: .build/ci-test-results/shard-${{ matrix.shard }}.log
+          retention-days: 7
+
+  report:
+    name: Failed tests
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: l*
+          path: results
+      - name: List failed tests
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          case = re.compile(r"Test Case '-\[(\S+) ([^\]]+)\]' (passed|skipped|failed) \(")
+          started = re.compile(r"Test Case '-\[(\S+) ([^\]]+)\]' started")
+          results = Path('results')
+          out = Path('failed-tests'); out.mkdir()
+          for variant in ('plain', 'minibrain'):
+              listing = results / f'list-{variant}/tests.txt'
+              if not listing.is_file():
+                  print(f'== {variant}: did not build')
+                  continue
+              listed = {line.strip() for line in listing.read_text().splitlines() if '/' in line}
+              status, begun = {}, set()
+              for log in sorted(results.glob(f'log-{variant}-*/*.log')):
+                  text = log.read_text(errors='replace')
+                  begun |= {f'{suite}/{test}' for suite, test in started.findall(text)}
+                  for suite, test, outcome in case.findall(text):
+                      status[f'{suite}/{test}'] = outcome
+              failed = sorted(test for test, outcome in status.items() if outcome == 'failed')
+              # A crash or a timeout ends its whole suite.
+              unfinished = sorted(begun - status.keys())
+              not_run = sorted(listed - status.keys() - begun)
+              passed = sum(outcome == 'passed' for outcome in status.values())
+              skipped = sum(outcome == 'skipped' for outcome in status.values())
+              print(f'== {variant}: {len(listed)} listed, {passed} passed, {skipped} skipped, '
+                    f'{len(failed)} failed, {len(unfinished)} started but never finished, {len(not_run)} not run')
+              for title, tests in (('failed', failed), ('unfinished', unfinished), ('not-run', not_run)):
+                  print(f'-- {variant} {title} ({len(tests)})')
+                  print('\n'.join(tests))
+                  (out / f'{variant}-{title}.txt').write_text(''.join(f'{test}\n' for test in tests))
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: failed-tests
+          path: failed-tests
+          if-no-files-found: ignore
+          retention-days: 7
