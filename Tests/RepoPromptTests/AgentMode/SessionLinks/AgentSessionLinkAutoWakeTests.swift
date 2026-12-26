@@ -1967,7 +1967,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             claudeCoordinator: host.claudeCoordinator, links: f.runtime,
             environment: host.makeStartupEnvironment(resources: resources)
         )
-        XCTAssertTrue(outcome.outcome.didStart)
+        XCTAssertTrue(outcome.outcome.didStart, "\(outcome.outcome)")
         let originalTask = try XCTUnwrap(f.session.agentTask)
         let fence = AgentRunStartStopFence(session: f.session)
         // Quit can fence first, before its shared-deadline driver begins observing.
@@ -5932,6 +5932,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             if codexController != nil {
                 settings.isCodexConnected = true
             }
+            // A start reads a copy that otherwise changes in a later main queue block.
+            settings.refreshAgentAvailability()
             let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
             let activations = AgentWorkspaceSessionIndexStore()
             activations.receiveWorkspaceSwitchNotification(canonicalWorkspaceSnapshot)

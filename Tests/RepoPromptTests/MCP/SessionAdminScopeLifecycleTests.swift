@@ -12575,6 +12575,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             if checksConnectionChanges {
                 targetSettings.isClaudeCodeConnected = false
+                // A start reads a copy that otherwise changes in a later main queue block.
+                targetSettings.refreshAgentAvailability()
                 let disconnectedOutcome = try await { @AgentSessionActor in
                     let disconnected = AgentRunStartOutcomeRecorder()
                     let command = try writer.admitCommand().get()
@@ -12586,6 +12588,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let disconnectedSentCount = await controller.sentCount
                 XCTAssertEqual(disconnectedSentCount, 1)
                 targetSettings.isClaudeCodeConnected = true
+                targetSettings.refreshAgentAvailability()
                 let reconnectedDidStart = try await { @AgentSessionActor in
                     let reconnected = AgentRunStartOutcomeRecorder()
                     let resumedCommand = try writer.admitCommand().get()
