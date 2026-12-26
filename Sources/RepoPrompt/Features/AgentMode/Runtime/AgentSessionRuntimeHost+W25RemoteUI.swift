@@ -293,16 +293,14 @@ extension AgentSessionRuntimeHost {
 
     func w25RemoteLiveSessionSnapshots(
         workspaceID: UUID,
-        expectedSessionIDsByTabID: [UUID: UUID]
+        chats: [(sessionID: UUID, tabID: UUID)]
     ) async -> [UUID: RemoteLiveSessionSnapshot] {
         var result: [UUID: RemoteLiveSessionSnapshot] = [:]
-        for (tabID, expectedSessionID) in expectedSessionIDsByTabID {
-            guard let session = scope.sessions[tabID],
-                  session.activeAgentSessionID == expectedSessionID
-            else { continue }
-            result[tabID] = Self.w25RemoteLiveSessionSnapshotSync(
+        for (sessionID, tabID) in chats {
+            guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID else { continue }
+            result[sessionID] = Self.w25RemoteLiveSessionSnapshotSync(
                 for: session,
-                sessionID: expectedSessionID,
+                sessionID: sessionID,
                 workspaceID: workspaceID,
                 mcpRuntime: scope.mcp
             )
@@ -1389,44 +1387,18 @@ extension AgentSessionRuntimeStore {
         }
     }
 
-    struct W25RemoteIdlePollRun: Equatable, Sendable {
-        let owner: ObjectIdentifier
-        let sessionID: UUID?
-        let state: AgentSessionRunState
-        let startedAt: Date?
-    }
-
-    func w25RemoteIdlePollRuns(
-        for scopes: [AgentSessionRuntimeStore.Scope]
-    ) async -> [UUID: [UUID: W25RemoteIdlePollRun]] {
-        var result: [UUID: [UUID: W25RemoteIdlePollRun]] = [:]
-        for scope in scopes {
-            result[scope.id] = scope.sessions.mapValues { session in
-                W25RemoteIdlePollRun(
-                    owner: ObjectIdentifier(session),
-                    sessionID: session.activeAgentSessionID,
-                    state: session.runState,
-                    startedAt: session.activeAgentRunStartedAt
-                )
+    /// Whether a listed chat is running or waiting for input. Runs exist only in loaded chats,
+    /// so this looks up a saved chat only for each active run.
+    func w25RemoteHasActiveRun(
+        windows: [(scope: Scope, index: [UUID: AgentSessionIndexEntry])],
+        detached: [RemoteDetachedCanonicalHostResolver.ResolvedWriter]
+    ) async -> Bool {
+        detached.contains { $0.session.runState.isActive } || windows.contains { scope, index in
+            scope.sessions.values.contains { session in
+                guard session.runState.isActive, let sessionID = session.activeAgentSessionID else { return false }
+                return index[sessionID]?.tabID == session.tabID
             }
         }
-        return result
-    }
-
-    func w25RemoteIdlePollRuns(
-        forDetached writers: [RemoteDetachedCanonicalHostResolver.ResolvedWriter]
-    ) async -> [UUID: W25RemoteIdlePollRun] {
-        var result: [UUID: W25RemoteIdlePollRun] = [:]
-        for resolved in writers {
-            let session = resolved.session
-            result[resolved.sessionID] = W25RemoteIdlePollRun(
-                owner: resolved.ownerIdentity,
-                sessionID: session.activeAgentSessionID,
-                state: session.runState,
-                startedAt: session.activeAgentRunStartedAt
-            )
-        }
-        return result
     }
 
     func w25ObserveDetachedSessionChanges(session: AgentTabSession) async -> AsyncStream<Void> {

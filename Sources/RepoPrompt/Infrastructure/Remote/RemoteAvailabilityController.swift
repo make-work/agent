@@ -1,6 +1,5 @@
 import AppKit
 import IOKit.pwr_mgt
-import RepoPromptRemoteProtocol
 import RepoPromptShared
 import ServiceManagement
 
@@ -59,10 +58,8 @@ final class RemoteAvailabilityController: ObservableObject {
         }
     }
 
-    func update(snapshot: RemoteSnapshot) {
-        let shouldPreventSleep = snapshot.sessions.contains { Self.requiresSleepAssertion($0.runState) }
-
-        if shouldPreventSleep {
+    func update(hasActiveRun: Bool) {
+        if hasActiveRun {
             acquireSleepAssertionIfNeeded()
         } else {
             releaseSleepAssertionIfNeeded()
@@ -71,15 +68,6 @@ final class RemoteAvailabilityController: ObservableObject {
 
     func releaseSleepAssertion() {
         releaseSleepAssertionIfNeeded()
-    }
-
-    static func requiresSleepAssertion(_ state: RemoteRunState) -> Bool {
-        switch state {
-        case .opening, .working, .waitingForInput, .blocked:
-            true
-        case .idle, .completed, .failed, .cancelled:
-            false
-        }
     }
 
     private func acquireSleepAssertionIfNeeded() {
