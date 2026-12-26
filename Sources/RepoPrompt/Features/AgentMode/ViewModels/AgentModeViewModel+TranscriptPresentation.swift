@@ -71,6 +71,13 @@ extension AgentModeViewModel {
         return promptManager == nil
     }
 
+    /// The actor may have removed or replaced the session while a refresh was in flight.
+    func cacheCurrentBindings(_ snapshot: AgentW25SessionBindingsSnapshot) -> Bool {
+        guard snapshot.isInstalledInScope, isCurrentSession(snapshot.statusPillsSnapshot) else { return false }
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        return true
+    }
+
     func w25CanPresentDerivedTranscript(
         for snapshot: AgentW25SessionBindingsSnapshot,
         requiringLoadedPersistedState: Bool = true
@@ -148,7 +155,7 @@ extension AgentModeViewModel {
         from snapshot: AgentW25SessionBindingsSnapshot,
         forceRevision: Bool = false
     ) -> Bool {
-        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        guard cacheCurrentBindings(snapshot) else { return false }
         let currentSnapshot = activeTranscriptPresentation
         let candidateSnapshot = AgentTranscriptPresentationSnapshot(
             tabID: snapshot.transcriptPresentation.tabID,
@@ -264,7 +271,6 @@ extension AgentModeViewModel {
         let nextRevision = (contentChanged || forceRevision)
             ? currentSnapshot.revision &+ 1
             : currentSnapshot.revision
-        ui.statusPills.cacheBindingsSnapshot(snapshot)
         activeTranscriptPresentationScope = nextScope
         activeTranscriptPresentation = AgentTranscriptPresentationSnapshot(
             tabID: candidateSnapshot.tabID,
@@ -500,7 +506,7 @@ extension AgentModeViewModel {
                 includeDebugSummary: false
             )
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            ui.statusPills.cacheBindingsSnapshot(snapshot)
+            guard cacheCurrentBindings(snapshot) else { return }
             if snapshot.tabID == self.currentTabID, snapshot.isInstalledInScope {
                 syncTranscriptUIState()
             }
@@ -571,14 +577,14 @@ extension AgentModeViewModel {
                 restorationStore: restorationStore
             )
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            ui.statusPills.cacheBindingsSnapshot(snapshot)
+            guard cacheCurrentBindings(snapshot) else { return }
             _ = updatePermissionBindingState(from: snapshot, syncUI: syncUI)
         }
         return false
     }
 
     func w25ApplyBindingsSnapshot(_ snapshot: AgentW25SessionBindingsSnapshot) {
-        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        guard cacheCurrentBindings(snapshot) else { return }
         guard w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot) else {
             if snapshot.tabID == currentTabID, !publishRetainedLocalProjection(for: snapshot) {
                 publishLoadingTranscriptPresentation(tabID: snapshot.tabID)
@@ -949,7 +955,7 @@ extension AgentModeViewModel {
               ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
               let result
         else { return nil }
-        ui.statusPills.cacheBindingsSnapshot(result.bindings)
+        guard cacheCurrentBindings(result.bindings) else { return nil }
         return result.visible
     }
 
@@ -1185,7 +1191,7 @@ extension AgentModeViewModel {
                 ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
                 currentTabID == tabID
             else { return }
-            ui.statusPills.cacheBindingsSnapshot(result.bindingsSnapshot)
+            guard cacheCurrentBindings(result.bindingsSnapshot) else { return }
             if result.includesTranscriptRuntime {
                 #if DEBUG
                     perfRecorder.increment("ui.refresh.flush.scope.transcriptRuntime", tabID: tabID)
@@ -1234,7 +1240,7 @@ extension AgentModeViewModel {
         _ snapshot: AgentW25SessionBindingsSnapshot,
         rebuildsTranscript: Bool = true
     ) {
-        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        guard cacheCurrentBindings(snapshot) else { return }
         let tabID = snapshot.tabID
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
@@ -1582,6 +1588,7 @@ extension AgentModeViewModel {
             )
             guard outcome.applied, let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
             if let statusPills = outcome.statusPills {
+                guard isCurrentSession(statusPills) else { return }
                 ui.statusPills.cacheSessionSnapshot(statusPills, for: tabID)
             }
             if tabID == currentTabID {
@@ -1648,7 +1655,7 @@ extension AgentModeViewModel {
             restorationStore: restorationStore
         )
         guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        guard cacheCurrentBindings(snapshot) else { return }
         if publishActivePresentation {
             publishDerivedTranscriptSnapshot(snapshot)
         }

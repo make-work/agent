@@ -1402,7 +1402,18 @@ extension AgentModeViewModel {
         return nil
     }
 
+    private func clearReplacedTabCaches(_ previous: W25TabSessionSnapshot, next: W25TabSessionSnapshot?) {
+        guard previous.sessionObjectID != next?.sessionObjectID || previous.persistentBinding != next?.persistentBinding else { return }
+        ui.statusPills.clearTabCaches(for: previous.tabID)
+        if previous.sessionObjectID != next?.sessionObjectID {
+            w25_tabIDBySessionObjectID[previous.sessionObjectID] = nil
+        }
+    }
+
     func w25_applyTabSessionSnapshot(_ snapshot: W25TabSessionSnapshot) {
+        if let previous = w25_tabSessionSnapshotsByTabID[snapshot.tabID] {
+            clearReplacedTabCaches(previous, next: snapshot)
+        }
         let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
         if let prevSessionID = w25_tabSessionSnapshotsByTabID[snapshot.tabID]?.activeAgentSessionID,
            prevSessionID != snapshot.activeAgentSessionID,
@@ -1495,6 +1506,7 @@ extension AgentModeViewModel {
             w25_applyTabSessionSnapshot(snapshot)
             w25_cachedSessionsByTabID[tabID] = live
         } else {
+            ui.statusPills.clearTabCaches(for: tabID)
             let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
             if let prev = w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID),
                let prevSessionID = prev.activeAgentSessionID,
@@ -1518,6 +1530,9 @@ extension AgentModeViewModel {
         for (tabID, session) in liveSessions where host.scope.isPendingRemoval(session) {
             liveSessions[tabID] = nil
             snapshots[tabID] = nil
+        }
+        for (tabID, previous) in w25_tabSessionSnapshotsByTabID {
+            clearReplacedTabCaches(previous, next: snapshots[tabID])
         }
         let scopeID = host.scope.id
         Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)

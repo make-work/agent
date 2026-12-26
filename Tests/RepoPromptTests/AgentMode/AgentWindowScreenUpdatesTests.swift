@@ -169,6 +169,30 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertNil(vm.sessions[other.tabID])
     }
 
+    func testClosedTabRejectsLateTranscriptEvenAfterTabIDIsReused() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let tabID = fixture.tabID
+        let cache = fixture.ui.statusPills
+        let late = try XCTUnwrap(cache.cachedBindingsSnapshot(for: tabID))
+        XCTAssertEqual(late.transcriptPresentation.visibleRows.last?.text, "Start")
+        vm.removeRuntimeSession(tabID: tabID)
+        XCTAssertNil(cache.cachedBindingsSnapshot(for: tabID))
+        XCTAssertNil(cache.cachedTranscriptFacts(for: tabID))
+        vm.w25ApplyBindingsSnapshot(late)
+        XCTAssertNil(cache.cachedBindingsSnapshot(for: tabID))
+
+        let replacement = await AgentSessionActor.run { AgentTabSession(tabID: tabID) }
+        await vm.installRuntimeSessionAsync(replacement)
+        let current = await vm.runtimeHost.w25BuildBindingsSnapshot(
+            for: replacement, revision: vm.activeTranscriptPresentation.revision, restorationStore: vm.transcriptRestoration
+        )
+        vm.w25ApplyUpdateBindingsSnapshot(current)
+        vm.w25ApplyUpdateBindingsSnapshot(late)
+        XCTAssertEqual(cache.cachedBindingsSnapshot(for: tabID)?.sessionIdentity, ObjectIdentifier(replacement))
+        XCTAssertEqual(cache.cachedTranscriptFacts(for: tabID)?.sessionIdentity, ObjectIdentifier(replacement))
+    }
+
     private func makeWindow() -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
