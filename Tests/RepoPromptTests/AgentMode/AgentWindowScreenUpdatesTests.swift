@@ -417,6 +417,58 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(response.answersByQuestionID["q"]?.answers, ["Test", "Review"])
     }
 
+    /// Makes the same calls as the local question card, with no suspension between the clicks and Submit.
+    func testLocalQuestionSubmitDeliversTheAnswerShownAfterReselecting() async throws {
+        let fixture = try await makeFixture()
+        let viewModel = fixture.viewModel
+        let host = viewModel.runtimeHost
+        let approvalStore = viewModel.applyEditsApprovalStore
+        let sessionID = fixture.endpoint.sessionID
+        let rawCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(rawCommand)
+        let rawRuntime = await AgentSessionActor.run { viewModel.test_interactions }
+        let runtime = try XCTUnwrap(rawRuntime)
+        let question = AgentAskUserInteraction(questions: [
+            AgentAskUserQuestion(id: "q", question: "Which?", options: [.init(label: "A"), .init(label: "B")], allowsMultiple: true)
+        ])
+        let asking = Task { try await runtime.askUser(command: command, interaction: question) }
+        defer { asking.cancel() }
+        try await AsyncTestWait.waitUntil("the question is shown") {
+            fixture.ui.runInteraction.snapshot.pendingAskUser?.id == question.id
+        }
+
+        let writes = fixture.ui.runInteraction.askUserWrites
+        var shown: [[String]] = []
+        for label in ["A", "B", "B", "B"] {
+            var draft = writes.draft(question.id, "q") ?? AgentAskUserDraft()
+            if draft.selectedOptionLabels.contains(label) {
+                draft.selectedOptionLabels.removeAll { $0 == label }
+            } else {
+                draft.selectedOptionLabels.append(label)
+            }
+            let edited = draft
+            writes.write(question.id, "q", edited) {
+                await host.w25_updateAskUserDraft(
+                    sessionID: sessionID, approvalStore: approvalStore, interactionID: question.id, questionID: "q", draft: edited
+                )
+            }
+            shown.append(writes.draft(question.id, "q")?.selectedOptionLabels ?? [])
+        }
+        writes.resolve(question.id) {
+            await host.w25_resolveAskUserResponse(
+                sessionID: sessionID, approvalStore: approvalStore, interactionID: question.id, skipAll: false
+            )
+        }
+        XCTAssertEqual(shown, [["A"], ["A", "B"], ["A"], ["A", "B"]])
+
+        try await AsyncTestWait.waitUntil("the answer is submitted") {
+            fixture.ui.runInteraction.snapshot.pendingAskUser == nil
+        }
+        let response = try await asking.value
+        XCTAssertFalse(response.skipped)
+        XCTAssertEqual(response.answersByQuestionID["q"]?.selectedOptions, shown.last)
+    }
+
     func testUserSidebarChangesRedrawAtOnce() async throws {
         let fixture = try await makeFixture()
         let updates = fixture.ui.screenUpdates
