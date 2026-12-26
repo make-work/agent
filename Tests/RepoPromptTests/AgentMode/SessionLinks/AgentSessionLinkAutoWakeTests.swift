@@ -2241,7 +2241,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         var workspaces: [WorkspaceModel] = []
-        for name in ["First", "Second"] {
+        for name in ["First", "Second", "Third"] {
             let tab = ComposeTabState(activeAgentSessionID: UUID())
             var workspace = WorkspaceModel(name: name, repoPaths: [], customStoragePath: directory.appendingPathComponent(name))
             workspace.composeTabs = [tab]
@@ -2252,7 +2252,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ), for: workspace)
             workspaces.append(workspace)
         }
-        let first = workspaces[0], second = workspaces[1]
+        let first = workspaces[0], second = workspaces[1], third = workspaces[2]
         let tabID = try XCTUnwrap(first.activeComposeTabID)
         let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
         let agent = window.agentModeViewModel
@@ -2335,38 +2335,66 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(moved, "X more")
         XCTAssertNil(unseen)
 
-        // The user goes on to another workspace while the text is moved. That is not the same as emptying the field.
-        try await activateVisibleLifetimeWorkspace(second, in: window)
-        let left = agent.runtimeHost
-        await addVisibleLifetimeHostCleanup(left)
-        editor().storeDraft(tabID, "ab", editor().loadDraft(tabID).restorationSequence)
-        let manager = window.workspaceManager, secondID = second.id
-        let adoptionGate = AutoWakeCatalogAuthorityGate()
-        agent.test_beforeWorkspaceSwitchAdoption = { _ in _ = await adoptionGate.requirement() }
-        let request = await manager.requestWorkspaceSwitch(to: first, reason: "draftMoveWitness", silent: true)
-        XCTAssertTrue(request.didSwitch)
-        await AgentSessionActor.run {
-            guard let session = host.scope.sessions[tabID] else { return }
-            // The move itself sends this event, so the main queue runs the block before the adoption goes on.
-            _ = host.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
-                draftChanged: { _, _ in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated { manager.activeWorkspace = manager.workspace(withID: secondID) }
+        // The user goes on to another workspace while the text is moved: to a chat that kept its host, and to one never
+        // opened before. That is not the same as emptying the field.
+        let manager = window.workspaceManager
+        let secondTabID = try XCTUnwrap(second.activeComposeTabID)
+        for (target, expected) in [(first, "X more\nab"), (third, "ab")] {
+            let movedTabID = try XCTUnwrap(target.activeComposeTabID)
+            try await activateVisibleLifetimeWorkspace(second, in: window)
+            _ = await agent.ensureSessionReady(tabID: secondTabID, expectedWorkspaceID: second.id)
+            let left = agent.runtimeHost
+            await addVisibleLifetimeHostCleanup(left)
+            editor().storeDraft(movedTabID, "ab", editor().loadDraft(movedTabID).restorationSequence)
+            try await AsyncTestWait.waitUntil("project the target workspace") { manager.workspace(withID: target.id) != nil }
+
+            let moveReached = expectation(description: "\(target.name): the move is next")
+            let adoptionsEnded = expectation(description: "\(target.name): both adoptions ended")
+            adoptionsEnded.expectedFulfillmentCount = 2
+            agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionsEnded.fulfill() }
+            agent.test_beforeMovingDrafts = {
+                agent.test_beforeMovingDrafts = nil
+                // The move goes on as soon as the second switch has queued its own adoption.
+                await withCheckedContinuation { (move: CheckedContinuation<Void, Never>) in
+                    agent.test_afterWorkspaceSwitchAdoptionQueued = { _ in
+                        agent.test_afterWorkspaceSwitchAdoptionQueued = nil
+                        move.resume()
                     }
+                    moveReached.fulfill()
                 }
-            ))
+            }
+            let switchToTarget = await manager.requestWorkspaceSwitch(to: target, reason: "draftMoveWitness", silent: true)
+            XCTAssertTrue(switchToTarget.didSwitch)
+            await fulfillment(of: [moveReached], timeout: 10)
+            let switchBack = await manager.requestWorkspaceSwitch(to: second, reason: "draftMoveWitness", silent: true)
+            XCTAssertTrue(switchBack.didSwitch)
+            // A refused switch queues nothing. The move must not wait for it then.
+            if let owner = agent.sessionIndexStore.latestSessionIndexOwner { agent.test_afterWorkspaceSwitchAdoptionQueued?(owner) }
+            await fulfillment(of: [adoptionsEnded], timeout: 10)
+            agent.test_beforeMovingDrafts = nil
+            agent.test_afterWorkspaceSwitchAdoptionCompleted = nil
+            let leftBehind = await AgentSessionActor.run {
+                left.w25DrainPendingDraftOps()
+                return left.scope.drafts.text(for: movedTabID)
+            }
+            XCTAssertEqual(leftBehind, "", "\(target.name): the text must move although another workspace is active")
+
+            // The second adoption can be refused because the first one installs its host meanwhile.
+            if let refused = agent.refusedWorkspaceActivationOwner { await agent.retryWorkspaceActivation(refused) }
+            let isSecondReady = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: second.id)
+            XCTAssertTrue(isSecondReady)
+
+            try await activateVisibleLifetimeWorkspace(target, in: window)
+            let returned = agent.runtimeHost
+            await addVisibleLifetimeHostCleanup(returned)
+            _ = await agent.ensureSessionReady(tabID: movedTabID, expectedWorkspaceID: target.id)
+            try await AsyncTestWait.waitUntil("\(target.name): show the moved text", timeout: 10) {
+                await AgentSessionActor.run { returned.scope.drafts.text(for: movedTabID) } == expected
+            }
+            XCTAssertFalse(
+                returned.w25CurrentUnsentTextStore.hasRecordedInput(for: movedTabID, in: second.id), "The text must not be saved twice"
+            )
         }
-        await adoptionGate.open()
-        try await AsyncTestWait.waitUntil("install the first workspace's host") { agent.runtimeHost === host }
-        XCTAssertEqual(manager.activeWorkspaceID, secondID, "The other workspace must be active during the move")
-        let (kept, copy) = await AgentSessionActor.run {
-            host.w25DrainPendingDraftOps()
-            left.w25DrainPendingDraftOps()
-            return (host.scope.drafts.text(for: tabID), left.scope.drafts.text(for: tabID))
-        }
-        XCTAssertEqual(kept, "X more\nab")
-        XCTAssertEqual(copy, "")
     }
 
     func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() async {
