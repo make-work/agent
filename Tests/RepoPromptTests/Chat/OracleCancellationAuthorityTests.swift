@@ -26,6 +26,42 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         try await assertCancellationPreservesAuthority(.explicit, pauseReload: true, reloadWhileStreaming: true)
     }
 
+    func testRefusedEditRetainsOriginalMessagesAndRouting() async {
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -9415, sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
+        )
+        await composition.workspaceManager.awaitInitialized()
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let oracle = composition.oracleViewModel
+        let session = ChatSession(name: "Closing")
+        let question = AIChatMessage(content: "Original", isUser: true, isFinalized: true)
+        let answer = AIChatMessage(content: "Answer", isUser: false, isFinalized: true)
+        let followUp = AIChatMessage(content: "Follow-up", isUser: true, isFinalized: true)
+        oracle.sessions = [session]
+        oracle.currentSessionID = session.id
+        let admission = OracleHistoryAdmission.shared
+        let scope = OracleHistoryAdmission.Scope.session(nil, session.id)
+        XCTAssertTrue(admission.close(scope))
+        defer { admission.reopen(scope) }
+
+        let reply = AIChatMessage(content: "Reply", isUser: false, isFinalized: true)
+        for (target, history) in [
+            (question, [question, answer]), (followUp, [question, answer, followUp]),
+            (followUp, [question, answer, followUp, reply])
+        ] {
+            oracle.withSessionMessages(session.id) { $0 = history }
+            oracle.sessionIDByMessageId[target.id] = session.id
+            let edited = await oracle.editAndResendMessage(messageId: target.id, newContent: "Replacement", in: session.id)
+            XCTAssertFalse(edited)
+            XCTAssertEqual(oracle.messagesSnapshot(for: session.id).map(\.content), history.map(\.content))
+            XCTAssertEqual(oracle.sessionIDByMessageId[target.id], session.id)
+            XCTAssertEqual(oracle.sessions.map(\.id), [session.id])
+            XCTAssertEqual(oracle.currentSessionID, session.id)
+            XCTAssertNil(admission.activeTurn(for: session.id))
+        }
+    }
+
     func testImagePreparationPublicationOwnership() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9342, sharedMCPService: MCPService(),
@@ -986,6 +1022,54 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             oracle.unloadNonCurrentSessions()
             XCTAssertTrue(oracle.messagesSnapshot(for: backgroundSession.id).isEmpty)
             XCTAssertNil(oracle.sessionIDByMessageId[response.id])
+        }
+    }
+
+    func testStaleWindowCannotOverwriteNewerTurnsAndQueuedLocalSavesKeepTheirVersion() async throws {
+        try await withCatalogFixture { composition, workspace, tab in
+            let second = WindowStateCompositionFactory.make(
+                windowID: -9436, sharedMCPService: MCPService(),
+                loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
+            )
+            await second.workspaceManager.awaitInitialized()
+            defer { second.workspaceManager.prepareForWindowClose() }
+            second.workspaceManager.workspaces.append(workspace)
+            second.workspaceManager.activeWorkspace = workspace
+            second.promptManager.loadComposeTabsFromWorkspace(workspace)
+            let writer = composition.oracleViewModel
+            let stale = second.oracleViewModel
+            await stale.loadSessionsFromWorkspace()
+            let seed = ChatSession(
+                workspaceID: workspace.id, composeTabID: tab.id, name: "Shared chat",
+                messages: [StoredMessage(isUser: true, rawText: "Original")]
+            )
+            let url = try await writer.chatData.saveChatSession(seed, for: workspace)
+            await writer.loadChatSession(from: url)
+            await stale.loadChatSession(from: url)
+            XCTAssertEqual(writer.currentSessionID, seed.id)
+            XCTAssertEqual(stale.currentSessionID, seed.id)
+            let originalVersion = try XCTUnwrap(stale.currentSession?.savedAt)
+            XCTAssertEqual(writer.currentSession?.savedAt, originalVersion)
+
+            var results: [Bool] = []
+            for text in ["First", "Second"] {
+                writer.withSessionMessages(seed.id) { $0.append(AIChatMessage(content: text, isUser: true)) }
+                writer.autosaveChatHistory(for: seed.id, force: true) { results.append($0) }
+            }
+            await writer.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(results, [true, true])
+            let latest = try await writer.chatData.loadChatSession(from: url)
+            XCTAssertEqual(latest.messages.map(\.rawText), ["Original", "First", "Second"])
+            XCTAssertEqual(writer.currentSession?.savedAt, latest.savedAt)
+
+            stale.withSessionMessages(seed.id) { $0.append(AIChatMessage(content: "Old window", isUser: true)) }
+            stale.autosaveChatHistory(for: seed.id, force: true) { results.append($0) }
+            await stale.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(results, [true, true, false])
+            XCTAssertEqual(stale.currentSession?.savedAt, originalVersion)
+            let reopened = try await stale.chatData.loadChatSession(from: url)
+            XCTAssertEqual(reopened.savedAt, latest.savedAt)
+            XCTAssertEqual(reopened.messages.map(\.rawText), ["Original", "First", "Second"])
         }
     }
 

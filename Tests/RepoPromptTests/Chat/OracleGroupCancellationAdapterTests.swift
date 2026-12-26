@@ -156,6 +156,112 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(fresh.historyIsOpen())
     }
 
+    func testDeletingPinnedRowOnlyChangesTheDisplayedChatFile() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        let row = AIChatMessage(content: "Shared", isUser: true)
+        func saved(_ name: String) async throws -> ChatSession {
+            let chat = ChatSession(
+                workspaceID: workspace.id, composeTabID: context.tabID, name: name,
+                messages: [StoredMessage(id: row.id, isUser: true, rawText: row.content)], messageCount: 1
+            )
+            return try await oracle.chatData.saveOracleSession(chat, for: workspace, requireCurrent: {})
+        }
+        let original = try await saved("Original")
+        let fork = try await saved("Fork")
+        oracle.sessions = [original, fork]
+        oracle.currentSessionID = fork.id
+        oracle.pinSession(original.id)
+        defer { oracle.unpinSession(original.id) }
+        oracle.withSessionMessages(original.id) { $0 = [row] }
+        oracle.withSessionMessages(fork.id) { $0 = [row] }
+        oracle.registerMessage(row.id, sessionID: fork.id)
+
+        await oracle.removeMessage(row.id, from: original.id)
+        await oracle.drainTrackedAutosaves(for: workspace.id)
+        XCTAssertTrue(oracle.messagesSnapshot(for: original.id).isEmpty)
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork.id).map(\.id), [row.id])
+        XCTAssertEqual(oracle.sessionIDByMessageId[row.id], fork.id)
+        let savedOriginal = try await oracle.chatData.oracleSession(id: original.id, workspace: workspace)
+        let savedFork = try await oracle.chatData.oracleSession(id: fork.id, workspace: workspace)
+        XCTAssertEqual(savedOriginal?.messages.map(\.id), [])
+        XCTAssertEqual(savedFork?.messages.map(\.id), [row.id])
+    }
+
+    func testEditReservationCannotUseAnotherTabsPrompt() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        oracle.disableActiveComposeTabChangedListenerForTesting()
+        let prompt = oracle.promptViewModel
+        prompt.setActiveComposeTabID(context.tabID)
+        let source = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Original")
+        oracle.sessions = [source]
+        oracle.currentSessionID = source.id
+        let original = AIChatMessage(content: "Original", isUser: true)
+        oracle.withSessionMessages(source.id) { $0 = [original] }
+        let entered = expectation(description: "Edit waiting for reservation check")
+        let resume = OracleFoundationGate()
+        oracle.editBeforeReservationForTesting = {
+            entered.fulfill()
+            await resume.wait()
+        }
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            XCTFail("An edit must not send with the next tab's prompt")
+            throw CancellationError()
+        }
+        defer {
+            resume.release()
+            oracle.editBeforeReservationForTesting = nil
+            oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+        }
+        let editing = Task { await oracle.editAndResendMessage(messageId: original.id, newContent: "Edited", in: source.id) }
+        await fulfillment(of: [entered], timeout: 5)
+        // The prompt changes before the chat listener switches the displayed transcript.
+        prompt.setActiveComposeTabID(UUID())
+        XCTAssertEqual(oracle.currentSessionID, source.id)
+        resume.release()
+        let accepted = await editing.value
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(oracle.messagesSnapshot(for: source.id).map(\.content), ["Original"])
+        XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: source.id))
+    }
+
+    func testSwitchDuringStagedEditLeavesNoForkOnReopen() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        oracle.disableActiveComposeTabChangedListenerForTesting()
+        oracle.promptViewModel.setActiveComposeTabID(context.tabID)
+        let source = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Original")
+        let other = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Other")
+        oracle.sessions = [source, other]
+        oracle.skipAutosaveCurrentSessionOnce = false
+        oracle.currentSessionID = source.id
+        let edited = AIChatMessage(content: "Question", isUser: true, sequenceIndex: 1)
+        oracle.withSessionMessages(source.id) {
+            $0 = [AIChatMessage(content: "First", isUser: true), edited, AIChatMessage(content: "Reply", isUser: false)]
+        }
+        oracle.withSessionMessages(other.id) { $0 = [] }
+        let entered = expectation(description: "Fork staged before rename")
+        let resume = OracleFoundationGate()
+        oracle.forkBeforeCommitForTesting = {
+            entered.fulfill()
+            await resume.wait()
+        }
+        defer {
+            oracle.forkBeforeCommitForTesting = nil
+            resume.release()
+        }
+        let editing = Task { await oracle.editAndResendMessage(messageId: edited.id, newContent: "Edited", in: source.id) }
+        await fulfillment(of: [entered], timeout: 5)
+        await oracle.switchToSession(other.id)
+        resume.release()
+        let accepted = await editing.value
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(oracle.currentSessionID, other.id)
+        await oracle.drainTrackedAutosaves(for: workspace.id)
+        let files = try await oracle.chatData.listChatSessions(for: workspace)
+        let reopened = await oracle.chatData.loadChatSessionStubs(from: files, for: workspace, maxConcurrent: 1)
+        XCTAssertEqual(reopened.sessions.map(\.id), [source.id])
+        XCTAssertEqual(files.count, 1)
+    }
+
     func testStandaloneDeletionFencesPreparedAndIncomingRequestsBeforeJoiningWorker() async throws {
         let (oracle, context, workspace) = try await conversationFixture()
         let seed = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Deleting")

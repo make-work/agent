@@ -36,19 +36,27 @@ extension OracleViewModel {
     }
 
     @MainActor
-    func removeMessage(_ messageId: UUID) async {
-        // If removing the last AI message, skip partial parse,
-        // because the user wants to discard it entirely:
-        guard let sessionID = sessionIDByMessageId[messageId] ?? currentSessionID,
-              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
-        if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser {
-            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true)
-            guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
+    func removeMessage(_ messageId: UUID, from sessionID: UUID) async {
+        // A pinned transcript and its fork can display the same message ID.
+        let generation = sessionSwitchGeneration
+        func stillDisplayed() -> Bool {
+            let focused = currentSessionID == sessionID && generation == sessionSwitchGeneration && sessionSwitchInProgressID == nil
+            return (focused || isSessionPinned(sessionID)) && sessions.contains { $0.id == sessionID } &&
+                messageStore[sessionID]?.contains { $0.id == messageId } == true
+        }
+        guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+              !Task.isCancelled, stillDisplayed() else { return }
+        if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser, activeQueryId(for: sessionID) == messageId {
+            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true, preserveGlobalRetryTask: sessionID != currentSessionID)
+            guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+                  !Task.isCancelled, stillDisplayed(), messageStore[sessionID]?.last?.id == messageId else { return }
         }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
         }
-        sessionIDByMessageId.removeValue(forKey: messageId)
+        if sessionIDByMessageId[messageId] == sessionID {
+            sessionIDByMessageId.removeValue(forKey: messageId)
+        }
 
         // if no more AI messages exist, reset the current query ID:
         if runStateBySession[sessionID]?.activeQueryId == messageId {
@@ -57,59 +65,40 @@ extension OracleViewModel {
         autosaveChatHistory(for: sessionID)
     }
 
+    struct EditTarget {
+        let sessionID: UUID
+        let tabID: UUID?
+        let generation: Int
+        let messageID: UUID
+    }
+
+    private func ownsEditTarget(_ target: EditTarget) -> Bool {
+        currentSession?.id == target.sessionID && sessionSwitchGeneration == target.generation &&
+            sessionSwitchInProgressID == nil && promptViewModel.activeComposeTabID == target.tabID &&
+            (currentSession?.composeTabID == nil || currentSession?.composeTabID == target.tabID)
+    }
+
     /// Edits a user message and resends the conversation from that point.
     /// If the message being edited is not the last user message, forks the chat.
     @MainActor
-    func editAndResendMessage(messageId: UUID, newContent: String) async {
-        guard !newContent.isEmpty else { return }
-        guard let session = currentSession,
-              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
-        let liveMessages = messageStore[session.id] ?? messages
+    func editAndResendMessage(messageId: UUID, newContent: String, in sessionID: UUID) async -> Bool {
+        let target = EditTarget(sessionID: sessionID, tabID: promptViewModel.activeComposeTabID, generation: sessionSwitchGeneration, messageID: messageId)
+        guard !newContent.isEmpty, ownsEditTarget(target),
+              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+              !Task.isCancelled, ownsEditTarget(target), !isSessionStreaming(sessionID),
+              let history = messageStore[sessionID],
+              let index = history.firstIndex(where: { $0.id == messageId }), history[index].isUser else { return false }
 
-        // Find the message to edit
-        guard let messageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find message to edit")
-            return
+        if index > 0, index < history.count - 1 {
+            // Editing in the middle forks the prefix. Never fall back to the focused session.
+            let replacement = AIChatMessage(content: newContent, isUser: true, sequenceIndex: history[index].sequenceIndex)
+            guard let forkID = await forkChatSession(from: history[index - 1].id, in: sessionID, appending: replacement) else { return false }
+            let fork = EditTarget(sessionID: forkID, tabID: target.tabID, generation: target.generation + 1, messageID: replacement.id)
+            return await sendMessage(newContent, sessionID: forkID, edit: fork) != nil
         }
 
-        let messageToEdit = liveMessages[messageIndex]
-        guard messageToEdit.isUser else {
-            print("Error: Can only edit user messages")
-            return
-        }
-
-        // Check if there are messages after this one
-        let hasSubsequentMessages = messageIndex < liveMessages.count - 1
-        // A fork has its own conversation. An in-place edit needs this transcript to be idle.
-        if !hasSubsequentMessages || messageIndex == 0 {
-            guard OracleHistoryAdmission.shared.activeTurn(for: session.id) == nil else { return }
-        }
-
-        if hasSubsequentMessages {
-            if messageIndex == 0 {
-                // If editing the first message, just remove it and all subsequent messages
-                // No need to fork - we're essentially restarting the chat
-                let removedIds = messageStore[session.id]?.map(\.id) ?? []
-                withSessionMessages(session.id) { $0.removeAll() }
-                for id in removedIds {
-                    sessionIDByMessageId.removeValue(forKey: id)
-                }
-            } else {
-                // Fork to the message BEFORE the one we're editing
-                // This way the forked chat will end right before the message we want to replace
-                let previousMessageId = liveMessages[messageIndex - 1].id
-                await forkChatSession(from: previousMessageId)
-            }
-        } else {
-            // Just editing the last message - remove it so we can replace it
-            withSessionMessages(session.id) { msgs in
-                msgs.removeAll { $0.id == messageId }
-            }
-            sessionIDByMessageId.removeValue(forKey: messageId)
-        }
-
-        // Send the edited message (this creates a new user message and gets AI response)
-        await sendMessage(newContent)
+        guard OracleHistoryAdmission.shared.activeTurn(for: sessionID) == nil else { return false }
+        return await sendMessage(newContent, sessionID: sessionID, edit: target) != nil
     }
 
     func validatedOverrideAIMessage(
@@ -194,7 +183,8 @@ extension OracleViewModel {
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil,
         backgroundJob: OracleBackgroundInvocationRegistry.Job? = nil,
         backgroundLaneIndex: Int = 0,
-        reservedTurn: OracleHistoryAdmission.Turn? = nil
+        reservedTurn: OracleHistoryAdmission.Turn? = nil,
+        edit: EditTarget? = nil
     ) async -> UUID? {
         guard !newUserMessage.isEmpty, contextBuilderScope?.isLive != false else { return nil }
         _ = true
@@ -210,10 +200,15 @@ extension OracleViewModel {
             targetSessionID = currentSessionID
         }
 
+        #if DEBUG
+            if edit != nil { await editBeforeReservationForTesting?() }
+        #endif
         if backgroundJob == nil, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
+        if let edit, edit.sessionID != targetSessionID || !ownsEditTarget(edit) { return nil }
         let admission = OracleHistoryAdmission.shared
         if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
-            guard incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
+            guard edit == nil, incumbent.origin == .physical(ObjectIdentifier(self)),
+                  physicalOracleWork[incumbent.queryID] != nil else { return nil }
             if finalizingAIResponses.contains(incumbent.queryID) || activeQueryId(for: targetSessionID) != incumbent.queryID {
                 try? await waitForOracleTurnFinalization(incumbent.queryID)
             } else {
@@ -274,6 +269,16 @@ extension OracleViewModel {
         defer {
             if !publishedQuery, reservedTurn == nil { admission.finishTurn(turn) }
         }
+        // Do not truncate an edit until this turn is admitted. Replacing the first
+        // user message restarts the conversation, while the last replaces one row.
+        var replaceFrom: Int?
+        if let edit {
+            guard contextBuilderScope == nil, ownsEditTarget(edit),
+                  let history = messageStore[targetSessionID],
+                  let index = history.firstIndex(where: { $0.id == edit.messageID }),
+                  history[index].isUser, index == 0 || index == history.count - 1 else { return nil }
+            replaceFrom = index
+        }
         if overrideModel == nil {
             clearMCPSessionUIState(for: targetSessionID)
         }
@@ -286,6 +291,12 @@ extension OracleViewModel {
             fileAttachments: fileAttachments
         )
         withSessionMessages(targetSessionID) { msgs in
+            if let replaceFrom {
+                for old in msgs[replaceFrom...] where sessionIDByMessageId[old.id] == targetSessionID {
+                    sessionIDByMessageId.removeValue(forKey: old.id)
+                }
+                msgs.removeSubrange(replaceFrom...)
+            }
             msgs.append(userMessage)
         }
         registerMessage(userId, sessionID: targetSessionID)
@@ -411,6 +422,7 @@ extension OracleViewModel {
                     throw CancellationError()
                 }
 
+                if let edit, !self.ownsEditTarget(edit) { throw CancellationError() }
                 var aiMessage: AIMessage
                 if let overrideAIMessage = overrideAIMessage.flatMap({
                     self.validatedOverrideAIMessage(
@@ -454,6 +466,7 @@ extension OracleViewModel {
                 guard await shouldContinueStreaming() else {
                     throw CancellationError()
                 }
+                if let edit, !self.ownsEditTarget(edit) { throw CancellationError() }
                 #if DEBUG
                     OracleReviewPackagingDiagnostics.recordSubmission(aiMessage)
                     let (streamID, stream) = if let transportOverride =
@@ -1403,20 +1416,7 @@ extension OracleViewModel {
             autosaveChatHistory(force: true)
         } else {
             // Non-current session: explicitly save it (stub-safe via autosaveSession)
-            let sessionToSave = sessions[index]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                do {
-                    let savedURL = try await autosaveSession(sessionToSave)
-                    // Update the sessions array with the saved fileURL
-                    if let idx = sessions.firstIndex(where: { $0.id == id }) {
-                        sessions[idx].fileURL = savedURL
-                        sessions[idx].savedAt = Date()
-                    }
-                } catch {
-                    print("Error saving renamed session: \(error)")
-                }
-            }
+            scheduleTrackedAutosave(for: sessions[index])
         }
     }
 

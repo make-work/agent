@@ -231,8 +231,8 @@ class OracleViewModel: ObservableObject {
     var latestTokenCountsTask: Task<Void, Never>?
     var upcomingTokenEstimateTask: Task<Void, Never>?
     struct TrackedAutosave {
-        let sessionID: UUID
-        let task: Task<Void, Never>
+        let taskID: UUID
+        let task: Task<ChatSession?, Never>
     }
 
     struct PhysicalOracleWork {
@@ -354,7 +354,7 @@ class OracleViewModel: ObservableObject {
                 && runStateBySession[id]?.pendingAttachmentPreparationID == nil
                 && pinnedSessionRefCounts[id, default: 0] == 0
                 && sessionSwitchInProgressID != id
-                && autosaveTasksByWorkspaceID[workspaceID]?.values.contains(where: { $0.sessionID == id }) != true
+                && autosaveTasksByWorkspaceID[workspaceID]?[id] == nil
                 && OracleHistoryAdmission.shared.activeTurn(for: id) == nil
         }
     }
@@ -810,6 +810,8 @@ class OracleViewModel: ObservableObject {
         var oraclePostPackagingTransportOverrideForTesting:
             OraclePostPackagingTransportOverride?
         var workspaceChatSessionCancellationBeforeCleanupForTesting: (@MainActor @Sendable (UUID, UUID?) async -> Void)?
+        var forkBeforeCommitForTesting: (@Sendable () async -> Void)?
+        var editBeforeReservationForTesting: (@Sendable () async -> Void)?
         var workspaceChatSessionDeletionBeforeCommitForTesting: (@MainActor @Sendable (UUID) async -> Void)?
         var workspaceChatSessionLoadBeforePublicationForTesting: (@MainActor @Sendable (UUID, UInt64) async -> Void)?
         /// Revoke admission before the fixture's first yield; already-enqueued tasks are not cancelled.
