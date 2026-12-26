@@ -640,7 +640,7 @@ extension AgentSessionRuntimeHost {
         sessionID: UUID,
         message: String,
         files: [RemoteAttachmentUploads.File],
-        authorizeDispatch: @escaping @Sendable () async throws -> Void,
+        authorizeDispatch: @escaping RemoteDispatchAuthorization,
         activeWindows: @escaping @MainActor @Sendable () -> [WindowState]?
     ) async throws -> RemoteCommandResponse {
         let session = writer.session
@@ -657,10 +657,15 @@ extension AgentSessionRuntimeHost {
                 && stopFence.permitsStart(of: session)
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: self)
         }
+        // Check the live grant last, without yielding between window lookup and authorization.
+        @MainActor func authorizedWindows() throws -> [WindowState]? {
+            let windows = activeWindows()
+            try authorizeDispatch()
+            return windows
+        }
         func revalidate() async throws {
             try Task.checkCancellation()
-            try await authorizeDispatch()
-            guard let windows = await activeWindows(), isTargetCurrent(),
+            guard let windows = try await authorizedWindows(), isTargetCurrent(),
                   AgentSessionCarrierResolver.judge(
                       windows: windows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
                   ).agrees

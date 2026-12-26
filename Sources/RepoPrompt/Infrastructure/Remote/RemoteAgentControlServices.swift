@@ -1115,7 +1115,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             sessionID: sessionID,
             message: message,
             files: files,
-            authorizeDispatch: { try await authorizeDispatch() },
+            authorizeDispatch: authorizeDispatch,
             activeWindows: { [weak self] in
                 guard let self, !WindowStatesManager.shared.isTerminating else { return nil }
                 return RemoteDetachedCanonicalHostResolver.activeWindows(from: windowStatesManager?.allWindows)

@@ -3564,6 +3564,48 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testDetachedPhoneDowngradeAtFinalWindowLookupKeepsRowWithoutStartingRun() async throws {
+        let (_, host, session, command, route) = try await makeDetachedNotificationFixture(savesSessions: true)
+        let sessionID = try XCTUnwrap(route.sessionID)
+        let log = NotificationReplyLog()
+        host.w25_setProviderSwitchStartOverrideSync { _, text, _ in await log.recordInput(text) }
+        let writer = await AgentSessionActor.run {
+            session.selectedAgent = .openCode
+            session.runState = .completed
+            return command.writer
+        }
+        var authority = RemoteAuthorityLevel.control
+        var denied = false
+        let request = RemoteCommandRequest(operation: .followUp, sessionID: sessionID, message: "Continue")
+        do {
+            _ = try await host.w25ContinueDetachedWriter(
+                request: request, writer: writer, sessionID: sessionID, message: "Continue", files: [],
+                authorizeDispatch: {
+                    guard RemoteAuthorizationState(defaultLevel: authority).allows(.control) else {
+                        denied = true
+                        throw RemoteAgentControlServiceError.commandRejected("Downgraded")
+                    }
+                },
+                activeWindows: {
+                    // The first lookup after append is the final check following the required save.
+                    if session.liveProjectionMirror()?.hasSentFirstMessage == true { authority = .observe }
+                    return []
+                }
+            )
+            XCTFail("Observe access cannot start the saved turn")
+        } catch MCPError.invalidParams {
+            // The saved row remains durable when the final authorization withholds startup.
+            XCTAssertTrue(denied)
+        }
+        XCTAssertTrue(log.inputs.isEmpty)
+        await AgentSessionActor.run {
+            let rows = session.items.filter { $0.kind == .user }
+            XCTAssertEqual(rows.map(\.text), [AgentMCPResidentTaskEnvelope.frame("Continue")])
+            XCTAssertNil(rows.first?.dispatchedProviderText)
+        }
+    }
+
+    @MainActor
     func testDetachedCanonicalHostRemoteContinueRunSteerBlockingAndAuthFence() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)

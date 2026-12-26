@@ -120,7 +120,14 @@ package extension AgentChatItem {
     /// command, and says how many files were sent when nothing was typed.
     func returnedText(typed: String?) -> String {
         let hasFiles = !attachments.isEmpty || !taggedFileAttachments.isEmpty
-        let text = typed.flatMap { $0.isEmpty && !hasFiles ? nil : $0 } ?? text
+        // A detached phone upload has no composer snapshot. Its row keeps the provider frame.
+        let text = if let typed, !typed.isEmpty || hasFiles {
+            typed
+        } else if !attachments.isEmpty {
+            AgentMCPResidentTaskEnvelope.displayText(self.text, origin: userInputOrigin, attribution: crossSessionAttribution)
+        } else {
+            self.text
+        }
         // The workflow is named in the text, except a slash skill, which the text already calls.
         return workflow?.displayName.hasPrefix("/") == true
             ? text : AgentQueuedDraft(text: text, tags: [], workflow: workflow).reviewText(selecting: nil)
