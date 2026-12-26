@@ -1479,7 +1479,6 @@ extension AgentModeViewModel {
         let startRevision = loadStart.startRevision
         let hydrationToken = loadStart.hydrationToken
         let hydration: AgentSessionHydrationRuntime.Attempt?
-        let loadAttempt: AgentPersistedLoadAttempt?
         if let admittedAttempt {
             guard loadStart.captureSucceeded, let commitToken = hydrationToken else {
                 if !loadStart.isRetiring {
@@ -1497,7 +1496,6 @@ extension AgentModeViewModel {
                 return
             }
             hydration = captured
-            loadAttempt = admittedAttempt
         } else {
             if let hydrationToken {
                 guard loadStart.captureSucceeded,
@@ -1520,20 +1518,19 @@ extension AgentModeViewModel {
             } else {
                 hydration = nil
             }
-            loadAttempt = hydrationToken.flatMap {
-                admitSavedLoadAttempt(for: session, commitToken: $0, sourceItemsRevision: startRevision)
-            }
         }
         let expectedSessionID = hydrationToken?.requestedSessionID
         let loadOperationID = UUID()
-        await runtimeHost.w25_reservePersistedLoadOperation(
-            tabID: tabID,
-            loadOperationID: loadOperationID
-        )
-        let (readyStream, readyContinuation) = AsyncStream<Void>.makeStream()
-        let persistedLoadTask = Task { [weak self, loadAttempt] in
-            for await _ in readyStream { break }
-            guard let self else { return }
+        let (readyStream, readyContinuation) = AsyncStream<AgentPersistedLoadAttempt?>.makeStream()
+        let persistedLoadTask = Task { [weak self] in
+            var resolvedAttempt: AgentPersistedLoadAttempt?
+            var shouldRun = false
+            for await attempt in readyStream {
+                resolvedAttempt = attempt
+                shouldRun = true
+                break
+            }
+            guard shouldRun, let self else { return }
             #if DEBUG
                 if hydration != nil { await test_beforePersistedHydrationExecution?() }
             #endif
@@ -1542,23 +1539,51 @@ extension AgentModeViewModel {
                 hydrationToken: hydrationToken,
                 hydration: hydration,
                 startRevision: startRevision,
-                attempt: loadAttempt,
+                attempt: resolvedAttempt,
                 loadOperationID: loadOperationID
             )
         }
-        if let loadAttempt,
-           sessions[tabID] === session,
-           loadAttempt.scope == transcriptPresentationScope(for: session)
-        {
-            transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
-        }
-        await runtimeHost.w25_attachPersistedLoadTask(
+        switch await runtimeHost.w25_tryBeginPersistedLoadTask(
             tabID: tabID,
             loadOperationID: loadOperationID,
             task: persistedLoadTask
-        )
-        readyContinuation.yield(())
-        readyContinuation.finish()
+        ) {
+        case .started:
+            let loadAttempt: AgentPersistedLoadAttempt? = if let admittedAttempt {
+                admittedAttempt
+            } else {
+                hydrationToken.flatMap {
+                    admitSavedLoadAttempt(for: session, commitToken: $0, sourceItemsRevision: startRevision)
+                }
+            }
+            if let loadAttempt,
+               sessions[tabID] === session,
+               loadAttempt.scope == transcriptPresentationScope(for: session)
+            {
+                transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
+            }
+            readyContinuation.yield(loadAttempt)
+            readyContinuation.finish()
+        case let .joinExisting(existingTask):
+            readyContinuation.finish()
+            persistedLoadTask.cancel()
+            Self.logCodexDebug("[AgentModeVM][PersistedLoad] join inflight tab=\(tabID)")
+            await existingTask.value
+            #if DEBUG
+                logLoadTask(outcome: "joinedExistingTask")
+            #endif
+            return
+        case .skip:
+            readyContinuation.finish()
+            persistedLoadTask.cancel()
+            if let admittedAttempt, !loadStart.isRetiring {
+                settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+            }
+            #if DEBUG
+                logLoadTask(outcome: "skipped")
+            #endif
+            return
+        }
         Self.logCodexDebug(
             "[AgentModeVM][PersistedLoad] start tab=\(tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
         )

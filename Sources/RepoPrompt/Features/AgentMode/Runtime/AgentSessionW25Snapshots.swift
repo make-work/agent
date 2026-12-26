@@ -544,7 +544,7 @@ extension AgentSessionRuntimeHost {
     ) -> W25TabSessionSnapshot? {
         let (cached, cachedSession) = w25SnapshotCache.withLock { ($0.tabSnapshots[tabID], $0.sessionsByTabID[tabID]) }
         let session = explicitSession ?? cachedSession
-        let base = fallback ?? cached
+        let base = cached ?? fallback
         guard let session, let mirror = session.liveProjectionMirror() else {
             return base
         }

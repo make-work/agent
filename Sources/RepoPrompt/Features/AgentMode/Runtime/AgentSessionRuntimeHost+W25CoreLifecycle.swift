@@ -475,33 +475,26 @@ extension AgentSessionRuntimeHost {
         return (false, nil, startRevision, nil, true, scope.isRetiring)
     }
 
-    func w25_reservePersistedLoadOperation(
-        tabID: UUID,
-        loadOperationID: UUID
-    ) async {
-        guard let session = scope.sessions[tabID] else { return }
-        session.activePersistedLoadID = loadOperationID
+    enum W25PersistedLoadBeginOutcome: Sendable {
+        case started
+        case joinExisting(Task<Void, Never>)
+        case skip
     }
 
-    func w25_attachPersistedLoadTask(
+    func w25_tryBeginPersistedLoadTask(
         tabID: UUID,
         loadOperationID: UUID,
         task: Task<Void, Never>
-    ) async {
-        guard let session = scope.sessions[tabID],
-              session.activePersistedLoadID == loadOperationID
-        else { return }
-        session.persistedLoadTask = task
-    }
-
-    func w25_beginPersistedLoadTask(
-        tabID: UUID,
-        loadOperationID: UUID,
-        task: Task<Void, Never>
-    ) async {
-        guard let session = scope.sessions[tabID] else { return }
+    ) async -> W25PersistedLoadBeginOutcome {
+        guard let session = scope.sessions[tabID] else { return .skip }
+        if case .creating = session.qualifiedRestorationReadiness { return .skip }
+        if session.hasLoadedPersistedState { return .skip }
+        if let existing = session.persistedLoadTask {
+            return .joinExisting(existing)
+        }
         session.activePersistedLoadID = loadOperationID
         session.persistedLoadTask = task
+        return .started
     }
 
     func w25_finishPersistedLoadTask(
@@ -1400,6 +1393,7 @@ extension AgentSessionRuntimeHost {
                 isPreparedSavedHost: { false },
                 creationIsCurrent: { handle in
                     handle.session.creationHandleIsCurrent(handle)
+                        || handle.session.qualifiedRestorationReadiness == .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
                 },
                 admitBinding: { [weak self, weak aux] session in
                     guard let self else { return nil }

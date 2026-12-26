@@ -257,7 +257,7 @@ extension AgentModeViewModel {
         let cached = tabID.flatMap { id in
             facts.flatMap { facts in
                 ui.statusPills.cachedQuietDisplay(for: id).flatMap {
-                    $0.key == quietDisplayKey(facts, base: scopedBase) ? $0 : nil
+                    $0.key == quietDisplayKey(facts, base: scopedBase, mirror: session?.liveProjectionMirror()) ? $0 : nil
                 }
             }
         }

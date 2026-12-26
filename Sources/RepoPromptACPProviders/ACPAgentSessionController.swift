@@ -577,7 +577,11 @@ package actor ACPAgentSessionController {
     var suppressSessionLoadReplayUpdates = false
     var fallbackResumeSessionIDForPromptClearing: String?
     var autoApproveAllToolPermissions: Bool
-    let antigravityFullAccessAuthority = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+    struct AntigravityFullAccessAuthorityBox: Sendable {
+        var provider: (@Sendable () -> Bool)?
+    }
+
+    let antigravityFullAccessAuthority = OSAllocatedUnfairLock(initialState: AntigravityFullAccessAuthorityBox(provider: nil))
     var antigravityPermissionChange: (id: UUID, modeID: String, yoloMayBeActive: Bool)?
     var configuredAntigravityPermissionModeID: String?
     var expectedMCPRunID: UUID?
@@ -799,17 +803,17 @@ package actor ACPAgentSessionController {
     package nonisolated func updateAntigravityFullAccessAuthority(
         _ permitsFullAccess: @escaping @Sendable () -> Bool, allowPrivilegeIncrease: Bool = true
     ) {
-        antigravityFullAccessAuthority.withLock { authority in
-            if allowPrivilegeIncrease || authority?() == true {
-                authority = permitsFullAccess
+        antigravityFullAccessAuthority.withLock { box in
+            if allowPrivilegeIncrease || box.provider?() == true {
+                box.provider = permitsFullAccess
             } else {
-                authority = { false }
+                box.provider = { false }
             }
         }
     }
 
     var antigravityFullAccessIsCurrent: Bool {
-        antigravityFullAccessAuthority.withLock { $0?() ?? true }
+        antigravityFullAccessAuthority.withLock { $0.provider?() ?? true }
     }
 
     var antigravityPromptRequiresFullAccess: Bool {
