@@ -834,7 +834,7 @@ extension AgentModeViewModel {
     }
 
     func providerSwitchPreviewDidChangeAsync(_ session: TabSession) async {
-        await w25_draftWriteTailTask?.value
+        await w25_drainPendingDraftWrites()
         guard let preview = providerSwitchPreview,
               ObjectIdentifier(session) == preview.sessionObjectID,
               !preview.building, preview.generationItemID == nil, providerSwitchMutation == nil

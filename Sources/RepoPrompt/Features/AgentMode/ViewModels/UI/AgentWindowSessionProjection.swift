@@ -612,7 +612,13 @@ final class AgentWindowSessionStore: ObservableObject {
                 return items
             }
             guard !batch.isEmpty else { return }
-            guard !WindowStatesManager.shared.isTerminating, !isClosed else { return }
+            guard !WindowStatesManager.shared.isTerminating, !isClosed else {
+                peerRestoreQueue.withLockUnchecked { state in
+                    state.pending.removeAll()
+                    state.isDrainScheduled = false
+                }
+                return
+            }
             for entry in batch {
                 let draft = draft(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID)
                 draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: entry.text, above: draft.text)

@@ -454,12 +454,12 @@ extension AgentSessionRuntimeHost {
         force: Bool,
         shouldPublishOnMain: (@Sendable () async -> Bool)? = nil
     ) async {
+        let scope = self.scope
         let resolvedAgent = agentKind
             ?? currentTabID.flatMap { scope.sessions[$0]?.selectedAgent }
             ?? fallbackAgent
         if let shouldPublishOnMain, !(await shouldPublishOnMain()) { return }
         let catalog = w25_resolvedSkillCatalog()
-        let scope = self.scope
         let shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = shouldPublishOnMain.map { check in
             { await check() }
         }

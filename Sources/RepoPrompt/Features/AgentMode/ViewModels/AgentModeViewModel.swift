@@ -1368,13 +1368,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     let listeners = MainActorListenerRegistry()
-    var w25_draftWriteTailTask: Task<Void, Never>?
     var w25_sessionMutationTailTask: Task<Void, Never>?
     var w25_pendingInitialStartLocationTasks: [UUID: Task<Void, Never>] = [:]
     var w25_renamePersistenceTasksByTabID: [UUID: Task<Void, Never>] = [:]
 
     func w25_drainPendingDraftWrites() async {
-        await w25_draftWriteTailTask?.value
         await runtimeHost.w25DrainPendingDraftOps()
     }
 
