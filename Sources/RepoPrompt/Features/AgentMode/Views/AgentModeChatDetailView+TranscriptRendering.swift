@@ -16,6 +16,8 @@ extension AgentTranscriptPaneView {
                 observeTranscriptRestoration(runState, proxy: proxy)
             }
         }
+        // Keep both scroll drivers and their viewport measurements above the floating controls.
+        .padding(.bottom, composerBottomInset)
     }
 
     private func transcriptViewport(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
@@ -33,7 +35,6 @@ extension AgentTranscriptPaneView {
 
             AgentTranscriptScrollOverlayButtons(
                 store: scrollEngine.scrollOverlayButtonStore,
-                composerBottomInset: composerBottomInset,
                 onForceDetach: {
                     #if DEBUG
                         handleStressForceDetach(proxy: proxy)
@@ -1765,7 +1766,6 @@ extension AgentTranscriptPaneView {
 @MainActor
 private struct AgentTranscriptScrollOverlayButtons: View {
     @ObservedObject var store: AgentTranscriptScrollOverlayButtonStore
-    let composerBottomInset: CGFloat
     let onForceDetach: () -> Void
     let onScrollToBottom: () -> Void
 
@@ -1798,6 +1798,6 @@ private struct AgentTranscriptScrollOverlayButtons: View {
             }
         }
         .padding(.trailing, 28)
-        .padding(.bottom, 32 + composerBottomInset)
+        .padding(.bottom, 12)
     }
 }
