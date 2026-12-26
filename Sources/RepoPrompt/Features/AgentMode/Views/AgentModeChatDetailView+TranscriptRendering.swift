@@ -102,8 +102,17 @@ extension AgentTranscriptPaneView {
         content
             .onAppear {
                 if let currentTabID {
-                    agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: showCompressedHistory)
-                    agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
+                    if transcriptPresentation.tabID == currentTabID {
+                        if showCompressedHistory != transcriptPresentation.isCompressedHistoryRevealed {
+                            showCompressedHistory = transcriptPresentation.isCompressedHistoryRevealed
+                        }
+                        if isTranscriptWindowExpanded != transcriptPresentation.isTranscriptWindowExpanded {
+                            isTranscriptWindowExpanded = transcriptPresentation.isTranscriptWindowExpanded
+                        }
+                    } else {
+                        agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: showCompressedHistory)
+                        agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
+                    }
                 }
                 debugLog("onAppear", details: "visibleBlocks=\(visibleTranscriptBlocks.count) rows=\(renderedTranscriptRows.count)")
                 syncTranscriptBlockExpansion(for: visibleTranscriptBlocks)

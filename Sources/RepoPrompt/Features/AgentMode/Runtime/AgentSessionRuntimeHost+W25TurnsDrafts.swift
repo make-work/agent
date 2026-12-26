@@ -8,6 +8,10 @@ import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
 extension AgentSessionRuntimeHost {
+    nonisolated var w25CurrentUnsentTextStore: AgentUnsentTextStore {
+        scope.currentUnsentTextStore
+    }
+
     func w25EffectiveWorkflowAvailability(
         _ workflow: AgentWorkflowDefinition, session: AgentTabSession?
     ) -> AgentWorkflowAvailability {

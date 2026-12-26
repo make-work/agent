@@ -1122,7 +1122,7 @@ extension AgentModeViewModel {
                             message: "The chat was recreated before durable cleanup."
                         )
                     })
-                    durableTabIDs.forEach { AgentUnsentTextStore.shared.discard($0, in: workspaceID) }
+                    durableTabIDs.forEach { runtimeHost.w25CurrentUnsentTextStore.discard($0, in: workspaceID) }
                     let failures = await agentSessionsBatchDeleter(durableTabIDs, removalWorkspace)
                     issues.append(contentsOf: failures.map { tabID, failure in
                         .init(tabID: tabID, reason: reason, message: failure.localizedDescription)
@@ -1220,7 +1220,7 @@ extension AgentModeViewModel {
                         message: "The chat was recreated before durable cleanup."
                     )
                 })
-                durableTabIDs.forEach { AgentUnsentTextStore.shared.discard($0, in: workspaceID) }
+                durableTabIDs.forEach { runtimeHost.w25CurrentUnsentTextStore.discard($0, in: workspaceID) }
                 let failures = await agentSessionsBatchDeleter(durableTabIDs, durableWorkspace)
                 for tabID in failures.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
                     guard let failure = failures[tabID] else { continue }

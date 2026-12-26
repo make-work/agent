@@ -199,10 +199,11 @@ extension AgentModeViewModel {
         // Safety is revalidated before any deduplication or admission.
         guard facts.sourceItemsRevision == target.sourceItemsRevision,
               !suppressesAgentSessionPersistence,
-              facts.archivedTranscriptSnapshot.blocks.isEmpty,
+              facts.isItemsEmpty,
+              facts.isArchivedBlocksEmpty,
               !facts.runState.isActive,
               !facts.hasBindingBlockingInteraction,
-              facts.persistentSessionBindingIdentity != nil
+              let binding = facts.persistentSessionBindingIdentity
         else { return .notRetryable }
         switch record.phase {
         case let .loading(attempt) where attempt.retriedAttemptID == target.attemptID:
@@ -212,31 +213,55 @@ extension AgentModeViewModel {
         default:
             return .stale
         }
+        let transitionToken = AgentPersistentBindingTransitionToken(
+            tabID: tabID,
+            sessionIdentity: facts.sessionIdentity,
+            binding: binding,
+            transitionGeneration: facts.bindingTransitionGeneration,
+            sourceItemsRevision: facts.sourceItemsRevision
+        )
+        let commitToken = AgentPersistedHydrationCommitToken(
+            transition: transitionToken,
+            requestedSessionID: binding.sessionID
+        )
+        guard let replacement = admitSavedLoadAttempt(
+            for: session,
+            commitToken: commitToken,
+            sourceItemsRevision: facts.sourceItemsRevision,
+            retriedAttemptID: target.attemptID
+        ) else { return .stale }
         let host = runtimeHost
-        let restorationStore = transcriptRestoration
         let suppresses = suppressesAgentSessionPersistence
-        Task { [weak self] in
-            let prepared = await host.w25PrepareRetryTranscriptRestoration(
+        Task { @AgentSessionActor [weak self] in
+            let prepared = host.w25PrepareAdmittedRetryTranscriptRestoration(
                 tabID: tabID,
-                target: target,
-                expectedScope: scope,
-                restorationStore: restorationStore,
+                session: session,
+                expectedTransition: transitionToken,
                 suppressesPersistence: suppresses
             )
-            guard let self,
-                  ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
-                  prepared.result == .started,
-                  let replacement = prepared.replacement,
-                  let retrySession = prepared.session
-            else { return }
-            ui.statusPills.cacheRestorationRecord(
-                .init(scope: replacement.scope, phase: .loading(replacement)),
-                for: tabID
+            guard let self else { return }
+            await self.w25RunPreparedRetryTranscriptRestoration(
+                host: host,
+                session: session,
+                replacement: replacement,
+                prepared: prepared
             )
-            syncTranscriptUIState()
-            await loadSessionFromDisk(for: retrySession, admittedAttempt: replacement)
         }
         return .started
+    }
+
+    private func w25RunPreparedRetryTranscriptRestoration(
+        host: AgentSessionRuntimeHost,
+        session: TabSession,
+        replacement: AgentPersistedLoadAttempt,
+        prepared: (ready: Bool, isRetiring: Bool)
+    ) async {
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if prepared.ready {
+            await loadSessionFromDisk(for: session, admittedAttempt: replacement)
+        } else if !prepared.isRetiring {
+            await settleCancelledSavedLoadAttempt(for: session, attempt: replacement)
+        }
     }
 
     /// Admits a saved persisted-load attempt for the live session's current scope (§4.1/§4.3).
@@ -362,70 +387,65 @@ extension AgentModeViewModel {
     func settleCancelledSavedLoadAttempt(
         for session: TabSession,
         attempt: AgentPersistedLoadAttempt?
-    ) {
+    ) async {
         let expectedScope = transcriptPresentationScope(for: session)
         let host = runtimeHost
         let restorationStore = transcriptRestoration
         let tabID = w25TabID(for: session)
-        if let tabID, let attempt {
-            ui.statusPills.cacheRestorationRecord(
-                .init(scope: attempt.scope, phase: .settled(attempt, .cancelled)),
-                for: tabID
-            )
-            syncTranscriptUIState()
+        let settled = await host.w25SettleCancelledSavedLoadAttempt(
+            session: session,
+            attempt: attempt,
+            restorationStore: restorationStore,
+            expectedScope: expectedScope
+        )
+        guard settled, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if let tabID, let attempt,
+           transcriptRestoration.settle(attempt, exit: .cancelled, missingOrigin: nil),
+           let record = transcriptRestoration.record(for: tabID)
+        {
+            ui.statusPills.cacheRestorationRecord(record, for: tabID)
         }
-        Task { [weak self] in
-            let settled = await host.w25SettleCancelledSavedLoadAttempt(
-                session: session,
-                attempt: attempt,
-                restorationStore: restorationStore,
-                expectedScope: expectedScope
-            )
-            guard settled, let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            syncTranscriptUIState()
-        }
+        syncTranscriptUIState()
     }
 
     func settleUnstartedPersistedLoadFailure(
         for session: TabSession,
         commitToken: AgentPersistedHydrationCommitToken,
         startRevision: Int
-    ) {
+    ) async {
         let expectedScope = transcriptPresentationScope(for: session)
         let host = runtimeHost
         let restorationStore = transcriptRestoration
         let suppresses = suppressesAgentSessionPersistence
         let tabID = w25TabID(for: session)
         let revision = activeTranscriptPresentation.revision
-        Task { [weak self] in
-            let outcome = await host.w25SettleUnstartedPersistedLoadFailure(
-                session: session,
-                commitToken: commitToken,
-                startRevision: startRevision,
-                expectedScope: expectedScope,
-                suppressesPersistence: suppresses,
+        let outcome = await host.w25SettleUnstartedPersistedLoadFailure(
+            session: session,
+            commitToken: commitToken,
+            startRevision: startRevision,
+            expectedScope: expectedScope,
+            suppressesPersistence: suppresses,
+            restorationStore: restorationStore
+        )
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if let attempt = outcome.attempt, let exit = outcome.exit {
+            ui.statusPills.cacheRestorationRecord(
+                .init(scope: attempt.scope, phase: .settled(attempt, exit)),
+                for: attempt.scope.tabID
+            )
+        }
+        if outcome.shouldApplyBindings, let tabID, tabID == currentTabID, sessions[tabID] === session {
+            let snapshot = await host.w25BuildBindingsSnapshot(
+                for: session,
+                revision: revision,
                 restorationStore: restorationStore
             )
-            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            if let attempt = outcome.attempt, let exit = outcome.exit {
-                ui.statusPills.cacheRestorationRecord(
-                    .init(scope: attempt.scope, phase: .settled(attempt, exit)),
-                    for: attempt.scope.tabID
-                )
+            if ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) {
+                w25ApplyBindingsSnapshot(snapshot)
             }
-            if outcome.shouldApplyBindings, let tabID, tabID == currentTabID, sessions[tabID] === session {
-                let snapshot = await host.w25BuildBindingsSnapshot(
-                    for: session,
-                    revision: revision,
-                    restorationStore: restorationStore
-                )
-                if ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) {
-                    w25ApplyBindingsSnapshot(snapshot)
-                }
-            }
-            if outcome.exit != nil {
-                syncTranscriptUIState()
-            }
+        }
+        if outcome.exit != nil {
+            syncTranscriptUIState()
         }
     }
 
