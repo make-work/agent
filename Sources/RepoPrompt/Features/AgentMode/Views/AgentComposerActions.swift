@@ -123,10 +123,11 @@ extension AgentComposerActions {
                 }
                 return AgentComposerDraftSnapshot(text: snapshot.text, restorationSequence: restorationSequence)
             },
-            send: { attempt, text, waitingSequence in
+            send: { attempt, text, sequence, waits in
                 guard isCurrent() else { return .rejected(.missingSession) }
                 return agentModeVM.enqueuePresentedComposerInput(
-                    attempt, text: text, active: active, presentationStore: composerUI, waitingSequence: waitingSequence
+                    attempt, text: text, active: active, presentationStore: composerUI,
+                    acknowledgingThrough: sequence, waits: waits
                 )
             },
             cancelRun: { target in

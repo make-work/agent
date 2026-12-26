@@ -5,7 +5,7 @@ import RepoPromptAgentRuntime
 extension AgentModeViewModel {
     typealias QueueComposerMessageResult = AgentSessionRuntimeHost.W25QueueResult
 
-    private func w25MakeQueueAdmission(for tabID: UUID) -> AgentSessionRuntimeHost.W25QueueAdmission {
+    func w25MakeQueueAdmission(for tabID: UUID) -> AgentSessionRuntimeHost.W25QueueAdmission {
         let host = runtimeHost
         let uiDisabledReason = composerSubmitDisabledReason(tabID: tabID, snapshot: composerSessionSnapshot(for: tabID))
         let skillCatalog = skillCatalog
@@ -51,20 +51,16 @@ extension AgentModeViewModel {
         delivery: AgentQueuedComposerTurn.Delivery
     ) -> AsyncStream<QueueComposerMessageResult>? {
         let host = runtimeHost
-        let tabID = target.tabID
-        let sessionID = target.expectedSourceAgentSessionID
-        guard sequence >= host.w25CachedDraftState(for: tabID).replacementSequence else { return nil }
-        let admission = w25MakeQueueAdmission(for: tabID)
+        guard sequence >= host.w25CachedDraftState(for: target.tabID).replacementSequence else { return nil }
+        let admission = w25MakeQueueAdmission(for: target.tabID)
         let (results, continuation) = AsyncStream<QueueComposerMessageResult>.makeStream()
-        storeDraftText(for: tabID, text, acknowledgingThrough: sequence)
+        host.w25SetOptimisticDraft(.init(text: "", restorationSequence: sequence), for: target.tabID)
         host.w25EnqueueDraftOp { host in
             continuation.yield(host.w25QueueComposerInput(
-                tabID: tabID, sessionID: sessionID, text: text, acknowledgingThrough: sequence,
-                delivery: delivery, admission: admission
+                text, for: target, acknowledgingThrough: sequence, delivery: delivery, admission: admission
             ))
             continuation.finish()
         }
-        storeDraftText(for: tabID, "", acknowledgingThrough: sequence)
         return results
     }
 

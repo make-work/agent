@@ -330,6 +330,9 @@ package final class AgentSessionDraftRuntime {
         // The chat's own file already returned these. Taking text drops their IDs, so the copies must be known by then.
         let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
         guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
+        if let chatID = session.activeAgentSessionID {
+            unsentTextStore.moveKept(ofChat: chatID, to: session.tabID, in: workspaceID)
+        }
         unsentTextStore.drop(session.tabID, in: workspaceID) {
             $0.takenOverRecoveredIDs.isEmpty && $0.draft.queuedID.map(returned.contains) == true
         }
@@ -379,6 +382,15 @@ package final class AgentSessionDraftRuntime {
         if !session.composerState.recoveredQueue.isEmpty {
             Self.preserveQueuedEditor(session)
             scope.persistence.scheduleSave(for: session)
+        }
+    }
+
+    /// Its tab shows another chat now, so the text waits for its own chat.
+    package func keep(_ text: String, id: UUID, forChat sessionID: UUID) {
+        guard let workspaceID else { return }
+        unsentTextStore.keep(text, id: id, ofChat: sessionID, in: workspaceID)
+        if let session = scope?.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }) {
+            takeUnsentText(for: session)
         }
     }
 

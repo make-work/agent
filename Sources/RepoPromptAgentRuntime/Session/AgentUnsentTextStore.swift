@@ -230,6 +230,28 @@ package actor AgentUnsentTextStore {
         if didDrop { Task(priority: .utility) { await synchronize(workspaceID) } }
     }
 
+    /// Keeps text of a chat that no composer can take now. A tab can change chats, so the chat's ID is the key.
+    package nonisolated func keep(_ text: String, id: UUID, ofChat sessionID: UUID, in workspaceID: UUID) {
+        guard text.contains(where: { !$0.isWhitespace }) else { return }
+        workspaces.withLockUnchecked { workspaces in
+            var workspace = workspaces[workspaceID] ?? Workspace(locate: { nil })
+            guard workspace.tabs[sessionID]?.contains(where: { $0.draft.queuedID == id }) != true else { return }
+            workspace.tabs[sessionID, default: []].append(Entry(draft: .init(text: text, tags: [], workflow: nil, queuedID: id)))
+            workspace.isChanged = true
+            workspaces[workspaceID] = workspace
+        }
+        Task(priority: .utility) { await synchronize(workspaceID) }
+    }
+
+    /// Moves what `keep` has to the chat's tab, where the next `claim` finds it.
+    package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) {
+        workspaces.withLockUnchecked { workspaces in
+            guard let kept = workspaces[workspaceID]?.tabs.removeValue(forKey: sessionID), !kept.isEmpty else { return }
+            workspaces[workspaceID]?.tabs[tabID, default: []] += kept
+            workspaces[workspaceID]?.isChanged = true
+        }
+    }
+
     /// For a deleted tab or chat.
     package nonisolated func discard(_ tabID: UUID, in workspaceID: UUID) {
         workspaces.withLockUnchecked {

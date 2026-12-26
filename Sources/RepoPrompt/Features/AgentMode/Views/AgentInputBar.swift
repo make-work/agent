@@ -35,8 +35,8 @@ struct AgentComposerActions {
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
     let storeDraft: (_ tabID: UUID, _ text: String, _ acknowledgedSequence: UInt64) -> Void
     let loadDraft: (_ tabID: UUID) -> AgentComposerDraftSnapshot
-    /// `waitingSequence` is the editor's acknowledged sequence when Return has to wait for the agent.
-    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String, _ waitingSequence: UInt64?) -> Submission
+    /// `waits` says that Return has to wait for the agent.
+    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String, _ acknowledgedSequence: UInt64, _ waits: Bool) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }

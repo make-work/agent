@@ -97,6 +97,7 @@ extension AgentSessionRuntimeHost {
         var writerRunStateCancellable: AnyCancellable?
         var oracleAvailabilityCancellable: AnyCancellable?
         var draftAttachmentIntakeHolds: [UUID: AnyCancellable] = [:]
+        var isDrainingDraftOps = false
         var childRunSubscriptions: [UUID: AnyCancellable] = [:]
         var persistedSaver: (@Sendable (AgentSession, WorkspaceModel) async throws -> URL)?
         var testBeforeACPToolIdleWait: (@Sendable () async throws -> Void)?

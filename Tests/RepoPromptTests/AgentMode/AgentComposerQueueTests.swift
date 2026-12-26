@@ -160,7 +160,7 @@ final class AgentComposerQueueTests: XCTestCase {
                         id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "run"
                     )
                     guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
-                        attempt, text: "run", active: false, presentationStore: vm.ui.composer, waitingSequence: 0
+                        attempt, text: "run", active: false, presentationStore: vm.ui.composer, waits: true
                     ) else { return false }
                     vm.storeDraftText(for: tab, "run tests")
                     let result = await submission.value
@@ -195,7 +195,6 @@ final class AgentComposerQueueTests: XCTestCase {
             guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
                 attempt, text: "run", active: false, presentationStore: vm.ui.composer
             ) else { return false }
-            vm.storeDraftText(for: tab, "")
             vm.storeDraftText(for: tab, "run tests")
             let result = await submission.value
             return result == .blocked(message: "") && !vm.ui.composer.hasPendingSubmission(tabID: tab)
@@ -205,6 +204,94 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertNil(session.activeComposerSubmitAttempt)
         try await AsyncTestWait.waitUntil("the reason is shown") {
             await MainActor.run { vm.draftRestorationEvent?.message == AgentModeViewModel.staleComposerSubmitTargetMessage }
+        }
+    }
+
+    /// The run ends and the user looks at another chat before the waiting Return is handled.
+    func testWaitingReturnIsSentFromItsOwnChatAfterTheRunEndsAndTheUserLeaves() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session, vm = fixture.viewModel, tab = session.tabID, host = vm.test_runtimeHost
+        let rawTarget = await vm.makeComposerSubmitTargetAsync(tabID: tab, session: session)
+        let attempt = try AgentComposerSubmitAttempt(
+            id: UUID(), target: XCTUnwrap(rawTarget), inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "mine"
+        )
+        host.w25DrainPendingDraftOps()
+        host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
+        let accepted = await Task { @MainActor () -> Task<AgentModeViewModel.UserTurnSubmissionResult, Never>? in
+            guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
+                attempt, text: "mine", active: true, presentationStore: vm.ui.composer, waits: true
+            ) else { return nil }
+            vm.test_setCurrentTabIDOverride(UUID())
+            return submission
+        }.value
+        let submission = try XCTUnwrap(accepted)
+        session.runState = .completed
+
+        host.w25DrainPendingDraftOps()
+        XCTAssertEqual(session.activeComposerSubmitAttempt?.id, attempt.id)
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(host.w25WithdrawPresentedComposerSubmission(id: attempt.id, sourceTabID: tab, explicitCancellation: true))
+        XCTAssertEqual(session.draftText, "mine")
+        _ = await submission.value
+        XCTAssertEqual(session.draftText, "mine")
+    }
+
+    /// The tab gets another chat between the key press and the operation. The text waits for its own chat, on disk too.
+    func testInputTakenBeforeTheTabChangesChatsStaysWithItsOwnChat() async throws {
+        for sends in [false, true] {
+            let fixture = try await makeBusyFixture()
+            defer { fixture.cleanUp() }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("KeptText-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let session = fixture.session, vm = fixture.viewModel, tab = session.tabID, host = vm.test_runtimeHost
+            let workspaceID = UUID()
+            let locate: AgentUnsentTextStore.Locate = {
+                WorkspaceSessionLocation(
+                    AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Kept", customStoragePath: folder), root: folder
+                )
+            }
+            vm.test_drafts.unsentTextStore = AgentUnsentTextStore()
+            await vm.test_drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: locate)?.value
+            let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+            let ownChat = try XCTUnwrap(session.activeAgentSessionID)
+            host.w25DrainPendingDraftOps()
+            host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
+            await Task { @MainActor in
+                if sends {
+                    let attempt = AgentComposerSubmitAttempt(
+                        id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "mine"
+                    )
+                    _ = vm.enqueuePresentedComposerInput(
+                        attempt, text: "mine", active: false, presentationStore: vm.ui.composer
+                    )
+                } else {
+                    _ = vm.moveComposerInputToQueue(target, text: "mine", acknowledgingThrough: 0, delivery: .afterTurn)
+                }
+            }.value
+            session.installPersistentSessionBinding(.init(tabID: tab, sessionID: UUID(), workspaceID: workspaceID))
+            session.draftText = "theirs"
+
+            host.w25DrainPendingDraftOps()
+            XCTAssertEqual(session.draftText, "theirs")
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertNil(session.activeComposerSubmitAttempt)
+            vm.test_drafts.takeUnsentText(for: session)
+            XCTAssertEqual(session.draftText, "theirs")
+
+            await vm.test_drafts.unsentTextStore.flushAll()
+            let restarted = AgentSessionRuntimeStore().makeScope()
+            let reopened = AgentTabSession(tabID: UUID())
+            reopened.installPersistentSessionBinding(.init(tabID: reopened.tabID, sessionID: ownChat, workspaceID: workspaceID))
+            reopened.hasLoadedPersistedState = true
+            restarted.replaceSessions([reopened.tabID: reopened])
+            restarted.drafts.unsentTextStore = AgentUnsentTextStore()
+            await restarted.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: locate)?.value
+            XCTAssertEqual(reopened.draftText, "mine")
+            restarted.drafts.takeUnsentText(for: reopened)
+            XCTAssertEqual(reopened.draftText, "mine")
         }
     }
 

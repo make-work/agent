@@ -399,13 +399,18 @@ extension AgentSessionRuntimeHost {
             return true
         }
         if shouldSchedule {
-            Task { @AgentSessionActor [weak self] in
-                self?.w25DrainPendingDraftOps()
+            // Until this has run, the operations can hold the only copy of a message.
+            Task { @AgentSessionActor in
+                self.w25DrainPendingDraftOps()
             }
         }
     }
 
     func w25DrainPendingDraftOps() {
+        // An operation can lead back here. What was queued behind it still has to wait for it.
+        guard !w25Aux.isDrainingDraftOps else { return }
+        w25Aux.isDrainingDraftOps = true
+        defer { w25Aux.isDrainingDraftOps = false }
         while true {
             let batch = w25SnapshotCache.withLockUnchecked { cache -> [@AgentSessionActor @Sendable (AgentSessionRuntimeHost) -> Void] in
                 if cache.pendingDraftOps.isEmpty {
@@ -728,12 +733,6 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - Presented composer submission
 
-    func w25RetainPresentedComposerInput(
-        _ claim: AgentSessionComposerSubmitClaim, execute: @escaping @Sendable () async -> W25TurnSubmissionResult
-    ) -> Task<W25TurnSubmissionResult, Never> {
-        claim.scope.retainMessageEffect(for: claim.sourceSession) { await execute() }
-    }
-
     func w25CaptureSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) {
         claim.scope.submissions.captureSubmittedDraft(claim)
     }
@@ -1016,45 +1015,118 @@ extension AgentSessionRuntimeHost {
         scope.presentation.requestUIRefresh(for: session, urgent: true)
     }
 
-    /// Queues the input that `moveComposerInputToQueue` took out of the editor. Anything but success returns the
-    /// text once, except for a Return that has nothing left to wait for: the ordinary send takes that.
+    /// Takes the composer's input in one step: checks the chat, empties its draft and hands the input to `take`, with
+    /// nothing in between. If `take` returns a reason, the text goes back once, with that reason.
+    private func w25TakeComposerInput(
+        _ text: String, id: UUID, for target: AgentComposerSubmitTarget, acknowledgingThrough sequence: UInt64,
+        staleMessage: String, take: () -> String?
+    ) {
+        let tabID = target.tabID
+        defer {
+            w25ClearOptimisticDraft(ifMatching: .init(text: "", restorationSequence: sequence), for: tabID)
+            if let session = scope.sessions[tabID] {
+                w25_refreshSnapshotCache(for: session)
+            }
+        }
+        let current = scope.sessions[tabID]
+        guard let session = current, ObjectIdentifier(session) == target.expectedSourceTabSessionIdentity,
+              session.activeAgentSessionID == target.expectedSourceAgentSessionID,
+              session.persistentSessionBindingIdentity == target.expectedPersistentBindingIdentity,
+              (scope.drafts.ledger.tabs[tabID]?.replacementSequence ?? 0) <= sequence
+        else {
+            guard let chatID = target.expectedSourceAgentSessionID, let currentID = current?.activeAgentSessionID,
+                  currentID != chatID
+            else {
+                w25ReturnComposerText(text, tabID: tabID, message: staleMessage)
+                return
+            }
+            // The tab has another chat now. Its composer only gets the reason.
+            scope.drafts.keep(text, id: id, forChat: chatID)
+            scope.drafts.restore(
+                tabID: tabID, text: "", message: "Your message wasn’t sent. It’s back in the chat you typed it in.",
+                strategy: .prependAlways, isReturned: false
+            )
+            return
+        }
+        scope.drafts.store(tabID: tabID, text: text, acknowledgingThrough: sequence)
+        let refusal = take()
+        scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: sequence)
+        if let refusal {
+            w25ReturnComposerText(text, tabID: tabID, message: refusal)
+        }
+    }
+
     func w25QueueComposerInput(
-        tabID: UUID, sessionID: UUID?, text: String, acknowledgingThrough sequence: UInt64,
+        _ text: String, for target: AgentComposerSubmitTarget, acknowledgingThrough sequence: UInt64,
         delivery: AgentQueuedComposerTurn.Delivery, admission: W25QueueAdmission
     ) -> W25QueueResult {
-        if let session = scope.sessions[tabID],
-           (session.activeAgentSessionID ?? sessionID) != sessionID
-           || (scope.drafts.ledger.tabs[tabID]?.replacementSequence ?? 0) > sequence
-        {
-            // The tab has another chat now. Its composer only gets the reason.
-            scope.drafts.restore(tabID: tabID, text: "", message: admission.staleMessage, strategy: .prependAlways, isReturned: false)
-            return .refused(message: admission.staleMessage)
+        var result = W25QueueResult.refused(message: admission.staleMessage)
+        w25TakeComposerInput(
+            text, id: UUID(), for: target, acknowledgingThrough: sequence, staleMessage: admission.staleMessage
+        ) {
+            result = w25EnqueueComposerMessage(
+                tabID: target.tabID, rawDraftSnapshot: text, delivery: delivery, admission: admission
+            )
+            switch result {
+            case .queued: return nil
+            case let .refused(message): return message
+            case .notEligible:
+                let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return isEmpty ? nil : "The message couldn’t be queued. Check the draft before sending again."
+            }
         }
-        let result = w25EnqueueComposerMessage(tabID: tabID, rawDraftSnapshot: text, delivery: delivery, admission: admission)
-        let message: String
-        switch result {
-        case .queued:
-            return result
-        case .notEligible:
-            guard delivery == .afterTurn, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return result }
-            message = "The message couldn’t be queued. Check the draft before sending again."
-        case let .refused(reason):
-            message = reason
-        }
-        scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: sequence)
-        w25ReturnComposerText(text, tabID: tabID, message: message)
         return result
     }
 
-    /// Returns the text of an accepted send that could not be claimed.
-    func w25ReturnRejectedComposerInput(_ text: String, tabID: UUID, sessionID: UUID?, message: String) {
-        w25DrainPendingDraftOps()
-        if let sessionID, let current = scope.sessions[tabID]?.activeAgentSessionID, current != sessionID {
-            // The tab has another chat now. Its composer only gets the reason.
-            scope.drafts.restore(tabID: tabID, text: "", message: message, strategy: .prependAlways, isReturned: false)
-            return
+    enum W25ComposerSend {
+        case queued
+        case sending(Task<W25TurnSubmissionResult, Never>, W25SubmitClaimAcceptedSnapshot?)
+        /// The text is back already, with its reason.
+        case refused(AgentSessionComposerSubmitClaimRejection?)
+    }
+
+    /// A Return that `waits` goes to the queue first. If nothing has to wait anymore, it is sent.
+    func w25SendComposerInput(
+        _ attempt: AgentComposerSubmitAttempt, acknowledgingThrough sequence: UInt64, waits: Bool,
+        admission: W25QueueAdmission, presentationRejection: String?,
+        foregroundDraftCarrierProvider: @Sendable (UUID, UUID) -> ComposeTabState?,
+        execute: @escaping @Sendable (AgentSessionComposerSubmitClaim) async -> W25TurnSubmissionResult
+    ) -> W25ComposerSend {
+        var outcome = W25ComposerSend.refused(nil)
+        w25TakeComposerInput(
+            attempt.rawDraftSnapshot, id: attempt.id, for: attempt.target, acknowledgingThrough: sequence,
+            staleMessage: admission.staleMessage
+        ) {
+            if waits {
+                switch w25EnqueueComposerMessage(
+                    tabID: attempt.sourceTabID, rawDraftSnapshot: attempt.rawDraftSnapshot, delivery: .steerWhenReady,
+                    admission: admission
+                ) {
+                case .queued:
+                    outcome = .queued
+                    return nil
+                case let .refused(message): return message
+                case .notEligible: break
+                }
+            }
+            let (result, acceptedLog) = w25_claimComposerSubmitAttempt(
+                attempt, presentationRejection: presentationRejection,
+                foregroundDraftCarrierProvider: foregroundDraftCarrierProvider,
+                awaitsExecutor: true, allowsPendingStartWithdrawal: true
+            )
+            switch result {
+            case let .claimed(claim):
+                claim.scope.submissions.captureSubmittedDraft(claim)
+                outcome = .sending(
+                    claim.scope.retainMessageEffect(for: claim.sourceSession) { await execute(claim) }, acceptedLog
+                )
+                return nil
+            case let .rejected(rejection):
+                outcome = .refused(rejection)
+                return admission.staleMessage
+            }
         }
-        w25ReturnComposerText(text, tabID: tabID, message: message)
+        return outcome
     }
 
     /// Puts the text above whatever the composer has now. A closing chat saves it instead, with the composer's

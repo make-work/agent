@@ -161,6 +161,7 @@ struct AgentComposerView: View, Equatable {
     @State var isInputEmpty: Bool = true
     @State var chromeOcclusion: CGFloat = 0
     @State var isSyncingDraftFromSession: Bool = false
+    @State private var inputWasTaken = false
     @State var showCodexToolsPopover: Bool = false
     @State var showPermissionPopover: Bool = false
     @State var showClaudeToolsPopover: Bool = false
@@ -468,7 +469,10 @@ struct AgentComposerView: View, Equatable {
         .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
-            guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
+            // The message took the draft with it. By now this tab can have another chat's draft.
+            let isTakenInput = newValue.isEmpty && inputWasTaken
+            inputWasTaken = false
+            guard let tabID = currentTabID, !isSyncingDraftFromSession, !isTakenInput else { return }
             actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
         }
         .onChange(of: props.draftReplacementSequence) { _, replacement in
@@ -804,6 +808,7 @@ struct AgentComposerView: View, Equatable {
 
     /// The message has the input now. The next key starts a new draft, even before the next redraw.
     func clearTakenInput(tabID: UUID) {
+        inputWasTaken = !localInputText.isEmpty
         let isCleared = nativeComposerEditor.clear(matching: AnyHashable(tabID))
         setLocalInputText("", isExternalUpdate: !isCleared)
         if !isCleared {

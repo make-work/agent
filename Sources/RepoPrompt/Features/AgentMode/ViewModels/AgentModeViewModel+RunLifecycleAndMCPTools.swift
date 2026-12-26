@@ -573,7 +573,7 @@ extension AgentModeViewModel {
         #endif
     }
 
-    private func logComposerSubmitClaimAccepted(
+    func logComposerSubmitClaimAccepted(
         _ log: AgentSessionRuntimeHost.W25SubmitClaimAcceptedSnapshot
     ) {
         Self.steeringDebugLog(

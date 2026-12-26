@@ -2,9 +2,10 @@ import Foundation
 import RepoPromptAgentRuntime
 
 extension AgentModeViewModel {
+    /// Takes the input at once, unless the result is a rejection. A later refusal returns the text to its chat.
     func enqueuePresentedComposerInput(
         _ attempt: AgentComposerSubmitAttempt, text: String, active: Bool, presentationStore: AgentComposerUIStore,
-        waitingSequence: UInt64? = nil
+        acknowledgingThrough sequence: UInt64 = 0, waits: Bool = false
     ) -> AgentComposerActions.Submission {
         let target = attempt.target
         if active, currentTabID != target.tabID {
@@ -13,13 +14,9 @@ extension AgentModeViewModel {
             resyncAfterRejectedSubmitTarget(target)
             return .rejected(rejection)
         }
-        // This Return can't be delivered now, so it goes to the queue first. If nothing has to wait anymore, it is sent.
-        var queueing: AsyncStream<QueueComposerMessageResult>?
-        if let waitingSequence {
-            queueing = moveComposerInputToQueue(
-                target, text: attempt.rawDraftSnapshot, acknowledgingThrough: waitingSequence, delivery: .steerWhenReady
-            )
-            guard queueing != nil else { return .rejected(.targetRejected(reason: "replaced_composer_draft")) }
+        let host = runtimeHost
+        guard sequence >= host.w25CachedDraftState(for: target.tabID).replacementSequence else {
+            return .rejected(.targetRejected(reason: "replaced_composer_draft"))
         }
         let pending = AgentComposerPendingSubmission(
             id: attempt.id,
@@ -29,61 +26,61 @@ extension AgentModeViewModel {
         )
         ui.composer.pendingSubmissions[attempt.id] = pending
         if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = pending }
-        let host = runtimeHost
-        /// The editor gave its text away when it saw this submission accepted.
-        @MainActor func returnText() async {
-            await host.w25ReturnRejectedComposerInput(
-                attempt.rawDraftSnapshot, tabID: target.tabID, sessionID: target.expectedSourceAgentSessionID,
-                message: Self.staleComposerSubmitTargetMessage
-            )
-        }
-        let task = Task<UserTurnSubmissionResult, Never> { @MainActor [weak self, queueing] in
-            var outcome = QueueComposerMessageResult.notEligible
-            if let queueing {
-                for await result in queueing {
-                    outcome = result
-                }
-            }
+        let admission = w25MakeQueueAdmission(for: target.tabID)
+        let presentationRejection = submitTargetRejectionReason(target, session: sessions[target.tabID])
+        let activeWorkspaceID = workspaceManager?.activeWorkspaceID
+        let foregroundCarrier = workspaceManager?.composeTab(with: target.tabID)
+        let staleMessage = Self.staleComposerSubmitTargetMessage
+        let execute: @Sendable (AgentComposerSubmitClaim) async -> UserTurnSubmissionResult = { [weak self] claim in
             guard let self else {
-                presentationStore.pendingSubmissions[attempt.id] = nil
-                if outcome == .notEligible {
-                    await returnText()
-                }
-                return outcome == .queued ? .submitted : .blocked(message: "")
-            }
-            if outcome != .notEligible {
-                if outcome == .queued {
-                    recordManualComposerResult(.submitted, attemptID: attempt.id)
-                }
-                ui.composer.pendingSubmissions[attempt.id] = nil
-                if presentationStore !== ui.composer {
-                    presentationStore.pendingSubmissions[attempt.id] = nil
-                }
-                // A refusal has already returned the text, with its reason.
-                return outcome == .queued ? .submitted : .blocked(message: "")
-            }
-            switch await claimComposerSubmitAttempt(
-                attempt,
-                requireActiveTabOwnership: active,
-                awaitsExecutor: true
-            ) {
-            case let .claimed(claim):
-                await host.w25CaptureSubmittedDraft(claim)
-                let retainedTask = await host.w25RetainPresentedComposerInput(claim) { [weak self] in
-                    guard let self else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-                    return await self.w25RunPresentedSubmission(
-                        attemptID: attempt.id, text: text, claim: claim, active: active, presentationStore: presentationStore
-                    )
-                }
-                return await retainedTask.value
-            case .rejected:
-                ui.composer.pendingSubmissions[attempt.id] = nil
-                if presentationStore !== ui.composer {
-                    presentationStore.pendingSubmissions[attempt.id] = nil
-                }
-                await returnText()
+                _ = await host.w25FinishPresentedComposerSubmitAttempt(claim, result: .blocked(message: staleMessage))
+                _ = await host.w25_releaseComposerSubmitClaim(claim)
                 return .blocked(message: "")
             }
+            return await w25RunPresentedSubmission(
+                attemptID: attempt.id, text: text, claim: claim, active: active, presentationStore: presentationStore
+            )
+        }
+        let (outcomes, continuation) = AsyncStream<AgentSessionRuntimeHost.W25ComposerSend>.makeStream()
+        host.w25SetOptimisticDraft(.init(text: "", restorationSequence: sequence), for: target.tabID)
+        host.w25EnqueueDraftOp { host in
+            continuation.yield(host.w25SendComposerInput(
+                attempt, acknowledgingThrough: sequence, waits: waits, admission: admission,
+                presentationRejection: presentationRejection,
+                foregroundDraftCarrierProvider: { workspaceID, tabID in
+                    guard activeWorkspaceID == workspaceID, foregroundCarrier?.id == tabID else { return nil }
+                    return foregroundCarrier
+                },
+                execute: execute
+            ))
+            continuation.finish()
+        }
+        let task = Task<UserTurnSubmissionResult, Never> { @MainActor [weak self] in
+            var outcome = AgentSessionRuntimeHost.W25ComposerSend.refused(nil)
+            for await result in outcomes {
+                outcome = result
+            }
+            if case let .sending(submission, acceptedLog) = outcome {
+                if let acceptedLog {
+                    self?.logComposerSubmitClaimAccepted(acceptedLog)
+                }
+                return await submission.value
+            }
+            if case .queued = outcome {
+                self?.recordManualComposerResult(.submitted, attemptID: attempt.id)
+            }
+            self?.ui.composer.pendingSubmissions[attempt.id] = nil
+            if presentationStore !== self?.ui.composer {
+                presentationStore.pendingSubmissions[attempt.id] = nil
+            }
+            guard case let .refused(rejection) = outcome else { return .submitted }
+            if let self, let rejection {
+                logRejectedSubmitTarget(
+                    target, session: sessions[target.tabID], reason: rejection.diagnosticReason, attempt: attempt
+                )
+                resyncAfterRejectedSubmitTarget(target)
+            }
+            return .blocked(message: "")
         }
         return .accepted(task)
     }
