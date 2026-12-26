@@ -369,7 +369,7 @@ extension CodexAgentModeCoordinator {
     }
 
     private static func missedCodexCompletionRecoveryMessage() -> String {
-        "Repo Prompt reconnected after a quiet period and confirmed that Codex completed the turn."
+        "Codex finished the turn, but the last message may be missing. Send a message asking Codex to repeat it."
     }
 
     private static func unresolvedCodexIdleRecoveryMessage() -> String {
@@ -1011,6 +1011,7 @@ extension CodexAgentModeCoordinator {
                 return .skipped
             }
         }
+        let stopFence = AgentRunStartStopFence(session: session)
         let expectedRunID = session.runID
         let recoveryTurnKind: AgentTabSession.CodexTurnKind = session.codexAuthoritativeActiveTurn?.turnKind
             ?? session.codexAnonymousActiveTurn?.turnKind
@@ -1134,6 +1135,7 @@ extension CodexAgentModeCoordinator {
                     ) else {
                         return .skipped
                     }
+                    guard stopFence.permitsStart(of: session) else { return .skipped }
                     if let failure = pendingFailure {
                         let recovered = await attemptManagedCodexAuthRecovery(
                             for: session,
@@ -1151,7 +1153,7 @@ extension CodexAgentModeCoordinator {
                         ) else {
                             return .skipped
                         }
-                        if recovered {
+                        if recovered || !stopFence.permitsStart(of: session) {
                             return .skipped
                         }
                         await finalizeCodexRun(
@@ -1236,7 +1238,7 @@ extension CodexAgentModeCoordinator {
                 )
             }
         }
-        guard !Task.isCancelled,
+        guard !Task.isCancelled, stopFence.permitsStart(of: session),
               session.selectedAgent == .codexExec,
               session.runState.isActive,
               session.isCurrentRunAttemptForCurrentBinding(recoveryOwnership, expectedRunID: expectedRunID),
@@ -1346,6 +1348,7 @@ extension CodexAgentModeCoordinator {
             preserveExistingRunID: true
         )
 
+        guard stopFence.permitsStart(of: session) else { return .skipped }
         if let recoveredController = session.codexController,
            await replayBufferedCodexTurnCompletionIfNeeded(
                reconciliationToken: reattachReconciliationToken,
@@ -1380,6 +1383,7 @@ extension CodexAgentModeCoordinator {
                     timeout: codexRecoveryProbeTimeout
                 )
             } catch {
+                guard stopFence.permitsStart(of: session) else { return .skipped }
                 logCodex(
                     "[AgentModeVM][CodexWatchdog] could not reconcile thread after reconnect for tab \(session.tabID): \(error.localizedDescription)"
                 )
@@ -1393,6 +1397,7 @@ extension CodexAgentModeCoordinator {
                 updateCodexStallWatchdogState(for: session)
                 return .recovered
             }
+            guard stopFence.permitsStart(of: session) else { return .skipped }
             if await replayBufferedCodexTurnCompletionIfNeeded(
                 reconciliationToken: reattachReconciliationToken,
                 session: session,

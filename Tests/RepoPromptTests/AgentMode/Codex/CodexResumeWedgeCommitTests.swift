@@ -3844,6 +3844,44 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    private func reconnectedFixture() async throws -> (Fixture, WedgeFakeCodexController) {
+        let (f, _) = try await makeGraceFixture([[.success(Self.oldThreadID)]])
+        let failed = await f.coordinator.test_attemptCodexStreamRecovery(session: f.session)
+        XCTAssertFalse(failed)
+        let controller = try XCTUnwrap(f.factory.controllers.last)
+        return (f, controller)
+    }
+
+    func testManagedStopDuringFailureProbePreventsRecoveryFailure() async throws {
+        let (f, controller) = try await reconnectedFixture()
+        let binding = try XCTUnwrap(f.session.persistentSessionBindingIdentity)
+        controller.setRecoverySnapshot(Self.graceSnapshot(active: false))
+        silence(f, for: 150)
+        _ = await probe(f)
+        let gate = TestReleaseFence(name: "pending turn failure")
+        controller.pausePendingFailure(at: gate)
+        let recovery = Task { await probe(f) }
+        defer { gate.release() }
+        guard await gate.waitUntilEntered(timeout: 4) else { return }
+        let stopID = UUID()
+        XCTAssertTrue(f.session.stopState.claimManagedStop(id: stopID, binding: binding))
+        defer { _ = f.session.stopState.releaseManagedStop(id: stopID, binding: binding) }
+        gate.release()
+        let failed = await recovery.value
+        XCTAssertFalse(failed)
+        XCTAssertTrue(f.session.runState.isActive)
+        XCTAssertNil(f.session.lastTerminalCommitRevision)
+    }
+
+    func testCancelAfterReconnectReleasesTheRecoveryAttempt() async throws {
+        let (f, _) = try await reconnectedFixture()
+        let runID = try XCTUnwrap(f.session.runID)
+        XCTAssertTrue(f.coordinator.codexRecoveryAttemptKeys.contains { $0.runID == runID })
+        await f.coordinator.cancelCodexRun(f.session)
+        XCTAssertNil(f.session.runID)
+        XCTAssertFalse(f.coordinator.codexRecoveryAttemptKeys.contains { $0.runID == runID })
+    }
+
     func testRecursiveControllerReplacementRetainsOriginatingLeaseAndStopFence() async throws {
         for stopDuringRetirement in [false, true] {
             let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
@@ -4449,6 +4487,17 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     private var recoverySnapshot: CodexNativeSessionController.ThreadSnapshot?
     private var recoverySnapshotGate: TestReleaseFence?
     private var recoverySnapshotFails = false
+    private var pendingFailureGate: TestReleaseFence?
+
+    func pausePendingFailure(at gate: TestReleaseFence) {
+        lock.withLock { pendingFailureGate = gate }
+    }
+
+    func pendingTurnFailure(turnID _: String?) async -> CodexNativeSessionController.TurnFailure? {
+        let gate = lock.withLock { pendingFailureGate }
+        await gate?.enterAndWait()
+        return nil
+    }
 
     func setRecoverySnapshotFailure() {
         lock.withLock {
@@ -4972,7 +5021,7 @@ extension CodexResumeWedgeCommitTests {
                     conversationID: Self.oldThreadID, rolloutPath: nil, model: nil, reasoningEffort: nil,
                     runtimeStatus: .idle, currentTurnID: nil, activeTurnIDs: [], latestTurnStatus: .completed
                 ))
-                XCTAssertTrue(f.session.items.contains { $0.kind == .system && $0.text == "Repo Prompt reconnected after a quiet period and confirmed that Codex completed the turn." })
+                XCTAssertTrue(f.session.items.contains { $0.kind == .system && $0.text == "Codex finished the turn, but the last message may be missing. Send a message asking Codex to repeat it." })
             } else {
                 await f.coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "quiet-normal", status: .completed), session: f.session, sourceController: controller)
             }

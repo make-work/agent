@@ -703,6 +703,7 @@ extension CodexAgentModeCoordinator {
         }
         cancelCodexThreadNameSync(for: session.tabID)
         cancelCodexTabScopedControllerTasks(for: session.tabID)
+        clearCodexRecoveryAttempt(for: expectedRunID)
         clearCodexControllerRuntimeState(for: session)
         // Force reset: user cancel is decided synchronously (expectedRunID was
         // captured by the caller in the same main-actor region).
