@@ -9491,7 +9491,6 @@ import XCTest
                 let window = fixture.makeWindow()
                 let workspace = try await openAardvark(in: window, fixture: fixture, savingSessionsFor: [tab])
                 let vm = window.agentModeViewModel
-                let host = vm.runtimeHost
                 let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
                 await AgentSessionActor.run { session.selectedAgent = .codexExec }
                 XCTAssertNotNil(vm.modelSelectionOwner(for: tab.id))
@@ -9500,29 +9499,73 @@ import XCTest
                     await AgentSessionActor.run { session.autoEditEnabled }
                 }
 
-                let gate = AgentComposerTestGate()
-                vm.enqueueSettingChange { _ in _ = await gate.wait() }
-                vm.setAutoEditEnabled(false, tabID: tab.id)
-                // Storing the same level again counts as a change without altering the shared setting.
-                vm.setProviderPermissionLevel(.codex(CodexAgentToolPreferences.permissionLevel()))
-                let other = try XCTUnwrap(window.workspaceManager.workspace(withID: Fixture.requestedID))
-                let switched = await window.workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
-                XCTAssertTrue(switched.didSwitch)
-                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
-                XCTAssertTrue(adopted)
-                XCTAssertFalse(vm.runtimeHost === host)
+                let release = try await switchWorkspace(in: window) {
+                    vm.setAutoEditEnabled(false, tabID: tab.id)
+                    // Storing the same level again counts as a change without altering the shared setting.
+                    vm.setProviderPermissionLevel(.codex(CodexAgentToolPreferences.permissionLevel()))
+                }
                 await AgentSessionActor.run {
                     XCTAssertTrue(session.autoEditEnabled)
                     session.codexNeedsReconnect = false
                 }
-
-                await gate.release()
-                await vm.modelSelectionTask?.value
+                await release()
                 try await AsyncTestWait.waitUntil("Auto-Edit is off in the chat that was left") {
                     await AgentSessionActor.run { !session.autoEditEnabled }
                 }
                 let reconnects = await AgentSessionActor.run { session.codexNeedsReconnect }
                 XCTAssertTrue(reconnects, "The chat must start its next turn with the new level")
+            }
+        }
+
+        func testModelPickReachesItsChatAfterAWorkspaceSwitch() async throws {
+            let tab = ComposeTabState(name: "Left chat", activeAgentSessionID: UUID())
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: [tab])) { fixture in
+                let window = fixture.makeWindow()
+                let workspace = try await openAardvark(in: window, fixture: fixture, savingSessionsFor: [tab])
+                window.apiSettingsViewModel.isClaudeCodeConnected = true
+                let vm = window.agentModeViewModel
+                let host = vm.runtimeHost
+                let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                await AgentSessionActor.run {
+                    session.selectedAgent = .claudeCode
+                    session.selectedModelRaw = "sonnet"
+                    host.w25_refreshSnapshotCache(for: session)
+                }
+                XCTAssertEqual(vm.currentTabID, tab.id)
+                vm.isRestoringState = true
+                vm.selectedAgent = .claudeCode
+                vm.selectedModelRaw = "sonnet"
+                vm.isRestoringState = false
+
+                let release = try await switchWorkspace(in: window) {
+                    vm.selectAgentModel(.claudeCode, rawModel: "opus")
+                    XCTAssertEqual(vm.selectedModelRaw, "opus")
+                }
+                let held = await AgentSessionActor.run { session.selectedModelRaw }
+                XCTAssertEqual(held, "sonnet")
+                await release()
+                let picked = await AgentSessionActor.run { session.selectedModelRaw }
+                XCTAssertEqual(picked, "opus")
+            }
+        }
+
+        /// Makes the clicks behind a held setting change and shows another workspace. The result lets them run.
+        private func switchWorkspace(in window: WindowState, afterClicking clicks: () -> Void) async throws -> () async -> Void {
+            let vm = window.agentModeViewModel
+            let host = vm.runtimeHost
+            let gate = AgentComposerTestGate()
+            vm.enqueueSettingChange { _ in _ = await gate.wait() }
+            clicks()
+            let clicked = vm.modelSelectionTask
+            let other = try XCTUnwrap(window.workspaceManager.workspace(withID: Fixture.requestedID))
+            let switched = await window.workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+            XCTAssertTrue(switched.didSwitch)
+            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+            XCTAssertTrue(adopted)
+            XCTAssertFalse(vm.runtimeHost === host)
+            return {
+                await gate.release()
+                await clicked?.value
             }
         }
 

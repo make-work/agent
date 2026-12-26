@@ -430,11 +430,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let agent = selectedAgent
         let model = selectedModelRaw
         enqueueSettingChange { [weak self] host in
-            guard let self, runtimeHost === host else { return }
             let result = await host.w25_applyModelSelection(
                 owner: owner, agent: agent, model: model, changingProvider: changingProvider
             )
-            guard runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
+            guard let self, runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
             w25_applyTabSessionSnapshot(snapshot)
             guard result?.applied == false, currentTabID == tabID, selectedAgent == agent, selectedModelRaw == model else { return }
             isRestoringState = true
