@@ -144,6 +144,36 @@ final class DomainTemporaryCatalogPruningTests: XCTestCase {
         XCTAssertTrue(result.unavailableWorkspaces.isEmpty)
     }
 
+    func testUnsentTextKeepsTheWorkspaceAcrossLaunches() async throws {
+        let fixture = Fixture()
+        defer { fixture.remove() }
+        let files = FileManager.default
+        func unsentText(in folder: URL) -> URL { folder.appendingPathComponent("UnsentText.json") }
+        let custom = fixture.root.appendingPathComponent("custom", isDirectory: true)
+        try files.createDirectory(at: custom, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: unsentText(in: custom))
+
+        let empty = try fixture.workspace([fixture.missingRoot])
+        let inCustom = try fixture.workspace([fixture.missingRoot], customStoragePath: custom.path)
+        let beside = try (0 ..< 4).map { _ in try fixture.workspace([fixture.missingRoot]) }
+        let urls = beside.map { unsentText(in: $0.fileURL.deletingLastPathComponent()) }
+        try Data("{}".utf8).write(to: urls[0])
+        try Data("{}".utf8).write(to: urls[1])
+        XCTAssertEqual(chmod(urls[1].path, 0), 0)
+        try files.createDirectory(at: urls[2], withIntermediateDirectories: false)
+        try files.createSymbolicLink(at: urls[3], withDestinationURL: fixture.root.appendingPathComponent("unavailable"))
+        try fixture.seedCatalog(beside + [inCustom, empty])
+
+        let kept = Set((beside + [inCustom]).map(\.workspaceID))
+        for launch in 1 ... 2 {
+            let full = await fixture.coordinator().bootstrap()
+            XCTAssertEqual(Set(full.workspaces.map(\.document.workspaceID)), kept, "launch \(launch)")
+            XCTAssertEqual(full.deletedWorkspaceIDs, [empty.workspaceID], "launch \(launch)")
+            let fast = await fixture.coordinator().loadFastCatalogSummary()
+            XCTAssertEqual(Set(fast.entries.map(\.workspaceID)), kept, "launch \(launch)")
+        }
+    }
+
     private func assertCatalogUnchanged(
         _ fixture: Fixture,
         documents: [DomainWorkspaceDocument],

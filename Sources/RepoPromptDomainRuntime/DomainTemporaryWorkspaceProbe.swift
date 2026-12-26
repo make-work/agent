@@ -84,7 +84,8 @@ enum DomainTemporaryWorkspaceProbe {
         }
     }
 
-    static func hasNoSavedSessions(in workspaceDirectory: URL) -> Bool {
+    static func hasNoSavedSessionsOrUnsentText(in workspaceDirectory: URL) -> Bool {
+        guard pathKind(at: workspaceDirectory.appendingPathComponent(DomainWorkspaceStoragePath.unsentTextFilename)) == .absent else { return false }
         let folder = workspaceDirectory.appendingPathComponent("AgentSessions", isDirectory: true)
         switch pathKind(at: folder) {
         case .absent:

@@ -5,6 +5,9 @@ import RepoPromptShared
 import RepoPromptWorkspaceCore
 
 package enum DomainWorkspaceStoragePath {
+    /// Composer input that was never sent, next to the workspace document. Gone when there is none.
+    package static let unsentTextFilename = "UnsentText.json"
+
     package static func rawDirectoryName(name: String, id: UUID) -> String {
         "Workspace-\(name)-\(id.uuidString)"
     }
