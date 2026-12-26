@@ -3333,6 +3333,47 @@ final class AgentRunStartBudgetTests: XCTestCase {
         await fulfillment(of: [cancelledWorker], timeout: 2)
     }
 
+    func testRetryRefusesChatStillReservedByCancelledStart() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.window.agentModeViewModel
+        let manager = fixture.window.workspaceManager
+        let workspaceID = try XCTUnwrap(manager.activeWorkspaceID)
+        let held = Gate()
+        let reserved = expectation(description: "first start holds the chat")
+        vm.test_setAfterMCPSessionTargetDiscardRetired { _ in
+            reserved.fulfill()
+            await held.hold()
+        }
+        let service = makeService(fixture)
+        let args: [String: Value] = ["op": .string("start"), "message": .string("hello"), "detach": .bool(true)]
+        let first = Task { try await service.execute(args: args) }
+        addTeardownBlock { @MainActor in
+            first.cancel()
+            await held.release()
+            vm.test_setAfterMCPSessionTargetDiscardRetired(nil)
+            await fixture.cleanup()
+        }
+        await fulfillment(of: [reserved], timeout: 3)
+        first.cancel()
+        do {
+            _ = try await first.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        vm.test_setAfterMCPSessionTargetDiscardRetired(nil)
+        var retry = service
+        retry.testStartExpiryOverride = .init(toolName: "agent_run", budgetSeconds: 3)
+        do {
+            _ = try await retry.execute(args: args)
+            XCTFail("A retry cannot take over a reserved chat")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("still provisional"), error.localizedDescription)
+        }
+        await held.release()
+        try await AsyncTestWait.waitUntil("release the cancelled reservation") {
+            !manager.hasActiveProvisionalAgentSession(workspaceID: workspaceID, sessionID: fixture.sessionID)
+        }
+    }
+
     func testPreActivationExpiryVetoesRealStarterConfigurationAndDispatch() async throws {
         let fixture = try await makeFixture()
         let vm = fixture.window.agentModeViewModel

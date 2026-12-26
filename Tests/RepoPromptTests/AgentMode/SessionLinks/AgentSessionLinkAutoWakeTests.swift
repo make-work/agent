@@ -311,6 +311,31 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    func testComposerAvailabilityRefusalIsDefinitelyNotSent() async throws {
+        let f = try fixture()
+        let outcome = AgentRunStartOutcomeRecorder()
+        outcome.returnsUnsentMessage = true
+        let environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { f.endpoint.workspaceID },
+            prepareSession: { _ in },
+            availabilityFailure: { _ in "Not connected." },
+            bindSession: { _ in XCTFail("Unavailable provider reached binding")
+                return nil
+            },
+            providerSwitchRefusal: { _ in "Unexpected switch" },
+            input: AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog()),
+            workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+            composition: { preconditionFailure("Unavailable provider reached dispatch") }
+        )
+        let result = await f.scope.startup.start(
+            session: f.session, initialMessage: "Keep this", startOutcome: outcome,
+            claudeCoordinator: .init(windowID: 401, workspacePathProvider: { _ in nil }),
+            links: f.runtime, environment: environment
+        )
+        XCTAssertEqual(result, .preDispatchRejected(message: "Message not sent. Not connected."))
+        XCTAssertFalse(outcome.outcome.didStart)
+    }
+
     func testBoundStartupKeepsWriterAcrossAuthoritativeRestoration() async throws {
         let f = try fixture()
         let session = f.session

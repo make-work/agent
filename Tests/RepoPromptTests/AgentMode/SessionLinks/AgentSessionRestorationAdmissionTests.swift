@@ -943,6 +943,34 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testRouteOvertakenAsBindingTransitionBeginsLeavesOriginalChatReady() async throws {
+        let fixture = try await makeFixture()
+        let created = await fixture.vm.createAndActivateSessionTab()
+        let tabID = try XCTUnwrap(created)
+        let session = try XCTUnwrap(fixture.vm.sessions[tabID])
+        let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+        let host = fixture.vm.runtimeHost
+        let original = await AgentSessionActor.run { session.persistentSessionBindingIdentity }
+        XCTAssertNotNil(original)
+        var overtaken = false
+        let lookup = AgentModeViewModel.SessionLookup {
+            if host.w25_cachedTabSnapshot(for: tabID)?.bindingTransitionInProgress == true {
+                overtaken = true
+            }
+            return !overtaken
+        }
+        let result = await fixture.vm.activateRoutedAgentSession(
+            tabID: tabID, sessionID: UUID(), workspace: workspace, lookup: lookup
+        )
+        XCTAssertTrue(overtaken)
+        XCTAssertEqual(result, .blockedByActiveDifferentSession)
+        await AgentSessionActor.run {
+            XCTAssertFalse(session.bindingTransitionInProgress)
+            XCTAssertEqual(session.persistentSessionBindingIdentity, original)
+            XCTAssertTrue(session.permitsBoundOperationAndSave)
+        }
+    }
+
     func testFailedRouteRearmsKeepAliveForRestoredOriginalBinding() async throws {
         let fixture = try await makeFixture()
         let createdTabID = await fixture.vm.createAndActivateSessionTab()
