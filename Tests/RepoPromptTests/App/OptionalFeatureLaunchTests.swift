@@ -322,6 +322,35 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         await window.tearDown()
     }
 
+    #if DEBUG
+        func testWriteFailureLoggedOnceUntilRecovery() async throws {
+            let parent = try makeTempDirectory().appendingPathComponent("AgentsMap")
+            let file = parent.appendingPathComponent("live-state.json")
+            let writer = AgentsMapLiveStateProjection(fileURL: file, registerAsActive: false) { nil }
+            let empty = AgentsMapLiveStateProjection.Content(windows: [], sessions: [:])
+            try Data().write(to: parent)
+            for _ in 0 ..< 3 {
+                let written = await writer.writeIfChanged(empty)
+                XCTAssertFalse(written)
+            }
+            let first = await writer.writeFailureLogCount
+            XCTAssertEqual(first, 1)
+            try FileManager.default.removeItem(at: parent)
+            let recovered = await writer.writeIfChanged(empty)
+            XCTAssertTrue(recovered)
+            try FileManager.default.removeItem(at: parent)
+            try Data().write(to: parent)
+            let window = AgentsMapLiveStateProjection.WindowEntry(
+                workspaceID: UUID().uuidString, workspaceName: "Project", primaryRepoPath: nil,
+                isSystemWorkspace: false, isWindowless: false, activeTabID: nil, activeSessionID: nil
+            )
+            let written = await writer.writeIfChanged(.init(windows: [window], sessions: [:]))
+            XCTAssertFalse(written)
+            let second = await writer.writeFailureLogCount
+            XCTAssertEqual(second, 2)
+        }
+    #endif
+
     func testAtomicSchemaEncodingAndExplicitNulls() async throws {
         let dir = try makeTempDirectory()
         let fileURL = dir.appendingPathComponent("AgentsMap/live-state.json")

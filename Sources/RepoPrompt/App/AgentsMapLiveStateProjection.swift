@@ -185,6 +185,15 @@ actor AgentsMapLiveStateProjection {
     private var lastWrittenContent: Content?
     private var settledSince: [String: String] = [:]
     private var writeCount = 0
+    private struct WriteFailure: Hashable {
+        let domain: String
+        let code: Int
+    }
+
+    private var reportedFailures: Set<WriteFailure> = []
+    #if DEBUG
+        private(set) var writeFailureLogCount = 0
+    #endif
 
     init(
         fileURL: URL = AgentsMapLiveStateProjection.defaultFileURL,
@@ -409,8 +418,17 @@ actor AgentsMapLiveStateProjection {
             lastWrittenContent = content
             settledSince = timestamps
             writeCount += 1
+            reportedFailures.removeAll()
             return true
         } catch {
+            let failure = error as NSError
+            if reportedFailures.insert(.init(domain: failure.domain, code: failure.code)).inserted {
+                // Never log the payload, user info or paths from the error description.
+                Self.logger.error("Live state write failed (\(failure.domain, privacy: .public) \(failure.code, privacy: .public))")
+                #if DEBUG
+                    writeFailureLogCount += 1
+                #endif
+            }
             return false
         }
     }
