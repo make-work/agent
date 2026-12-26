@@ -6548,7 +6548,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     do {
                         var starts = 0
                         vm.test_providerSwitchStart = { _, _, _ in await MainActor.run { starts += 1 } }
-                        @AgentSessionActor func changeWriter() {
+                        typealias Baseline = ([AgentChatItem], UInt64)
+                        @AgentSessionActor func changeWriter() -> Baseline {
                             let binding = session.persistentSessionBindingIdentity
                             let members = writer.scope.sessions
                             if change == "retire" {
@@ -6561,25 +6562,26 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             }
                             XCTAssertEqual(session.persistentSessionBindingIdentity, binding)
                             writer.scope.drafts.store(tabID: session.tabID, text: change == "retire" ? "" : "successor draft")
+                            return (session.items, session.saveRequestGeneration)
                         }
                         let (deferred, items, saveGeneration) = try await onSessionActor {
-                            let items = session.items
-                            let saveGeneration = session.saveRequestGeneration
+                            var baseline: Baseline?
                             var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
                             let immediate = await vm.submitUserTurn(
                                 text: "old input", tabID: session.tabID,
                                 scheduledProviderSwitchSubmission: { task in
                                     // This callback still owns the actor turn that scheduled the deferred send.
                                     pending = task
-                                    if !whileReading { changeWriter() }
+                                    if !whileReading { baseline = changeWriter() }
                                 }
                             )
                             XCTAssertEqual(immediate, .submitted)
                             let deferred = try XCTUnwrap(pending)
                             if whileReading {
                                 await entered.value()
-                                changeWriter()
+                                baseline = changeWriter()
                             }
+                            let (items, saveGeneration) = try XCTUnwrap(baseline)
                             release.finish(())
                             return (deferred, items, saveGeneration)
                         }
