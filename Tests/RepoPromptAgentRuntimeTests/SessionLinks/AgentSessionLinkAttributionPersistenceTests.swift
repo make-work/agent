@@ -140,15 +140,15 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
     }
 
     func testExternalReadProvenanceSurvivesCanonicalRetentionAndReload() throws {
-        let cases: [(AgentExternalInputMetadata, AgentSessionLinkTranscriptExternalSource, String?)] = [
-            (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), .localClient, "password=[redacted] ~/note"),
-            (.init(origin: .externalClient), .localClient, nil),
-            (.init(origin: .agentsMap, clientLabel: "Agents Map"), .localClient, nil),
-            (.init(origin: .connectedAgentsMap, clientLabel: "Agents Map"), .localClient, nil),
-            (.init(origin: .mcpResident, clientLabel: "MCP client"), .mcpClient, nil),
-            (.init(origin: .unknownExternal), .externalClient, nil)
+        let cases: [(AgentExternalInputMetadata, AgentSessionLinkTranscriptExternalSource, Bool, String?)] = [
+            (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), .localClient, false, "password=[redacted] ~/note"),
+            (.init(origin: .externalClient), .localClient, false, nil),
+            (.init(origin: .agentsMap, clientLabel: "Agents Map"), .localClient, false, nil),
+            (.init(origin: .connectedAgentsMap, clientLabel: "Agents Map"), .agentsMap, true, nil),
+            (.init(origin: .mcpResident, clientLabel: "MCP client"), .mcpClient, false, nil),
+            (.init(origin: .unknownExternal), .externalClient, false, nil)
         ]
-        for (metadata, source, context) in cases {
+        for (metadata, source, verified, context) in cases {
             let user = AgentChatItem.user("body", sequenceIndex: 0, externalInputMetadata: metadata)
             let transcript = AgentTranscriptIO.buildTranscript(from: [user, .assistant("done", sequenceIndex: 1)])
             var rows = [user]
@@ -165,6 +165,7 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
                 XCTAssertEqual(item.role, .user)
                 XCTAssertEqual(item.text, "body")
                 XCTAssertEqual(item.externalSource, source)
+                XCTAssertEqual(item.externalSource?.isVerified, verified)
                 XCTAssertEqual(item.externalContext, context)
                 XCTAssertNil(item.crossSessionOrigin)
             }
