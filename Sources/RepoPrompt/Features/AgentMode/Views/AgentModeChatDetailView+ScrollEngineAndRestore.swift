@@ -196,6 +196,7 @@ extension AgentTranscriptPaneView {
         pinnedMaintenanceGeneration: UInt64? = nil
     ) {
         if intent.reason == .sessionSwitchRestore {
+            scrollEngine.restoreLayout = .init()
             scrollEngine.rehydrate.pinnedJumpTelemetrySuppressedUntil = Date().addingTimeInterval(0.20)
             #if DEBUG
                 if isStressHarnessEnabled {
@@ -235,6 +236,7 @@ extension AgentTranscriptPaneView {
 
         debugLog("requestScroll scheduled", details: "intent=\(debugDescription(for: intent)) immediate=\(immediate) delay=\(delay)")
         programmaticScrollGate.schedule(after: delay, settleAfter: settleDelay, onSettled: {
+            defer { if restoreToken != nil { pendingBottomReveal = nil } }
             guard capturedTabID == agentModeVM.currentTabID, capturedScope == bottomRevealScope else {
                 cancelBottomRevealRestore(token: restoreToken, tabID: capturedTabID)
                 return
@@ -1482,8 +1484,10 @@ extension AgentTranscriptPaneView {
         guard !programmaticScrollGate.isInFlight else { return false }
         guard isCurrentTranscriptPresentationHydrated else { return false }
         guard !isUserInteractingWithScroll else { return false }
-        guard !isNearBottom else { return false }
         let currentRevision = currentTranscriptPresentationRevision
+        guard scrollEngine.restoreLayout.needsSettledRetry(
+            isNearBottom: isNearBottom, witnessID: pendingBottomReveal?.witnessID, alreadyRetried: lastSettledRehydrateRetryKey != nil
+        ) else { return false }
         let retryKey = AgentTranscriptRehydrateRetryKey(
             tabID: tabID,
             presentationRevision: currentRevision,

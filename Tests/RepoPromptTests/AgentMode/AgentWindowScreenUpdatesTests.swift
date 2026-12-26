@@ -1027,15 +1027,19 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
             }
         }
 
+        // Occupy the timer slot without a deadline while the rebuilds cross actors.
+        let heldTimer = Task<Void, Never> {}
+        viewModel.uiRefreshTask?.cancel()
+        viewModel.uiRefreshTask = heldTimer
         await rebuild(with: "First")
         await rebuild(with: "Second")
-        try await AsyncTestWait.waitUntil("streaming derived-transcript refresh is queued") {
-            viewModel.uiRefreshTask != nil
-        }
+        XCTAssertEqual(viewModel.test_pendingUIRefreshScopes(for: fixture.tabID), [.full])
+        XCTAssertEqual(viewModel.uiRefreshTask, heldTimer)
         updates.run()
         XCTAssertEqual(redraws.transcript, 0, "A display refresh alone doesn't draw streamed text")
 
         updates.showLatest()
+        XCTAssertNil(viewModel.uiRefreshTask)
         try await AsyncTestWait.waitUntil("showLatest flushes latest streamed rows") {
             fixture.lastRowText == "Second" && redraws.transcript == 1
         }

@@ -69,8 +69,8 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
     }
 
     /// A lazy stack can report a visible row during its estimated layout, then
-    /// move it offscreen before settling. For restores, hold that witness until
-    /// the existing reveal task fires. Never extend the request deadline.
+    /// move it offscreen before settling. Keep the latest evidence through the
+    /// reveal deadline so settlement can distinguish a row from just the sentinel.
     struct RestoreLayout {
         private var readyID: UUID?
         private var earlyRow: TranscriptBottomRevealFrame?
@@ -94,16 +94,27 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
             return .place
         }
 
+        private func hasWitness(_ id: UUID, revision: Int) -> Bool {
+            [earlyRow, earlyTail].contains { $0?.requestID == id && $0?.presentationRevision == revision }
+        }
+
+        /// A sentinel can reach the bottom before the lazy stack mounts its last row.
+        /// A tall interaction card can also fill the viewport, witnessed by the tail.
+        func needsSettledRetry(isNearBottom: Bool, witnessID: UUID?, alreadyRetried: Bool) -> Bool {
+            guard isNearBottom else { return true }
+            guard let witnessID, !alreadyRetried else { return false }
+            // Streaming can revise a mounted row. Changing the last entry changes its witness ID.
+            return earlyRow?.requestID != witnessID && earlyTail?.requestID != witnessID
+        }
+
         mutating func resolve(_ action: Action, for event: Event, revision: Int) -> Action {
             switch (action, event) {
             case let (.finish, .row(frame, _)):
-                if readyID == frame.requestID { return .finish }
                 earlyRow = frame
-                return .ignore
+                return readyID == frame.requestID ? .finish : .ignore
             case let (.finish, .tail(frame)):
-                if readyID == frame.requestID { return .finish }
                 earlyTail = frame
-                return .ignore
+                return readyID == frame.requestID ? .finish : .ignore
             case let (.ignore, .row(frame, _)):
                 if earlyRow?.requestID == frame.requestID, frame.presentationRevision == revision {
                     earlyRow = nil
@@ -116,10 +127,7 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
                 return .ignore
             case let (.reveal, .reveal(id)):
                 readyID = id
-                let witnessed = [earlyRow, earlyTail].contains {
-                    $0?.requestID == id && $0?.presentationRevision == revision
-                }
-                return witnessed ? .finish : .reveal
+                return hasWitness(id, revision: revision) ? .finish : .reveal
             default:
                 return action
             }
