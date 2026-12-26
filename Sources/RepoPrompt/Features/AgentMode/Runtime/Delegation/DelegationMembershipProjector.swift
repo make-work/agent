@@ -149,6 +149,7 @@ protocol DelegationMembershipProjector {
     func knownProvenance(for sessionID: UUID) -> DelegationSessionProvenance?
     func pointResolutionState(for sessionID: UUID) -> DelegationSessionResolutionState
     func authorityConflictInAncestry(of sessionID: UUID) -> Bool
+    var ownershipAccountingReady: @AgentSessionActor () -> Bool { get }
     /// Capacity decisions consume this optional proof, never an incomplete numeric projection.
     func usageEvidence(of scope: DomainDelegationScopeGrant, spawnParentSessionID: UUID?) -> DomainDelegationScopeUsage?
     /// Without worktree accounting, only the session count and parent depth are capacity evidence.

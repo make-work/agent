@@ -3691,6 +3691,33 @@ final class SessionAdminStructureTests: XCTestCase {
         XCTAssertEqual(fixture.runtime.usageIncludingReservations(usage).worktreeCount, 1)
     }
 
+    func testBindingCannotExcludeALimitedCreatorBeforeOwnershipIsReady() async throws {
+        let fixture = Fixture(useProductionProjector: true)
+        let original = UUID(), caller = UUID(), target = UUID()
+        fixture.provenance.add(original, parent: nil)
+        fixture.provenance.add(caller, parent: nil)
+        fixture.provenance.add(target, parent: caller)
+        let scope = try fixture.grant(caller)
+        @AgentSessionActor
+        func admit(_ id: String = "unknown") throws -> [DelegationScopeReservation] {
+            try fixture.runtime.authorization.admitWorktreeBinding(
+                [id], target: target, scope: scope,
+                census: .init(bound: [:], retainedTargetIDs: [], ownership: fixture.ownership), projector: fixture.projector
+            )
+        }
+        XCTAssertTrue(try admit().isEmpty, "No quota anywhere requires no ownership proof")
+        try fixture.grant(original, guardrails: .init(maxWorktrees: 0))
+        XCTAssertThrowsError(try admit()) { error in
+            guard case SessionAdminHostError.usageEvidenceUnavailable = error else { return XCTFail("Unexpected refusal: \(error)") }
+        }
+        fixture.ownership.record(WorktreeOwnershipRecord(
+            worktreeID: "new", path: "/new", createdBySessionID: caller, delegationScopeID: scope.id, createdAt: Date()
+        ))
+        XCTAssertTrue(try admit("new").isEmpty, "A creation with a known creator is independent of the other tree")
+        await fixture.ownership.bootstrapProduction(mode: .suppressed)
+        XCTAssertTrue(try admit().isEmpty, "Ready ownership excludes a released creator in the other tree")
+    }
+
     func testBindReactivationCannotExceedTheOriginalCreatorsScopeLimit() async throws {
         let fixture = Fixture()
         let original = UUID(), caller = UUID(), target = UUID()
