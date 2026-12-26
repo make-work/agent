@@ -2498,6 +2498,45 @@ import XCTest
             XCTAssertEqual(receivingWindow.promptManager.promptText, "receiving-before")
         }
 
+        func testForwardedCommandCannotWriteToTabSelectedDuringFileResolution() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            owner.setAutomaticCommandProcessingForTesting(false)
+            receiver.setAutomaticCommandProcessingForTesting(false)
+            let folder = try makeFolder(named: "ForwardedTabs")
+            let keep = folder.appendingPathComponent("Keep.swift")
+            try Data().write(to: keep)
+            try Data().write(to: folder.appendingPathComponent("Incoming.swift"))
+            let first = ComposeTabState(name: "First")
+            let second = ComposeTabState(name: "Second")
+            let workspace = WorkspaceModel(
+                name: "Forwarded", repoPaths: [folder.path], composeTabs: [first, second], activeComposeTabID: first.id
+            )
+            owner.workspaceManager.workspaces.append(workspace)
+            receiver.workspaceManager.workspaces.append(workspace)
+            let opened = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+            XCTAssertTrue(opened.didSwitch)
+            let title = UUID().uuidString
+            var completions: [AppCommandExecutionResult] = []
+            receiver.enqueueCommand(AppCommand(
+                workspaceName: workspace.name, fileList: ["Incoming.swift"], promptText: "incoming",
+                folderPath: nil, newPrompt: (title, "stored"), focus: false, ephemeral: nil, persist: nil
+            )) { completions.append($0) }
+            await receiver.processCommands()
+            owner.commandFilesResolvedForTesting = {
+                await owner.promptManager.switchComposeTab(second.id)
+                owner.promptManager.promptText = "unsent"
+                await owner.workspaceFilesViewModel.selectFiles(withPaths: [keep.path])
+            }
+            defer { owner.commandFilesResolvedForTesting = nil }
+            await owner.processCommands()
+            XCTAssertEqual(owner.promptManager.activeComposeTabID, second.id)
+            XCTAssertEqual(completions, [.failed(.routeChangedAfterRetry)])
+            XCTAssertEqual(owner.promptManager.promptText, "unsent")
+            XCTAssertEqual(owner.workspaceFilesViewModel.snapshotSelection().selectedPaths, [keep.path])
+            XCTAssertFalse(owner.promptManager.storedPrompts.contains { $0.title == title })
+        }
+
         func testNamedAppCommandTransfersPayloadExactlyOnceToExistingWorkspace() async throws {
             let owner = await makeWindow()
             let receiver = await makeWindow()

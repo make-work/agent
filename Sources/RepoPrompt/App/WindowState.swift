@@ -391,6 +391,7 @@ class WindowState: ObservableObject {
     var isProcessingCommandQueue = false
     #if DEBUG
         var automaticallyProcessesEnqueuedCommands = true
+        var commandFilesResolvedForTesting: (@MainActor () async -> Void)?
         var persistentFolderCreationCommitDidRecordHandlerForTesting: ((UUID) -> Void)?
 
         func setAutomaticCommandProcessingForTesting(_ enabled: Bool) {

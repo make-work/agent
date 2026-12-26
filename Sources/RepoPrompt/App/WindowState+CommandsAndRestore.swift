@@ -457,7 +457,10 @@ extension WindowState {
                     commandQueue.insert(queuedCommand, at: 0)
                 }
             case let .forward(targetWindow, folderRoute, workspaceID):
-                if queuedCommand.transfer(to: targetWindow.windowID, route: folderRoute, workspaceID: workspaceID, from: windowID) {
+                if queuedCommand.transfer(
+                    to: targetWindow.windowID, route: folderRoute, workspaceID: workspaceID,
+                    tabID: targetWindow.promptManager.activeComposeTabID, from: windowID
+                ) {
                     targetWindow.enqueueQueuedCommand(queuedCommand)
                 }
             }
@@ -822,7 +825,9 @@ extension WindowState {
     @MainActor
     func handleCommand(_ queuedCommand: AppCommandLifetime) async -> CommandHandlingOutcome {
         let command = queuedCommand.command
-        if let forwardedID = queuedCommand.forwardedWorkspaceID, !isSettledShowingWorkspace(forwardedID) {
+        if let forwardedID = queuedCommand.forwardedWorkspaceID,
+           !isSettledShowingWorkspace(forwardedID) || queuedCommand.forwardedTabID != promptManager.activeComposeTabID
+        {
             return .terminal(.failed(.routeChangedAfterRetry))
         }
         if let folderPath = command.folderPath, !folderPath.isEmpty {
@@ -879,7 +884,7 @@ extension WindowState {
         defer { windows?.workspaceNavigation.end(target.workspace.id) }
         if let interruption = commandInterruptionResult() { return .terminal(interruption) }
         if let forwardedID = queuedCommand.forwardedWorkspaceID,
-           target.workspace.id != forwardedID || !isSettledShowingWorkspace(forwardedID)
+           target.workspace.id != forwardedID || !isSettledShowingWorkspace(forwardedID) || queuedCommand.forwardedTabID != promptManager.activeComposeTabID
         {
             return .terminal(.failed(.routeChangedAfterRetry))
         }
@@ -976,10 +981,7 @@ extension WindowState {
             )
         }
 
-        guard applyStoredPromptIfNeeded(queuedCommand.command) else {
-            return .terminal(.failed(.payloadApplicationFailed))
-        }
-        return await applyRemainingPayload(queuedCommand.command, revealReusedWindow: queuedCommand.forwardedWorkspaceID != nil)
+        return await applyRemainingPayload(queuedCommand)
     }
 
     func resolveFolderTarget(
@@ -1363,36 +1365,24 @@ extension WindowState {
         if let destination, await windows?.beginWorkspaceOpen(destination) == false { return .terminal(.cancelled) }
         defer { if let destination { windows?.workspaceNavigation.end(destination) } }
         if let interruption = commandInterruptionResult() { return .terminal(interruption) }
-        if let forwarded = queuedCommand.forwardedWorkspaceID {
-            guard isSettledShowingWorkspace(forwarded) else { return .terminal(.failed(.routeChangedAfterRetry)) }
-        } else if let destination, let owner = windows?.findWindowState(showing: destination), owner !== self {
+        if queuedCommand.forwardedWorkspaceID != nil {
+            return await applyRemainingPayload(queuedCommand)
+        }
+        if let destination, let owner = windows?.findWindowState(showing: destination), owner !== self {
             guard queuedCommand.canForward(to: owner.windowID) else { return .terminal(.failed(.routeChangedAfterRetry)) }
             return .forward(owner, queuedCommand.folderRoute, workspaceID: destination)
-        }
-        guard applyStoredPromptIfNeeded(command) else {
-            return .terminal(.failed(.payloadApplicationFailed))
-        }
-
-        if command.newPrompt != nil, command.focus == true {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            focusWindowIfPossible()
         }
         if command.newPrompt != nil,
            command.workspaceName == nil,
            command.fileList.isEmpty,
            command.promptText == nil
         {
-            return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
+            return await applyRemainingPayload(queuedCommand)
         }
 
         if let workspaceName = command.workspaceName, !workspaceName.isEmpty {
             let targetWorkspace: WorkspaceModel
-            if let forwardedID = queuedCommand.forwardedWorkspaceID {
-                guard isSettledShowingWorkspace(forwardedID), let workspace = workspaceManager.activeWorkspace else {
-                    return .terminal(.failed(.routeChangedAfterRetry))
-                }
-                targetWorkspace = workspace
-            } else if let existing = workspaceManager.workspaces.first(where: { $0.name == workspaceName }) {
+            if let existing = workspaceManager.workspaces.first(where: { $0.name == workspaceName }) {
                 if command.ephemeral == true || command.persist == false,
                    let index = workspaceManager.workspaces.firstIndex(where: { $0.id == existing.id })
                 {
@@ -1428,7 +1418,7 @@ extension WindowState {
         guard workspaceManager.activeWorkspace != nil else {
             return .terminal(.failed(.workspaceUnavailable))
         }
-        return await applyRemainingPayload(command, revealReusedWindow: queuedCommand.forwardedWorkspaceID != nil)
+        return await applyRemainingPayload(queuedCommand)
     }
 
     func applyStoredPromptIfNeeded(_ command: AppCommand) -> Bool {
@@ -1447,22 +1437,30 @@ extension WindowState {
         }
     }
 
-    func applyRemainingPayload(
-        _ command: AppCommand, revealReusedWindow: Bool
-    ) async -> CommandHandlingOutcome {
-        let workspaceID = workspaceManager.activeWorkspaceID
-        if let workspaceID, !isSettledShowingWorkspace(workspaceID) {
-            return .terminal(.failed(.routeChangedAfterRetry))
+    func applyRemainingPayload(_ queuedCommand: AppCommandLifetime) async -> CommandHandlingOutcome {
+        let command = queuedCommand.command
+        let revealReusedWindow = queuedCommand.forwardedWorkspaceID != nil
+        let workspaceID = queuedCommand.forwardedWorkspaceID ?? workspaceManager.activeWorkspaceID
+        let tabID = revealReusedWindow ? queuedCommand.forwardedTabID : promptManager.activeComposeTabID
+        func isCurrent() -> Bool {
+            workspaceManager.activeWorkspaceID == workspaceID && (workspaceID.map(isSettledShowingWorkspace) ?? true)
+                && !promptManager.isSwitchingComposeTab && promptManager.activeComposeTabID == tabID
         }
-        if !command.fileList.isEmpty {
-            await workspaceFilesViewModel.selectFiles(withPaths: command.fileList)
-            if let interruption = commandInterruptionResult() {
-                return .terminal(interruption)
-            }
+        let stale = CommandHandlingOutcome.terminal(.failed(.routeChangedAfterRetry))
+        guard isCurrent() else { return stale }
+        let selection = command.fileList.isEmpty ? nil : await workspaceFilesViewModel.resolveFileSelection(command.fileList)
+        #if DEBUG
+            if selection != nil { await commandFilesResolvedForTesting?() }
+        #endif
+        if let interruption = commandInterruptionResult() { return .terminal(interruption) }
+        guard isCurrent() else { return stale }
+        guard applyStoredPromptIfNeeded(command) else { return .terminal(.failed(.payloadApplicationFailed)) }
+        if let selection {
+            guard isCurrent() else { return stale }
+            await workspaceFilesViewModel.applyResolvedFileSelection(selection)
+            if let interruption = commandInterruptionResult() { return .terminal(interruption) }
         }
-        guard workspaceManager.activeWorkspaceID == workspaceID,
-              workspaceID.map(isSettledShowingWorkspace) ?? true
-        else { return .terminal(.failed(.routeChangedAfterRetry)) }
+        guard isCurrent() else { return stale }
 
         if let prompt = command.promptText, !prompt.isEmpty {
             promptManager.promptText = prompt
