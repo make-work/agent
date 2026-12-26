@@ -4111,7 +4111,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
-                    try await waitForOwnerValidatedSessionList(vm)
                     let rows = await AgentSessionActor.run {
                         session.providerSessionID = "native-context-must-survive-discard"
                         session.pendingHandoff = .init(payload: malformed, createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending)
@@ -4165,7 +4164,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
-                        try await waitForOwnerValidatedSessionList(vm)
                         try await installSwitch(fixture)
                         let (originalHandoff, originalRows, sessionID) = await AgentSessionActor.run {
                             session.providerSessionID = "discard-must-not-retire-native-context"
@@ -8910,6 +8908,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(sourceSession.items.count, 2)
             }
             viewModel.setAgentModeActive(true)
+            #if DEBUG
+                try await waitForOwnerValidatedSessionList(viewModel)
+            #endif
 
             return Fixture(
                 window: window,
