@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 package final class AgentCodexModelRegistry {
     /// App storage and option policy stay authoritative; assembling these operations is pure.
     package struct Dependencies {
+        let currentLocale: () -> Locale
         package let canonicalRecords: ([CodexAppServerClient.RemoteModel]) -> [CodexDynamicModelRecord]
         package let save: ([CodexAppServerClient.RemoteModel]) -> Void
         package let load: () -> [CodexDynamicModelRecord]
@@ -13,12 +14,14 @@ package final class AgentCodexModelRegistry {
         package let resolveOptions: ([AgentModelOption], [AgentModelOption], [CodexDynamicModelRecord]) -> [AgentModelOption]
 
         package init(
+            currentLocale: @escaping () -> Locale = { .current },
             canonicalRecords: @escaping ([CodexAppServerClient.RemoteModel]) -> [CodexDynamicModelRecord],
             save: @escaping ([CodexAppServerClient.RemoteModel]) -> Void,
             load: @escaping () -> [CodexDynamicModelRecord],
             storedOptions: @escaping ([CodexDynamicModelRecord]) -> [AgentModelOption],
             resolveOptions: @escaping ([AgentModelOption], [AgentModelOption], [CodexDynamicModelRecord]) -> [AgentModelOption]
         ) {
+            self.currentLocale = currentLocale
             self.canonicalRecords = canonicalRecords
             self.save = save
             self.load = load
@@ -32,7 +35,7 @@ package final class AgentCodexModelRegistry {
     private let lock = NSLock()
     private var liveModels: [CodexAppServerClient.RemoteModel] = []
     private var liveModelSignature: [CodexDynamicModelRecord] = []
-    private var lastPreferred: (models: [CodexAppServerClient.RemoteModel], records: [CodexDynamicModelRecord])?
+    private var lastPreferred: (models: [CodexAppServerClient.RemoteModel], locale: Locale, records: [CodexDynamicModelRecord])?
     private struct OptionsCacheEntry {
         let records: [CodexDynamicModelRecord]
         let locale: Locale
@@ -75,11 +78,11 @@ package final class AgentCodexModelRegistry {
         return liveModels
     }
 
-    private func liveRecords(preferred: [CodexAppServerClient.RemoteModel]?) -> [CodexDynamicModelRecord] {
+    private func liveRecords(preferred: [CodexAppServerClient.RemoteModel]?, locale: Locale) -> [CodexDynamicModelRecord] {
         guard let preferred else { return lock.withLock { liveModelSignature } }
-        if let cached = lock.withLock({ lastPreferred }), cached.models == preferred { return cached.records }
+        if let cached = lock.withLock({ lastPreferred }), cached.locale == locale, cached.models == preferred { return cached.records }
         let records = dependencies.canonicalRecords(preferred)
-        lock.withLock { lastPreferred = (preferred, records) }
+        lock.withLock { lastPreferred = (preferred, locale, records) }
         return records
     }
 
@@ -90,9 +93,9 @@ package final class AgentCodexModelRegistry {
         // Resolve one catalog snapshot for the whole projection. Nested parsing,
         // labels, sorting, and variant generation must not consult persistence
         // again or mix this window's catalog with a different persisted catalog.
-        let live = liveRecords(preferred: preferredLiveModels)
+        let locale = dependencies.currentLocale()
+        let live = liveRecords(preferred: preferredLiveModels, locale: locale)
         let records = live.isEmpty ? dependencies.load() : live
-        let locale = Locale.current
         let cached = lock.withLock { cachedOptions.first { $0.records == records && $0.locale == locale } }
         if let cached, cached.staticOptions == staticOptions { return cached.resolved }
 
