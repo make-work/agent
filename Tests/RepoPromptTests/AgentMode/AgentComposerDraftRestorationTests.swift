@@ -496,7 +496,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         // Freeze the open check, then close and claim the draft before the enqueue.
         let gate = AgentW25MainSelectionGate(
             isCurrentOnMain: true, isClosedOrTerminating: reader.isClosedSnapshot,
-            onAccepted: {}, onRestore: { text in
+            onRestore: { text in
                 reader.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text)
             }
         )

@@ -1360,6 +1360,51 @@ import XCTest
             XCTAssertEqual(draft.text, "Returned")
         }
 
+        func testAcceptedTextIsNotSavedWithAWindowThatClosesDuringTheSend() async throws {
+            try await verifyTextInFlightWhileItsWindowCloses(isAccepted: true)
+        }
+
+        func testRefusedTextComesBackOnceWhenItsWindowClosesDuringTheSend() async throws {
+            try await verifyTextInFlightWhileItsWindowCloses(isAccepted: false)
+        }
+
+        private func verifyTextInFlightWhileItsWindowCloses(isAccepted: Bool) async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let session = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
+            fixture.window.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            let reader = fixture.window.agentModeViewModel
+            reader.setAgentModeActive(true)
+            let store = reader.ui.sharedSession
+            let unsentText = AgentUnsentTextStore()
+            store.unsentTextStore = unsentText
+            let projection = try XCTUnwrap(store.current)
+            let draft = projection.draft
+            store.resolveActions = { _, _ in
+                AgentWindowSessionActions(submit: { _, input in
+                    guard let receipt = input as? AgentWindowSessionPeerInput else { return .blocked(message: "Missing peer input") }
+                    XCTAssertEqual(draft.text, "", "The text belongs to the send from the key press on")
+                    draft.text = "typed next"
+                    store.closeForWindow()
+                    guard isAccepted else { return .blocked(message: "Refused") }
+                    await receipt.accepted()
+                    return .submitted
+                }, stop: { _ in false })
+            }
+            draft.text = "in flight"
+            let result = await projection.send("in flight")
+
+            XCTAssertEqual(result, isAccepted ? .submitted : .blocked(message: "Refused"))
+            let next = AgentWindowSessionStore()
+            next.unsentTextStore = unsentText
+            XCTAssertEqual(
+                next.draft(workspaceID: shared.workspace.id, tabID: shared.tab, sessionID: shared.session).text, "typed next"
+            )
+            let writerDraft = await AgentSessionActor.run { session.draftText }
+            XCTAssertEqual(writerDraft, isAccepted ? "" : "in flight")
+        }
+
         func testStopReturnsQueuedCodexMessagesAboveThePaneDraft() async throws {
             try await verifyStopReturnsQueuedCodexMessages(closesPane: false, paneDraft: "pane draft")
         }
