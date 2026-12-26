@@ -1,8 +1,8 @@
-name: Compare transcript reveal on Builds 82 and 81
+name: Compare session creation and discard on Builds 82 and 81
 
 on:
   push:
-    branches: ['ci/build17-b82-scroll-repeat']
+    branches: ['ci/build17-b82-repeat-two']
 
 permissions:
   contents: read
@@ -15,9 +15,9 @@ env:
 
 jobs:
   repeat:
-    name: Build ${{ matrix.build }} transcript reveal
+    name: Build ${{ matrix.build }} session creation and discard
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +38,9 @@ jobs:
           name: build-minibrain
           run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
-      - name: Repeat the complete suite in 60 isolated processes
+      - name: Run 40 isolated repetitions idle and 40 under CPU load
+        env:
+          BUILD: ${{ matrix.build }}
         run: |
           set -euo pipefail
           tar -xzf products.tgz
@@ -46,18 +48,25 @@ jobs:
           mkdir -p .build/modularization
           mv tests.txt .build/modularization/ci-test-list.txt
           python3 - <<'PY'
-          import json, re, shutil, subprocess, sys, tempfile, time
-          from concurrent.futures import ThreadPoolExecutor
+          import json, os, re, shutil, subprocess, sys, tempfile, time
           from pathlib import Path
 
           sys.path.insert(0, 'Scripts')
           import ci_app_test_runner as runner
           from modularization_ci_artifact import ROOT, product_directory
 
-          suite = 'RepoPromptTests.AgentTranscriptBottomRevealTests'
-          listing = Path('.build/modularization/ci-test-list.txt').read_text().splitlines()
-          expected = sorted(line.split('/', 1)[1] for line in listing if line.startswith(suite + '/'))
-          assert 'testHostedBottomRevealAndDetachedUpdatesAtBothSizes' in expected, expected
+          build = os.environ['BUILD']
+          handoff = 'RepoPromptTests.AgentSessionLinkHandoffInheritanceTests/'
+          requested = [
+              'RepoPromptTests.SessionAdminInventoryReadTests/testHumanSessionCreationAndExistingSendLeaveRegularPresentationUnchanged',
+              handoff + 'testMalformedSwitchCarrierStillPermitsDirectClaimedDiscardWithoutSourceOrReset',
+              handoff + 'testDirectBannerDiscardPresentsOwnedSaveFailuresWithoutChangingRecoveryPolicy',
+          ]
+          listing = set(Path('.build/modularization/ci-test-list.txt').read_text().splitlines())
+          absent = [test for test in requested if test not in listing]
+          expected = [test for test in requested if test in listing]
+          assert expected, absent
+          suite = ','.join(expected)
           bundles = runner.resolve_bundle_selection(
               swift_binary='swift', cwd=None, suites=[suite], prebuilt_bin_path=product_directory(ROOT))
           command = runner.command_for_suite(suite, swift_binary='swift', bundle_selection=bundles)
@@ -66,16 +75,21 @@ jobs:
           out = Path('repeat')
           out.mkdir()
           dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
-          case = re.compile(r"Test Case '-\[" + re.escape(suite) + r" (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          case = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          cores = os.cpu_count() or 1
 
-          def attempt(number):
-              log = out / f'run-{number:02}.log'
-              domain = f'com.repoprompt.ce.test-sandbox.scroll.{number}'
+          def attempt(mode, number):
+              log = out / f'{mode}-{number:02}.log'
+              domain = f'com.repoprompt.ce.test-sandbox.repeat.{build}.{mode}.{number}'
+              workers = []
               home = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
               try:
                   env = runner.isolated_suite_environment(
                       home, suite, userdefaults_dylib=dylib, userdefaults_suite=domain)
                   env['SWIFT_TESTING_ENABLED'] = '0'
+                  if mode == 'loaded':
+                      for _ in range(2 * cores):
+                          workers.append(subprocess.Popen(['/bin/sh', '-c', 'while :; do :; done']))
                   start = time.monotonic()
                   with log.open('wb') as output:
                       try:
@@ -86,38 +100,55 @@ jobs:
                           output.write(b'\nSuite exceeded 120 seconds\n')
                   elapsed = round(time.monotonic() - start, 3)
               finally:
+                  for worker in workers:
+                      worker.terminate()
+                  for worker in workers:
+                      worker.wait()
                   runner.cleanup_userdefaults_suite(domain)
                   shutil.rmtree(home, ignore_errors=True)
-              cases = {name: (status, float(seconds)) for name, status, seconds in
-                       case.findall(log.read_text(errors='replace'))}
-              passed = code == 0 and sorted(cases) == expected and all(s != 'failed' for s, _ in cases.values())
+              text = log.read_text(errors='replace')
+              cases = {f'{cls}/{name}': (status, float(seconds))
+                       for cls, name, status, seconds in case.findall(text)}
+              missing = sorted(set(expected) - cases.keys())
+              passed = code == 0 and not missing and all(s == 'passed' for s, _ in cases.values())
+              assertions = [line for line in text.splitlines() if re.search(r'error:|XCTAssert|XCTFail|failed -', line)]
               print(f'{log.name}: exit {code}, {len(cases)}/{len(expected)} results, {elapsed}s', flush=True)
-              return dict(run=number, log=log.name, code=code, seconds=elapsed, passed=passed, cases=cases)
+              return dict(run=number, log=log.name, code=code, seconds=elapsed, passed=passed, cases=cases,
+                          missing=missing, assertions=[] if passed else assertions)
 
-          with ThreadPoolExecutor(max_workers=2) as pool:
-              results = list(pool.map(attempt, range(1, 61)))
-          (out / 'results.json').write_text(json.dumps(results, indent=2))
-          bad = [r for r in results if not r['passed']]
-          summary = [f"{len(results)} runs, {len(results)-len(bad)} passed, {len(bad)} failed, "
-                     f"longest suite {max(r['seconds'] for r in results)}s"]
-          for name in expected:
-              cases = [r['cases'][name] for r in results if name in r['cases']]
-              states = [s for s, _ in cases]
-              summary.append(f"{name}: {len(cases)} results, {states.count('passed')} passed, "
-                             f"{states.count('failed')} failed, {states.count('skipped')} skipped, "
-                             f"{len(results)-len(cases)} missing, longest {max((t for _, t in cases), default=0)}s")
-          report = '\n'.join(summary) + '\n'
-          print(report)
-          (out / 'summary.txt').write_text(report)
-          for r in bad:
-              print(f"::group::{r['log']} (exit {r['code']})")
-              print((out / r['log']).read_text(errors='replace'))
-              print('::endgroup::')
-          sys.exit(bool(bad))
+          def counts(times, passed, missing):
+              return dict(runs=len(times), passed=passed, failed=len(times)-passed,
+                          missing=missing, longest=max(times, default=0))
+
+          def describe(stats):
+              return '{runs} runs, {passed} passed, {failed} failed, {missing} missing, longest {longest}s'.format(**stats)
+
+          summary = [f'Build {build}, {cores} cores'] + [f'Absent from saved build: {test}' for test in absent]
+          modes = {}
+          for mode in ('idle', 'loaded'):
+              results = [attempt(mode, n) for n in range(1, 41)]
+              stats = counts([r['seconds'] for r in results], sum(r['passed'] for r in results),
+                             sum(bool(r['missing']) for r in results))
+              summary.append(f'\n{mode}: {describe(stats)}')
+              tests = {}
+              for test in expected:
+                  cases = [r['cases'].get(test, ('missing', 0)) for r in results]
+                  states, times = zip(*cases)
+                  tests[test] = counts(times, states.count('passed'), states.count('missing'))
+                  summary.append(f'{test}: {describe(tests[test])}')
+              for r in results:
+                  if not r['passed']:
+                      summary.append(f"{r['log']} exit {r['code']}, missing {r['missing']}")
+                      summary.extend(r['assertions'] or ['No assertion line recorded. See full log.'])
+              modes[mode] = dict(summary=stats, tests=tests, results=results)
+              (out / 'results.json').write_text(json.dumps(dict(build=build, absent=absent, modes=modes), indent=2))
+              (out / 'summary.txt').write_text('\n'.join(summary) + '\n')
+          print('\n'.join(summary))
+          sys.exit(any(m['summary']['failed'] for m in modes.values()) or (build == '82' and bool(absent)))
           PY
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
-          name: scroll-repeat-${{ matrix.build }}
+          name: repeat-two-${{ matrix.build }}
           path: repeat
           retention-days: 7
