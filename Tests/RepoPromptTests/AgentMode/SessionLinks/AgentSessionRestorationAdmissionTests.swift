@@ -416,6 +416,48 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testRefusedFirstMessageKeepsItsNewTabWhileAFileIsBeingAttached() async throws {
+        for isAttaching in [false, true] {
+            let fixture = try await makeFixture()
+            let vm = fixture.vm
+            let sourceTabID = try XCTUnwrap(vm.currentTabID)
+            let source = await vm.session(for: sourceTabID)
+            let madeTarget = await vm.makeComposerSubmitTargetAsync(tabID: sourceTabID, session: source)
+            let target = try XCTUnwrap(madeTarget)
+            XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+            let file = fixture.root.appendingPathComponent("dropped.txt")
+            try Data("dropped".utf8).write(to: file)
+            let copied = TestReleaseFence(name: "file copied but not attached")
+            AgentModeViewModel.attachmentIntakeDidImportForTesting = { _ in await copied.enterAndWait() }
+            addTeardownBlock { @MainActor in
+                copied.release()
+                AgentModeViewModel.attachmentIntakeDidImportForTesting = nil
+            }
+
+            var newTabID: UUID?
+            var intake: Task<Void, Never>?
+            let result = await vm.submitUserTurnCreatingSessionIfNeeded(text: "Refuse this", target: target, createAndActivateSessionTab: {
+                newTabID = await vm.createAndActivateSessionTab()
+                if isAttaching, let newTabID {
+                    intake = vm.attachFiles(tabID: newTabID, urls: [file])
+                    await copied.waitUntilEntered()
+                }
+                // The source no longer matches what was sent, so the message is refused.
+                await AgentSessionActor.run { source.autoEditEnabled.toggle() }
+                return newTabID
+            })
+
+            guard case .blocked = result else { return XCTFail("The message must be refused") }
+            let tabID = try XCTUnwrap(newTabID)
+            XCTAssertEqual(fixture.prompt.currentComposeTabs.contains { $0.id == tabID }, isAttaching)
+            guard isAttaching else { continue }
+            copied.release()
+            await intake?.value
+            let attached = await AgentSessionActor.run { vm.test_sessions[tabID]?.pendingFileAttachments.map(\.fileName) }
+            XCTAssertEqual(attached, ["dropped.txt"])
+        }
+    }
+
     func testAskUserWrapperKeepsOriginalWriterAcrossHydrationReadiness() async throws {
         for change in ["none", "reacquire", "replacement", "binding"] {
             let fixture = try await makeFixture()
