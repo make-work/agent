@@ -1847,6 +1847,33 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    func testCompanionQuestionQueuedBeforeOffAndOnGoesToTheUser() async {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        for wasSwitchedOff in [false, true] {
+            let fixture = await makeFixture([])
+            let session = fixture.session
+            session.permissionProfile = .providerOverride(.codex(.fullAccess))
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            let controller = CodexNativeSessionController(client: CodexAppServerClient(), runID: UUID(), tabID: session.tabID, windowID: 1, workspacePaths: .uniform(nil))
+            session.codexController = controller
+            session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false, capabilities: .disabled)
+            let approval = makeLegacyApprovalRequest()
+            let request = AgentRequestUserInputRequest(
+                receipt: approval.receipt, method: approval.method, threadID: approval.threadID, turnID: approval.turnID,
+                itemID: approval.itemID, questions: approval.questions, computerUseCompanionVerified: true
+            )
+            if wasSwitchedOff {
+                // This test occupies the session actor, so the revocation waits behind the request.
+                // The setting reads as on, as it does after switching it back on.
+                CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
+            }
+            await fixture.coordinator.test_handleCodexNativeEvent(.requestUserInput(request), session: session, sourceController: controller)
+            XCTAssertEqual(session.pendingUserInputRequest?.id, wasSwitchedOff ? request.id : nil)
+            await fixture.coordinator.shutdownCodexSession(session)
+        }
+    }
+
     @MainActor
     func testArmedRequestUserInputCardSubmitRequiresOneShotSelection() {
         let request = makeLegacyApprovalRequest()

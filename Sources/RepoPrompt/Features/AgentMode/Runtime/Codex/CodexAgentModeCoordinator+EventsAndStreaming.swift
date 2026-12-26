@@ -1148,7 +1148,8 @@ extension CodexAgentModeCoordinator {
             }
             let autoApproveCompanion = CodexComputerUseWorkflow.automaticallyApprovesCompanion(
                 armed: computerUseArmed && session.isCodexComputerUseArmed
-                    && session.codexComputerUseOwnershipTransitionHolds.isEmpty && featurePreferences().computerUseEnabled,
+                    && session.codexComputerUseOwnershipTransitionHolds.isEmpty && featurePreferences().computerUseEnabled
+                    && session.codexController?.computerUseStayedOn == true,
                 approvalPolicy: session.permissionProfile.codexApprovalPolicy,
                 sandboxMode: session.permissionProfile.codexSandboxMode
             )

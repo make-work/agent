@@ -78,7 +78,11 @@ final class CodexNativeSessionController {
     var computerUseRequiresUserReview = false
     var computerUseAutoApprovalRevoked = false
     /// Taken when the controller is made, because that also settles whether it has Computer Use.
-    let computerUseSwitchOffCount = CodexComputerUseWorkflow.switchOffCount
+    private let computerUseSwitchOffCount = CodexComputerUseWorkflow.switchOffCount
+    var computerUseStayedOn: Bool {
+        computerUseSwitchOffCount == CodexComputerUseWorkflow.switchOffCount
+    }
+
     var computerUseScopePrepared = false
     var computerUseAcceptedClientPath: String?
     var effectiveComputerUseServerNames: [String] = []
