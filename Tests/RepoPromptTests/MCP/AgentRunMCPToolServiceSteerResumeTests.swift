@@ -4763,21 +4763,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             native.minimized = false
             writer.refreshOperatorPresence()
 
-            // A second real window on this chat only reads it, so one batch never changes the writer twice.
-            let reader = try await openWindow(fixture)
-            let readerNative = show(reader)
-            try await AsyncTestWait.waitUntil("the second window reads the same chat") { @MainActor in
-                reader.refreshOperatorPresence()
-                return WindowOperatorPresence.failure(sessionID: fixture.sessionID, windowID: nil) == "ambiguous"
-            }
-            XCTAssertNil(reader.operatorPresence.target)
-            let ambiguous = try await send("away", [bySession])
-            XCTAssertEqual(ambiguous.map(\.error), ["ambiguous"])
-            let batch = try await send("away", [byWindow, ["window_id": reader.windowID]])
+            // A second window can display a different project without participating in this chat.
+            let other = try await openOtherProject(fixture)
+            other.refreshOperatorPresence()
+            XCTAssertNil(other.operatorPresence.target)
+            XCTAssertTrue(WindowOperatorPresence.displayed(sessionID: fixture.sessionID) === writer.operatorPresence)
+            let batch = try await send("away", [byWindow, ["window_id": other.windowID]])
             XCTAssertEqual(batch.map(\.state), ["away", nil])
             XCTAssertEqual(batch.map(\.error), [nil, "not_displayed"], "The second selector is not stale")
-            await close(reader)
-            withExtendedLifetime(readerNative) {}
+            await close(other)
 
             let again = try await send("here", [bySession])
             XCTAssertEqual(again.map(\.state), ["here"])
@@ -5154,13 +5148,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await assertResolveRefused(fixture, .windowToolsDisabled)
             try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
             first.mcpServer.updateWindowToolsEnabled(true)
+            await close(first)
 
             let second = try await openWindow(fixture, toolsEnabled: false)
+            XCTAssertFalse(second.agentModeViewModel.runtimeHost === host)
             try await assertResolveRefused(fixture, .windowToolsDisabled)
             try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
             second.mcpServer.updateWindowToolsEnabled(true)
-            let shownTwice = try await resolveReady(fixture)
-            XCTAssertEqual(shownTwice, target, "A second window on the project does not hide the chat's one writer")
+            let reopened = try await resolveReady(fixture)
+            XCTAssertEqual(reopened, target, "Reopening the project preserves the independent writer")
             await close(second)
 
             let text = "hello from outside"
@@ -5185,6 +5181,12 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(target.workspaceID, fixture.workspace.id)
 
             // An unrelated workspace window with tools disabled does not block this project.
+            _ = try await openOtherProject(fixture, toolsEnabled: false)
+            let stillReady = try await resolveReady(fixture)
+            XCTAssertEqual(stillReady, target)
+        }
+
+        private func openOtherProject(_ fixture: Fixture, toolsEnabled: Bool = true) async throws -> WindowState {
             let tab = ComposeTabState(name: "Elsewhere")
             var elsewhere = WorkspaceModel(
                 name: "Elsewhere", repoPaths: [],
@@ -5193,19 +5195,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             elsewhere.composeTabs = [tab]
             elsewhere.activeComposeTabID = tab.id
             try await create(elsewhere, in: fixture)
-            _ = try await openWindow(fixture, on: elsewhere, toolsEnabled: false)
-            let stillReady = try await resolveReady(fixture)
-            XCTAssertEqual(stillReady, target)
+            return try await openWindow(fixture, on: elsewhere, toolsEnabled: toolsEnabled)
         }
 
-        /// The project's other windows never answer for sessions a closed window ran itself.
+        /// Another project's window cannot enable tools for a detached writer.
         func testAnotherWindowNeverTurnsToolsOnForAClosedWindow() async throws {
             let fixture = try await makeFixture()
             let first = try await openWindow(fixture, toolsEnabled: false)
             try await installWaitingSession(fixture, in: first)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
-            let second = try await openWindow(fixture)
+            let second = try await openOtherProject(fixture)
             XCTAssertFalse(second.agentModeViewModel.runtimeHost === fixture.host)
             await close(first)
             try await assertResolveRefused(fixture, .windowToolsDisabled)
