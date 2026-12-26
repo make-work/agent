@@ -433,7 +433,14 @@ extension AgentModeViewModel {
             agentSessionLinkProjectionDidChange()
             guard sessionIndexStore.isOwnerCurrent(owner), runtimeHost === destination,
                   !hasDetachedClosingPresentation, !hasPreparedForWindowClose
-            else { return }
+            else {
+                // Without a chat, this host ends at the next switch. Text that was moved here must be saved by then.
+                if let workspace {
+                    let workflowsByID = Dictionary(uniqueKeysWithValues: workflowStore.allWorkflows.map { ($0.id, $0) })
+                    Task { await destination.w25OpenUnsentText(workspaceID: workspace.id, workflowsByID: workflowsByID) }
+                }
+                return
+            }
         } else {
             completeWorkspaceAdoption(owner)
         }
