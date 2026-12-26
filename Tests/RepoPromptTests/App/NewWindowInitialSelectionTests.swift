@@ -4077,6 +4077,10 @@ import XCTest
                 if rejected {
                     guard case .blocked = result else { return XCTFail("Expected refusal") }
                     XCTAssertEqual(window.abandonedRestoreCount, 1)
+                    let retained = registry.captureCurrentSessionForTesting().windows.filter { $0.workspaceID == Fixture.requestedID }
+                    XCTAssertEqual(retained.map(\.sceneID), [window.sceneID])
+                    XCTAssertEqual(retained.first?.workspaceInstanceNumber, 1)
+
                     let fresh = f.makeWindow(intent: .empty, registry: registry)
                     registry.registerWindowState(fresh)
                     defer { registry.unregisterWindowState(fresh) }
@@ -4088,9 +4092,10 @@ import XCTest
                     let opened = await freshManager.requestWorkspaceSwitch(to: workspace)
                     XCTAssertTrue(opened.didSwitch)
                     let rows = registry.captureCurrentSessionForTesting().windows.filter { $0.workspaceID == Fixture.requestedID }
-                    XCTAssertEqual(rows.count, 2)
-                    XCTAssertEqual(rows.first { $0.sceneID == window.sceneID }?.workspaceInstanceNumber, 1)
-                    XCTAssertEqual(rows.first { $0.sceneID == fresh.sceneID }?.workspaceInstanceNumber, 2)
+                    XCTAssertEqual(rows.map(\.sceneID), [fresh.sceneID], "The live owner supersedes the retained scene")
+                    XCTAssertEqual(rows.first?.workspaceInstanceNumber, 2)
+                    XCTAssertNil(manager.activeWorkspaceID)
+                    XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
                 } else {
                     XCTAssertFalse(window.restoreLifetime.hasAcceptedRestore)
                 }
