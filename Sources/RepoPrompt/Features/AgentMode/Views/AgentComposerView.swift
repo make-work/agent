@@ -475,10 +475,9 @@ struct AgentComposerView: View, Equatable {
             guard let tabID = currentTabID, !isSyncingDraftFromSession, !isTakenInput else { return }
             actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
         }
-        .onChange(of: props.draftReplacementSequence) { _, replacement in
-            guard let tabID = currentTabID, (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < replacement else { return }
-            loadDraftFromSession(for: tabID)
-        }
+        .onChange(of: props.draftReplacementSequence) { _, _ in loadReplacedDraft() }
+        // Two tabs can have the same number.
+        .onChange(of: props.currentTabID) { _, _ in loadReplacedDraft() }
         .onChange(of: props.draftText) { _, text in
             guard !subject.isCurrent, let text, text != localInputText, let tabID = currentTabID else { return }
             loadDraftFromSession(for: tabID)

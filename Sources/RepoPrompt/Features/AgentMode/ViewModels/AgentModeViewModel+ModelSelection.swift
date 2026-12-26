@@ -369,7 +369,8 @@ extension AgentModeViewModel {
         }
     }
 
-    func synchronizeRunPresentationAttachments(previous: [UUID: TabSession]) {
+    /// `showsReturnedText` repeats, for the tab on screen, what came back to its chat before the window was attached.
+    func synchronizeRunPresentationAttachments(previous: [UUID: TabSession], showsReturnedText: Bool = false) {
         w25_syncPresentationWindowState()
         let host = runtimeHost
         let previousObjectIDs = previous.mapValues(ObjectIdentifier.init)
@@ -383,6 +384,9 @@ extension AgentModeViewModel {
             )
             guard let self, runtimeHost === host else { return }
             runPresentationAttachments = updated
+            guard showsReturnedText, let tabID = currentTabID, let event = await host.w25UnseenReturn(tabID: tabID),
+                  runtimeHost === host, currentTabID == tabID else { return }
+            publishDraftRestoration(event)
         }
     }
 

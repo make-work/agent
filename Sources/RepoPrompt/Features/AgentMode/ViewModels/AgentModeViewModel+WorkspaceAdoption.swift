@@ -252,7 +252,8 @@ extension AgentModeViewModel {
                 removePendingUIRefresh(for: tabID)
             }
             guard let teardown = await outgoing.w25_teardownLegacyScopeForWorkspaceSwitch(
-                preservesDrafts: preservesDrafts,
+                // A new window is typed into before its first host is there. That text moves with the switch.
+                preservesDrafts: preservesDrafts || destination != nil,
                 currentWorkspaceTabIDs: currentWorkspaceTabIDs,
                 boundSessionIDsByTabID: boundSessionIDsByTabID,
                 approvalStore: applyEditsApprovalStore,
@@ -269,7 +270,7 @@ extension AgentModeViewModel {
                 return
             }
             boundSessionIDsToRelease = teardown.boundSessionIDsToRelease
-            tabDraftText = teardown.retryDraftsByTabID
+            tabDraftText = preservesDrafts ? teardown.retryDraftsByTabID : [:]
             w25_clearSessionMirrorsOnly()
         }
         #if DEBUG
@@ -284,14 +285,17 @@ extension AgentModeViewModel {
             )
             let clearStateStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
-        func retryDraftTexts() -> [UUID: String] {
-            guard preservesDrafts, let workspace else { return [:] }
+        func draftTextsToMove() -> [UUID: String] {
+            guard let workspace else { return [:] }
             // Only move drafts for tabs still owned by this workspace. Capture after any
             // suspension during preparation so edits made while Retry runs are included.
             let current = workspaceManager?.activeWorkspace ?? workspace
             return Dictionary(uniqueKeysWithValues: current.composeTabs.compactMap { tab in
+                // Without a retry, only what was typed here before this workspace's own chats arrived.
+                guard preservesDrafts || outgoing.w25_liveSession(for: tab.id) == nil else { return nil }
                 let cached = outgoing.w25CachedDraftText(for: tab.id)
                 if !cached.isEmpty { return (tab.id, cached) }
+                guard preservesDrafts else { return nil }
                 let text = w25_liveTabSnapshot(for: tab.id)?.draftText ?? tabDraftText[tab.id]?.text
                 return text.flatMap { $0.isEmpty ? nil : (tab.id, $0) }
             })
@@ -380,24 +384,50 @@ extension AgentModeViewModel {
                 }
             #endif
             await w25_drainPendingDraftWrites()
-            let retryDraftsToMove = destination !== outgoing ? retryDraftTexts() : [:]
+            let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
-                retryDraftsByTabID: retryDraftsToMove,
+                movedDrafts: movedDrafts,
                 owner: owner,
                 sessionIndexStore: sessionIndexStore,
                 inputs: w25_captureWorkspaceInputs(),
                 callbacks: w25_makeHostPresentationCallbacks(for: destination)
             )
+            let typedDrafts = movedDrafts == nil ? [:] : draftTextsToMove()
             workspaceHostBinding.host = destination
             w25_applyBootstrapSnapshot(adoptedSnapshot)
+            if let movedDrafts {
+                let tabIDs = Set(movedDrafts.keys).union(typedDrafts.keys)
+                for tabID in tabIDs {
+                    let moved = movedDrafts[tabID] ?? "", typed = typedDrafts[tabID] ?? ""
+                    guard typed != moved else { continue }
+                    let draft = destination.w25CachedDraftState(for: tabID)
+                    storeDraftText(
+                        for: tabID, AgentSessionRuntimeHost.w25ReplacingMovedText(moved, with: typed, in: draft.snapshot.text),
+                        acknowledgingThrough: draft.replacementSequence
+                    )
+                }
+                // A copy left behind would come back as a new draft on the next switch.
+                if !tabIDs.isEmpty {
+                    outgoing.w25EnqueueDraftOp { host in
+                        for tabID in tabIDs where host.scope.sessions[tabID] == nil {
+                            host.scope.drafts.store(tabID: tabID, text: "")
+                        }
+                    }
+                }
+            }
             if destination !== outgoing {
                 providerSwitchPreview = nil
                 providerSwitchBackgroundOutcome = nil
             }
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)
-            synchronizeRunPresentationAttachments(previous: [:])
+            synchronizeRunPresentationAttachments(previous: [:], showsReturnedText: true)
             completeWorkspaceAdoption(owner)
+            if !isActiveUISyncSuppressed {
+                // Until the editor has loaded again, what is typed into it is refused.
+                syncComposerUIState()
+                ui.composer.screenUpdates.redrawNow(ui.composer.objectWillChange)
+            }
             agentSessionLinkProjectionDidChange()
             guard sessionIndexStore.isOwnerCurrent(owner), runtimeHost === destination,
                   !hasDetachedClosingPresentation, !hasPreparedForWindowClose
