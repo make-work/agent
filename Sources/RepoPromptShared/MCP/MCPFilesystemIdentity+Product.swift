@@ -292,14 +292,6 @@ public extension MCPFilesystemIdentity {
         }
     }
 
-    /// The ownership marker also identifies older installations for removal.
-    var claudeWrapperLabel: String {
-        switch product {
-        case .repoPromptCE: "claude-rpce"
-        case .minibrainAgent: claudeWrapperCommandName
-        }
-    }
-
     /// Only products that offer installation stage a wrapper script.
     var claudeWrapperInstallPrefix: String? {
         switch product {

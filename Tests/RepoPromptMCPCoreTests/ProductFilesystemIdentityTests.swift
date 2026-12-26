@@ -43,7 +43,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.routingStateFileName, "mcp-routing.json", "mcp-routing_debug.json"),
             (\.userSpaceCLIFileName, "repoprompt_ce_cli", "repoprompt_ce_cli_debug"),
             (\.pathCLICommandName, "rpce-cli", "rpce-cli-debug"),
-            (\.claudeWrapperCommandName, "claude-rpce", "claude-rpce-debug"),
             (\.preferencesDomain, "com.pvncher.repoprompt.ce", "com.repoprompt.ce.debug"),
             (\.savedPromptsRelativePath, "com.pvncher.repoprompt", "RepoPrompt CE Debug/SavedPrompts"),
             (\.userDataBackupDirectoryName, "RepoPrompt-Backup", "RepoPrompt-Debug-Backup"),
@@ -54,6 +53,8 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             XCTAssertEqual(release[keyPath: row.name], row.release)
             XCTAssertEqual(debug[keyPath: row.name], row.debug)
         }
+        XCTAssertEqual(release.claudeWrapperCommandName, "claude-rpce")
+        XCTAssertEqual(debug.claudeWrapperCommandName, "claude-rpce-debug")
         XCTAssertEqual(release.claudeWrapperInstallPrefix, "claude-rp-")
         XCTAssertEqual(debug.claudeWrapperInstallPrefix, "claude-rp-")
         XCTAssertFalse(release.isolatesState)
@@ -76,7 +77,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.mcpToolNamespace, "mcp__RepoPromptCE"),
             (\.cursorInstallName, "RepoPrompt"),
             (\.cliClientNamePrefix, "RepoPrompt CLI"),
-            (\.claudeWrapperLabel, "claude-rpce"),
             (\.documentedCLICommandName, "rpce-cli"),
             (\.workflowCommandPrefix, "rp-"),
             (\.managedSkillKeyPrefix, "repoprompt_"),
@@ -185,6 +185,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             XCTAssertEqual(minibrainDebug[keyPath: row.name], row.debug)
         }
         for identity in [minibrain, minibrainDebug] {
+            XCTAssertNil(identity.claudeWrapperCommandName)
             XCTAssertNil(identity.claudeWrapperInstallPrefix)
             XCTAssertTrue(identity.isolatesState)
             XCTAssertTrue(identity.grantsOverseerFullAccessByDefault)

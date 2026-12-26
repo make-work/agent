@@ -63,8 +63,10 @@ final class ProductManagedCLIPathTests: XCTestCase {
 
     func testWrapperOwnership() throws {
         let marker = "# claude-rpce: Claude Code wrapper configured for RepoPrompt CE"
-        XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarker(for: .repoPromptCE(.release)), marker)
-        XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarker(for: .repoPromptCE(.debug)), marker)
+        XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarkers(for: .repoPromptCE(.release)).first, marker)
+        XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarkers(for: .repoPromptCE(.debug)).first, marker)
+        XCTAssertTrue(ManagedCLIPathPolicy.claudeWrapperMarkers(for: .minibrainAgent(.release)).isEmpty)
+        XCTAssertTrue(ManagedCLIPathPolicy.claudeWrapperMarkers(for: .minibrainAgent(.debug)).isEmpty)
 
         let current = "#!/bin/sh\n\(marker)\nexec claude\n"
         XCTAssertEqual(try classifyWrapper(current, expected: current), .managedCurrent)
@@ -155,18 +157,6 @@ final class ProductManagedCLIPathTests: XCTestCase {
         try Data().write(to: URL(fileURLWithPath: own))
         XCTAssertFalse(try moved(own))
         XCTAssertFalse(ManagedCLIPathPolicy.isLinkToMovedApp(at: own, identity: .minibrainAgent(.release)), "A file is not a link")
-    }
-
-    func testMinibrainOwnsOnlyItsOwnWrapper() {
-        let marker = "# claude-minibrain-agent: Claude Code wrapper configured for Minibrain Agent"
-        XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarker(for: .minibrainAgent(.release)), marker)
-        XCTAssertTrue(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(marker)\n", identity: .minibrainAgent(.release)))
-        XCTAssertFalse(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(marker)\n", identity: .minibrainAgent(.debug)))
-        let ce = ManagedCLIPathPolicy.claudeWrapperMarker(for: .repoPromptCE(.release))
-        for foreign in [ce] + ManagedCLIPathPolicy.legacyClaudeWrapperMarkers(for: .repoPromptCE(.release)) {
-            XCTAssertFalse(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(foreign)\n", identity: .minibrainAgent(.release)), foreign)
-        }
-        XCTAssertFalse(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(marker)\n", identity: .repoPromptCE(.release)))
     }
 
     private func link(to destination: String) throws -> String {

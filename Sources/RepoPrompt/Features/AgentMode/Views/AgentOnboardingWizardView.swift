@@ -805,8 +805,8 @@ private struct MCPSetupStepView: View {
                     Menu {
                         Button("Install \(MCPIntegrationHelper.cliCommandName)") { viewModel.installCLI() }
                             .disabled(viewModel.cliInstallStatus == .installed)
-                        if CLIPathInstaller.canInstallClaudeRP {
-                            Button("Install \(CLIPathInstaller.claudeRPCommandName)") { viewModel.installClaudeRP() }
+                        if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                            Button("Install \(wrapper)") { viewModel.installClaudeRP() }
                                 .disabled(viewModel.claudeRPInstallStatus == .installed)
                         }
                     } label: {

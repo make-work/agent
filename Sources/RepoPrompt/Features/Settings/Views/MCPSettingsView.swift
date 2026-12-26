@@ -646,18 +646,20 @@ struct MCPSettingsView: View {
                 .font(fontPreset.subHeadlineBoldFont)
 
             cliRow(MCPIntegrationHelper.cliCommandName, status: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
-            if CLIPathInstaller.canInstallClaudeRP {
-                cliRow(CLIPathInstaller.claudeRPCommandName, status: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
-                    .hoverTooltip("Run Claude Code with RepoPrompt's MCP tools")
-            } else if claudeRPInstallStatus == .installed {
-                Button("Uninstall \(CLIPathInstaller.claudeRPCommandName)", action: uninstallClaudeRP)
-                    .buttonStyle(CustomButtonStyle())
+            if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                cliRow(wrapper, status: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
             }
 
-            Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal.")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                    Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal. \(wrapper) is a Claude Code wrapper that uses RepoPrompt's MCP tools.")
+                } else {
+                    Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal.")
+                }
+            }
+            .font(fontPreset.captionFont)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
 
             if let commandProblem {
                 Text(commandProblem)
@@ -672,9 +674,15 @@ struct MCPSettingsView: View {
             }
 
             #if DEBUG
-                Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName).")
-                    .font(fontPreset.captionFont)
-                    .foregroundColor(.orange)
+                Group {
+                    if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                        Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName) and \(wrapper).")
+                    } else {
+                        Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName).")
+                    }
+                }
+                .font(fontPreset.captionFont)
+                .foregroundColor(.orange)
             #endif
         }
     }
@@ -906,11 +914,12 @@ struct MCPSettingsView: View {
     }
 
     private func installClaudeRP() {
+        guard let name = CLIPathInstaller.claudeRPCommandName else { return }
         Task {
             do {
                 try await CLIPathInstaller.installClaudeRP()
                 refreshInstallStatuses()
-                showFeedback("\(CLIPathInstaller.claudeRPCommandName) installed")
+                showFeedback("\(name) installed")
             } catch {
                 showFeedback("Install failed: \(error.localizedDescription)", isError: true)
             }
@@ -918,11 +927,12 @@ struct MCPSettingsView: View {
     }
 
     private func uninstallClaudeRP() {
+        guard let name = CLIPathInstaller.claudeRPCommandName else { return }
         Task {
             do {
                 try await CLIPathInstaller.uninstallClaudeRP()
                 refreshInstallStatuses()
-                showFeedback("\(CLIPathInstaller.claudeRPCommandName) removed")
+                showFeedback("\(name) removed")
             } catch {
                 showFeedback("Uninstall failed: \(error.localizedDescription)", isError: true)
             }

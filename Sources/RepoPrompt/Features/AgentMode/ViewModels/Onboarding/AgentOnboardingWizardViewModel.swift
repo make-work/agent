@@ -381,9 +381,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     func refreshInstallStatuses() {
         cliInstallStatus = MCPIntegrationHelper.cliPathInstallStatus()
-        if CLIPathInstaller.canInstallClaudeRP {
-            claudeRPInstallStatus = CLIPathInstaller.checkClaudeRPStatus()
-        }
+        claudeRPInstallStatus = CLIPathInstaller.checkClaudeRPStatus()
     }
 
     func installMCPServer(in client: String) {
@@ -444,11 +442,12 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     }
 
     func installClaudeRP() {
+        guard let name = CLIPathInstaller.claudeRPCommandName else { return }
         Task {
             do {
                 try await CLIPathInstaller.installClaudeRP()
                 refreshInstallStatuses()
-                showInstallFeedback("\(CLIPathInstaller.claudeRPCommandName) installed")
+                showInstallFeedback("\(name) installed")
             } catch {
                 showInstallFeedback("Install failed: \(error.localizedDescription)", isError: true)
             }

@@ -430,13 +430,13 @@ class OwnerParityTests(unittest.TestCase):
         """Everything another process or product can look up differs across all four builds."""
         builds = [(product, flavor) for product in ("repoPromptCE", "minibrainAgent") for flavor in ("debug", "release")]
         for name in ("preferencesDomain", "launchBundleIdentifier", "bootstrapSocketName", "externalEventsDirectoryName", "killSignalsDirectoryName",
-                     "applicationStateDirectoryName", "userSpaceCLIFileName", "pathCLICommandName", "claudeWrapperCommandName", "overseerProfileName",
+                     "applicationStateDirectoryName", "userSpaceCLIFileName", "pathCLICommandName", "overseerProfileName",
                      "userDataBackupDirectoryName", "codexStateRelativePath", "appExecutableName", "savedPromptsRelativePath"):
             with self.subTest(name=name):
                 self.assertEqual(len({self.owner(name, *build) for build in builds}), 4)
         # RepoPrompt CE's two flavors share these today; neither Minibrain flavor may.
         for name in ("socketDirectoryName", "applicationSupportDirectoryName", "userSpaceCLIDirectoryName", "deviceIdentityRelativePath", "debugSeedLockFileName",
-                     "debugRecoveryDirectoryName", "mcpServerName", "grokRuntimeServerName", "cursorInstallName", "cliClientNamePrefix", "claudeWrapperLabel",
+                     "debugRecoveryDirectoryName", "mcpServerName", "grokRuntimeServerName", "cursorInstallName", "cliClientNamePrefix",
                      "workflowCommandPrefix", "managedSkillKeyPrefix", "openCodeModePrefix", "providerScratchDirectoryPrefix", "discoveryScratchDirectoryName",
                      "headlessChildDirectoryPrefix", "headlessReadSlotDirectoryName", "socketOwnershipRecordPrefix", "urlScheme", "notificationIdentifierPrefix",
                      "fontScaleNotificationName", "logSubsystem", "spotlightItemPrefix", "worktreeContainerDirectoryName", "worktreeNamePrefix",
