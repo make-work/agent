@@ -22,10 +22,14 @@ final class FileSystemLivenessCorrectionTests: XCTestCase {
             subscription.continuation.finish()
         }
         var delivered: [FileSystemDelta] = []
-        for await event in skills { delivered.append(event.delta) }
+        for await event in skills {
+            delivered.append(event.delta)
+        }
         XCTAssertEqual(delivered, [.fileAdded(".agents/skills/fixture/SKILL.md")])
         var unfilteredCount = 0
-        for await _ in all { unfilteredCount += 1 }
+        for await _ in all {
+            unfilteredCount += 1
+        }
         XCTAssertEqual(unfilteredCount, 101)
     }
 

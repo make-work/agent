@@ -66,7 +66,7 @@ final class AppDomainRuntimeComposition: Sendable {
     @MainActor private var workspaceRuntimeRegistriesByRuntimeID: [UUID: WorkspaceRuntimeRegistry] = [:]
     @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
-    /// Compare-only record of saved session placements. Nothing may route or link through it.
+    // Compare-only record of saved session placements. Nothing may route or link through it.
     #if DEBUG
         @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
     #endif

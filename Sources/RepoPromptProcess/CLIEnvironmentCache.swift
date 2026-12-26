@@ -422,7 +422,9 @@ private extension DispatchGroup {
         let (events, completion) = AsyncStream<Void>.makeStream()
         notify(queue: .global()) { completion.yield(()) }
         DispatchQueue.global().asyncAfter(deadline: deadline) { completion.finish() }
-        for await _ in events { return !Task.isCancelled }
+        for await _ in events {
+            return !Task.isCancelled
+        }
         return false
     }
 }

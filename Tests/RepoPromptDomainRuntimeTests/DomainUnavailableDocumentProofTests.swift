@@ -232,14 +232,14 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
         dirty["dirtyRevision"] = 1
         var unequal = revisions
         unequal["workingRevision"] = try XCTUnwrap(revisions["savedRevision"] as? Int) + 1
-        let changes: [(String, Any)] = [
+        let changes: [(String, Any)] = try [
             ("workingDocument", document.documentBytes.base64EncodedString()),
             ("pendingSave", ["operationID": UUID().uuidString, "documentDigest": document.contentDigest]),
             ("revisions", dirty),
             ("revisions", unequal),
             ("version", 2),
             ("workspaceID", UUID().uuidString),
-            ("fileURL", try fixture.document().fileURL.absoluteString)
+            ("fileURL", fixture.document().fileURL.absoluteString)
         ]
         for (key, value) in changes {
             var changed = clean
@@ -453,9 +453,17 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
 private struct ProofFixture {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("Proof Tests-\(UUID())", isDirectory: true)
     let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 0, mode: .app, createdAt: Date())
-    var storage: URL { root.appendingPathComponent("storage", isDirectory: true) }
-    var runtime: URL { storage.appendingPathComponent(DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "proof")) }
-    var catalog: URL { runtime.appendingPathComponent("workspace-catalog.json") }
+    var storage: URL {
+        root.appendingPathComponent("storage", isDirectory: true)
+    }
+
+    var runtime: URL {
+        storage.appendingPathComponent(DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "proof"))
+    }
+
+    var catalog: URL {
+        runtime.appendingPathComponent("workspace-catalog.json")
+    }
 
     func journal(_ document: DomainWorkspaceDocument) -> URL {
         runtime.appendingPathComponent("working-journals/\(document.workspaceID.uuidString).json")

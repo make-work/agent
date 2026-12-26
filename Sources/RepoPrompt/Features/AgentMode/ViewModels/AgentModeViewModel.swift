@@ -1091,12 +1091,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return try body()
     }
 
-    /// Last `AgentSessionRunState` the sidebar attention system observed for
-    /// each tab. Used to detect *transitions* (not steady-state) so we only
-    /// raise an unseen badge when the run state actually moves into a
-    /// user-relevant terminal/waiting state in the background. Seeding on
-    /// first observation prevents persisted restored sessions from showing
-    /// spurious attention badges on launch. Ephemeral, per VM instance.
+    // Last `AgentSessionRunState` the sidebar attention system observed for
+    // each tab. Used to detect *transitions* (not steady-state) so we only
+    // raise an unseen badge when the run state actually moves into a
+    // user-relevant terminal/waiting state in the background. Seeding on
+    // first observation prevents persisted restored sessions from showing
+    // spurious attention badges on launch. Ephemeral, per VM instance.
     #if DEBUG
         var test_sidebarWriterLookups = 0
     #endif

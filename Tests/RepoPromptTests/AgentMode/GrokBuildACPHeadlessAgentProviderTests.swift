@@ -265,11 +265,11 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
             ["result": ["_meta": ["model": ["Ok": base]]], "error": refusal],
             ["result": ["_meta": ["modelState": ["currentModelId": base, "availableModels": [entry, entry]]]]]
         ]
-        let provider = EnvForwardingGrokProvider(
+        let provider = try EnvForwardingGrokProvider(
             config: .init(commandName: harness.scriptPath, additionalPathHints: [], includeRepoPromptMCPServer: false),
             extraEnvironment: [
                 "ACP_RECORD_PATH": harness.recordURL.path,
-                "ACP_SELECTION_REPLIES": String(decoding: try JSONSerialization.data(withJSONObject: replies), as: UTF8.self)
+                "ACP_SELECTION_REPLIES": String(decoding: JSONSerialization.data(withJSONObject: replies), as: UTF8.self)
             ]
         )
         let request = ACPRunRequest(

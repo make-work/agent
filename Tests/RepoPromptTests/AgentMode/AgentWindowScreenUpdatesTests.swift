@@ -864,7 +864,9 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertTrue(model.workspaceSaveFlushTasks.isEmpty)
         listener.listener(active)
         XCTAssertEqual(model.workspaceSaveFlushTasks.count, 1)
-        for task in model.workspaceSaveFlushTasks.values { await task.value }
+        for task in model.workspaceSaveFlushTasks.values {
+            await task.value
+        }
     }
 
     func testWorkspaceFlushCapturesOnlyTheCurrentWorkspaceAndTab() async throws {

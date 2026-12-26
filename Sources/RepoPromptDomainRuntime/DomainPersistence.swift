@@ -1116,8 +1116,8 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
-    // Another runtime can change membership while this authority's snapshot is still cached.
-    // Match both the revision and the registered URLs, including legacy profiles at revision zero.
+    /// Another runtime can change membership while this authority's snapshot is still cached.
+    /// Match both the revision and the registered URLs, including legacy profiles at revision zero.
     private func catalogMatches(revision: UInt64, registrations: [UUID: URL]) throws -> Bool {
         try validateMetadata(catalogURL)
         var info = stat()

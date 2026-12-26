@@ -84,11 +84,11 @@ actor AgentsMapLiveStateProjection {
         let agentKind: String
         let agentModel: String
         let agentReasoningEffort: String?
-        var settled: Bool? = nil
-        var lastOutcome: String? = nil
-        var settledAt: String? = nil
-        // Distinguish two turns ending inside one debounce interval. Never serialized.
-        var terminalID: UUID? = nil
+        var settled: Bool?
+        var lastOutcome: String?
+        var settledAt: String?
+        /// Distinguish two turns ending inside one debounce interval. Never serialized.
+        var terminalID: UUID?
 
         private enum CodingKeys: String, CodingKey {
             case workspaceID = "workspace_id"

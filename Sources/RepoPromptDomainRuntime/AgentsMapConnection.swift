@@ -11,7 +11,7 @@ package actor AgentsMapConnection {
         locations.applicationSupportRoot.appendingPathComponent(recordFileName, isDirectory: false)
     }
 
-    package enum State: Equatable, Sendable {
+    package enum State: Equatable {
         case notConnected
         case connected(tokenID: String, at: Date)
         case unreadable
@@ -34,9 +34,17 @@ package actor AgentsMapConnection {
 
         private struct AnyKey: CodingKey {
             let stringValue: String
-            var intValue: Int? { nil }
-            init(stringValue: String) { self.stringValue = stringValue }
-            init?(intValue _: Int) { nil }
+            var intValue: Int? {
+                nil
+            }
+
+            init(stringValue: String) {
+                self.stringValue = stringValue
+            }
+
+            init?(intValue _: Int) {
+                nil
+            }
         }
 
         init(version: Int, tokenSHA256: String, connectedAt: String) {
@@ -194,7 +202,7 @@ package actor AgentsMapConnection {
         lowercaseHex(digest.prefix(tokenIDPrefixByteCount))
     }
 
-    private static func lowercaseHex<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
+    private static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
         let alphabet: [UInt8] = Array("0123456789abcdef".utf8)
         var out: [UInt8] = []
         out.reserveCapacity(bytes.underestimatedCount * 2)

@@ -5197,7 +5197,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         func testDashboardSharesReadsAcrossWindowsAndKeepsOnlyNewestChange() async {
             func exercise(_ service: isolated MCPService) async {
                 let windows = (0 ..< 35).map { _ in service.subscribeToDashboardUpdates() }
-                for _ in 0 ..< 100 { service.notifyDashboardUpdate() }
+                for _ in 0 ..< 100 {
+                    service.notifyDashboardUpdate()
+                }
                 let initial = await service.dashboardReadCountForTesting()
                 XCTAssertEqual(initial, 1)
                 for index in 1 ... 2 {

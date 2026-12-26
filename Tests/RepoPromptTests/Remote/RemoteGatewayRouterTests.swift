@@ -1279,7 +1279,7 @@ final class RemoteIrohSecurityTests: XCTestCase {
         await gateway.test_publishLiveStateChanges()
         XCTAssertEqual(agent.sessionIndexStore.sessionIndexRevision, revision)
         let retry = await gateway.test_replayEvents(after: first.last?.sequence ?? 0)
-        XCTAssertEqual(retry.filter { $0.type == .transcriptItemsAppended && $0.sessionID == entry.id }.count, 1)
+        XCTAssertEqual(retry.count(where: { $0.type == .transcriptItemsAppended && $0.sessionID == entry.id }), 1)
     }
 
     func testChangeDuringActiveRunIsPublished() async throws {
