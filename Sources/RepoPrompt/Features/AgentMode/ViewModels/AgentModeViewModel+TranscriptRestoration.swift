@@ -1156,13 +1156,12 @@ extension AgentModeViewModel {
             hasPendingQuestionUI,
             isCompressedHistoryRevealed,
             initialPerformanceSnapshot
-        ) = beginResult.status,
-            routeActivationIsCurrent(),
-            await visitIsCurrent(),
-            sessions[tabID] === session
-        else { return .blockedByActiveDifferentSession }
+        ) = beginResult.status else { return .blockedByActiveDifferentSession }
 
         func executeTransition() async -> AgentRouteSessionActivationResult {
+            guard routeActivationIsCurrent(), await visitIsCurrent(), sessions[tabID] === session else {
+                return .blockedByActiveDifferentSession
+            }
             let hydrationRequest = AgentSessionHydrationRequest(
                 workspace: workspace,
                 tabID: tabID,
