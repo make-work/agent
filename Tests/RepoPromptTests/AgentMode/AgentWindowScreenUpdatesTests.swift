@@ -169,6 +169,50 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertNil(vm.sessions[other.tabID])
     }
 
+    func testRetiredSessionRefreshCannotRestoreMembershipOrDisplaceReplacement() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let tabID = fixture.tabID
+        let retired = try XCTUnwrap(vm.sessions[tabID])
+        await AgentSessionActor.run {
+            retired.pendingTaggedFileAttachments = [.init(relativePath: "old", displayName: "Retired")]
+        }
+        vm.removeRuntimeSession(tabID: tabID)
+        await vm.w25_sessionMutationTailTask?.value
+
+        /// Resume a run-state refresh captured before removal, then deliver the queued notifications.
+        func deliverLateRefresh() async {
+            let late = await host.w25PrepareUpdateBindingsSnapshot(
+                session: retired, rebuildsTranscript: true, currentTabID: tabID, allowHeadlessFallback: false,
+                currentPresentationTabID: tabID, hasWorkspaceManager: true, activeSessionIDForTab: nil,
+                revision: vm.activeTranscriptPresentation.revision, restorationStore: vm.transcriptRestoration,
+                includeDebugSummary: false
+            )
+            XCTAssertFalse(vm.cacheCurrentBindings(late))
+            vm.w25_applySessionSnapshotChange(tabID: tabID)
+            vm.w25_applyAllTabSessionSnapshots()
+        }
+        await deliverLateRefresh()
+        XCTAssertNil(host.w25_liveSession(for: tabID))
+        XCTAssertNil(host.w25_cachedTabSnapshot(for: tabID))
+        XCTAssertNil(vm.sessions[tabID])
+        XCTAssertNil(vm.w25_tabSessionSnapshotsByTabID[tabID])
+
+        try await loadChat(tabID: tabID, in: vm)
+        let replacement = try XCTUnwrap(vm.sessions[tabID])
+        XCTAssertFalse(replacement === retired)
+        await vm.w25_testAppendMockTranscriptMessage(tabID: tabID, role: .user, text: "Replacement")
+        await finishRebuild(of: tabID, in: vm)
+        await deliverLateRefresh()
+        XCTAssertTrue(host.w25_liveSession(for: tabID) === replacement)
+        XCTAssertTrue(vm.sessions[tabID] === replacement)
+        XCTAssertEqual(vm.w25_tabSessionSnapshotsByTabID[tabID]?.sessionObjectID, ObjectIdentifier(replacement))
+        let visible = await vm.fetchVisibleTabPresentationSnapshot(for: tabID)
+        XCTAssertEqual(visible?.presentation.visibleRows.last?.text, "Replacement")
+        XCTAssertEqual(fixture.lastRowText, "Replacement")
+    }
+
     func testClosedTabRejectsLateTranscriptEvenAfterTabIDIsReused() async throws {
         let fixture = try await makeFixture()
         let vm = fixture.viewModel

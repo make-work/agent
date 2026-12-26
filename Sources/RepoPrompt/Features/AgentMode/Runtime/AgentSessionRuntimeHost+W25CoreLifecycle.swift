@@ -764,6 +764,8 @@ extension AgentSessionRuntimeHost {
 
     func w25_refreshSnapshotCache(for session: AgentTabSession) {
         let tabID = session.tabID
+        // A queued refresh can outlive its session. Only scope changes remove cached membership.
+        guard scope.sessions[tabID] === session else { return }
         let snapshot = w25_makeTabSessionSnapshot(session)
         let interaction = w25_makeTabInteractionSnapshot(session)
         let payloads = session.ephemeralToolResultPayloadByItemID
