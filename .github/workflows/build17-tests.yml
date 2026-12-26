@@ -1,8 +1,8 @@
-name: Compare session creation and discard on Builds 82 and 81
+name: Repeat handover test class on Build 82
 
 on:
   push:
-    branches: ['ci/build17-b82-repeat-fixed']
+    branches: ['ci/build17-b82-class-repeat']
 
 permissions:
   contents: read
@@ -15,14 +15,17 @@ env:
 
 jobs:
   repeat:
-    name: Build ${{ matrix.build }} session creation and discard
+    name: ${{ matrix.mode }}
     runs-on: macos-26
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         include:
-          - build: 82
+          - mode: idle
+            run: 51995229044
+            revision: 0bfedfe6bd240a4bbf9122697d3c8f69ffe339ba
+          - mode: loaded
             run: 51995229044
             revision: 0bfedfe6bd240a4bbf9122697d3c8f69ffe339ba
     steps:
@@ -35,9 +38,9 @@ jobs:
           name: build-minibrain
           run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
-      - name: Run 40 isolated repetitions idle and 40 under CPU load
+      - name: Run 15 isolated full-class passes
         env:
-          BUILD: ${{ matrix.build }}
+          MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
           tar -xzf products.tgz
@@ -45,42 +48,40 @@ jobs:
           mkdir -p .build/modularization
           mv tests.txt .build/modularization/ci-test-list.txt
           python3 - <<'PY'
-          import json, os, re, shutil, subprocess, sys, tempfile, time
+          import os, re, shutil, subprocess, sys, tempfile, time
           from pathlib import Path
 
           sys.path.insert(0, 'Scripts')
           import ci_app_test_runner as runner
           from modularization_ci_artifact import ROOT, product_directory
 
-          build = os.environ['BUILD']
-          handoff = 'RepoPromptTests.AgentSessionLinkHandoffInheritanceTests/'
-          requested = [
-              handoff + 'testMalformedSwitchCarrierStillPermitsDirectClaimedDiscardWithoutSourceOrReset',
-              handoff + 'testDirectBannerDiscardPresentsOwnedSaveFailuresWithoutChangingRecoveryPolicy',
-              handoff + 'testSwitchSourceGenerationUsesOrdinaryUnauthoredTurnWithoutConsumingComposer',
-              'RepoPromptTests.SessionAdminInventoryReadTests/testHumanSessionCreationAndExistingSendLeaveRegularPresentationUnchanged',
-              'RepoPromptDomainRuntimeTests.DomainAgentSessionLinkAuthorityTests/testBoundedWorkAt73PeersAndTenThousandUnrelatedPairs',
-              'RepoPromptTests.AgentWindowScreenUpdatesTests/testRowsRebuiltWhileTextStreamsWaitUntilTheWindowComesToTheFrontOrTheTurnEnds',
-          ]
+          mode = os.environ['MODE']
+          class_name = 'RepoPromptTests.AgentSessionLinkHandoffInheritanceTests'
+          suite = class_name
+          out = Path('repeat')
+          out.mkdir()
           listing = set(Path('.build/modularization/ci-test-list.txt').read_text().splitlines())
-          absent = [test for test in requested if test not in listing]
-          expected = [test for test in requested if test in listing]
-          assert expected, absent
-          suite = ','.join(expected)
+          expected = sorted(test for test in listing if test.startswith(class_name + '/'))
+          if not expected:
+              message = f'No tests found for {class_name} in the saved build listing'
+              (out / 'summary.txt').write_text(message + '\n')
+              print(message, flush=True)
+              sys.exit(1)
+          methods = {test: test.rsplit('/', 1)[1] for test in expected}
           bundles = runner.resolve_bundle_selection(
               swift_binary='swift', cwd=None, suites=[suite], prebuilt_bin_path=product_directory(ROOT))
           command = runner.command_for_suite(suite, swift_binary='swift', bundle_selection=bundles)
           assert command[-3:-1] == ('-XCTest', suite), command
           print(*command, flush=True)
-          out = Path('repeat')
-          out.mkdir()
           dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
-          case = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          case_pattern = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          error_pattern = re.compile(r":\d+: error:")
           cores = os.cpu_count() or 1
+          pass_timeout = 900
 
-          def attempt(mode, number):
+          def attempt(number):
               log = out / f'{mode}-{number:02}.log'
-              domain = f'com.repoprompt.ce.test-sandbox.repeat.{build}.{mode}.{number}'
+              domain = f'com.repoprompt.ce.test-sandbox.repeat.class.{mode}.{number}'
               workers = []
               home = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
               try:
@@ -94,10 +95,10 @@ jobs:
                   with log.open('wb') as output:
                       try:
                           code = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT,
-                                                timeout=120).returncode
+                                                timeout=pass_timeout).returncode
                       except subprocess.TimeoutExpired:
                           code = 124
-                          output.write(b'\nSuite exceeded 120 seconds\n')
+                          output.write(f'\nPass exceeded {pass_timeout} seconds\n'.encode())
                   elapsed = round(time.monotonic() - start, 3)
               finally:
                   for worker in workers:
@@ -108,47 +109,62 @@ jobs:
                   shutil.rmtree(home, ignore_errors=True)
               text = log.read_text(errors='replace')
               cases = {f'{cls}/{name}': (status, float(seconds))
-                       for cls, name, status, seconds in case.findall(text)}
+                       for cls, name, status, seconds in case_pattern.findall(text)}
               missing = sorted(set(expected) - cases.keys())
-              passed = code == 0 and not missing and all(s == 'passed' for s, _ in cases.values())
-              assertions = [line for line in text.splitlines() if re.search(r'error:|XCTAssert|XCTFail|failed -', line)]
+              not_passed = sorted(name for name, (status, _) in cases.items() if status != 'passed')
+              errors = [line.strip() for line in text.splitlines() if error_pattern.search(line)]
+              errors_by_test = {}
+              for line in errors:
+                  for test, method in methods.items():
+                      if test not in errors_by_test and re.search(rf"\b{re.escape(method)}\b", line):
+                          errors_by_test[test] = line
+              passed = code == 0 and not missing and not not_passed
               print(f'{log.name}: exit {code}, {len(cases)}/{len(expected)} results, {elapsed}s', flush=True)
-              return dict(run=number, log=log.name, code=code, seconds=elapsed, passed=passed, cases=cases,
-                          missing=missing, assertions=[] if passed else assertions)
+              return dict(run=number, log=log.name, code=code, seconds=elapsed, passed=passed,
+                          cases=cases, missing=missing, not_passed=not_passed,
+                          errors_by_test=errors_by_test, first_error=errors[0] if errors else None)
 
-          def counts(times, passed, missing):
-              return dict(runs=len(times), passed=passed, failed=len(times)-passed,
-                          missing=missing, longest=max(times, default=0))
-
-          def describe(stats):
-              return '{runs} runs, {passed} passed, {failed} failed, {missing} missing, longest {longest}s'.format(**stats)
-
-          summary = [f'Build {build}, {cores} cores'] + [f'Absent from saved build: {test}' for test in absent]
-          modes = {}
-          for mode in ('idle', 'loaded'):
-              results = [attempt(mode, n) for n in range(1, 41)]
-              stats = counts([r['seconds'] for r in results], sum(r['passed'] for r in results),
-                             sum(bool(r['missing']) for r in results))
-              summary.append(f'\n{mode}: {describe(stats)}')
-              tests = {}
-              for test in expected:
-                  cases = [r['cases'].get(test, ('missing', 0)) for r in results]
-                  states, times = zip(*cases)
-                  tests[test] = counts(times, states.count('passed'), states.count('missing'))
-                  summary.append(f'{test}: {describe(tests[test])}')
-              for r in results:
-                  if not r['passed']:
-                      summary.append(f"{r['log']} exit {r['code']}, missing {r['missing']}")
-                      summary.extend(r['assertions'] or ['No assertion line recorded. See full log.'])
-              modes[mode] = dict(summary=stats, tests=tests, results=results)
-              (out / 'results.json').write_text(json.dumps(dict(build=build, absent=absent, modes=modes), indent=2))
-              (out / 'summary.txt').write_text('\n'.join(summary) + '\n')
-          print('\n'.join(summary))
-          sys.exit(any(m['summary']['failed'] for m in modes.values()) or (build == '82' and bool(absent)))
+          results = [attempt(number) for number in range(1, 16)]
+          passed_passes = sum(1 for result in results if result['passed'])
+          summary = [
+              f'Mode: {mode}',
+              f'Cores: {cores}',
+              f'Tests in {class_name}: {len(expected)}',
+              f'Passes: {len(results)} total, {passed_passes} passed, {len(results) - passed_passes} failed',
+              'Pass results:',
+          ]
+          for result in results:
+              state = 'passed' if result['passed'] else 'failed'
+              missing_note = f', missing {len(result["missing"])}' if result['missing'] else ''
+              summary.append(f"  pass {result['run']:02}: {state}, exit {result['code']}, {len(result['cases'])}/{len(expected)} results, {result['seconds']}s{missing_note}")
+          failing = []
+          for test in expected:
+              statuses = [result['cases'].get(test, ('missing', 0))[0] for result in results]
+              passed_count = statuses.count('passed')
+              if passed_count == len(results):
+                  continue
+              failed_count = statuses.count('failed')
+              skipped_count = statuses.count('skipped')
+              missing_count = statuses.count('missing')
+              first_error = next((result['errors_by_test'][test] for result in results if test in result['errors_by_test']), None)
+              if first_error is None:
+                  first_error = next((result['first_error'] for result in results if not result['passed'] and result['first_error']), None)
+              failing.append((test, failed_count, skipped_count, missing_count, first_error))
+          if failing:
+              summary.append('Failing tests:')
+              for test, failed_count, skipped_count, missing_count, first_error in failing:
+                  summary.append(
+                      f'  {test}: failed {failed_count}/{len(results)} passes, skipped {skipped_count}, missing {missing_count}; '
+                      f'first error: {first_error or "none recorded"}')
+          else:
+              summary.append('Failing tests: none')
+          (out / 'summary.txt').write_text('\n'.join(summary) + '\n')
+          print('\n'.join(summary), flush=True)
+          sys.exit(0 if passed_passes == len(results) and not failing else 1)
           PY
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
-          name: repeat-two-${{ matrix.build }}
+          name: class-repeat-${{ matrix.mode }}
           path: repeat
           retention-days: 7
