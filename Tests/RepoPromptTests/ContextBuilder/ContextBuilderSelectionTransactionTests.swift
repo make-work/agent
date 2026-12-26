@@ -1617,6 +1617,28 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         XCTAssertEqual(result.committedTab?.tab.selection, discoveredSelection)
     }
 
+    func testDiscoveryDetachReportsRefusalForUnmappedConnection() async throws {
+        let fixture = try await makeFixture(name: "unmapped-discovery-detach")
+        defer { fixture.cleanup() }
+        let server = fixture.window.mcpServer
+        let route = server.routeResources
+        let runID = fixture.runID
+        let connectionID = UUID()
+        route.contextBuilderRuns[runID] = WindowContextBuilderDiscoveryRegistration(
+            runID: runID, tabID: fixture.tabID, policyID: nil, allowQuestions: false,
+            questionTimeoutSeconds: 1, viewModel: fixture.window.contextBuilderAgentViewModel,
+            route: route, resources: try XCTUnwrap(server.tabClientResources)
+        )
+        defer { route.contextBuilderRuns.removeValue(forKey: runID) }
+        let close = MCPConnectionCloseContext.cleanupUnspecified
+        let detached = await route.detachDiscoveryRun(runID: runID, connectionID: connectionID, close: close, delivery: nil)
+        XCTAssertEqual(detached, false)
+        let outcome = await server.contextBuilderTeardownPublicationCoordinator.wait(
+            runID: runID, connectionID: connectionID, timeoutSeconds: 1
+        )
+        XCTAssertEqual(outcome, .resolvedWithoutPeerEOFDetachment(reason: close.reason))
+    }
+
     func testOwnedRetryRestoresDetachedSelectionOnRollbackAndCommitsOnlyTheLastChild() async throws {
         try await checkOwnedRetryRollback(detachFirst: true)
     }
