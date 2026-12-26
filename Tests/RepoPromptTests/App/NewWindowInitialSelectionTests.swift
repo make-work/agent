@@ -1302,7 +1302,8 @@ import XCTest
                     let evidence = await AgentSessionCarrierResolver.judge(
                         windows: [first, second], sessionID: sessionID, workspaceID: workspace.id
                     )
-                    return evidence.presenter?.location.window === second
+                    let presenting = await evidence.presenter?.location.window
+                    return presenting === second
                 }
 
                 let url = try XCTUnwrap(URL(
