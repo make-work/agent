@@ -1047,13 +1047,14 @@ extension AgentTranscriptPaneView {
                     }
                 },
                 onSubmit: {
-                    guard let activeSessionID else { return }
+                    guard let activeSessionID,
+                          let shown = interactionUI.pendingAskUser(id: pendingAskUser.id)?.draftsByQuestionID else { return }
                     interactionUI.answerEdits.submit {
                         await host.w25_resolveAskUserResponse(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
                             interactionID: pendingAskUser.interaction.id,
-                            skipAll: false
+                            shown: shown
                         )
                     }
                 },
@@ -1064,7 +1065,7 @@ extension AgentTranscriptPaneView {
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
                             interactionID: pendingAskUser.interaction.id,
-                            skipAll: true
+                            shown: nil
                         )
                     }
                 },

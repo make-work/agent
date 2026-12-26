@@ -388,7 +388,7 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     func resolveAskUserResponse(interactionID: UUID, skipAll: Bool) {
-        guard canInvokeInteraction() else { return }
+        guard canInvokeInteraction(), let pending = shownQuestion(interactionID) else { return }
         let identity = self.identity
         let tabID = self.tabID
         transcript.answerEdits.submit {
@@ -396,7 +396,7 @@ final class AgentWindowSessionProjection: Identifiable {
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
-                skipAll: skipAll
+                shown: skipAll ? nil : pending.draftsByQuestionID
             )
         }
     }

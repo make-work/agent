@@ -425,13 +425,17 @@ extension AgentSessionRuntimeStore {
         return context.command.writer.session.pendingAskUser
     }
 
-    static func w25ResolveAskUserResponse(identity: WriterIdentity, tabID: UUID, interactionID: UUID, skipAll: Bool) async {
-        guard let context = w25AdmitInteractionContext(identity: identity, tabID: tabID) else { return }
-        if skipAll {
-            context.runtime.skipAskUser(command: context.command, interactionID: interactionID)
+    /// `shown` is nil for Skip All. Returns the question if it is still open.
+    static func w25ResolveAskUserResponse(
+        identity: WriterIdentity, tabID: UUID, interactionID: UUID, shown: [String: AgentAskUserDraft]?
+    ) async -> AgentAskUserPendingState? {
+        guard let context = w25AdmitInteractionContext(identity: identity, tabID: tabID) else { return nil }
+        if let shown {
+            context.runtime.submitShownAnswers(shown, command: context.command, interactionID: interactionID)
         } else {
-            _ = try? context.runtime.resolveAskUserResponse(command: context.command, interactionID: interactionID, skipAll: false)
+            context.runtime.skipAskUser(command: context.command, interactionID: interactionID)
         }
+        return context.command.writer.session.pendingAskUser
     }
 
     static func w25NoteAskUserCardActivity(identity: WriterIdentity, tabID: UUID, interactionID: UUID) async {

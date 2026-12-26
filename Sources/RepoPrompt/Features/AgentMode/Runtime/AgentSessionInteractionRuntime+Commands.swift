@@ -133,6 +133,13 @@ extension AgentSessionInteractionRuntime {
         (try? resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: true)) ?? false
     }
 
+    /// A card's Submit, with the answers it shows. The session can hold others, for example after it refused an edit;
+    /// the question then stays open, so the person never submits something they didn't see.
+    func submitShownAnswers(_ shown: [String: AgentAskUserDraft], command: AgentSessionRuntimeStore.Command, interactionID: UUID) {
+        guard command.writer.session.pendingAskUser?.draftsByQuestionID == shown else { return }
+        _ = try? resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: false)
+    }
+
     @discardableResult
     func resolveAskUserResponse(command: AgentSessionRuntimeStore.Command, interactionID: UUID, skipAll: Bool) throws -> Bool {
         let session = command.writer.session

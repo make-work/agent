@@ -951,16 +951,18 @@ extension AgentSessionRuntimeHost {
         return command.writer.session.uiPendingAskUser
     }
 
+    /// `shown` is nil for Skip All. Returns the question if it is still open.
     func w25_resolveAskUserResponse(
-        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, skipAll: Bool
-    ) async {
-        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, shown: [String: AgentAskUserDraft]?
+    ) async -> AgentAskUserPendingState? {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return nil }
         let runtime = w25_interactions(approvalStore: approvalStore)
-        if skipAll {
-            runtime.skipAskUser(command: command, interactionID: interactionID)
+        if let shown {
+            runtime.submitShownAnswers(shown, command: command, interactionID: interactionID)
         } else {
-            _ = try? runtime.resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: false)
+            runtime.skipAskUser(command: command, interactionID: interactionID)
         }
+        return command.writer.session.uiPendingAskUser
     }
 
     func w25_noteAskUserCardActivity(

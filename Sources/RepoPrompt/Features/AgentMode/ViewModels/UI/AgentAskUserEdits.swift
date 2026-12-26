@@ -21,11 +21,9 @@ final class AgentAskUserEdits {
         enqueue(send)
     }
 
-    func submit(_ send: @escaping @MainActor () async -> Void) {
-        enqueue {
-            await send()
-            return nil
-        }
+    /// `send` returns the session's own answers if the question is still open.
+    func submit(_ send: @escaping @MainActor () async -> AgentAskUserPendingState?) {
+        enqueue(send)
     }
 
     /// Session state read before it took the newest edit must not undo that edit on the card.

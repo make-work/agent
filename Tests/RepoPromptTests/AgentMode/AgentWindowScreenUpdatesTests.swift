@@ -602,7 +602,10 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(shown(), ["Test", "Review"], "Older session state doesn't undo a newer answer")
 
         await withCheckedContinuation { (submitted: CheckedContinuation<Void, Never>) in
-            store.answerEdits.submit { submitted.resume() }
+            store.answerEdits.submit {
+                submitted.resume()
+                return nil
+            }
         }
         XCTAssertEqual(received, [["Test"], ["Test", "Review"]], "The submission comes after every edit")
 
@@ -611,6 +614,71 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         try await AsyncTestWait.waitUntil("a refused edit gives way to the session's answers") {
             shown() == ["Test", "Review"]
         }
+    }
+
+    func testSubmitAfterARefusedEditAsksAgainInsteadOfSendingTheOlderAnswer() async throws {
+        let fixture = try await makeFixture()
+        let viewModel = fixture.viewModel
+        let session = await viewModel.session(for: fixture.tabID)
+        let rawCommand = try await viewModel.runtimeCommand(sessionID: fixture.endpoint.sessionID)
+        let command = try XCTUnwrap(rawCommand)
+        let rawRuntime = await AgentSessionActor.run { viewModel.test_interactions }
+        let runtime = try XCTUnwrap(rawRuntime)
+        let question = AgentAskUserInteraction(questions: [
+            AgentAskUserQuestion(id: "q", question: "Go on?", options: [.init(label: "Yes"), .init(label: "No")]),
+            AgentAskUserQuestion(id: "when", question: "When?", options: [.init(label: "Now"), .init(label: "Later")])
+        ])
+        let asking = Task { try await runtime.askUser(command: command, interaction: question) }
+        defer { asking.cancel() }
+        let card = fixture.ui.runInteraction
+        try await AsyncTestWait.waitUntil("the question is shown") { card.pendingAskUser(id: question.id) != nil }
+
+        let host = viewModel.runtimeHost
+        let approvalStore = viewModel.applyEditsApprovalStore
+        let sessionID = fixture.endpoint.sessionID
+        func shown(_ questionID: String) -> [String]? {
+            card.pendingAskUser(id: question.id)?.draftsByQuestionID[questionID]?.selectedOptionLabels
+        }
+        func answer(_ questionID: String, _ label: String, refused: Bool = false) throws {
+            let draft = AgentAskUserDraft(selectedOptionLabels: [label])
+            var edited = try XCTUnwrap(card.pendingAskUser(id: question.id))
+            edited.draftsByQuestionID[questionID] = draft
+            card.answerEdits.edit(edited) {
+                if refused { return nil }
+                return await host.w25_updateAskUserDraft(
+                    sessionID: sessionID, approvalStore: approvalStore,
+                    interactionID: question.id, questionID: questionID, draft: draft
+                )
+            }
+        }
+        func submit() throws {
+            let answers = try XCTUnwrap(card.pendingAskUser(id: question.id)).draftsByQuestionID
+            card.answerEdits.submit {
+                await host.w25_resolveAskUserResponse(
+                    sessionID: sessionID, approvalStore: approvalStore, interactionID: question.id, shown: answers
+                )
+            }
+        }
+
+        try answer("q", "Yes")
+        try answer("when", "Later")
+        // The refused answer is the last one before Submit, then one the session takes comes in between.
+        for answersAnother in [false, true] {
+            try answer("q", "No", refused: true)
+            if answersAnother { try answer("when", "Now") }
+            XCTAssertEqual(shown("q"), ["No"])
+            try submit()
+            try await AsyncTestWait.waitUntil("the card shows the session's answer again") { shown("q") == ["Yes"] }
+            let openQuestion = await AgentSessionActor.run { session.pendingAskUser?.id }
+            XCTAssertEqual(openQuestion, question.id, "Nothing was submitted")
+        }
+
+        try answer("q", "No")
+        try answer("when", "Now")
+        try submit()
+        let response = try await asking.value
+        XCTAssertEqual(response.answersByQuestionID["q"]?.answers, ["No"])
+        XCTAssertEqual(response.answersByQuestionID["when"]?.answers, ["Now"])
     }
 
     func testTwoAnswerEditsBeforeARedrawKeepBothAndRedrawOnce() async throws {
