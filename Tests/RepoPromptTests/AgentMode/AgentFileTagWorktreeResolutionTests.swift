@@ -233,10 +233,11 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let counter = SkillFolderScanCounter()
         // Hold the first scan until both windows have asked for their skills.
         let gate = AgentFileTagTestAsyncGate()
-        addTeardownBlock { await gate.open() }
+        let entries = await AgentSessionActor.run {
+            AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+        }
         let catalogs = await AgentSessionActor.run {
-            let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
-            return (0 ..< 2).map { _ in
+            (0 ..< 2).map { _ in
                 let catalog = AgentSkillCatalog(sharing: entries)
                 catalog.test_beforeSecondRoot = { await gate.wait() }
                 return catalog
@@ -256,7 +257,11 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let lookups = windows.map { window in
             Task { @MainActor in await window.slashSkillSuggestions(for: "review").map(\.relativePath) }
         }
-        try await AsyncTestWait.waitUntil("the shared scan is running") { await gate.didEnter() }
+        addTeardownBlock { await gate.open() }
+        try await AsyncTestWait.waitUntil("both windows are waiting for discovery") {
+            guard await gate.didEnter() else { return false }
+            return await entries.test_scanWaiterCount == 2
+        }
         await gate.open()
         for lookup in lookups {
             let names = await lookup.value

@@ -724,18 +724,20 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         defer { windows.forEach { $0.workspaceManager.prepareForWindowClose() } }
         let creation = try windows[0].workspaceManager.createPersistentWorkspace(name: "Oracle deletion", repoPaths: [])
         let workspace = try await creation.publishedWorkspace()
-        for window in windows {
-            let result = await window.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+        let otherCreation = try windows[1].workspaceManager.createPersistentWorkspace(name: "Other project", repoPaths: [])
+        let other = try await otherCreation.publishedWorkspace()
+        for (window, project) in zip(windows, [workspace, other]) {
+            let result = await window.workspaceManager.switchWorkspace(to: project, saveState: false)
             XCTAssertTrue(result.didSwitch)
             let vm = window.agentModeViewModel
-            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: project.id)
             let activation = await AgentSessionActor.run {
                 adopted ? vm.test_runtimeHost.workspaceActivation : nil
             }
             _ = try XCTUnwrap(activation)
         }
         let registry = await OracleBackgroundInvocationRegistry.shared
-        let owners = windows.map { _ in
+        let owners = (0 ..< 2).map { _ in
             OracleBackgroundInvocationRegistry.Owner(
                 workspaceID: workspace.id, binding: .init(tabID: UUID(), sessionID: UUID(), workspaceID: workspace.id)
             )
@@ -747,8 +749,8 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         defer { streams.forEach { $0.finish() }
             cleanupGate.release()
         }
-        for (window, owner) in zip(windows, owners) {
-            let vm = window.agentModeViewModel
+        for owner in owners {
+            let vm = windows[0].agentModeViewModel
             let session = await AgentSessionActor.run {
                 let session = AgentTabSession(tabID: owner.binding.tabID)
                 session.installPersistentSessionBinding(owner.binding)
@@ -779,9 +781,10 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
         XCTAssertTrue(windows[0].workspaceManager.tabsWithActiveChat.isEmpty)
         XCTAssertFalse(windows[0].workspaceManager.isChatBusy)
+        // Delete from another project's window. Its own chat must remain untouched.
         windows[1].workspaceManager.isChatBusy = true
         let deletion = Task { @MainActor in
-            await windows[0].workspaceManager.deleteWorkspacesAsync(workspaceIDs: [workspace.id], closeOpenWorkspaces: true)
+            await windows[1].workspaceManager.deleteWorkspacesAsync(workspaceIDs: [workspace.id], closeOpenWorkspaces: true)
         }
         await fulfillment(of: [cleanupStarted], timeout: 3)
         for owner in owners {
@@ -800,9 +803,9 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             let drained = await AgentSessionActor.run { registry.isDrained(owner) }
             XCTAssertTrue(drained)
         }
-        for window in windows {
-            XCTAssertNotEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
-        }
+        XCTAssertNotEqual(windows[0].workspaceManager.activeWorkspaceID, workspace.id)
+        XCTAssertEqual(windows[1].workspaceManager.activeWorkspaceID, other.id)
+        XCTAssertTrue(windows[1].workspaceManager.isChatBusy)
         let snapshot = await runtime.workspaceStore.snapshot()
         XCTAssertFalse(snapshot.workspaces.contains { $0.document.workspaceID == workspace.id })
     }

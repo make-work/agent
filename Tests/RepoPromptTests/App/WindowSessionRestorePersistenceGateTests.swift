@@ -631,9 +631,9 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
     }
 
     func testNativeArrivalsClaimExactlyOnceAroundLoadAndNotification() async throws {
-        let workspace = UUID()
+        // Distinct workspaces can share a name. Only scene identity should match a native arrival.
         let entries = (0 ..< 54).map { i in
-            var row = makeEntry(id: workspace, name: "Same", instanceNumber: i + 1, mcpToolsEnabled: i.isMultiple(of: 2))
+            var row = makeEntry(name: "Same", instanceNumber: i + 1, mcpToolsEnabled: i.isMultiple(of: 2))
             row.sceneID = UUID()
             row.isMiniaturized = i >= 5
             return row
@@ -1513,23 +1513,21 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         do {
             opener.resetForTesting()
             let sessionURL = tempDir.appendingPathComponent("v6-ordinary-launch.json")
-            let wsShared = UUID()
-            let wsOther = UUID()
             let key0 = UUID()
             let key1 = UUID()
             let key2 = UUID()
             var row0 = makeEntry(
-                id: wsShared, name: "Shared", lastFocused: false,
+                name: "Shared", lastFocused: false,
                 lastFocusedAt: Date(timeIntervalSince1970: 1000), instanceNumber: 1, mcpToolsEnabled: false
             )
             row0.sceneID = key0
             var row1 = makeEntry(
-                id: wsShared, name: "Shared", lastFocused: true,
+                name: "Shared", lastFocused: true,
                 lastFocusedAt: Date(timeIntervalSince1970: 2000), instanceNumber: 2, mcpToolsEnabled: false
             )
             row1.sceneID = key1
             var row2 = makeEntry(
-                id: wsOther, name: "Other", lastFocused: false,
+                name: "Other", lastFocused: false,
                 lastFocusedAt: Date(timeIntervalSince1970: 1500), instanceNumber: 1, mcpToolsEnabled: false
             )
             row2.sceneID = key2

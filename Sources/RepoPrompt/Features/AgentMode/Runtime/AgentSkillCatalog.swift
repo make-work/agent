@@ -179,7 +179,7 @@ final class AgentSkillCatalog {
         let key: EntryKey
         private(set) var orderedSkills: [AgentSkillDefinition] = []
         private(set) var skillsByName: [String: AgentSkillDefinition] = [:]
-        private var runningScan: Scan?
+        private(set) var runningScan: Scan?
         private var lastStartedScan: UInt64 = 0
         private var publishedScan: UInt64 = 0
         /// Scans numbered below this began before the latest file change.
@@ -257,6 +257,10 @@ final class AgentSkillCatalog {
         #if DEBUG
             var test_liveEntryCount: Int {
                 entriesByKey.values.count(where: { $0.entry != nil })
+            }
+
+            var test_scanWaiterCount: Int {
+                entriesByKey.values.reduce(0) { $0 + ($1.entry?.runningScan?.waiters ?? 0) }
             }
         #endif
     }
