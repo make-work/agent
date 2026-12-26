@@ -1254,50 +1254,6 @@ extension AgentModeViewModel {
         return customWorkflows.first(where: { $0.customID == customID }) ?? selectedWorkflow
     }
 
-    static func pendingUserTurnState(from session: TabSession?) -> PendingUserTurnState {
-        guard let session else {
-            return PendingUserTurnState(
-                workflow: nil,
-                attachments: [],
-                taggedFileAttachments: [],
-                initialStartLocation: .local
-            )
-        }
-        return w25_pendingUserTurnStateByObjectID[ObjectIdentifier(session)] ?? PendingUserTurnState(
-            workflow: nil,
-            attachments: [],
-            taggedFileAttachments: [],
-            initialStartLocation: .local
-        )
-    }
-
-    func installPendingUserTurnState(_ pendingState: PendingUserTurnState, on destinationSession: TabSession) {
-        let objectID = ObjectIdentifier(destinationSession)
-        Self.w25_pendingUserTurnStateByObjectID[objectID] = pendingState
-        guard let tabID = w25_tabID(for: destinationSession) else { return }
-        w25_pendingUserTurnStateByTabID[tabID] = pendingState
-        Task { [runtimeHost] in
-            await runtimeHost.w25_installPendingUserTurnState(pendingState, tabID: tabID)
-        }
-    }
-
-    func clearPendingUserTurnState(on session: TabSession?) {
-        guard let session else { return }
-        let objectID = ObjectIdentifier(session)
-        let empty = PendingUserTurnState(
-            workflow: nil,
-            attachments: [],
-            taggedFileAttachments: [],
-            initialStartLocation: .local
-        )
-        Self.w25_pendingUserTurnStateByObjectID[objectID] = empty
-        guard let tabID = w25_tabID(for: session) else { return }
-        w25_pendingUserTurnStateByTabID[tabID] = empty
-        Task { [runtimeHost] in
-            await runtimeHost.w25_clearPendingUserTurnState(tabID: tabID)
-        }
-    }
-
     private func revalidateSelectedCustomWorkflows() {
         let customWorkflows = workflowStore.customWorkflows
         let targetTabID = currentTabID

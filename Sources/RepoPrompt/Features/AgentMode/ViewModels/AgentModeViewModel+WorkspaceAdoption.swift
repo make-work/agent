@@ -1414,8 +1414,6 @@ extension AgentModeViewModel {
         w25_tabIDBySessionObjectID[snapshot.sessionObjectID] = snapshot.tabID
         w25_pendingWorktreeMergeReviewByTabID[snapshot.tabID] = snapshot.pendingWorktreeMergeReview
         w25_activeWorktreeMergeConflictByTabID[snapshot.tabID] = snapshot.activeWorktreeMergeConflict
-        w25_pendingUserTurnStateByTabID[snapshot.tabID] = snapshot.pendingUserTurnState
-        Self.w25_pendingUserTurnStateByObjectID[snapshot.sessionObjectID] = snapshot.pendingUserTurnState
         if let sessionID = snapshot.activeAgentSessionID, snapshot.hasLoadedPersistedState {
             Self.w25_liveWorktreeBindingsBySessionID[sessionID] = W25LiveWorktreeBindingCacheEntry(
                 scopeID: scopeID,
@@ -1459,7 +1457,6 @@ extension AgentModeViewModel {
             w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
             w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
             w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
-            w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
         }
         let prior = w25_sessionMutationTailTask
         w25_sessionMutationTailTask = Task { [weak host] in
@@ -1483,7 +1480,6 @@ extension AgentModeViewModel {
             w25_tabSessionSnapshotsByTabID.removeAll()
             w25_pendingWorktreeMergeReviewByTabID.removeAll()
             w25_activeWorktreeMergeConflictByTabID.removeAll()
-            w25_pendingUserTurnStateByTabID.removeAll()
         }
         let prior = w25_sessionMutationTailTask
         w25_sessionMutationTailTask = Task { [weak host] in
@@ -1519,7 +1515,6 @@ extension AgentModeViewModel {
             }
             w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
             w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
-            w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
             if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
                 w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
             }
@@ -1532,7 +1527,6 @@ extension AgentModeViewModel {
         w25_tabSessionSnapshotsByTabID = snapshots
         var newPendingReviews: [UUID: PendingWorktreeMergeReview] = [:]
         var newActiveConflicts: [UUID: AgentSessionWorktreeMergeOperation] = [:]
-        var newPendingTurns: [UUID: PendingUserTurnState] = [:]
         for (tabID, snapshot) in snapshots {
             w25_tabIDBySessionObjectID[snapshot.sessionObjectID] = tabID
             if let review = snapshot.pendingWorktreeMergeReview {
@@ -1541,8 +1535,6 @@ extension AgentModeViewModel {
             if let conflict = snapshot.activeWorktreeMergeConflict {
                 newActiveConflicts[tabID] = conflict
             }
-            newPendingTurns[tabID] = snapshot.pendingUserTurnState
-            Self.w25_pendingUserTurnStateByObjectID[snapshot.sessionObjectID] = snapshot.pendingUserTurnState
             if let sessionID = snapshot.activeAgentSessionID, snapshot.hasLoadedPersistedState {
                 Self.w25_liveWorktreeBindingsBySessionID[sessionID] = W25LiveWorktreeBindingCacheEntry(
                     scopeID: scopeID,
@@ -1554,7 +1546,6 @@ extension AgentModeViewModel {
         }
         w25_pendingWorktreeMergeReviewByTabID = newPendingReviews
         w25_activeWorktreeMergeConflictByTabID = newActiveConflicts
-        w25_pendingUserTurnStateByTabID = newPendingTurns
         let liveSessions = runtimeHost.w25SnapshotCache.withLock { $0.sessionsByTabID }
         w25_cachedSessionsByTabID = liveSessions.filter { snapshots[$0.key] != nil }
     }

@@ -1752,25 +1752,6 @@ extension AgentSessionRuntimeHost {
         w25_resolvedSkillCatalog().markDirty(folder: folder, reason: reason)
     }
 
-    func w25_installPendingUserTurnState(
-        _ pendingState: AgentModeViewModel.PendingUserTurnState,
-        tabID: UUID
-    ) async {
-        guard let destinationSession = scope.sessions[tabID] else { return }
-        destinationSession.selectedWorkflow = pendingState.workflow
-        destinationSession.pendingFileAttachments = pendingState.attachments
-        destinationSession.pendingTaggedFileAttachments = pendingState.taggedFileAttachments
-        destinationSession.pendingInitialStartLocation = pendingState.initialStartLocation
-    }
-
-    func w25_clearPendingUserTurnState(tabID: UUID) async {
-        guard let session = scope.sessions[tabID] else { return }
-        session.selectedWorkflow = nil
-        session.pendingFileAttachments.removeAll()
-        session.pendingTaggedFileAttachments.removeAll()
-        session.pendingInitialStartLocation = .local
-    }
-
     func w25_reconcileCustomWorkflows(
         _ customWorkflows: [AgentWorkflowDefinition],
         currentTabID: UUID?

@@ -115,6 +115,33 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         }
     }
 
+    func testRemovingTabReleasesPendingTurnAttachmentStorage() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let tabID = UUID()
+        /// Isolate the presentation copy from runtime ownership and persistence.
+        func projectPendingTurn() async {
+            let snapshot = await AgentSessionActor.run {
+                let session = AgentTabSession(tabID: tabID)
+                session.pendingTaggedFileAttachments = [
+                    .init(relativePath: "file", displayName: String(repeating: "attachment", count: 512))
+                ]
+                return host.w25_makeTabSessionSnapshot(session)
+            }
+            vm.w25_applyTabSessionSnapshot(snapshot)
+        }
+        await projectPendingTurn()
+        // A long native Swift string bridges to its heap storage on macOS.
+        weak var payload: NSString?
+        autoreleasepool {
+            payload = vm.w25_tabSessionSnapshotsByTabID[tabID]?.pendingUserTurnState.taggedFileAttachments.first?.displayName as NSString?
+        }
+        autoreleasepool { XCTAssertEqual(payload?.length, 5120) }
+        vm.w25_removeSessionMirrorOnly(tabID: tabID)
+        XCTAssertNil(payload)
+    }
+
     private func makeWindow() -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)

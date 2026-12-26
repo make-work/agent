@@ -291,8 +291,14 @@ extension AgentModeViewModel {
             }
         }
         let host = runtimeHost
-        let previousTask = w25_pendingInitialStartLocationTasks[tabID]
+        let previousTask = w25_pendingInitialStartLocationTasks[tabID]?.task
+        let id = UUID()
         let task = Task { [weak self] in
+            defer {
+                if self?.w25_pendingInitialStartLocationTasks[tabID]?.id == id {
+                    self?.w25_pendingInitialStartLocationTasks[tabID] = nil
+                }
+            }
             await previousTask?.value
             _ = await self?.session(for: tabID)
             let (changed, updatedSnapshot) = await host.w25SelectInitialStartLocation(selection, tabID: tabID)
@@ -305,11 +311,11 @@ extension AgentModeViewModel {
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
         }
-        w25_pendingInitialStartLocationTasks[tabID] = task
+        w25_pendingInitialStartLocationTasks[tabID] = (id, task)
     }
 
     func w25_awaitPendingInitialStartLocation(for tabID: UUID?) async {
-        guard let tabID, let task = w25_pendingInitialStartLocationTasks[tabID] else { return }
+        guard let tabID, let task = w25_pendingInitialStartLocationTasks[tabID]?.task else { return }
         await task.value
     }
 
