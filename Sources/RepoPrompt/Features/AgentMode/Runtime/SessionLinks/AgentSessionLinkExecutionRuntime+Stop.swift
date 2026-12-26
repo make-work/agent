@@ -53,7 +53,8 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(failure)
         }
         // A queued send can cross its delivery cutoff while its composer start is still cancellable.
-        if !initial.hasCancellableComposerStart, queueHasCommittedDrain() { return .blocked(.targetBusy) }
+        let initialAttemptID = initial.hasCancellableComposerStart ? session.composerStartCancellation?.attemptID : nil
+        if initialAttemptID == nil, queueHasCommittedDrain() { return .blocked(.targetBusy) }
 
         let commit = await commitAuthorization()
         guard commit == .committed else { return .blocked(commit.refusal) }
@@ -69,7 +70,12 @@ extension AgentSessionLinkExecutionRuntime {
         )
         let selection = AgentSessionLinkStopAdmission.classify(snapshot)
         if case let .blocked(failure) = selection { return .blocked(failure) }
-        if !snapshot.hasCancellableComposerStart, queueHasCommittedDrain() { return .blocked(.targetBusy) }
+        if let initialAttemptID {
+            guard selection == .pendingStart, snapshot.hasCancellableComposerStart,
+                  session.composerStartCancellation?.attemptID == initialAttemptID else { return .blocked(.targetBusy) }
+        } else if queueHasCommittedDrain() {
+            return .blocked(.targetBusy)
+        }
         guard let binding = session.persistentSessionBindingIdentity else { return .blocked(.targetBusy) }
         let oracleHadWork = session.oracleBackgroundOwner.map { OracleBackgroundInvocationRegistry.shared.hasLiveOwner($0) } ?? false
         var oracleDrained = !oracleHadWork
