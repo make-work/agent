@@ -2369,7 +2369,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(copy, "")
     }
 
-    func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() {
+    func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() async {
         for (saved, moved, typed, expected) in [
             ("hello", "ab", "abc", "hello\nabc"), ("hello", "ab", "a", "hello\na"), ("hello", "", "c", "hello\nc"),
             ("", "ab", "a", "a"), ("", "", "c", "c")

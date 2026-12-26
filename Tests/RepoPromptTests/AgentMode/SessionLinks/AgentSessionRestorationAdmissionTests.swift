@@ -3414,7 +3414,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
 final class LegacyWorkspaceSessionMigrationTests: XCTestCase {
     @AgentSessionActor
-    func testMissingConversationRejectsWriterInAnotherScope() {
+    func testMissingConversationRejectsWriterInAnotherScope() async {
         let store = AgentSessionRuntimeStore()
         let local = store.makeScope()
         let other = store.makeScope()

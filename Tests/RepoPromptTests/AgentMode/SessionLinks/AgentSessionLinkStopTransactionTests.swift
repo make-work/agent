@@ -1129,7 +1129,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertTrue(replacement.pendingTaggedFileAttachments.isEmpty)
     }
 
-    func testPermanentStopFenceLossDoesNotRenderAsRetryableBusy() throws {
+    func testPermanentStopFenceLossDoesNotRenderAsRetryableBusy() async throws {
         for failure in [AgentSessionLinkSendFailure.endpointInvalidated, .linkRevoked, .managementRevoked, .shuttingDown] {
             XCTAssertThrowsError(try AgentSessionLinkMCPToolService.stopOutcomeValue(
                 .blocked(failure), targetSessionID: UUID()
@@ -1141,7 +1141,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(busy.objectValue?["result"]?.stringValue, "target_busy")
     }
 
-    func testIndeterminateStopRendersNonRetryableFailure() throws {
+    func testIndeterminateStopRendersNonRetryableFailure() async throws {
         let rendered = try AgentSessionLinkMCPToolService.stopOutcomeValue(
             .indeterminate, targetSessionID: UUID()
         )
@@ -1150,7 +1150,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(rendered.objectValue?["retryable"], .bool(false))
     }
 
-    func testPureAdmissionSelectsActiveWaitingAndPendingStart() {
+    func testPureAdmissionSelectsActiveWaitingAndPendingStart() async {
         for waiting in [AgentSessionRunState.running, .waitingForUser, .waitingForQuestion, .waitingForApproval] {
             var snapshot = AgentSessionLinkDeliveryReadiness.Snapshot.ready
             snapshot.runStateIsActive = waiting.isActive
@@ -1166,7 +1166,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(AgentSessionLinkStopAdmission.classify(.ready), .notRunning)
     }
 
-    func testBusyAndLifecycleRefusalsTakePrecedence() {
+    func testBusyAndLifecycleRefusalsTakePrecedence() async {
         var snapshot = AgentSessionLinkDeliveryReadiness.Snapshot.ready
         snapshot.runStateIsActive = true
         snapshot.terminalCommitInProgress = true
@@ -1189,7 +1189,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(AgentSessionLinkStopAdmission.classify(snapshot), .blocked(.endpointInvalidated))
     }
 
-    func testManagedStopRequiresAuthoritativeRestorationEvenForAnActiveRun() throws {
+    func testManagedStopRequiresAuthoritativeRestorationEvenForAnActiveRun() async throws {
         var snapshot = AgentSessionLinkDeliveryReadiness.Snapshot.ready
         snapshot.runStateIsActive = true
         let token = try XCTUnwrap(snapshot.restorationReadiness.bindingToken)
@@ -1215,7 +1215,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(AgentSessionLinkStopAdmission.classify(snapshot), .activeRun)
     }
 
-    func testInteractionIsNotABlockerAndUnsentDraftIsNotInSnapshot() {
+    func testInteractionIsNotABlockerAndUnsentDraftIsNotInSnapshot() async {
         var snapshot = AgentSessionLinkDeliveryReadiness.Snapshot.ready
         snapshot.runStateIsActive = true
         snapshot.hasPendingApproval = true

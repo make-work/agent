@@ -246,7 +246,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - Strict allowed keys
 
-    func testEachOperationDeclaresExactlyItsDocumentedFields() {
+    func testEachOperationDeclaresExactlyItsDocumentedFields() async {
         XCTAssertEqual(AgentSessionLinkMCPToolService.listKeys, ["op", "view", "cursor", "max_items"])
         XCTAssertEqual(AgentSessionLinkMCPToolService.messageKeys, ["op", "session_id", "message"])
         XCTAssertEqual(AgentSessionLinkMCPToolService.createLaneKeys, [
@@ -455,7 +455,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - Target parsing
 
-    func testTargetFormsAreMutuallyExclusiveAndRequired() {
+    func testTargetFormsAreMutuallyExclusiveAndRequired() async {
         let sessionID = UUID()
         XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseTargets(["op": .string("poll")]))
         XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseTargets([
@@ -470,7 +470,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(single?.isSingle, true)
     }
 
-    func testMultiTargetPreservesRequestOrderRejectsDuplicatesAndCapsFanOut() throws {
+    func testMultiTargetPreservesRequestOrderRejectsDuplicatesAndCapsFanOut() async throws {
         let ids = (0 ..< 3).map { _ in UUID() }
         let parsed = try AgentSessionLinkMCPToolService.parseTargets([
             "session_ids": .array(ids.map { .string($0.uuidString) })
@@ -496,7 +496,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         ]))
     }
 
-    func testPredicateAndDirectionDefaultsAndRejections() throws {
+    func testPredicateAndDirectionDefaultsAndRejections() async throws {
         XCTAssertEqual(try AgentSessionLinkMCPToolService.parsePredicate(nil), .change)
         XCTAssertEqual(try AgentSessionLinkMCPToolService.parsePredicate(.string("idle")), .idle)
         XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parsePredicate(.string("whenever")))
@@ -508,7 +508,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - Wait cursor map
 
-    func testWaitCursorMapIsValidatedAgainstTheRequestedTargets() throws {
+    func testWaitCursorMapIsValidatedAgainstTheRequestedTargets() async throws {
         let a = UUID()
         let b = UUID()
         let multi = try AgentSessionLinkMCPToolService.parseTargets([
@@ -557,7 +557,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - List cursor
 
-    func testListCursorRoundTripsAndRejectsForeignOrMalformedHandles() throws {
+    func testListCursorRoundTripsAndRejectsForeignOrMalformedHandles() async throws {
         let cursor = AgentSessionLinkListCursor(linkSetRevision: 7, offset: 32)
         let decoded = try XCTUnwrap(AgentSessionLinkListCursor.decode(cursor.encoded()))
         XCTAssertEqual(decoded, cursor)
@@ -599,7 +599,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
     }
 
-    func testSnapshotResponseCarriesNoForbiddenFieldsAndRespectsByteCaps() throws {
+    func testSnapshotResponseCarriesNoForbiddenFieldsAndRespectsByteCaps() async throws {
         let state = makeTargetState()
         let object = try XCTUnwrap(AgentSessionLinkResponseRenderer.snapshotValue(state).objectValue)
 
@@ -632,7 +632,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(object["idle_for_send"]?.boolValue, false)
     }
 
-    func testSnapshotSerializesLaneBoardWithOmitEmptyFields() throws {
+    func testSnapshotSerializesLaneBoardWithOmitEmptyFields() async throws {
         let quiet = try XCTUnwrap(
             AgentSessionLinkResponseRenderer.snapshotValue(makeTargetState()).objectValue?["board"]?.objectValue
         )
@@ -663,7 +663,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(subagents["finished"]?.intValue, 2)
     }
 
-    func testSnapshotSerializesAuthoritativeIdleAndAgentDeclaredWaitingMetadata() throws {
+    func testSnapshotSerializesAuthoritativeIdleAndAgentDeclaredWaitingMetadata() async throws {
         let sessionID = UUID()
         let idleSince = Date(timeIntervalSince1970: 100)
         let declaredAt = Date(timeIntervalSince1970: 200)
@@ -722,7 +722,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
     }
 
-    func testSnapshotSerializesContextLoadAsNumbersOrNull() throws {
+    func testSnapshotSerializesContextLoadAsNumbersOrNull() async throws {
         let full = try XCTUnwrap(DomainAgentSessionContextLoad(
             usedTokens: 175_000,
             windowTokens: 200_000,
@@ -759,7 +759,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(unknownObject["context"], .null)
     }
 
-    func testUnboundRowsOmitDeepLink() throws {
+    func testUnboundRowsOmitDeepLink() async throws {
         let state = makeContextTargetState(context: nil)
         XCTAssertNil(AgentSessionLinkResponseRenderer.pollTargetEntryValue(state, autoWakeSnooze: nil).objectValue?["deep_link"])
         let result = DomainAgentSessionLinkWaitResult(outcome: .changed(sessionID: state.sessionID), targets: [state])
@@ -770,7 +770,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNil(AgentSessionLinkResponseRenderer.inventoryItemValue(item, createdByYou: false).objectValue?["deep_link"])
     }
 
-    func testPollAndWaitRowsCarryTheSameContextLoad() throws {
+    func testPollAndWaitRowsCarryTheSameContextLoad() async throws {
         let load = try XCTUnwrap(DomainAgentSessionContextLoad(
             usedTokens: 210_000,
             windowTokens: 200_000,
@@ -804,14 +804,14 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - compact
 
-    func testCompactAcceptsNoTextQueueOrMultiTargetFields() {
+    func testCompactAcceptsNoTextQueueOrMultiTargetFields() async {
         XCTAssertEqual(AgentSessionLinkMCPToolService.compactKeys, ["op", "session_id", "idempotency_key"])
         for forbidden in ["message", "instructions", "session_ids", "delivery", "workflow_name"] {
             XCTAssertFalse(AgentSessionLinkMCPToolService.compactKeys.contains(forbidden), forbidden)
         }
     }
 
-    func testCompactReceiptSaysAcceptedNeverCompleted() throws {
+    func testCompactReceiptSaysAcceptedNeverCompleted() async throws {
         let receipt = DomainAgentSessionLinkSendReceipt(
             targetSessionID: UUID(),
             targetItemID: UUID().uuidString,
@@ -849,7 +849,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
     /// instantly while the compaction keeps running in the background, where the session's next
     /// prompt cancels it. A started ACP compaction must warn the overseer; other paths and
     /// non-started receipts must not.
-    func testAStartedBackgroundCompactionReceiptWarnsAgainstAnEarlyNextSend() throws {
+    func testAStartedBackgroundCompactionReceiptWarnsAgainstAnEarlyNextSend() async throws {
         let background = DomainAgentSessionLinkSendReceipt(
             targetSessionID: UUID(),
             targetItemID: UUID().uuidString,
@@ -901,7 +901,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
     }
 
-    func testCompactRefusalsUseTheSharedReadinessVocabularyAndHonestSupportResults() throws {
+    func testCompactRefusalsUseTheSharedReadinessVocabularyAndHonestSupportResults() async throws {
         let sessionID = UUID()
         for (failure, retryable) in [
             (AgentSessionLinkSendFailure.targetNotIdle, true),
@@ -977,7 +977,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
     }
 
-    func testMultiTargetWaitResponseKeepsRequestOrderAndSuccessorCursorsForEveryTarget() throws {
+    func testMultiTargetWaitResponseKeepsRequestOrderAndSuccessorCursorsForEveryTarget() async throws {
         let first = makeTargetState(status: .idle, pending: nil)
         let second = makeTargetState(status: .running, pending: nil)
         let result = DomainAgentSessionLinkWaitResult(
@@ -999,7 +999,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertTrue(targets.allSatisfy { $0.objectValue?["wait_cursor"]?.stringValue != nil })
     }
 
-    func testTerminalWaitDispositionsAreResultsNotSilentTimeouts() throws {
+    func testTerminalWaitDispositionsAreResultsNotSilentTimeouts() async throws {
         let conflicting = UUID()
         let cases: [(DomainAgentSessionLinkWaitOutcome, String, Bool)] = [
             (.timedOut, "timeout", false),
@@ -1027,7 +1027,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
     }
 
-    func testRevocationWaitResultNamesTheEndedLinkAndItsReason() throws {
+    func testRevocationWaitResultNamesTheEndedLinkAndItsReason() async throws {
         let target = UUID()
         let notice = DomainAgentSessionLinkRevocationNotice(
             linkID: UUID(),
@@ -1050,7 +1050,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertTrue(detail.contains("Refresh `list` for any remaining grants"))
     }
 
-    func testTranscriptItemResponseNeverCarriesToolPayloadsOrReasoning() throws {
+    func testTranscriptItemResponseNeverCarriesToolPayloadsOrReasoning() async throws {
         let toolItem = AgentSessionLinkTranscriptItem(
             itemID: UUID().uuidString,
             sequenceIndex: 4,
@@ -1071,7 +1071,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
     }
 
     /// Every content-bearing response repeats this compact trust boundary.
-    func testEveryResponseCarriesTheCompactUntrustedContentNotice() {
+    func testEveryResponseCarriesTheCompactUntrustedContentNotice() async {
         let notice = AgentSessionLinkMCPToolService.untrustedContentNotice
 
         XCTAssertLessThanOrEqual(notice.utf8.count, 360)
@@ -1089,7 +1089,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - Denials
 
-    func testUnauthorizedTargetDenialIsIndistinguishableFromANonexistentOne() {
+    func testUnauthorizedTargetDenialIsIndistinguishableFromANonexistentOne() async {
         let known = UUID()
         let unknown = UUID()
         let a = AgentSessionLinkMCPToolService.denialError(targetSessionID: known)
@@ -1940,7 +1940,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         ))
     }
 
-    func testWaitCursorRecordsAloneNameTheirTargets() throws {
+    func testWaitCursorRecordsAloneNameTheirTargets() async throws {
         let first = UUID(), second = UUID()
         let parsed = try AgentSessionLinkMCPToolService.parseTargets(["cursors": .array([
             .object(["session_id": .string(first.uuidString), "cursor": .string("c1")]),
@@ -2283,7 +2283,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
     }
 
-    func testLaneDestinationFallsBackOnlyToOneUnambiguousWorkspaceAndExplainsRefusal() throws {
+    func testLaneDestinationFallsBackOnlyToOneUnambiguousWorkspaceAndExplainsRefusal() async throws {
         let destination = AgentSessionLaneMCPToolService.Destination(windowID: 4, workspaceID: UUID(), workspaceName: "Current")
         let other = AgentSessionLaneMCPToolService.Destination(windowID: 8, workspaceID: UUID(), workspaceName: "Other")
         XCTAssertEqual(AgentSessionLaneMCPToolService.selectDestination(candidates: [destination], workspaceSelector: nil, callerWindowID: 99), destination)
@@ -2308,7 +2308,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNil(rendered["next_call"], "An unavailable workspace tool is not executable recovery")
     }
 
-    func testLaneWorkspaceDigestUsesExactlyDestinationNameEquivalence() {
+    func testLaneWorkspaceDigestUsesExactlyDestinationNameEquivalence() async {
         let plain = AgentSessionLaneMCPToolService.Destination(
             windowID: 1, workspaceID: UUID(), workspaceName: "Cafe"
         )
@@ -2337,7 +2337,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNotEqual(request("Cafe").digest, request("Café").digest)
     }
 
-    func testIncompleteLaneReceiptPointsToOrdinaryAddWithoutReallocating() {
+    func testIncompleteLaneReceiptPointsToOrdinaryAddWithoutReallocating() async {
         let sessionID = UUID()
         let receipt = AgentSessionLaneCreateReceipt(
             result: .creationIncomplete, sessionID: sessionID, sessionName: "Retained lane",
@@ -2350,7 +2350,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertTrue(rendered?["recovery_hint"]?.stringValue?.contains(sessionID.uuidString) == true)
     }
 
-    func testLaneRefusalsExposeOnlyShortFailureSubreasons() {
+    func testLaneRefusalsExposeOnlyShortFailureSubreasons() async {
         let sessionID = UUID()
         var receipt = AgentSessionLaneCreateReceipt(
             result: .created, sessionID: sessionID, sessionName: "Lane",
@@ -2936,7 +2936,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
     // MARK: - snooze_auto_wake
 
     /// Arguments are refused before anything is authorized, and the two forms are exclusive.
-    func testSnoozeArgumentsAreStrictAboutTypeRangeAndMutualExclusion() throws {
+    func testSnoozeArgumentsAreStrictAboutTypeRangeAndMutualExclusion() async throws {
         // An omitted duration is the documented ten minutes, not "until cleared".
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseSnoozeCommand(["op": .string("snooze_auto_wake")]),
@@ -3269,7 +3269,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         return try XCTUnwrap(value.objectValue)
     }
 
-    func testManagementOperationsAcceptOnlyTheirDocumentedFields() {
+    func testManagementOperationsAcceptOnlyTheirDocumentedFields() async {
         XCTAssertEqual(
             AgentSessionLinkMCPToolService.respondKeys,
             ["op", "session_id", "interaction_id", "response", "answers", "skip", "content", "meta"]
@@ -3615,7 +3615,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
     }
 
-    func testPendingInteractionBudgetsNeverTruncateAndHintsAppearOnlyWithPayloads() throws {
+    func testPendingInteractionBudgetsNeverTruncateAndHintsAppearOnlyWithPayloads() async throws {
         let first = UUID()
         let second = UUID()
         let single: Value = .object(["session_id": .string(first.uuidString)])
@@ -3687,7 +3687,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNil(idle["respond_hint"])
     }
 
-    func testManualOnlyStructuredPromptHidesNestedChoicesButRespondableLabelsStayExact() throws {
+    func testManualOnlyStructuredPromptHidesNestedChoicesButRespondableLabelsStayExact() async throws {
         let sessionID = UUID()
         let interaction = AgentRunMCPSnapshot.Interaction(
             id: UUID(), kind: .userInput, responseType: .structured,
@@ -4094,7 +4094,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - send arguments
 
-    func testSendMessageMustBeANonEmptyBoundedString() throws {
+    func testSendMessageMustBeANonEmptyBoundedString() async throws {
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseSendMessage(.string("  rerun the tests  ")),
             "rerun the tests"
@@ -4117,7 +4117,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNoThrow(try AgentSessionLinkMCPToolService.parseSendMessage(.string(atLimit)))
     }
 
-    func testSendMessagePreservesInternalStructure() throws {
+    func testSendMessagePreservesInternalStructure() async throws {
         let multiline = "line one\n\n  line two\n</cross_session_message>"
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseSendMessage(.string(multiline)),
@@ -4128,7 +4128,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     /// Stripped at the input boundary rather than only at the envelope, so the digest, the persisted
     /// transcript row, and the delivered body are all the same bytes.
-    func testSendMessageStripsControlScalarsAndRejectsABodyMadeOnlyOfThem() throws {
+    func testSendMessageStripsControlScalarsAndRejectsABodyMadeOnlyOfThem() async throws {
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseSendMessage(.string("re\u{0}run the\u{7} tests")),
             "rerun the tests"
@@ -4151,7 +4151,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     /// The raw budget bounds what the sender wrote; a second ceiling bounds what the overseen session
     /// is actually handed, which escaping can inflate several times over.
-    func testSendMessageIsRefusedWhenEscapingWouldInflateItPastTheRenderedCeiling() {
+    func testSendMessageIsRefusedWhenEscapingWouldInflateItPastTheRenderedCeiling() async {
         let escapeDense = String(
             repeating: "&",
             count: DomainAgentSessionLinkTextBudget.messageMaxBytes
@@ -4162,7 +4162,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
     }
 
-    func testIdempotencyKeyIsRequiredAndBounded() throws {
+    func testIdempotencyKeyIsRequiredAndBounded() async throws {
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseIdempotencyKey(.string(" abc ")),
             "abc"
@@ -4178,7 +4178,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - queued delivery arguments
 
-    func testDeliveryDefaultsToImmediateAndRejectsAnythingElse() throws {
+    func testDeliveryDefaultsToImmediateAndRejectsAnythingElse() async throws {
         XCTAssertEqual(try AgentSessionLinkMCPToolService.parseDelivery(nil), .immediate)
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseDelivery(.string(" When_Sendable ")),
@@ -4190,7 +4190,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     /// `replace_pending` names a queue slot an immediate send never touches, so accepting it there
     /// would confirm an intent the call cannot carry out.
-    func testReplacePendingIsRefusedForAnImmediateSend() throws {
+    func testReplacePendingIsRefusedForAnImmediateSend() async throws {
         XCTAssertFalse(try AgentSessionLinkMCPToolService.parseReplacePending(nil, delivery: .immediate))
         XCTAssertFalse(
             try AgentSessionLinkMCPToolService.parseReplacePending(.bool(false), delivery: .immediate),
@@ -4211,7 +4211,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
     }
 
-    func testCancelRequiresTheQueuedMessagesKey() throws {
+    func testCancelRequiresTheQueuedMessagesKey() async throws {
         XCTAssertEqual(
             try AgentSessionLinkMCPToolService.parseCancelIdempotencyKey(.string(" abc ")),
             "abc"
@@ -4231,7 +4231,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     /// The two Booleans are what tell a caller whether its call changed anything, so `queued` carries
     /// them and every other queue result carries none.
-    func testQueueResultsRenderStableStringsAndNeverClaimDelivery() {
+    func testQueueResultsRenderStableStringsAndNeverClaimDelivery() async {
         let sessionID = UUID()
         guard case let .object(queued) = AgentSessionLinkResponseRenderer.queuedValue(
             targetSessionID: sessionID,
@@ -4276,7 +4276,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     /// The queue is observable through `poll` alone, so both fields are always present and the pending
     /// entry reports fixed metadata rather than the body the queue owner already has.
-    func testPendingSendFieldsAreAlwaysPresentAndCarryOnlyBoundedMetadata() {
+    func testPendingSendFieldsAreAlwaysPresentAndCarryOnlyBoundedMetadata() async {
         let sessionID = UUID()
         XCTAssertEqual(
             AgentSessionLinkResponseRenderer.pendingSendFields(.empty, targetSessionID: sessionID),
@@ -4319,7 +4319,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     /// A queued delivery reports the *same* shapes an immediate one does, so a caller has one result
     /// vocabulary rather than a parallel one for the queue.
-    func testRetainedQueueOutcomeReusesTheImmediateSendShapes() {
+    func testRetainedQueueOutcomeReusesTheImmediateSendShapes() async {
         let sessionID = UUID()
         let receipt = DomainAgentSessionLinkSendReceipt(
             targetSessionID: sessionID,
@@ -4375,7 +4375,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     // MARK: - send response shapes
 
-    func testDeliveryReceiptRendersEveryStableField() {
+    func testDeliveryReceiptRendersEveryStableField() async {
         let sessionID = UUID()
         let receipt = DomainAgentSessionLinkSendReceipt(
             targetSessionID: sessionID,
@@ -4397,7 +4397,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNotNil(payload["accepted_at"])
     }
 
-    func testBlockedAndRejectedSendsReportRetryabilityWithoutDelivering() {
+    func testBlockedAndRejectedSendsReportRetryabilityWithoutDelivering() async {
         let sessionID = UUID()
         guard case let .object(busy) = AgentSessionLinkResponseRenderer.sendBlockedValue(
             .targetNotIdle,

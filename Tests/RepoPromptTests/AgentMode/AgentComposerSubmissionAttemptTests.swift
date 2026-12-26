@@ -42,7 +42,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testLatchSuppressesRapidSameTabCallbacksButAllowsAnotherTab() throws {
+    func testLatchSuppressesRapidSameTabCallbacksButAllowsAnotherTab() async throws {
         var latch = AgentComposerSubmissionLatch()
         let firstSession = AgentModeViewModel.TabSession(tabID: UUID())
         let secondSession = AgentModeViewModel.TabSession(tabID: UUID())
@@ -58,7 +58,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testMatchingCompletionClearsOnlyUnchangedInput() throws {
+    func testMatchingCompletionClearsOnlyUnchangedInput() async throws {
         var latch = AgentComposerSubmissionLatch()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         latch.advanceInputRevision()
@@ -80,7 +80,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testNewerTypingAndDraftRestorationSurviveCompletion() throws {
+    func testNewerTypingAndDraftRestorationSurviveCompletion() async throws {
         var latch = AgentComposerSubmissionLatch()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         latch.advanceInputRevision()
@@ -103,7 +103,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testTabSwitchPreventsOldCompletionFromClearingCurrentDraft() throws {
+    func testTabSwitchPreventsOldCompletionFromClearingCurrentDraft() async throws {
         var latch = AgentComposerSubmissionLatch()
         let sourceSession = AgentModeViewModel.TabSession(tabID: UUID())
         let currentSession = AgentModeViewModel.TabSession(tabID: UUID())
@@ -123,7 +123,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testStaleCompletionCannotReleaseNewerAttempt() throws {
+    func testStaleCompletionCannotReleaseNewerAttempt() async throws {
         var latch = AgentComposerSubmissionLatch()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         let target = makeTarget(session: session)
@@ -147,7 +147,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testBlockedCompletionCannotOverwriteNewerNotice() throws {
+    func testBlockedCompletionCannotOverwriteNewerNotice() async throws {
         var latch = AgentComposerSubmissionLatch()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         let attempt = try XCTUnwrap(

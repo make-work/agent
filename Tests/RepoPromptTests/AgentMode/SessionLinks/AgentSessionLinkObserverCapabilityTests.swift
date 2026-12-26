@@ -13,7 +13,7 @@ import XCTest
 final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
     // MARK: - Redacted status preview
 
-    func testAssistantPreviewIsRedactedBeforeTheByteCap() throws {
+    func testAssistantPreviewIsRedactedBeforeTheByteCap() async throws {
         let home = "/Users/monitored"
         let items = [
             AgentChatItem.assistant("older", sequenceIndex: 0),
@@ -31,7 +31,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
         XCTAssertTrue(preview.contains("~/projects/app"))
     }
 
-    func testPreviewRedactionSurvivesTheDomainSnapshotCap() throws {
+    func testPreviewRedactionSurvivesTheDomainSnapshotCap() async throws {
         let home = "/Users/monitored"
         // A secret placed past the 280-byte preview cap: redacting after capping would leave a
         // truncated credential fragment the redactor never inspected.
@@ -91,7 +91,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
     ///
     /// They are separate code paths for cost reasons only, so this pins them together across the
     /// states an Oversee row actually distinguishes.
-    func testNarrowStatusProjectionMatchesTheFullSnapshotAcrossStates() {
+    func testNarrowStatusProjectionMatchesTheFullSnapshotAcrossStates() async {
         let mutations: [(String, (AgentModeViewModel.TabSession) -> Void)] = [
             ("idle", { _ in }),
             ("running", { $0.runState = .running }),
@@ -127,7 +127,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
         }
     }
 
-    func testStatusProjectionIgnoresTranscriptContentEntirely() {
+    func testStatusProjectionIgnoresTranscriptContentEntirely() async {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.runState = .running
@@ -141,7 +141,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
         XCTAssertEqual(AgentModeViewModel.statusProjection(for: session), baseline)
     }
 
-    func testStreamingAndNonAssistantRowsAreNeverPreviewed() {
+    func testStreamingAndNonAssistantRowsAreNeverPreviewed() async {
         var streaming = AgentChatItem.assistant("partial secret token=abcdefghijklmnop", sequenceIndex: 2)
         streaming.isStreaming = true
         let items = [

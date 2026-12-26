@@ -32,7 +32,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         )
     }
 
-    func testStartingTransitionsToReadyOnlyAfterConsumerAndInitialWrite() {
+    func testStartingTransitionsToReadyOnlyAfterConsumerAndInitialWrite() async {
         let ledger = AgentACPSteeringAttemptLedger(ownership: makeOwnership())
         var readyCount = 0
         ledger.onReady = { readyCount += 1 }
@@ -56,7 +56,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         XCTAssertEqual(readyCount, 1)
     }
 
-    func testTerminalCutClaimsOnlyProvenUnwrittenBatchAndRevokesCanWrite() {
+    func testTerminalCutClaimsOnlyProvenUnwrittenBatchAndRevokesCanWrite() async {
         let ownership = makeOwnership()
         let ledger = AgentACPSteeringAttemptLedger(ownership: ownership, initiallyReady: true)
         let batchID = UUID()
@@ -73,7 +73,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         XCTAssertTrue(ledger.wasClaimedForRecovery(batchID: batchID))
     }
 
-    func testUncertainWriteInvalidatesProvenanceSoSuccessorNeverReplaysB() {
+    func testUncertainWriteInvalidatesProvenanceSoSuccessorNeverReplaysB() async {
         let ownership = makeOwnership()
         let ledger = AgentACPSteeringAttemptLedger(
             ownership: ownership,
@@ -97,7 +97,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         XCTAssertTrue(ledger.interruptedMessages(excluding: [], isManagedCurrent: { _, _ in true }).isEmpty)
     }
 
-    func testIdentityBasedDedupPreservesIdenticalDeliberateMessagesAndDropsRevokedManaged() {
+    func testIdentityBasedDedupPreservesIdenticalDeliberateMessagesAndDropsRevokedManaged() async {
         let ownership = makeOwnership()
         let sourceA = UUID()
         let sourceB = UUID()
@@ -140,7 +140,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         )
     }
 
-    func testFileOnlyIntentsAreReplayedUnderTheSameRulesAsText() {
+    func testFileOnlyIntentsAreReplayedUnderTheSameRulesAsText() async {
         let file = AgentFileAttachment(source: .localFile(path: "/tmp/image.png"))
         let localID = UUID()
         let managedID = UUID()
@@ -172,7 +172,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         )
     }
 
-    func testIntentsThatDifferOnlyInFilesAreNotEqual() {
+    func testIntentsThatDifferOnlyInFilesAreNotEqual() async {
         let id = UUID()
         let file = AgentFileAttachment(source: .localFile(path: "/tmp/image.png"))
         XCTAssertNotEqual(
@@ -181,7 +181,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         )
     }
 
-    func testAtomicWriteAdmissionAndRecoveryAreMutuallyExclusive() {
+    func testAtomicWriteAdmissionAndRecoveryAreMutuallyExclusive() async {
         // Case 1: Recovery revokes receipt first -> controller write admission fails closed.
         let ownershipA = makeOwnership()
         let ledgerA = AgentACPSteeringAttemptLedger(ownership: ownershipA, initiallyReady: true)
@@ -212,7 +212,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         XCTAssertNil(ledgerB.inFlight)
     }
 
-    func testNonCancellingConfirmedWriteReleasesSlotAndOnlyLatestFinishTransitionsToAwaitingTerminal() {
+    func testNonCancellingConfirmedWriteReleasesSlotAndOnlyLatestFinishTransitionsToAwaitingTerminal() async {
         let ownership = makeOwnership()
         let ledger = AgentACPSteeringAttemptLedger(ownership: ownership, initiallyReady: true)
         var releaseCount = 0

@@ -345,7 +345,7 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         }
     }
 
-    func testSweepReleasesWindowFreeOwnerOnlyAfterScopeAndPendingWorkAreGone() throws {
+    func testSweepReleasesWindowFreeOwnerOnlyAfterScopeAndPendingWorkAreGone() async throws {
         var f: Fixture? = try Fixture()
         let root = try XCTUnwrap(f?.root)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -672,7 +672,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         }
     }
 
-    func testToolHooksCannotRefreshOrSaveARecycledTabAndStillFinalizeExactTranscript() {
+    func testToolHooksCannotRefreshOrSaveARecycledTabAndStillFinalizeExactTranscript() async {
         let f = Fixture()
         let hooks = f.scope.stream.makeToolTrackingHooks()
         let successor = AgentTabSession(tabID: f.session.tabID)
@@ -693,7 +693,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertTrue(successor.items.isEmpty)
     }
 
-    func testRuntimePublishesAssistantRevisionAndDerivedFinalizationOnce() {
+    func testRuntimePublishesAssistantRevisionAndDerivedFinalizationOnce() async {
         let f = Fixture()
         var assistantPublications: [(Int, UInt64)] = []
         var derivedPublications = 0
@@ -2997,7 +2997,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             }
         }
 
-        func testLiveCommandKeepsLastOutputAndFinishesAfterTrimming() throws {
+        func testLiveCommandKeepsLastOutputAndFinishesAfterTrimming() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3025,7 +3025,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
         }
 
-        func testPollingAndWritingToStdinStillTargetTheOriginalCommand() throws {
+        func testPollingAndWritingToStdinStillTargetTheOriginalCommand() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3052,7 +3052,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             }
         }
 
-        func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() {
+        func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() async {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3083,7 +3083,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             XCTAssertLessThanOrEqual(added, 30, "An update must parse its own text, not the 50 finished commands")
         }
 
-        func testLiveCommandUpdatesReadAnEarlierCommandAgainOnlyAfterItChanges() throws {
+        func testLiveCommandUpdatesReadAnEarlierCommandAgainOnlyAfterItChanges() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3137,7 +3137,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             }
         }
 
-        func testACommandSearchByArgumentsReadsNoOutputAndForgetsRemovedRows() {
+        func testACommandSearchByArgumentsReadsNoOutputAndForgetsRemovedRows() async {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             let session = AgentTabSession(tabID: UUID())
@@ -3201,7 +3201,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         await session.codexController?.shutdown()
     }
 
-    func testQueuedApprovalMatchingNewTurnReplacesStaleHead() {
+    func testQueuedApprovalMatchingNewTurnReplacesStaleHead() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let coordinator = makeCoordinator(scope: scope)
         let session = AgentTabSession(tabID: UUID())
@@ -3298,7 +3298,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
 
 @AgentSessionActor
 final class AgentSessionHandoffRuntimeTests: XCTestCase {
-    func testWindowFreeRecoveryRetainsExactScopeAndDoesNotOverwriteAnotherPreparation() throws {
+    func testWindowFreeRecoveryRetainsExactScopeAndDoesNotOverwriteAnotherPreparation() async throws {
         var scope: AgentSessionRuntimeStore.Scope? = AgentSessionRuntimeStore().makeScope()
         weak let weakScope = scope
         let session = AgentTabSession(tabID: UUID())
@@ -3320,7 +3320,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         withExtendedLifetime(second) { XCTAssertNotNil(weakScope) }
     }
 
-    func testRecoveryRefusesChangedIncarnationsInputsAndHandoffABA() throws {
+    func testRecoveryRefusesChangedIncarnationsInputsAndHandoffABA() async throws {
         enum Mutation: CaseIterable { case rebind, replace, stop, retirement, handoff, handoffABA }
         for mutation in Mutation.allCases {
             let scope = AgentSessionRuntimeStore().makeScope()
@@ -3383,7 +3383,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         XCTAssertNil(weakScope, "The finished request must release its scope")
     }
 
-    func testCutoffSnapshotSurvivesLaterRowsAndModelOnlyChangeAndAdmissionIsLazy() throws {
+    func testCutoffSnapshotSurvivesLaterRowsAndModelOnlyChangeAndAdmissionIsLazy() async throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -3440,7 +3440,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         await controller.shutdown()
     }
 
-    func testConsumptionKeepsFailureMarkerAndCannotTouchRecycledTab() {
+    func testConsumptionKeepsFailureMarkerAndCannotTouchRecycledTab() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -3741,7 +3741,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
         }
     }
 
-    func testMissingProviderDoesNotAcknowledgePermissionsOrElicitation() throws {
+    func testMissingProviderDoesNotAcknowledgePermissionsOrElicitation() async throws {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
         let session = install(in: scope)
@@ -3926,7 +3926,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testApprovalCardsAndPromptProtectionInvariantsStayIntact() {
+    func testApprovalCardsAndPromptProtectionInvariantsStayIntact() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = Self.makeBoundSession(in: scope)
         let interactions = scope.interactions(routeID: 72, approvalStore: ApplyEditsApprovalStore())

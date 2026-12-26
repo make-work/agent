@@ -2694,7 +2694,7 @@ final class AgentSessionInventoryScalingTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testChainMembershipAndUsageReuseOneFreshSynchronousCensus() {
+    func testChainMembershipAndUsageReuseOneFreshSynchronousCensus() async {
         let ids = (0 ..< 250).map { _ in UUID() }
         let workspace = UUID()
         let rows = ids.enumerated().map { index, id in
@@ -2972,7 +2972,7 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
         XCTAssertEqual(harness.host.unbindCalls, 0)
     }
 
-    func testRuntimeStoreResolvesLiveSessionCommandRunStateAndIdleStatusWithoutWindows() throws {
+    func testRuntimeStoreResolvesLiveSessionCommandRunStateAndIdleStatusWithoutWindows() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let workspaceID = UUID()

@@ -2218,7 +2218,7 @@ final class DelegationScopeEndingTests: XCTestCase {
         }
     }
 
-    func testDisablingFullAccessRecordsItsOwnEndingReason() throws {
+    func testDisablingFullAccessRecordsItsOwnEndingReason() async throws {
         var enabled = true
         let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
         runtime.isGlobalAutoApproveEnabled = { enabled }
@@ -2304,7 +2304,7 @@ final class DelegationScopeEndingTests: XCTestCase {
         runtime.freezeForTermination()
     }
 
-    func testMalformedEvidenceStillPersistsDenyAndFutureReasonPreservesOriginalPayload() throws {
+    func testMalformedEvidenceStillPersistsDenyAndFutureReasonPreservesOriginalPayload() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = DelegationScopeStore(fileURL: directory.appendingPathComponent("delegationScopes.json"), backupsDirectoryURL: directory, mode: .enabled)
@@ -2324,7 +2324,7 @@ final class DelegationScopeEndingTests: XCTestCase {
         XCTAssertEqual(decoded.originalPayload, original)
     }
 
-    func testTerminalRetryRetainsFirstEvidenceAndHistoricalUnknownIsNotAttributed() throws {
+    func testTerminalRetryRetainsFirstEvidenceAndHistoricalUnknownIsNotAttributed() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = DelegationScopeStore(fileURL: directory.appendingPathComponent("delegationScopes.json"), backupsDirectoryURL: directory, mode: .enabled)

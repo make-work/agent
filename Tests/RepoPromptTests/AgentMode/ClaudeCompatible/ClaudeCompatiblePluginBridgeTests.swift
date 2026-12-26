@@ -11,7 +11,7 @@ import XCTest
 
 final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
     @AgentSessionActor
-    func testCustomRequestLimitsSurviveStoreAndRuntimeBridge() throws {
+    func testCustomRequestLimitsSurviveStoreAndRuntimeBridge() async throws {
         let defaults = try makeIsolatedDefaults()
         let store = ClaudeCodeCompatibleBackendStore(defaults: defaults)
         var config = ClaudeCodeCompatibleBackendID.custom.defaultPreset
@@ -84,7 +84,7 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testConfiguredCustomWindowAcceptsFreshOccupancyAfterCompaction() {
+    func testConfiguredCustomWindowAcceptsFreshOccupancyAfterCompaction() async {
         let restore = installTemporaryCustomSlotMapping()
         defer { restore() }
         var config = ClaudeCodeCompatibleBackendStore.shared.config(for: .custom)

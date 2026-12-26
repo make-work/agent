@@ -1184,7 +1184,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         )
     }
 
-    func testTheSettleBlockerIsATargetNotIdleFactInThePureMatrix() {
+    func testTheSettleBlockerIsATargetNotIdleFactInThePureMatrix() async {
         var snapshot = AgentSessionLinkDeliveryReadiness.Snapshot.ready
         XCTAssertEqual(AgentSessionLinkDeliveryReadiness.evaluate(snapshot: snapshot), .ready)
         snapshot.backgroundCompactionSettling = true
@@ -1202,7 +1202,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertEqual(AgentModeViewModel.sendBlockers(input).map(\.rawValue), ["background_compaction_settling"])
     }
 
-    func testASettlingSessionRefusesDeliveryAndWakesAndPollNamesTheHold() {
+    func testASettlingSessionRefusesDeliveryAndWakesAndPollNamesTheHold() async {
         let session = idleSession()
         let target = candidate(tabID: session.tabID)
         XCTAssertEqual(admission(session), .ready)

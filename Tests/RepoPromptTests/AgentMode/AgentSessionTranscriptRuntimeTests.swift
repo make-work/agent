@@ -51,7 +51,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
-    func testStaleSourceCannotAcknowledgePendingSeedButHydrationCanInstallCompleteBaseline() {
+    func testStaleSourceCannotAcknowledgePendingSeedButHydrationCanInstallCompleteBaseline() async {
         let capacity = AgentSessionLinkRetainedLocalInputIndex.capacity
         let requests = (0 ..< capacity + 3).map { offset in
             AgentChatItem(kind: .user, text: "Request \(offset)", sequenceIndex: offset * 2, userInputOrigin: .localComposer)
@@ -280,7 +280,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
-    func testCodexFrozenPolicyPreservesExplicitParsedAndPreferencePrecedence() {
+    func testCodexFrozenPolicyPreservesExplicitParsedAndPreferencePrecedence() async {
         let policy = AgentCodexSelectionPolicy(options: [.low, .medium, .high], defaultEffort: .low, lastUsed: .medium)
         XCTAssertEqual(policy.reasoningEffort(modelRaw: "gpt-5", explicitRaw: "high"), .high)
         XCTAssertEqual(policy.reasoningEffort(modelRaw: "gpt-5", explicitRaw: "unsupported"), .medium)
@@ -580,7 +580,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         otherScope.replaceSessions([:])
     }
 
-    func testUnboundDraftProjectionIsNotAPersistentTerminalWriter() {
+    func testUnboundDraftProjectionIsNotAPersistentTerminalWriter() async {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
         let session = AgentTabSession(tabID: UUID())

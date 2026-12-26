@@ -2421,7 +2421,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
 @MainActor
 final class DelegationMembershipCensusTests: XCTestCase {
     @AgentSessionActor
-    func testUsageAndMembersEachReadOneCensusWithoutPerMemberSourceResolution() {
+    func testUsageAndMembersEachReadOneCensusWithoutPerMemberSourceResolution() async {
         let root = UUID(), workspace = UUID()
         let rows = [row(root, workspace: workspace)] + (0 ..< 1500).map { index in
             row(
@@ -2457,7 +2457,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testPointAuthorizationReadsOnlyTargetsAndRechecksOwnershipOnEachCall() throws {
+    func testPointAuthorizationReadsOnlyTargetsAndRechecksOwnershipOnEachCall() async throws {
         let caller = UUID(), target = UUID(), workspace = UUID(), otherWorkspace = UUID()
         let source = CountingSource([row(target, workspace: workspace, live: true)])
         let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
@@ -2493,7 +2493,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testCensusMembershipMatchesIndividualProofsForCyclesMissingParentsAndDepthLimit() {
+    func testCensusMembershipMatchesIndividualProofsForCyclesMissingParentsAndDepthLimit() async {
         let root = UUID(), workspace = UUID(), cycleA = UUID(), cycleB = UUID()
         var rows = [
             row(root, workspace: workspace),

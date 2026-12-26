@@ -10,7 +10,7 @@ import XCTest
 @MainActor
 final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
     @AgentSessionActor
-    func testInheritedRestrictiveCodexSettingsRemainRestrictive() throws {
+    func testInheritedRestrictiveCodexSettingsRemainRestrictive() async throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -38,7 +38,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testCustomRestrictiveCodexOverrideWinsOverSafeManagedDefaults() throws {
+    func testCustomRestrictiveCodexOverrideWinsOverSafeManagedDefaults() async throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -70,7 +70,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testSubagentPolicyStorageFailureUsesCodexSafeManagedSnapshot() throws {
+    func testSubagentPolicyStorageFailureUsesCodexSafeManagedSnapshot() async throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }

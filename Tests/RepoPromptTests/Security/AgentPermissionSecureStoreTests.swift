@@ -142,7 +142,7 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testProductDefaultsFlowThroughTopLevelSettingsSnapshot() throws {
+    func testProductDefaultsFlowThroughTopLevelSettingsSnapshot() async throws {
         let suiteName = "AgentPermissionSecureStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }

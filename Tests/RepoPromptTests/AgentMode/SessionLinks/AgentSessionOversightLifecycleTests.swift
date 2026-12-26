@@ -118,7 +118,7 @@ final class AgentSessionOversightLifecycleTests: XCTestCase {
 
     /// Exhaustive over the domain enum: a newly added reason must be classified deliberately, not
     /// inherit whichever branch a `default` happened to fall into.
-    func testEveryRevocationReasonHasAnExplicitDurableIntentPolicy() {
+    func testEveryRevocationReasonHasAnExplicitDurableIntentPolicy() async {
         let preserving: Set<DomainAgentSessionLinkRevocationReason> = [.runtimeShutdown, .appTerminating]
         for reason in DomainAgentSessionLinkRevocationReason.allCases {
             let expected: AgentSessionLinkRuntimeBridge.DurableIntentPolicy =
@@ -219,7 +219,7 @@ final class AgentSessionOversightLifecycleTests: XCTestCase {
         XCTAssertFalse(registry.isDeletionInProgress(sessionID: sessionID))
     }
 
-    func testOverlappingDeletionFailureKeepsTheRemainingAttemptTransientlyBlocked() throws {
+    func testOverlappingDeletionFailureKeepsTheRemainingAttemptTransientlyBlocked() async throws {
         let registry = AgentSessionDeletionRegistry.shared
         let sessionID = UUID()
         let first = try registry.beginDurableDeletion(sessionID: sessionID)
@@ -235,7 +235,7 @@ final class AgentSessionOversightLifecycleTests: XCTestCase {
         XCTAssertFalse(registry.blocksNewOversight(sessionID: sessionID))
     }
 
-    func testTerminationFreezeWithoutPendingDeletionRejectsNewDeletionAdmission() {
+    func testTerminationFreezeWithoutPendingDeletionRejectsNewDeletionAdmission() async {
         let registry = AgentSessionDeletionRegistry.shared
         let sessionID = UUID()
 
@@ -246,7 +246,7 @@ final class AgentSessionOversightLifecycleTests: XCTestCase {
         XCTAssertNil(registry.state(forSessionID: sessionID))
     }
 
-    func testTerminationFreezeWithActiveDeletionVetoesCleanSeal() throws {
+    func testTerminationFreezeWithActiveDeletionVetoesCleanSeal() async throws {
         let registry = AgentSessionDeletionRegistry.shared
         let sessionID = UUID()
         let attempt = try registry.beginDurableDeletion(sessionID: sessionID)

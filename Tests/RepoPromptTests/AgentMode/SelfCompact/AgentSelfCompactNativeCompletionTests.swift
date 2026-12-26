@@ -115,7 +115,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         try? await AsyncTestWait.waitUntil("deadline asleep", timeout: 30) { !fake.pendingSleeps.isEmpty }
     }
 
-    func testCodexSteerRejectionsReparkOnlyOnDefinitiveNonAttempt() throws {
+    func testCodexSteerRejectionsReparkOnlyOnDefinitiveNonAttempt() async throws {
         let failure = CodexAppServerClient.RequestFailure(
             method: "turn/steer", code: nil, message: "rejected", data: nil
         )
@@ -193,7 +193,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertNil(fake.state.latest?.recoveryNote)
     }
 
-    func testOverflowAdmissionAndReleaseRequireMeasuredContextAndHeadroom() {
+    func testOverflowAdmissionAndReleaseRequireMeasuredContextAndHeadroom() async {
         XCTAssertFalse(ClaudeOverflowRecoveryPolicy.historyIsNearLimit(used: nil, window: 1_000_000))
         XCTAssertFalse(ClaudeOverflowRecoveryPolicy.historyIsNearLimit(used: 899_999, window: 1_000_000))
         XCTAssertTrue(ClaudeOverflowRecoveryPolicy.historyIsNearLimit(used: 977_902, window: 1_000_000))
@@ -202,7 +202,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertTrue(ClaudeOverflowRecoveryPolicy.hasHeadroom(postTokens: 12329, window: 1_000_000))
     }
 
-    func testOverflowTeardownDoesNotParkAnyProviderInput() {
+    func testOverflowTeardownDoesNotParkAnyProviderInput() async {
         let fake = Fake()
         _ = fake.arm()
         fake.state.active?.claudeOverflowHoldID = UUID()
@@ -763,7 +763,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertEqual(fake.dispatchCount, 0)
     }
 
-    func testSupersedingOrdinaryInputParksAndOnlyPhysicalAcceptanceConsumes() throws {
+    func testSupersedingOrdinaryInputParksAndOnlyPhysicalAcceptanceConsumes() async throws {
         let fake = Fake()
         let id = fake.arm()
         let coordinator = fake.coordinator()
@@ -783,7 +783,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertFalse(fake.state.noteAccepted(parked.dispatchID), "no duplicate acceptance")
     }
 
-    func testDefinitiveNonAttemptMayParkButAmbiguousTransportCannotRetry() {
+    func testDefinitiveNonAttemptMayParkButAmbiguousTransportCannotRetry() async {
         let fake = Fake()
         let id = fake.arm()
         fake.state.active?.phase = .dispatchingNote
@@ -797,7 +797,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertEqual(fake.state.latest?.recoveryNote, "alpha\nβeta")
     }
 
-    func testSystemProvenanceNeverContainsNote() {
+    func testSystemProvenanceNeverContainsNote() async {
         let note = "private unique note 123"
         let rows = [
             AgentChatItem.selfCompactionRequest(sequenceIndex: 0),

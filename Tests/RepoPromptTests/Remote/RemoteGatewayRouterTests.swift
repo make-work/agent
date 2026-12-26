@@ -2545,7 +2545,7 @@ final class RemoteProducerParityTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testAcceptedRunMetadataIsWriteOnceForOriginAndUpdatesLastStart() {
+    func testAcceptedRunMetadataIsWriteOnceForOriginAndUpdatesLastStart() async {
         let firstStart = Date(timeIntervalSinceReferenceDate: 10)
         let secondStart = Date(timeIntervalSinceReferenceDate: 20)
         let session = AgentModeViewModel.TabSession(tabID: UUID())
@@ -3156,7 +3156,7 @@ final class RemoteProducerParityTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testTabSessionTranscriptMutationRevisionTracksTranscriptChanges() {
+    func testTabSessionTranscriptMutationRevisionTracksTranscriptChanges() async {
         let session = AgentModeViewModel.TabSession(tabID: fixedUUID(945))
         let initial = session.remoteTranscriptMutationRevision
 

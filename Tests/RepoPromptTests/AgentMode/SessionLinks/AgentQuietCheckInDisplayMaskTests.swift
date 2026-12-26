@@ -99,7 +99,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         )
     }
 
-    func testCondensedSameMaskNowPreservesDistinctSourceKindsAndNarrationWithoutRawRows() throws {
+    func testCondensedSameMaskNowPreservesDistinctSourceKindsAndNarrationWithoutRawRows() async throws {
         let turnID = UUID(), spanID = UUID(), firstID = UUID(), quietID = UUID()
         let assignments: [(AgentChatItemKind, AgentChatItemKind)] = [(.assistant, .thinking), (.thinking, .assistant)]
         var originalNormalBlock: AgentTranscriptRenderBlock?
@@ -131,7 +131,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         }
     }
 
-    func testCondensedRebuildPreservesLastBlankThinkingNarrationPolicy() throws {
+    func testCondensedRebuildPreservesLastBlankThinkingNarrationPolicy() async throws {
         let older = AgentChatItem.thinking("older ordinary thought", sequenceIndex: 0)
         let blank = AgentChatItem.thinking(" \n", sequenceIndex: 1)
         let quiet = AgentChatItem.assistant("[ack]", sequenceIndex: 2)
@@ -144,7 +144,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertEqual(summary.hiddenProgressCount, 2)
     }
 
-    func testHiddenAnchorCannotDropOrdinarySiblingAndEmptyGroupShellsDisappear() {
+    func testHiddenAnchorCannotDropOrdinarySiblingAndEmptyGroupShellsDisappear() async {
         let first = AgentChatItem(kind: .thinking, text: "quiet", sequenceIndex: 0)
         let ordinary = AgentChatItem(kind: .assistant, text: "ordinary", sequenceIndex: 1)
         let base = projection([first, ordinary])
@@ -161,7 +161,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertFalse(empty.presentation.archivedHistoryState.hasArchivedHistory)
     }
 
-    func testSyntheticConclusionUsesOriginalSourceAnchorInBlocksFlatRowsAndBothIndexes() throws {
+    func testSyntheticConclusionUsesOriginalSourceAnchorInBlocksFlatRowsAndBothIndexes() async throws {
         let sourceID = UUID(), turnID = UUID()
         let summary = AgentTranscriptTurnSummary(
             requestText: nil,
@@ -197,7 +197,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertEqual(base.archivedRows.first?.text, "[ack]", "Raw archived source remains visible to canonical readers")
     }
 
-    func testNarrationOwnsBoundedSanitizedUnicodeCopyAndDoesNotPinSourceBody() throws {
+    func testNarrationOwnsBoundedSanitizedUnicodeCopyAndDoesNotPinSourceBody() async throws {
         let text = String(repeating: "👩🏽‍💻", count: 20000)
         let row = AgentChatItem(kind: .thinking, text: text, sequenceIndex: 0)
         let base = projection([row])
@@ -230,7 +230,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         }
     }
 
-    func testOldToolHeavyCondensedCacheRetainsOnlySummaryMetadataAfterRealCanonicalTrim() throws {
+    func testOldToolHeavyCondensedCacheRetainsOnlySummaryMetadataAfterRealCanonicalTrim() async throws {
         var source: AgentTranscript? = AgentTranscript(turns: (0 ..< 8).map { _ in AgentQuietCheckInReplay.toolHeavyTurn(date: date) })
         let old = try AgentTranscriptProjectionBuilder.buildWithCaches(from: XCTUnwrap(source), turnCaches: [:])
         let compacted = try AgentTranscriptCompactor.compact(XCTUnwrap(source))
@@ -257,7 +257,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         print("QUIET_C5_SUMMARY_RETENTION turns=8 tools=192 inputBlocks=\(inputs.count) inputRows=\(rows.count) narrationUTF8Bytes=\(narrationBytes) blockIDUTF8Bytes=\(blockIDBytes) activityIDElementBytes=\(identityArrayBytes) valueElementBytes=\(valueElementBytes) retainedRawPayloadBytes=0 postTrimCanonicalActivities=0 replacementInputRows=0")
     }
 
-    func testMixedFullFrozenSummaryRebuildPreservesToolsAndOrdinaryNarration() throws {
+    func testMixedFullFrozenSummaryRebuildPreservesToolsAndOrdinaryNarration() async throws {
         let turnID = UUID(), spanID = UUID()
         let ordinary = AgentChatItem.assistant("ordinary explanation", sequenceIndex: 0)
         let quiet = AgentChatItem.thinking("quiet private thought", sequenceIndex: 1)
@@ -417,7 +417,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         }
     }
 
-    func testFullBufferedLeadingQuietNarrationDoesNotSurviveInFrozenToolsSummary() throws {
+    func testFullBufferedLeadingQuietNarrationDoesNotSurviveInFrozenToolsSummary() async throws {
         let quiet = AgentChatItem.assistant("[ack]", sequenceIndex: 0)
         var rows = [quiet]
         for index in 0 ..< 20 {
@@ -670,7 +670,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         await vm.test_retireAndCancelFixture()
     }
 
-    func testW4FrozenSummaryInputsSharePreparedStorage() throws {
+    func testW4FrozenSummaryInputsSharePreparedStorage() async throws {
         let transcript = AgentTranscript(turns: (0 ..< 8).map { _ in AgentQuietCheckInReplay.toolHeavyTurn(date: date) })
         let built = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:])
         var sharedInputBuffers = 0
@@ -691,7 +691,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertEqual(sharedInputBuffers, 24)
     }
 
-    func testEmptyLocalMaskRetiresOnlyDisplayMetadataNotHydrationOrCanonicalFollowScope() {
+    func testEmptyLocalMaskRetiresOnlyDisplayMetadataNotHydrationOrCanonicalFollowScope() async {
         let row = AgentChatItem.assistant("[ack]", sequenceIndex: 0)
         let projected = projection([row], tier: .full)
         let turnID = projected.workingBlocks[0].turnID
@@ -712,7 +712,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertEqual(base.metadata.dynamicSummaryLockTargetTurnID, turnID)
     }
 
-    func testNoRemovalPreservesExactWindowedMetadataAndPartialTurnSurvival() {
+    func testNoRemovalPreservesExactWindowedMetadataAndPartialTurnSurvival() async {
         let quiet = AgentChatItem.assistant("[ack]", sequenceIndex: 0)
         let ordinary = AgentChatItem.assistant("ordinary", sequenceIndex: 1)
         let projected = projection([quiet, ordinary], tier: .full)
@@ -970,7 +970,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
 
     /// Same existing projection/summary source passes, with local exclusion folded in.
     /// Synthetic dimensions establish operation structure, not representative runtime.
-    func testLocalExclusionUsesExistingProjectionAndSummaryPasses() throws {
+    func testLocalExclusionUsesExistingProjectionAndSummaryPasses() async throws {
         for tools in [0, 12, 49, 98] {
             let ordinary = ordinaryRows(base: 0, toolCount: tools)
             let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
@@ -996,7 +996,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         }
     }
 
-    func testCompletedDisplayNeedsNoSeparateTerminalStateOrLastActivityBaseline() throws {
+    func testCompletedDisplayNeedsNoSeparateTerminalStateOrLastActivityBaseline() async throws {
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
         for terminal in [AgentSessionRunState.completed, .failed, .idle] {
@@ -1011,7 +1011,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         }
     }
 
-    func testExistingTailOwnerNeedsNoDispatchTimeFrozenLimitOverride() throws {
+    func testExistingTailOwnerNeedsNoDispatchTimeFrozenLimitOverride() async throws {
         for tools in [0, 1, 7, 8, 9, 12] {
             let ordinary = ordinaryRows(base: 0, toolCount: tools)
             let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
@@ -1027,7 +1027,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         }
     }
 
-    func testRetainedBaselineFieldsHaveObservableConsumers() throws {
+    func testRetainedBaselineFieldsHaveObservableConsumers() async throws {
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
         var transcript = AgentTranscriptIO.buildTranscript(from: ordinary + quietRows(base: 1000, wakeID: id(900)) + ordinaryRows(base: 2000, toolCount: 8), terminalState: .completed)
@@ -1063,7 +1063,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
     /// Numeric-only workload diagnostics, not an owner-bounded worst case or a timing
     /// acceptance test. 3436 provider turns is the supplied session total, NOT the count
     /// of canonical user anchors. 98 = supplied max proxy 49 with an explicit 2x margin.
-    func testActiveLocalViewCannotCachePreSealRowsAsCompleted() throws {
+    func testActiveLocalViewCannotCachePreSealRowsAsCompleted() async throws {
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
         let first = quietRows(base: 1000, wakeID: id(900))
@@ -1412,7 +1412,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
     }
 
-    func testW4RetainedQuietCanonicalConclusionUsesDocumentedSyntheticIdentityOnly() throws {
+    func testW4RetainedQuietCanonicalConclusionUsesDocumentedSyntheticIdentityOnly() async throws {
         let source = ordinaryRows(base: 0, toolCount: 8)
         let origin = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: source, terminalState: .completed, compact: false).turns.first)
         let quiet = quietRows(base: 100, wakeID: id(900))
@@ -1533,7 +1533,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         XCTAssertTrue(try AgentTranscriptIO.buildHandoffTranscriptItems(from: restored, upToRowID: XCTUnwrap(quiet.last?.id)).contains { $0.text == "Quiet closing 100" })
     }
 
-    func testW1SummaryOnlyCompactionPreservesCertifiedResultAndLocalQuietness() throws {
+    func testW1SummaryOnlyCompactionPreservesCertifiedResultAndLocalQuietness() async throws {
         for path in ["single-result", "current-source-alignment"] {
             let session = AgentTabSession(tabID: id(999))
             let ordinary = ordinaryRows(base: 0, toolCount: 2)
@@ -1586,7 +1586,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         }
     }
 
-    func testW1ChangedSourceInvalidatesButRetentionCopiesPreserveMembership() throws {
+    func testW1ChangedSourceInvalidatesButRetentionCopiesPreserveMembership() async throws {
         for operation in ["replace", "mutate", "last", "batch", "direct", "repair"] {
             let session = AgentTabSession(tabID: id(999))
             let ordinary = ordinaryRows(base: 0, toolCount: 2)
@@ -1627,7 +1627,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         XCTAssertNil(repaired[1].quietCheckInWakeID)
     }
 
-    func testW1ChangedHiddenRowEvictsExactTurnCacheEvenWhenValidationTokenIsUnchanged() throws {
+    func testW1ChangedHiddenRowEvictsExactTurnCacheEvenWhenValidationTokenIsUnchanged() async throws {
         for operation in ["mutate", "batch-rekey", "direct-rekey"] {
             let session = AgentTabSession(tabID: id(999))
             let ordinary = ordinaryRows(base: 0, toolCount: 2)
@@ -1660,7 +1660,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         }
     }
 
-    func testW1OrdinaryWritesCannotRestoreRevokedCertificates() throws {
+    func testW1OrdinaryWritesCannotRestoreRevokedCertificates() async throws {
         for operation in ["replace", "mutate", "last", "batch", "direct", "repair", "append", "batch-reinsert", "direct-reinsert"] {
             let session = AgentTabSession(tabID: id(999))
             let ordinary = ordinaryRows(base: 0, toolCount: 2)
@@ -1702,7 +1702,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         }
     }
 
-    func testW1SuccessfulStampEvictsUnchangedTokenTurnCache() throws {
+    func testW1SuccessfulStampEvictsUnchangedTokenTurnCache() async throws {
         let session = AgentTabSession(tabID: id(999))
         let ordinary = ordinaryRows(base: 0, toolCount: 2)
         let later = row(300, kind: .assistant, text: String(repeating: "Later ordinary conclusion. ", count: 12))
@@ -1731,7 +1731,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: rebuilt).workingRows.map(\.id), AgentTranscriptProjectionBuilder.build(from: session.transcript).workingRows.map(\.id))
     }
 
-    func testW3QualificationStampSeamRequiresUnchangedExaminedRows() throws {
+    func testW3QualificationStampSeamRequiresUnchangedExaminedRows() async throws {
         for changeBetweenExaminationAndStamp in [false, true] {
             let session = AgentTabSession(tabID: id(999))
             let ordinary = ordinaryRows(base: 0, toolCount: 2)
@@ -1784,7 +1784,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         XCTAssertEqual(session.sourceItemsRevision, revision)
     }
 
-    func testW1StampRejectsUnprojectedNewUserTurn() throws {
+    func testW1StampRejectsUnprojectedNewUserTurn() async throws {
         let session = AgentTabSession(tabID: id(999))
         session.setItemsSilently(ordinaryRows(base: 0, toolCount: 2), reason: .persistedSessionHydration)
         session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed)
@@ -1807,7 +1807,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         XCTAssertEqual(callbacks, 0)
     }
 
-    func testW1FullRebuildCapturesLocalSummariesBeforeNaturalDownshift() throws {
+    func testW1FullRebuildCapturesLocalSummariesBeforeNaturalDownshift() async throws {
         let session = AgentTabSession(tabID: id(999))
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .completed).turns.first)
@@ -1977,7 +1977,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         await vm.test_retireAndCancelFixture()
     }
 
-    func testCanonicalRetainedSummaryDoesNotDependOnQuietLocalMetadata() throws {
+    func testCanonicalRetainedSummaryDoesNotDependOnQuietLocalMetadata() async throws {
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .completed).turns.first)
         var transcript = AgentTranscriptIO.buildTranscript(from: ordinary + quietRows(base: 100, wakeID: id(900)) + ordinaryRows(base: 1000, toolCount: 9), terminalState: .completed)
@@ -2002,7 +2002,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         XCTAssertEqual(actual.archivedBlocks, expected.archivedBlocks)
     }
 
-    func testW1MalformedOrMissingDisplayProofNeverReconstructsFromCallOrText() throws {
+    func testW1MalformedOrMissingDisplayProofNeverReconstructsFromCallOrText() async throws {
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .completed).turns.first)
         var transcript = AgentTranscriptIO.buildTranscript(from: ordinary + quietRows(base: 100, wakeID: id(900)) + ordinaryRows(base: 1000, toolCount: 9), terminalState: .completed)
@@ -2484,7 +2484,7 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
         await claudeVM.test_retireAndCancelFixture()
     }
 
-    func testPeerPreviewPreservesUncertifiedWarningAndRedactsHomePath() {
+    func testPeerPreviewPreservesUncertifiedWarningAndRedactsHomePath() async {
         let session = AgentTabSession(tabID: UUID())
         let home = NSHomeDirectory()
         session.appendItem(.user("Check the build", sequenceIndex: 0))
@@ -2495,7 +2495,7 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
         XCTAssertFalse(preview?.contains(home) == true)
     }
 
-    func testPeerPreviewRemainsO1WithoutGetterMutationAcrossManyCertifiedQuietCheckIns() {
+    func testPeerPreviewRemainsO1WithoutGetterMutationAcrossManyCertifiedQuietCheckIns() async {
         let session = AgentTabSession(tabID: UUID())
         let user = AgentChatItem.user("Long running task", sequenceIndex: 0)
         let baseline = AgentChatItem.assistant("Ordinary baseline", sequenceIndex: 1)

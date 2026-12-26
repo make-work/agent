@@ -1310,7 +1310,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testBackgroundStopTargetRejectsReleasedSessionIdentity() {
+    func testBackgroundStopTargetRejectsReleasedSessionIdentity() async {
         let owner = registryOwner(), epoch = UUID()
         var captured: OracleBackgroundCancelTarget?
         weak var released: AgentTabSession?

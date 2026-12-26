@@ -317,7 +317,7 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
         XCTAssertTrue(session.items.allSatisfy { AgentTranscriptToolNormalizer.toolExecution(for: $0)?.status == .success })
     }
 
-    func testOnlyAntigravityQualifiesNativeMCPCallsAndUpdates() throws {
+    func testOnlyAntigravityQualifiesNativeMCPCallsAndUpdates() async throws {
         let name = "mcp_\(MCPIntegrationHelper.repoPromptMCPServerName)_read_file"
         for update in ["tool_call", "tool_call_update"] {
             let payload = ["sessionUpdate": update, "toolCallId": "native", "toolName": name, "status": "completed"]
@@ -2004,7 +2004,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         }
     }
 
-    func testWorkspaceAdmissionRetainsLogicalRootAndRevalidatesWorktreeAndBinding() throws {
+    func testWorkspaceAdmissionRetainsLogicalRootAndRevalidatesWorktreeAndBinding() async throws {
         let session = AgentTabSession(tabID: UUID())
         let sessionID = UUID()
         session.testInstallPersistentSessionBinding(sessionID: sessionID)
@@ -2348,7 +2348,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         XCTAssertEqual(providerMutations, ["model"])
     }
 
-    func testModelParameterApplicationAcceptsAppliedAndAlreadyCurrentSelections() throws {
+    func testModelParameterApplicationAcceptsAppliedAndAlreadyCurrentSelections() async throws {
         let selection = ACPModelParameterSelection(
             providerID: .cursor,
             baseModelRaw: "grok-4.6",
@@ -2369,7 +2369,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         )))
     }
 
-    func testModelParameterApplicationRejectsStaleUnsupportedSelectionBeforePrompt() {
+    func testModelParameterApplicationRejectsStaleUnsupportedSelectionBeforePrompt() async {
         let selection = ACPModelParameterSelection(
             providerID: .cursor,
             baseModelRaw: "grok-4.6",
@@ -2388,7 +2388,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         }
     }
 
-    func testCursorKnownModelPassesReleaseCatalogValidationBeforePrompt() throws {
+    func testCursorKnownModelPassesReleaseCatalogValidationBeforePrompt() async throws {
         let model = try ACPIntegratedAgentModeRunner.testExplicitSelectedModel(
             agentKind: .cursor,
             modelString: "grok-4.6"
@@ -2397,7 +2397,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         XCTAssertEqual(model, "grok-4.6")
     }
 
-    func testCursorAutoAliasPassesReleaseCatalogValidationBeforePrompt() throws {
+    func testCursorAutoAliasPassesReleaseCatalogValidationBeforePrompt() async throws {
         let model = try ACPIntegratedAgentModeRunner.testExplicitSelectedModel(
             agentKind: .cursor,
             modelString: AgentModel.cursorAuto.rawValue
@@ -2406,7 +2406,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         XCTAssertEqual(model, AgentModel.cursorAuto.rawValue)
     }
 
-    func testCursorNewConcreteModelReachesRuntimeValidationWithoutReleaseGate() throws {
+    func testCursorNewConcreteModelReachesRuntimeValidationWithoutReleaseGate() async throws {
         XCTAssertEqual(try ACPIntegratedAgentModeRunner.testExplicitSelectedModel(
             agentKind: .cursor,
             modelString: "grok-4.7"

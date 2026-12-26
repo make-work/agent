@@ -9,7 +9,7 @@ import XCTest
 final class AgentSelfCompactACPSettleTests: XCTestCase {
     private let note = "alpha\nβeta"
 
-    func testInstantReturnAndVouchedDropAreShapeChecksOnly() {
+    func testInstantReturnAndVouchedDropAreShapeChecksOnly() async {
         XCTAssertTrue(AgentSelfCompactInstantReturn.isInstantReturn(elapsed: .zero, assistantOrToolRowCount: 0))
         XCTAssertTrue(AgentSelfCompactInstantReturn.isInstantReturn(
             elapsed: .milliseconds(1999), assistantOrToolRowCount: 0
@@ -251,7 +251,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         }
     }
 
-    func testOnlyAcceptedCorrelatedCompactTerminalMayConsumeACPRowBaseline() {
+    func testOnlyAcceptedCorrelatedCompactTerminalMayConsumeACPRowBaseline() async {
         let fake = Fake()
         let coordinator = fake.coordinator()
         fake.bind(coordinator)
@@ -301,7 +301,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertNil(fake.state.latest)
     }
 
-    func testEveryRestoredPhaseIsRecoveryRequired() {
+    func testEveryRestoredPhaseIsRecoveryRequired() async {
         for phase in AgentSelfCompactAttempt.Phase.allCases {
             var state = AgentSelfCompactState()
             _ = state.reserve(note: note, idempotencyKey: "key-\(phase.rawValue)", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
@@ -317,7 +317,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         }
     }
 
-    func testParkedPrefixCarriesTheFrameOnceAndExactNoteIsUnmodified() throws {
+    func testParkedPrefixCarriesTheFrameOnceAndExactNoteIsUnmodified() async throws {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
         _ = state.reserve(note: note, idempotencyKey: "carry", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
@@ -419,7 +419,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertEqual(session.selfCompactState.latest?.noteDelivery, .prepended)
     }
 
-    func testOnlyAVerifiedOwnContinuationNotePassesTheACPBackgroundCompactionHold() {
+    func testOnlyAVerifiedOwnContinuationNotePassesTheACPBackgroundCompactionHold() async {
         let session = AgentTabSession(tabID: UUID())
         session.hasLoadedPersistedState = true
         session.installPersistentSessionBinding(
@@ -462,7 +462,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertNotEqual(AgentSessionLinkDeliveryReadiness.evaluate(snapshot: overseer), .ready)
     }
 
-    func testStaleDedicatedACPNoteCannotReparkAnOrdinarySendInFlight() throws {
+    func testStaleDedicatedACPNoteCannotReparkAnOrdinarySendInFlight() async throws {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
         _ = state.reserve(note: note, idempotencyKey: "ordinary-in-flight", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
@@ -488,7 +488,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertEqual(session.selfCompactState.latest?.noteDelivery, .prepended)
     }
 
-    func testUnverifiedACPNoteTransportFailureDoesNotClaimVerifiedCompaction() throws {
+    func testUnverifiedACPNoteTransportFailureDoesNotClaimVerifiedCompaction() async throws {
         var state = AgentSelfCompactState()
         _ = state.reserve(note: note, idempotencyKey: "unverified-failure", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         let attempt = try XCTUnwrap(state.active)
@@ -503,7 +503,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertEqual(state.latest?.recoveryNote, note)
     }
 
-    func testUnattemptedACPNoteStartupReparksAndSaves() throws {
+    func testUnattemptedACPNoteStartupReparksAndSaves() async throws {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
         _ = state.reserve(note: note, idempotencyKey: "startup", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
@@ -537,7 +537,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertEqual(saves, 1)
     }
 
-    func testStaleParkedNoteCancellationSchedulesPersistence() {
+    func testStaleParkedNoteCancellationSchedulesPersistence() async {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
         _ = state.reserve(note: note, idempotencyKey: "stale", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes, owner: Fake().owner)

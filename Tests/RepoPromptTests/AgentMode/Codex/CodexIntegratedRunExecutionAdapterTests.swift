@@ -30,7 +30,7 @@ private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettings
             )
         }
 
-        func testSplitWordFlushAndSameSizeRowReplacements() {
+        func testSplitWordFlushAndSameSizeRowReplacements() async {
             let coordinator = makeCoordinator()
             let session = AgentTabSession(tabID: UUID())
             session.appendItem(.assistant(" done.", isStreaming: true))
@@ -49,7 +49,7 @@ private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettings
             XCTAssertEqual(session.items.first?.text, " done.\nThe end.\nNext")
         }
 
-        func testPendingReplacementClearAndScopeSwitch() {
+        func testPendingReplacementClearAndScopeSwitch() async {
             let coordinator = makeCoordinator()
             let session = AgentTabSession(tabID: UUID())
             let first = CodexItemScope(turnID: "turn", itemID: "first")
@@ -71,7 +71,7 @@ private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettings
             XCTAssertEqual(session.items.map(\.text), ["```done.Next end.After", "done.\nNext"])
         }
 
-        func testLinearCodeScanAcrossEnqueueAndFlush() {
+        func testLinearCodeScanAcrossEnqueueAndFlush() async {
             let coordinator = makeCoordinator()
             let ordinary = String(repeating: "word ", count: 12) + "word"
             let sentence = "Word " + String(repeating: "word ", count: 11) + "end."
@@ -1114,7 +1114,7 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testBindingFollowsGlobalUnlessExplicitlyOverridden() {
+    func testBindingFollowsGlobalUnlessExplicitlyOverridden() async {
         let session = AgentTabSession(tabID: UUID())
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens500K), .tokens500K)
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)

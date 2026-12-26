@@ -1514,7 +1514,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         return failure
     }
 
-    func testManagedPromptProjectionRedactsDetailLabelsButPreservesChoiceLabels() {
+    func testManagedPromptProjectionRedactsDetailLabelsButPreservesChoiceLabels() async {
         let interaction = AgentRunMCPSnapshot.Interaction(
             id: UUID(), kind: .question, responseType: .decision,
             title: "api_key=private-title", prompt: "Choose", context: nil,
@@ -1551,7 +1551,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertTrue(afterFreeze.isEmpty, "Termination after authority validation must fence survivor release")
     }
 
-    func testManagedPromptProjectionBoundsAuthorizationWhitespaceAndRawOversize() throws {
+    func testManagedPromptProjectionBoundsAuthorizationWhitespaceAndRawOversize() async throws {
         let whitespace = "Authorization:" + String(repeating: " ", count: 32 * 1024)
         let interaction = AgentRunMCPSnapshot.Interaction(
             id: UUID(), kind: .question, responseType: .text,
@@ -5969,7 +5969,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(observed20, 0)
     }
 
-    func testPreviewReportsSelfAndDuplicateBeforeResolution() {
+    func testPreviewReportsSelfAndDuplicateBeforeResolution() async {
         let fixture = makeFixture()
         XCTAssertEqual(
             fixture.bridge.resolvePreview(
@@ -5989,7 +5989,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
     }
 
-    func testPreviewReportsUnavailableStatusForAnUnresolvableTarget() {
+    func testPreviewReportsUnavailableStatusForAnUnresolvableTarget() async {
         let fixture = makeFixture()
         XCTAssertEqual(
             fixture.bridge.resolvePreview(
@@ -7975,7 +7975,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     /// The fence's own rule, including the ledger interleavings the transaction stack cannot stage:
     /// a park only re-drives itself when the exact edge it is waiting for already passed.
-    func testMidDrainTriggerRecordReleasesOnlyTheParkItMatchesAndIsSpentEitherWay() {
+    func testMidDrainTriggerRecordReleasesOnlyTheParkItMatchesAndIsSpentEitherWay() async {
         var entry = slotEntry(key: "a", digest: "d1", phase: .pending)
         let otherLink = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
 
@@ -8045,7 +8045,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
     }
 
-    func testPendingSendMatchesOnlyItsCapturedTargetIncarnation() {
+    func testPendingSendMatchesOnlyItsCapturedTargetIncarnation() async {
         let entry = slotEntry(key: "k", digest: "d", phase: .pending)
         let exact = entry.targetEndpoint
         let rebound = makeCandidate(
@@ -8062,7 +8062,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     /// The arbitration runs twice per admission — once before anything is resolved and again after
     /// those awaits — so it has to be one rule rather than two approximations of one.
-    func testSlotArbitrationCoversEveryAdmissionCase() {
+    func testSlotArbitrationCoversEveryAdmissionCase() async {
         XCTAssertEqual(
             AgentSessionLinkPendingSend.slotDecision(
                 current: nil,
@@ -9886,7 +9886,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         }
     }
 
-    func testLaneModelRefusalDiagnosticEmitsOnlyFixedFields() {
+    func testLaneModelRefusalDiagnosticEmitsOnlyFixedFields() async {
         typealias Diagnostic = AgentSessionLaneModelRefusalDiagnostic
         let cases: [(Diagnostic.Stage, Diagnostic.Reason, String)] = [
             (
@@ -12123,7 +12123,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertEqual(observeStatus, "Existing non-managed link. Review and edit permissions in the Link editor.")
     }
 
-    func testOversightDeepLinkRejectsUnknownPermissionParameters() throws {
+    func testOversightDeepLinkRejectsUnknownPermissionParameters() async throws {
         let a = UUID()
         let b = UUID()
         let invalidURLs = [

@@ -906,7 +906,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
-    func testNativeExecutionUsesBoundSettingsAndRestoresOnlyOriginalDraftWithoutPresentation() {
+    func testNativeExecutionUsesBoundSettingsAndRestoresOnlyOriginalDraftWithoutPresentation() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .codexExec
@@ -1048,7 +1048,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.factory.controllers.isEmpty)
     }
 
-    func testProviderSwitchRollbackPreservesCurrentComputerUseArmingOwner() {
+    func testProviderSwitchRollbackPreservesCurrentComputerUseArmingOwner() async {
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         let captured = UUID()
@@ -4153,7 +4153,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(fixture.factory.controllers[0].startedTurnCount, 0)
     }
 
-    func testResolveRolloutPathClassifierIsNarrow() {
+    func testResolveRolloutPathClassifierIsNarrow() async {
         let ref = CodexNativeSessionController.SessionRef(
             conversationID: Self.oldThreadID,
             rolloutPath: Self.oldRolloutPath,
@@ -6673,7 +6673,7 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(capacityNoticeCount(f), 1)
     }
 
-    func testCapacityClassificationAndRetryCountParsing() {
+    func testCapacityClassificationAndRetryCountParsing() async {
         func notice(details: String? = nil, info: String? = nil) -> CodexNativeSessionController.ErrorNotification {
             .init(message: "Reconnecting... 2/5", willRetry: true, threadID: nil, turnID: nil, additionalDetails: details, codexErrorInfo: info)
         }
@@ -6699,7 +6699,7 @@ extension CodexResumeWedgeCommitTests {
         )
     }
 
-    func testParseErrorNotificationKeepsAdditionalDetailsAndCodexErrorInfo() throws {
+    func testParseErrorNotificationKeepsAdditionalDetailsAndCodexErrorInfo() async throws {
         let nested = try XCTUnwrap(CodexNativeSessionController.test_parseErrorNotification(from: [
             "error": [
                 "message": "Reconnecting... 2/5",

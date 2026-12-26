@@ -489,7 +489,7 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
-        func testReadyCutoffExcludesOnlyExactCurrentInputAndOwnNotices() {
+        func testReadyCutoffExcludesOnlyExactCurrentInputAndOwnNotices() async {
             let session = AgentTabSession(tabID: UUID())
             let cutoff = AgentChatItem.user("earlier input", sequenceIndex: 0)
             session.appendItem(cutoff)
@@ -1177,7 +1177,7 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
-        func testBannerProjectionAndActionTargetUsePlainValuesWithoutLiveSessionExposure() throws {
+        func testBannerProjectionAndActionTargetUsePlainValuesWithoutLiveSessionExposure() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let runtime = scope.handoff
             let tabID = UUID()

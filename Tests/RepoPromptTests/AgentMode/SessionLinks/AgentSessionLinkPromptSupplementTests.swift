@@ -1374,7 +1374,7 @@ final class AgentSessionLinkPromptViewModelTests: XCTestCase {
 
 @AgentSessionActor
 final class AgentOrchestrationGuidanceTests: XCTestCase {
-    func testInventoryTeachesManagedDirectionWithoutUpgradingRestrictedGrant() {
+    func testInventoryTeachesManagedDirectionWithoutUpgradingRestrictedGrant() async {
         let target = UUID()
         let inventory = AgentSessionLinkPromptInventory(
             observerSessionID: UUID(), linkSetRevision: 1,
@@ -1400,7 +1400,7 @@ final class AgentOrchestrationGuidanceTests: XCTestCase {
         }
     }
 
-    func testChangedOperationalGuidanceIsReOwedWithoutMembershipChange() {
+    func testChangedOperationalGuidanceIsReOwedWithoutMembershipChange() async {
         XCTAssertEqual(AgentSessionLinkPrompts.currentInventoryGuidanceRevision, 14)
         XCTAssertEqual(AgentSessionLinkPromptSupplementDecision.decide(
             currentRevision: 7, hasLinks: true, isEligibilitySuppressed: false,
@@ -1418,7 +1418,7 @@ final class AgentOrchestrationGuidanceTests: XCTestCase {
         ))
     }
 
-    func testEveryOrchestrateVariantTeachesRecoveryAndDecisionFences() {
+    func testEveryOrchestrateVariantTeachesRecoveryAndDecisionFences() async {
         for variant in [WorkflowPromptVariant.agent, .mcp, .cli] {
             let rendered = RepoPromptWorkflowPrompts.render(id: .orchestrate, variant: variant)
             for required in [
@@ -1446,7 +1446,7 @@ final class AgentOrchestrationGuidanceTests: XCTestCase {
 }
 
 extension AgentSessionLinkPromptViewModelTests {
-    func testSystemPromptServiceRendersInventoryAndRevocationByMembership() throws {
+    func testSystemPromptServiceRendersInventoryAndRevocationByMembership() async throws {
         let observerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
         let targetID = try XCTUnwrap(UUID(uuidString: "8B91C0E0-0000-0000-0000-00000000E572"))
         let populated = AgentSessionLinkPromptInventory(
@@ -1480,14 +1480,14 @@ extension AgentSessionLinkPromptViewModelTests {
         )
     }
 
-    func testExploreRoleCannotReceiveTheSupplement() {
+    func testExploreRoleCannotReceiveTheSupplement() async {
         XCTAssertFalse(
             AgentSessionLinkToolPolicy.allowsOutboundMonitoring(taskLabelKind: .explore),
             "the Explore role must not be advertised agent_session_link"
         )
     }
 
-    func testWaitAlreadyPendingDetailNamesPollingAndTimeout() {
+    func testWaitAlreadyPendingDetailNamesPollingAndTimeout() async {
         let waitPendingDetail = AgentSessionLinkResponseRenderer.waitDetail(
             .waitAlreadyPending(conflictingSessionID: UUID())
         ) ?? ""
@@ -1502,7 +1502,7 @@ extension AgentSessionLinkPromptViewModelTests {
         )
     }
 
-    func testNeverLeaksStatusProviderOrLocationData() throws {
+    func testNeverLeaksStatusProviderOrLocationData() async throws {
         let workspaceName = "Zircon Quarry"
         let locationLabel = AgentMonitorLocationLabelFormatter.label(
             worktreeLabel: nil,
@@ -1567,7 +1567,7 @@ extension AgentSessionLinkPromptViewModelTests {
 }
 
 extension AgentOrchestrationGuidanceTests {
-    func testOverseerMessageToolContractCopyCatalogAndGuidanceRevisions() {
+    func testOverseerMessageToolContractCopyCatalogAndGuidanceRevisions() async {
         XCTAssertEqual(AgentSessionLinkMCPToolService.messageOverseerKeys, ["op", "message", "observer_session_id"])
         XCTAssertEqual(AgentSessionLinkMCPToolService.messageKeys, ["op", "session_id", "message"])
         XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 18)
@@ -1603,7 +1603,7 @@ extension AgentOrchestrationGuidanceTests {
         )
     }
 
-    func testOutboundMonitoringEligibilityComesFromTheToolPolicyCatalog() {
+    func testOutboundMonitoringEligibilityComesFromTheToolPolicyCatalog() async {
         // A user-driven session has no MCP control context, so it is `.direct`.
         XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: nil), .direct)
         XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: .explore), .explore)

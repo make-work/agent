@@ -99,7 +99,7 @@ final class AgentAutomationTurnAuditTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testRemovingRejectedOptimisticUserTurnRemovesOnlyItsAudit() {
+    func testRemovingRejectedOptimisticUserTurnRemovesOnlyItsAudit() async {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         let rejected = AgentChatItem.user("rejected", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(rejected)

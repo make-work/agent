@@ -402,7 +402,7 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testMCPExplicitClaudeEffortPinWinsOverStoredPreference() {
+    func testMCPExplicitClaudeEffortPinWinsOverStoredPreference() async {
         let extracted = AgentExternalMCPRunStarter.extractReasoningEffort(from: "claude-opus-5-5:low")
         XCTAssertEqual(extracted.model, "claude-opus-5-5:low")
         XCTAssertEqual(extracted.effort, "low")
@@ -442,7 +442,7 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testEncodedManualEffortIsBaselineButValidMCPPinStillWins() {
+    func testEncodedManualEffortIsBaselineButValidMCPPinStillWins() async {
         XCTAssertEqual(ClaudeAgentModeCoordinator.resolvedMCPPinnedEffort(
             modelRaw: "claude-opus-5-5:low",
             agentKind: .claudeCode,

@@ -2912,7 +2912,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
     // MARK: Auto-wake dispatch identity
 
     /// The Auto-wake dispatch identity is exactly one canonical UUID after the reserved prefix.
-    func testAutoWakeDispatchIDRendersAndRoundTripsAWakeIDOnly() {
+    func testAutoWakeDispatchIDRendersAndRoundTripsAWakeIDOnly() async {
         let wakeID = UUID()
         let dispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: wakeID)
 
@@ -2923,7 +2923,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
     /// Ordinary provider dispatch IDs stay ordinary: they are outside the reserved family, so they
     /// take the pass-through path at the physical fence and require no lane batch.
-    func testOrdinaryProviderDispatchIDsAreNotAutoWakeFamily() {
+    func testOrdinaryProviderDispatchIDsAreNotAutoWakeFamily() async {
         for dispatchID in [
             AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID()),
             .headlessRun(runID: UUID()),
@@ -4418,7 +4418,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         XCTAssertEqual(session.test_unsettledLocalComposerCandidateCount, 0)
     }
 
-    func testCanonicalOnlyProducerRefusalsRetireTokenWithoutProducingInput() {
+    func testCanonicalOnlyProducerRefusalsRetireTokenWithoutProducingInput() async {
         for mode in ["pending", "missing", "rolledBack"] {
             let session = AgentTabSession(tabID: UUID())
             let item = AgentChatItem.user("exact pending producer", sequenceIndex: 0)
@@ -4447,7 +4447,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         }
     }
 
-    func testCanonicalDeleteAndEditInvalidateRetainedContentWhileHydrationRetiresTokens() throws {
+    func testCanonicalDeleteAndEditInvalidateRetainedContentWhileHydrationRetiresTokens() async throws {
         let session = AgentTabSession(tabID: UUID())
         let a = AgentChatItem.user("delete A", sequenceIndex: 0)
         let b = AgentChatItem.user("survive B", sequenceIndex: 1)

@@ -1392,7 +1392,7 @@ import XCTest
         }
 
         @AgentSessionActor
-        func testDurableAdmissionDecisionUsesExactCommitBoundary() {
+        func testDurableAdmissionDecisionUsesExactCommitBoundary() async {
             let authority = AgentSessionLifecycleAuthority()
             let workspaceID = UUID()
             let saved = AgentAdmissionPersistenceReceipt(
@@ -1552,7 +1552,7 @@ import XCTest
         }
 
         @AgentSessionActor
-        func testProvisionalAdmissionClaimTransitionsAreClosedAndMonotonic() {
+        func testProvisionalAdmissionClaimTransitionsAreClosedAndMonotonic() async {
             let identity = AgentProvisionalAdmissionIdentity(
                 recoveryID: UUID(),
                 workspaceID: UUID(),

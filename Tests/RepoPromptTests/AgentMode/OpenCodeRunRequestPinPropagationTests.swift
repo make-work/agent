@@ -19,7 +19,7 @@ final class OpenCodeRunRequestPinPropagationTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testRunRequestCarriesEffortPinForNonCursorACPProvider() throws {
+    func testRunRequestCarriesEffortPinForNonCursorACPProvider() async throws {
         let modelRaw = "ollama-cloud/glm-5.3"
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .openCode
@@ -50,7 +50,7 @@ final class OpenCodeRunRequestPinPropagationTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testCapturedInputDoesNotFollowSessionReconfiguration() throws {
+    func testCapturedInputDoesNotFollowSessionReconfiguration() async throws {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .openCode
         session.selectedModelRaw = "ollama-cloud/glm-5.3"
@@ -80,7 +80,7 @@ final class OpenCodeRunRequestPinPropagationTests: XCTestCase {
 
     /// The companion half: a pin persisted for a different model must not leak onto this run.
     @AgentSessionActor
-    func testRunRequestDropsPinBelongingToAnotherModel() throws {
+    func testRunRequestDropsPinBelongingToAnotherModel() async throws {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .openCode
         session.selectedModelRaw = "ollama-cloud/glm-5.3"

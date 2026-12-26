@@ -44,7 +44,7 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
-        func testCompactionPrunesPayloadsAndRepairsDuplicateOwnershipWithoutChangingSurvivingRevisions() throws {
+        func testCompactionPrunesPayloadsAndRepairsDuplicateOwnershipWithoutChangingSurvivingRevisions() async throws {
             for isActive in [false, true] {
                 let session = AgentModeViewModel.TabSession(tabID: id(900_000))
                 let sourceItems = fixture(resultCount: 3)
@@ -109,7 +109,7 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
-        func testOrdinaryReplacementStillRebuildsPayloadsAndAdvancesTheirRevisions() throws {
+        func testOrdinaryReplacementStillRebuildsPayloadsAndAdvancesTheirRevisions() async throws {
             let reasons: [AgentModeViewModel.TabSession.SilentItemReplacementReason] = [
                 .persistedSessionHydration, .routeActivation, .testOverride
             ]
@@ -240,12 +240,12 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
-        func testPendingToolRepairRefreshesChangedPayloadsAndPrunesRemovedRows() throws {
+        func testPendingToolRepairRefreshesChangedPayloadsAndPrunesRemovedRows() async throws {
             try assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(reason: .pendingToolFinalizationRepair)
         }
 
         @AgentSessionActor
-        func testBatchAndCodexRepairsRefreshChangedPayloadsAndPruneRemovedRows() throws {
+        func testBatchAndCodexRepairsRefreshChangedPayloadsAndPruneRemovedRows() async throws {
             try assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(reason: nil)
             try assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(reason: .codexCommandStatusReconciliation)
         }

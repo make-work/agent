@@ -945,7 +945,7 @@ final class MCPRunRouteBindingsTests: XCTestCase {
     }
 
     @AgentSessionActor
-    func testRuntimeRetainsSameMappingStorageWithoutPresentation() throws {
+    func testRuntimeRetainsSameMappingStorageWithoutPresentation() async throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         var lifetime: MCPRunRouteBindings.OwnerLifetime? = .init()
         var routes: MCPRunRouteBindings? = try MCPRunRouteBindings(ownerLifetime: XCTUnwrap(lifetime))
