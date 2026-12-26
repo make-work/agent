@@ -11143,8 +11143,7 @@ import XCTest
 
         func makeWindow(intent: MainWindowOpenIntent, registry: WindowStatesManager) -> WindowState {
             let window = WindowState(openIntentOverride: intent, windowStatesManager: registry, domainRuntime: runtime)
-            windows.append(window)
-            return window
+            return track(window)
         }
 
         /// Production composition with its sole bridge; no NSWindow, registration, or server.
@@ -11159,6 +11158,10 @@ import XCTest
                 loadStoredAPISettingsDataOnInit: false
             )
             configureOracle?(window.oracleViewModel)
+            return track(window)
+        }
+
+        private func track(_ window: WindowState) -> WindowState {
             guard let bridge = window.domainWorkspacePresentationBridgeForTesting else {
                 preconditionFailure("Window fixture requires a domain workspace presentation bridge")
             }
