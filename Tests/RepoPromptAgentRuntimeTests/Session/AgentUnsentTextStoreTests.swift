@@ -75,6 +75,26 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:])
     }
 
+    func testDeletingAChatRemovesTheTextThatWaitsForIt() async throws {
+        let deleted = UUID(), sibling = UUID()
+        let window = Window(.shared), store = AgentUnsentTextStore.shared
+        await open(window)?.value
+        store.keep("Gone", ofChat: deleted, in: workspaceID)
+        store.keep("Stays", ofChat: sibling, in: workspaceID)
+        await window.save()
+        XCTAssertEqual(try saved(), [deleted: ["Gone"], sibling: ["Stays"]])
+
+        let service = AgentSessionDataService()
+        await service.test_setWorkspaceRootOverride(folder.deletingLastPathComponent())
+        try await service.deleteAgentSession(id: deleted, for: workspace)
+        // A second window can still give its text back, before or after someone looks for it.
+        store.keep("Late", ofChat: deleted, in: workspaceID)
+        XCTAssertEqual(store.takeKept(ofChat: deleted, in: workspaceID), [])
+        store.keep("Later", ofChat: deleted, in: workspaceID)
+        await window.save()
+        XCTAssertEqual(try saved(), [sibling: ["Stays"]])
+    }
+
     func testLeavingAWorkspaceKeepsTextTypedBeforeTheChatLoaded() async throws {
         let tabID = UUID()
         let window = Window(AgentUnsentTextStore())
@@ -882,14 +902,15 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         return row
     }
 
-    private var location: WorkspaceSessionLocation? {
-        guard isSaved else { return nil }
-        return WorkspaceSessionLocation(
-            AgentSessionWorkspaceDescriptor(
-                id: workspaceID, name: "Example", customStoragePath: folder,
-                registeredDocumentURL: folder.appendingPathComponent("workspace.json")
-            ), root: folder.deletingLastPathComponent()
+    private var workspace: AgentSessionWorkspaceDescriptor {
+        AgentSessionWorkspaceDescriptor(
+            id: workspaceID, name: "Example", customStoragePath: folder,
+            registeredDocumentURL: folder.appendingPathComponent("workspace.json")
         )
+    }
+
+    private var location: WorkspaceSessionLocation? {
+        isSaved ? WorkspaceSessionLocation(workspace, root: folder.deletingLastPathComponent()) : nil
     }
 
     private var fileURL: URL {

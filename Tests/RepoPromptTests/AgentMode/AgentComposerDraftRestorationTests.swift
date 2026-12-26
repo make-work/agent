@@ -177,6 +177,33 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(otherPending, ["X"])
     }
 
+    func testReloadBeforeDraftDrainOnlyAcknowledgesVisibleReturns() async throws {
+        let vm = await makeViewModel()
+        let tab = UUID()
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        await restoreDraft(on: vm, tabID: tab, text: "Returned", message: "", strategy: .prependAlways)
+        let operation = try XCTUnwrap(vm.draftRestorationEvent?.operation)
+
+        // Reserve the drain so the remount sees the editor write before it reaches the writer.
+        await vm.w25_drainPendingDraftWrites()
+        vm.runtimeHost.w25SnapshotCache.withLock { $0.isDraftDrainScheduled = true }
+        actions.storeDraft(tab, "Typing", 0)
+        let loaded = actions.loadDraft(tab)
+        XCTAssertEqual(loaded.text, "Typing")
+        XCTAssertEqual(loaded.restorationSequence, 0)
+        await vm.w25_drainPendingDraftWrites()
+        actions.storeDraft(tab, loaded.text, loaded.restorationSequence)
+        await vm.w25_drainPendingDraftWrites()
+        XCTAssertEqual(vm.runtimeHost.w25CachedDraftText(for: tab), "Returned\nTyping")
+
+        let displayed = AgentComposerDraftRestorationReducer.apply(
+            operation, to: loaded.text, acknowledgedSequence: loaded.restorationSequence
+        )
+        try actions.storeDraft(tab, displayed, XCTUnwrap(operation.fragments.last?.sequence))
+        await vm.w25_drainPendingDraftWrites()
+        XCTAssertEqual(actions.loadDraft(tab).text, "Returned\nTyping")
+    }
+
     func testLoadingDraftBetweenTwoRefusalsPreservesBothRecoverySequences() async throws {
         let vm = await makeViewModel()
         let tab = UUID(), other = UUID()
@@ -462,6 +489,42 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     #endif
 
+    func testReaderCloseAfterOpenCheckRefusesReturnToClaimedDraft() async throws {
+        let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+        let reader = AgentWindowSessionStore()
+        reader.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text = "Typing"
+        // Freeze the open check, then close and claim the draft before the enqueue.
+        let gate = AgentW25MainSelectionGate(
+            isCurrentOnMain: true, isClosedOrTerminating: reader.isClosedSnapshot,
+            onRestore: { text in
+                reader.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text)
+            }
+        )
+        reader.closeForWindow()
+        let next = AgentWindowSessionStore()
+        let claimed = next.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+        try await AgentSessionActor.run {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = AgentTabSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            scope.replaceSessions([tabID: session])
+            let identity = try AgentSessionRuntimeStore.WriterIdentity(
+                scopeID: UUID(), incarnationID: UUID(), workspaceID: workspaceID,
+                restoration: XCTUnwrap(session.currentRestorationBindingToken)
+            )
+            let receipt = AgentWindowSessionPeerInput(
+                identity: identity, tabID: tabID, text: "Returned", turn: AgentSharedTurnTarget(session), gate: gate
+            )
+            receipt.accepted()
+            scope.drafts.returnToPeer(receipt, for: session)
+            XCTAssertEqual(session.draftText, "Returned")
+        }
+        reader.closeForWindow()
+        XCTAssertEqual(claimed.text, "Typing")
+        let other = AgentWindowSessionStore()
+        XCTAssertEqual(other.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, "")
+    }
+
     func testPeerRestoreSurvivesReaderCloseOnEitherSideOfDelivery() async throws {
         for closeBeforeDelivery in [true, false] {
             let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
@@ -481,6 +544,49 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             XCTAssertEqual(reopened.text, "Returned message\nNewer typing")
             let other = AgentWindowSessionStore()
             XCTAssertEqual(other.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, "")
+        }
+    }
+
+    /// Quits with a returned message still queued for the window, or already in its field.
+    func testReturnToASecondWindowSurvivesQuittingOnce() async throws {
+        for isDelivered in [false, true] {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("QuitReturn-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+            func openStore() async -> AgentUnsentTextStore {
+                let store = AgentUnsentTextStore()
+                store.open(workspaceID) {
+                    WorkspaceSessionLocation(
+                        AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Quit", customStoragePath: folder), root: folder
+                    )
+                }
+                await store.synchronize(workspaceID)
+                return store
+            }
+            let saved = await openStore()
+            let reader = AgentWindowSessionStore()
+            reader.unsentTextStore = saved
+            let draft = reader.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "Typing"
+            XCTAssertTrue(reader.enqueuePeerInputRestore(
+                workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: "Returned"
+            ))
+            if isDelivered {
+                try await AsyncTestWait.waitUntil("the message is back in the field") { draft.text == "Returned\nTyping" }
+            }
+            WindowStatesManager.shared.setTerminatingForTesting(true)
+            defer { WindowStatesManager.shared.setTerminatingForTesting(false) }
+            reader.saveDrafts()
+            reader.closeForWindow()
+            await saved.flushAll()
+
+            let reopened = await openStore()
+            for expected in ["Returned\nTyping", ""] {
+                let next = AgentWindowSessionStore()
+                next.unsentTextStore = reopened
+                XCTAssertEqual(next.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, expected)
+            }
         }
     }
 

@@ -525,17 +525,14 @@ extension AgentModeViewModel {
         return resolved.session
     }
 
+    /// Takes its place among the messages sent. One sent after a paste waits for the file, one sent before goes without it.
     func beginDraftAttachmentIntake(tabID: UUID) -> AnyCancellable? {
         guard w25_tabSessionSnapshotsByTabID[tabID] != nil || sessions[tabID] != nil else { return nil }
         let token = UUID()
         let host = runtimeHost
-        Task {
-            await host.w25_beginDraftAttachmentIntakeHold(tabID: tabID, token: token)
-        }
+        host.w25EnqueueDraftOp { $0.w25_beginDraftAttachmentIntakeHold(tabID: tabID, token: token) }
         return AnyCancellable {
-            Task {
-                await host.w25_endDraftAttachmentIntakeHold(token: token)
-            }
+            host.w25EnqueueDraftOp { $0.w25_endDraftAttachmentIntakeHold(token: token) }
         }
     }
 

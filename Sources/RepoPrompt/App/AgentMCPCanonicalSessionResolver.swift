@@ -370,6 +370,7 @@ enum AgentMCPCanonicalSessionResolver {
         text: String,
         workflow: AgentWorkflowDefinition?,
         expectedInstructionID: UUID? = nil,
+        noteAppended: (@AgentSessionActor (UUID) -> Void)? = nil,
         isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
         revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
@@ -432,6 +433,11 @@ enum AgentMCPCanonicalSessionResolver {
             captureProviderLaunchInput: origin.captureProviderLaunchInput
         )
         let sink = AgentSessionLinkManagedSteerSink()
+        defer {
+            if let itemID = sink.appendedItemID {
+                noteAppended?(itemID)
+            }
+        }
         let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: text, sink: sink)
         guard executor.submitNoncomposerSteer(
             tabID: session.tabID,
@@ -470,6 +476,8 @@ enum AgentMCPCanonicalSessionResolver {
         attachments: [AgentFileAttachment] = [],
         resident: Bool,
         ownsPendingStart: Bool,
+        appendIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
+        noteAppended: (@AgentSessionActor (UUID) -> Void)? = nil,
         isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
         revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
@@ -501,7 +509,7 @@ enum AgentMCPCanonicalSessionResolver {
         func deliver() async throws -> AgentMCPInstructionDispatch {
             try await requireAdmission()
             guard stopFence.permitsStart(of: session),
-                  !session.runState.isActive,
+                  !session.runState.isActive, appendIsCurrent?() != false,
                   let claim = executor.claimComposerSubmitAttempt(.init(
                       id: UUID(),
                       target: programmatic,
@@ -530,6 +538,8 @@ enum AgentMCPCanonicalSessionResolver {
                 stopFence: stopFence,
                 attachments: attachments,
                 revalidateBeforeDispatch: { try await requireAdmission() },
+                appendIsCurrent: appendIsCurrent,
+                noteAppended: noteAppended,
                 startupIsCurrent: isTargetCurrent,
                 dispatchIsCurrent: {
                     isTargetCurrent()

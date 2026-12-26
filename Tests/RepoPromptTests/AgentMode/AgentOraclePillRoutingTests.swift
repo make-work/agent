@@ -3133,7 +3133,12 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let file = workspaceDirectory.appendingPathComponent("notes.txt")
         try Data("notes".utf8).write(to: file)
         let attach = try XCTUnwrap(actions.prepareFileAttachment(tabID))
-        await attach([file])
+        // A message sent while the file is read is refused. The file still arrives.
+        let sent = AgentComposerPendingSubmission(id: UUID(), sourceTabID: tabID, destinationTabID: tabID, text: "sent too early")
+        viewModel.ui.composer.pendingSubmissions[sent.id] = sent
+        XCTAssertNil(actions.prepareFileAttachment(tabID))
+        await attach([file]).value
+        viewModel.ui.composer.pendingSubmissions[sent.id] = nil
         let image = try writeSourceImage()
         let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [image])
         XCTAssertTrue(accepted)
@@ -3383,7 +3388,7 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         await viewModel.runtimeHost.w25_removeSession(tabID: tabID)
         let replacement = await viewModel.session(for: tabID)
         await attachBeforeReplacement([source], [])
-        await pick([source])
+        await pick([source]).value
         await AgentSessionActor.run {
             XCTAssertTrue(original.pendingFileAttachments.isEmpty)
             XCTAssertTrue(replacement.pendingFileAttachments.isEmpty)

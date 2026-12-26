@@ -19,6 +19,8 @@ final class AgentWindowSessionPeerInput: AgentPeerComposerInput {
     private let tabID: UUID
     private let turn: AgentSharedTurnTarget
     private let gate: AgentW25MainSelectionGate
+    /// The field gave this text away, so a refusal owes it back.
+    private let tookDraft: Bool
     private var consumed = false
     private var restored = false
 
@@ -27,12 +29,14 @@ final class AgentWindowSessionPeerInput: AgentPeerComposerInput {
         tabID: UUID,
         text: String,
         turn: AgentSharedTurnTarget,
+        tookDraft: Bool = false,
         gate: AgentW25MainSelectionGate
     ) {
         self.identity = identity
         self.tabID = tabID
         self.text = text
         self.turn = turn
+        self.tookDraft = tookDraft
         self.gate = gate
     }
 
@@ -52,14 +56,13 @@ final class AgentWindowSessionPeerInput: AgentPeerComposerInput {
     func accepted() {
         guard !restored, !consumed else { return }
         consumed = true
-        gate.notifyAccepted()
     }
 
     func restore() -> Bool {
         guard !restored else { return true }
         restored = true
         guard !gate.isClosedOrTerminating else { return false }
-        guard consumed else { return true }
+        guard consumed || tookDraft else { return true }
         return gate.notifyRestore(text)
     }
 }
@@ -333,7 +336,7 @@ extension AgentSessionRuntimeStore {
 
     static func w25PrepareSharedSend(
         identity: WriterIdentity, tabID: UUID, expected: AgentSharedTurnTarget?,
-        text: String, gate: AgentW25MainSelectionGate
+        text: String, tookDraft: Bool, gate: AgentW25MainSelectionGate
     ) async -> AgentW25SharedSendPrepared? {
         guard !Task.isCancelled,
               let writer = w25ResolveUniqueWriter(identity: identity),
@@ -343,16 +346,24 @@ extension AgentSessionRuntimeStore {
         let turn = AgentSharedTurnTarget(writer.session)
         guard expected == nil || expected == turn else { return nil }
         return AgentW25SharedSendPrepared(
-            peerInput: AgentWindowSessionPeerInput(identity: identity, tabID: tabID, text: text, turn: turn, gate: gate),
+            peerInput: AgentWindowSessionPeerInput(
+                identity: identity, tabID: tabID, text: text, turn: turn, tookDraft: tookDraft, gate: gate
+            ),
             turn: turn
         )
     }
 
-    static func w25FinishSharedSend(identity: WriterIdentity, peerInput: AgentWindowSessionPeerInput, submitted: Bool) async {
-        if submitted { peerInput.accepted(); return }
-        if let writer = w25ResolveUniqueWriter(identity: identity) {
-            writer.scope.drafts.returnToPeer(peerInput, for: writer.session)
+    /// False when neither the window nor the writer could keep a refused message.
+    static func w25FinishSharedSend(identity: WriterIdentity, peerInput: AgentWindowSessionPeerInput, submitted: Bool) async -> Bool {
+        if submitted {
+            peerInput.accepted()
+            return true
         }
+        guard let writer = w25ResolveUniqueWriter(identity: identity), !writer.scope.hasReleasedWriterClaims else {
+            return peerInput.restore()
+        }
+        writer.scope.drafts.returnToPeer(peerInput, for: writer.session)
+        return true
     }
 
     static func w25MatchesCancelTarget(identity: WriterIdentity, tabID: UUID, target: AgentRunCancelTarget) async -> Bool {
@@ -1139,6 +1150,7 @@ extension AgentSessionRuntimeHost {
     ) async {
         guard scope.sessions[session.tabID] === session else { return }
         session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
+        scope.drafts.takeUnsentText(for: session)
         if scope.sessions[session.tabID] === session,
            session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
            let links = scope.linkExecution,

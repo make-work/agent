@@ -161,18 +161,39 @@ final class AgentWindowSessionProjection: Identifiable {
         return isRetainedSession || !transcript.isDetached
     }
 
-    private func handlePeerInputAccepted(_ text: String) {
-        if draft.text == text { draft.text = "" }
+    /// Empties the field in the same step as the key press. What is typed from then on is the next draft.
+    func takeDraft(_ text: String) -> Bool {
+        guard draft.text == text else { return false }
+        draft.text = ""
+        return true
     }
 
-    func send(_ text: String, expected: AgentSharedTurnTarget? = nil) async -> AgentModeViewModel.UserTurnSubmissionResult {
+    /// The text comes back above newer typing. A window that closed meanwhile leaves it for the next one.
+    private func giveBack(_ text: String, to store: AgentWindowSessionStore?) {
+        let workspaceID = identity.workspaceID
+        if let store, store.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text) {
+            store.drainPeerInputEdits()
+        } else {
+            let unsentTextStore = store?.unsentTextStore ?? AgentUnsentTextStore.shared
+            unsentTextStore.keep(text, ofChat: sessionID, in: workspaceID)
+        }
+    }
+
+    /// From here on the message belongs to the send. Only a refusal gives it back, and only once.
+    func send(
+        _ text: String, expected: AgentSharedTurnTarget? = nil, tookDraft: Bool? = nil
+    ) async -> AgentModeViewModel.UserTurnSubmissionResult {
         guard !Task.isCancelled, isCurrent(), let actions = resolvedActions else {
+            if tookDraft == true {
+                giveBack(text, to: destination?.ui.sharedSession)
+            }
             return .blocked(message: "Session changed. Check the current chat before sending.")
         }
         let workspaceID = identity.workspaceID
         let tabID = self.tabID
         let sessionID = self.sessionID
         let store = destination?.ui.sharedSession
+        let tookDraft = tookDraft ?? takeDraft(text)
         let windowStates = WindowStatesManager.shared
         let gate = AgentW25MainSelectionGate(
             isCurrentOnMain: true,
@@ -180,20 +201,13 @@ final class AgentWindowSessionProjection: Identifiable {
             isClosedProvider: { [weak store, windowStates] in
                 windowStates.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true)
             },
-            onAccepted: { [weak self] in
-                Task { [weak self] in
-                    await self?.handlePeerInputAccepted(text)
-                }
-            },
             onRestore: { [weak store] restoredText in
-                guard let store else { return false }
-                store.enqueuePeerInputRestore(
+                store?.enqueuePeerInputRestore(
                     workspaceID: workspaceID,
                     tabID: tabID,
                     sessionID: sessionID,
                     text: restoredText
-                )
-                return true
+                ) ?? false
             }
         )
         guard let prepared = await AgentSessionRuntimeStore.w25PrepareSharedSend(
@@ -201,8 +215,12 @@ final class AgentWindowSessionProjection: Identifiable {
             tabID: tabID,
             expected: expected,
             text: text,
+            tookDraft: tookDraft,
             gate: gate
         ) else {
+            if tookDraft {
+                giveBack(text, to: store)
+            }
             return .blocked(message: "Session changed. Check the current chat before sending.")
         }
         gate.update(
@@ -211,13 +229,15 @@ final class AgentWindowSessionProjection: Identifiable {
         )
         let result = await actions.submit(text, peerInput: prepared.peerInput)
         gate.update(isClosedOrTerminating: WindowStatesManager.shared.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true))
-        await AgentSessionRuntimeStore.w25FinishSharedSend(
+        let isSettled = await AgentSessionRuntimeStore.w25FinishSharedSend(
             identity: identity,
             peerInput: prepared.peerInput,
             submitted: result == .submitted
         )
-        if result == .submitted {
-            handlePeerInputAccepted(text)
+        if isSettled {
+            store?.drainPeerInputEdits()
+        } else {
+            giveBack(text, to: store)
         }
         return result
     }
@@ -343,30 +363,37 @@ final class AgentWindowSessionProjection: Identifiable {
         }
     }
 
+    private let askUserWrites = AgentAskUserDraftWrites()
+
     func latestAnswer(interactionID: UUID, questionID: String) -> AgentAskUserDraft? {
         guard isCurrent(),
               case let .askUser(pending) = transcript.snapshot?.pendingInteraction,
               pending.interaction.id == interactionID,
               pending.interaction.questions.contains(where: { $0.id == questionID })
         else { return nil }
-        return pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
+        return askUserWrites.draft(interactionID, questionID) ?? pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
-        guard canInvokeInteraction(checksRouting: false) else { return }
+        guard canInvokeInteraction(checksRouting: false),
+              case var .askUser(pending) = transcript.snapshot?.pendingInteraction,
+              pending.interaction.id == interactionID,
+              pending.interaction.questions.contains(where: { $0.id == questionID }) else { return }
         let identity = self.identity
         let tabID = self.tabID
-        Task { [weak self] in
+        askUserWrites.write(interactionID, questionID, draft) { [weak self] in
             if let updated = await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
                 questionID: questionID,
                 draft: draft
-            ) {
+            ), self?.askUserWrites.draft(interactionID, questionID) == draft {
                 self?.transcript.publishAnswers(updated)
             }
         }
+        pending.draftsByQuestionID[questionID] = draft
+        transcript.publishAnswers(pending)
     }
 
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
@@ -389,7 +416,7 @@ final class AgentWindowSessionProjection: Identifiable {
         guard canInvokeInteraction() else { return }
         let identity = self.identity
         let tabID = self.tabID
-        Task {
+        askUserWrites.resolve(interactionID) {
             await AgentSessionRuntimeStore.w25ResolveAskUserResponse(
                 identity: identity,
                 tabID: tabID,
@@ -536,48 +563,45 @@ final class AgentWindowSessionStore: ObservableObject {
         let sessionID: UUID
     }
 
-    private struct PeerRestoreQueueState {
-        var pending: [(workspaceID: UUID, tabID: UUID, sessionID: UUID, text: String)] = []
+    private struct PeerEditQueueState {
+        var isClosed = false
+        var pending: [(DraftKey, String)] = []
         var isDrainScheduled = false
     }
 
-    private nonisolated let peerRestoreQueue = OSAllocatedUnfairLock(uncheckedState: PeerRestoreQueueState())
+    private nonisolated let peerEditQueue = OSAllocatedUnfairLock(initialState: PeerEditQueueState())
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
     private var restoringDraftTasks: [DraftKey: Task<Void, Never>] = [:]
-    /// Unsent text from closed windows, for the next window that opens the same chat.
-    private static var draftsFromClosedWindows: [DraftKey: String] = [:]
-    private nonisolated let isClosedLock = OSAllocatedUnfairLock(initialState: false)
-    fileprivate private(set) var isClosed = false {
-        didSet {
-            let value = isClosed
-            isClosedLock.withLock { $0 = value }
-        }
-    }
+    /// Keeps the text of a closed window for the next one that opens the same chat, also after a restart.
+    var unsentTextStore = AgentUnsentTextStore.shared
 
     nonisolated var isClosedSnapshot: Bool {
-        isClosedLock.withLock { $0 }
+        peerEditQueue.withLock(\.isClosed)
     }
 
     func closeForWindow() {
+        saveDrafts()
         detach()
-        isClosed = true
-        for (key, draft) in drafts {
-            Self.saveClosedDraft(draft.text, for: key)
-        }
-        drafts = [:]
-        // A replacement window can claim this draft before the scheduled drain runs.
-        drainPeerInputRestores()
     }
 
-    private static func saveClosedDraft(_ text: String, for key: DraftKey) {
-        draftsFromClosedWindows[key] = AgentComposerDraftRestorationReducer.compose(
-            restoredText: text, above: draftsFromClosedWindows[key] ?? ""
-        )
+    /// Before the window closes or the app quits. A later return is refused, so its writer keeps the text.
+    func saveDrafts() {
+        // Seal before draining so no later return can miss the replacement reader.
+        peerEditQueue.withLock { $0.isClosed = true }
+        drainPeerInputEdits()
+        for (key, draft) in drafts {
+            unsentTextStore.keep(draft.text, ofChat: key.sessionID, in: key.workspaceID)
+        }
+        drafts = [:]
     }
 
     private func existingDraft(_ key: DraftKey) -> AgentWindowSessionDraft? {
         if let draft = drafts[key] { return draft }
-        guard !isClosed, let text = Self.draftsFromClosedWindows.removeValue(forKey: key) else { return nil }
+        guard !isClosedSnapshot else { return nil }
+        let text = unsentTextStore.takeKept(ofChat: key.sessionID, in: key.workspaceID).reduce("") {
+            AgentComposerDraftRestorationReducer.compose(restoredText: $1, above: $0)
+        }
+        guard !text.isEmpty else { return nil }
         let draft = AgentWindowSessionDraft()
         draft.text = text
         drafts[key] = draft
@@ -592,27 +616,29 @@ final class AgentWindowSessionStore: ObservableObject {
         return draft
     }
 
+    @discardableResult
     nonisolated func enqueuePeerInputRestore(
         workspaceID: UUID,
         tabID: UUID,
         sessionID: UUID,
         text: String
-    ) {
-        let shouldSchedule = peerRestoreQueue.withLockUnchecked { state -> Bool in
-            state.pending.append((workspaceID, tabID, sessionID, text))
-            guard !state.isDrainScheduled else { return false }
+    ) -> Bool {
+        let admission = peerEditQueue.withLock { state -> (accepted: Bool, schedule: Bool) in
+            guard !state.isClosed else { return (false, false) }
+            state.pending.append((DraftKey(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID), text))
+            guard !state.isDrainScheduled else { return (true, false) }
             state.isDrainScheduled = true
-            return true
+            return (true, true)
         }
-        if shouldSchedule {
-            // The writer has relinquished this text. Keep its destination until delivery.
-            Task { await self.drainPeerInputRestores() }
+        if admission.schedule {
+            Task { await self.drainPeerInputEdits() }
         }
+        return admission.accepted
     }
 
-    private func drainPeerInputRestores() {
+    fileprivate func drainPeerInputEdits() {
         while true {
-            let batch = peerRestoreQueue.withLockUnchecked { state -> [(workspaceID: UUID, tabID: UUID, sessionID: UUID, text: String)] in
+            let batch = peerEditQueue.withLock { state -> [(DraftKey, String)] in
                 if state.pending.isEmpty {
                     state.isDrainScheduled = false
                     return []
@@ -622,20 +648,9 @@ final class AgentWindowSessionStore: ObservableObject {
                 return items
             }
             guard !batch.isEmpty else { return }
-            guard !WindowStatesManager.shared.isTerminating else {
-                peerRestoreQueue.withLockUnchecked { state in
-                    state.pending.removeAll()
-                    state.isDrainScheduled = false
-                }
-                return
-            }
-            for entry in batch {
-                if isClosed {
-                    Self.saveClosedDraft(entry.text, for: DraftKey(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID))
-                    continue
-                }
-                let draft = draft(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID)
-                draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: entry.text, above: draft.text)
+            for (key, text) in batch {
+                let draft = draft(workspaceID: key.workspaceID, tabID: key.tabID, sessionID: key.sessionID)
+                draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
             }
         }
     }

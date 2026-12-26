@@ -88,7 +88,7 @@ extension AgentModeViewModel {
     /// overwrite a recovery that has not reached the editor yet.
     func storeDraftText(for tabID: UUID, _ text: String, acknowledgingThrough sequence: UInt64 = 0) {
         let host = runtimeHost
-        host.w25SetOptimisticDraftText(text, for: tabID)
+        host.w25SetOptimisticDraft(.init(text: text, restorationSequence: sequence), for: tabID)
         let onDraftTextChange: @Sendable (UUID, String) -> Void = { [weak self] tabID, previousText in
             Task { @MainActor [weak self] in
                 self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
@@ -486,11 +486,8 @@ extension AgentModeViewModel {
     }
 
     func removePendingFileAttachment(tabID: UUID, attachmentID: UUID) {
-        let host = runtimeHost
-        Task { [weak self] in
-            guard let self, runtimeHost === host else { return }
-            let liveSession = await session(for: tabID)
-            await host.w25RemovePendingFileAttachment(tabID: tabID, attachmentID: attachmentID, session: liveSession)
+        editDraftFiles(tabID: tabID) { host, session in
+            host.w25RemovePendingFileAttachment(tabID: tabID, attachmentID: attachmentID, session: session)
         }
     }
 
@@ -503,12 +500,29 @@ extension AgentModeViewModel {
         }
     }
 
-    func addPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
+    /// File changes take their turn in the draft order, so a message gets exactly the files it had when it was sent.
+    private func editDraftFiles(
+        tabID: UUID, _ edit: @escaping @AgentSessionActor @Sendable (AgentSessionRuntimeHost, TabSession) -> Void
+    ) {
         let host = runtimeHost
+        guard sessions[tabID] == nil else {
+            host.w25EnqueueDraftOp { host in
+                if let session = host.scope.sessions[tabID] {
+                    edit(host, session)
+                }
+            }
+            return
+        }
         Task { [weak self] in
             guard let self, runtimeHost === host else { return }
             let liveSession = await session(for: tabID)
-            await host.w25AddPendingTaggedFile(relativePath: relativePath, displayName: displayName, session: liveSession)
+            await edit(host, liveSession)
+        }
+    }
+
+    func addPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
+        editDraftFiles(tabID: tabID) { host, session in
+            host.w25AddPendingTaggedFile(relativePath: relativePath, displayName: displayName, session: session)
         }
     }
 
@@ -523,11 +537,8 @@ extension AgentModeViewModel {
     }
 
     func removePendingTaggedFile(tabID: UUID, attachmentID: UUID) {
-        let host = runtimeHost
-        Task { [weak self] in
-            guard let self, runtimeHost === host else { return }
-            let liveSession = await session(for: tabID)
-            await host.w25RemovePendingTaggedFile(tabID: tabID, attachmentID: attachmentID, session: liveSession)
+        editDraftFiles(tabID: tabID) { host, session in
+            host.w25RemovePendingTaggedFile(tabID: tabID, attachmentID: attachmentID, session: session)
         }
     }
 

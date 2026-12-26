@@ -33,10 +33,14 @@ package struct AgentTabSessionComposerState {
     package var draftText: String = "" {
         didSet {
             guard draftText != oldValue else { return }
+            if draftText.isEmpty { returnedToChatID = nil }
             updateRecoveredDraft()
             draftMutationGeneration &+= 1
         }
     }
+
+    /// The chat this draft came back to. Until it is sent or cleared, it stays with that chat, not with the tab.
+    package var returnedToChatID: UUID?
 
     package private(set) var draftMutationGeneration: UInt64 = 0
 

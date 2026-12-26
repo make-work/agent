@@ -1017,11 +1017,13 @@ extension AgentTranscriptPaneView {
             let host = agentModeVM.runtimeHost
             let approvalStore = agentModeVM.applyEditsApprovalStore
             let capturedTabID = currentTabID
+            let writes = runInteractionUI.askUserWrites
+            let interactionID = pendingAskUser.interaction.id
             AgentAskUserWizardCard(
                 pending: pendingAskUser,
                 onDraftChange: { questionID, draft in
                     guard let activeSessionID else { return }
-                    Task {
+                    writes.write(interactionID, questionID, draft) {
                         await host.w25_updateAskUserDraft(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1044,7 +1046,7 @@ extension AgentTranscriptPaneView {
                 },
                 onSubmit: {
                     guard let activeSessionID else { return }
-                    Task {
+                    writes.resolve(interactionID) {
                         await host.w25_resolveAskUserResponse(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1055,7 +1057,7 @@ extension AgentTranscriptPaneView {
                 },
                 onSkipAll: {
                     guard let activeSessionID else { return }
-                    Task {
+                    writes.resolve(interactionID) {
                         await host.w25_resolveAskUserResponse(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1075,6 +1077,7 @@ extension AgentTranscriptPaneView {
                     }
                 },
                 latestDraft: { questionID in
+                    if let draft = writes.draft(interactionID, questionID) { return draft }
                     guard let capturedTabID,
                           let latest = host.w25_cachedTabInteraction(for: capturedTabID)?.pendingAskUser,
                           latest.interaction.id == pendingAskUser.interaction.id else { return nil }

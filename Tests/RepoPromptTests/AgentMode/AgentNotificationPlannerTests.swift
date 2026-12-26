@@ -527,6 +527,10 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
 
         visibility.visibleTabIDs = [tabID]
         XCTAssertFalse(coordinator.shouldPresentWhileActive(AppNotificationPayload(kind: .interaction, route: route)))
+        XCTAssertTrue(
+            coordinator.shouldPresentWhileActive(AppNotificationPayload(kind: .feedback, route: route)),
+            "A visible chat does not show that a background reply was refused"
+        )
     }
 
     func testMCPApprovalNotificationCannotDecideAndIsWithdrawn() async throws {

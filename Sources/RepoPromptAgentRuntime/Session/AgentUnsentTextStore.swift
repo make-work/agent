@@ -23,7 +23,7 @@ package actor AgentUnsentTextStore {
     }
 
     private struct Workspace {
-        /// Oldest input first. An empty list marks a deleted tab, so a later read cannot bring it back.
+        /// Oldest input first. An empty list marks a deleted tab or chat, so a later read cannot bring it back.
         var tabs: [UUID: [Entry]] = [:]
         var locate: Locate
         var isRead = false
@@ -228,6 +228,42 @@ package actor AgentUnsentTextStore {
             return true
         }
         if didDrop { Task(priority: .utility) { await synchronize(workspaceID) } }
+    }
+
+    /// Keeps text of a chat that no composer can take now. A tab can change chats, so the chat's ID is the key.
+    package nonisolated func keep(_ text: String, ofChat sessionID: UUID, in workspaceID: UUID) {
+        guard text.contains(where: { !$0.isWhitespace }) else { return }
+        workspaces.withLockUnchecked { workspaces in
+            var workspace = workspaces[workspaceID] ?? Workspace(locate: { nil })
+            guard workspace.tabs[sessionID]?.isEmpty != true else { return } // The chat was deleted.
+            workspace.tabs[sessionID, default: []].append(Entry(draft: .init(text: text, tags: [], workflow: nil, queuedID: UUID())))
+            workspace.isChanged = true
+            workspaces[workspaceID] = workspace
+        }
+        Task(priority: .utility) { await synchronize(workspaceID) }
+    }
+
+    /// Hands over what `keep` has, oldest first.
+    package nonisolated func takeKept(ofChat sessionID: UUID, in workspaceID: UUID) -> [String] {
+        let kept = workspaces.withLockUnchecked { workspaces in
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return [Entry]() }
+            workspaces[workspaceID]?.tabs[sessionID] = nil
+            workspaces[workspaceID]?.isChanged = true
+            return kept
+        }
+        if !kept.isEmpty { Task(priority: .utility) { await synchronize(workspaceID) } }
+        return kept.map(\.draft.text)
+    }
+
+    /// Moves what `keep` has to the chat's tab, where the next `claim` finds it. False if there is nothing.
+    package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) -> Bool {
+        workspaces.withLockUnchecked { workspaces in
+            guard let kept = workspaces[workspaceID]?.tabs[sessionID], !kept.isEmpty else { return false }
+            workspaces[workspaceID]?.tabs[sessionID] = nil
+            workspaces[workspaceID]?.tabs[tabID, default: []] += kept
+            workspaces[workspaceID]?.isChanged = true
+            return true
+        }
     }
 
     /// For a deleted tab or chat.

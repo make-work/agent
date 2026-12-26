@@ -292,6 +292,16 @@ final class TextFieldNativeEditor {
         return .init(text: textView.string, hasMarkedText: textView.hasMarkedText())
     }
 
+    /// Empties the editor now instead of at the next redraw. False if it shows something else.
+    func clear(matching identity: AnyHashable) -> Bool {
+        guard self.identity == identity, let textView = textView as? AttachmentAwareTextView, textView.window != nil,
+              let coordinator = textView.delegate as? CustomTextField.Coordinator else { return false }
+        coordinator.applyExternalTextReplacement("", to: textView, externalUpdateTick: nil)
+        coordinator.scheduleFileTagSuggestionsRefresh(for: textView, immediate: true)
+        coordinator.scheduleSlashSkillSuggestionsRefresh(for: textView, immediate: true)
+        return true
+    }
+
     /// The live text entry currently holding focus in this editor's window, if any.
     var currentTextEntry: ObjectIdentifier? {
         guard let window = textView?.window else { return nil }

@@ -476,9 +476,10 @@ private struct AgentSharedSessionComposerBar: View {
         else { return }
         sending = true
         notice = nil
+        let tookDraft = projection.takeDraft(text)
         Task {
             defer { sending = false }
-            switch await projection.send(text, expected: turn) {
+            switch await projection.send(text, expected: turn, tookDraft: tookDraft) {
             case .submitted:
                 break
             case let .blocked(message):

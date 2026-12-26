@@ -1560,6 +1560,8 @@ class WindowStatesManager: ObservableObject {
             // and the final session writes must still record the user's per-window switch (#143).
             for window in self.terminationWindowSnapshot {
                 window.freezeMCPToolsPreferenceForTermination()
+                // The unsent-text store is written next, before any window closes.
+                window.agentModeViewModel.ui.sharedSession.saveDrafts()
             }
             if !self.suppressSessionWritesForRun, !AppLaunchConfiguration.current.suppressesWindowPersistence,
                !self.restoreCoordinator.isLoadingSnapshot

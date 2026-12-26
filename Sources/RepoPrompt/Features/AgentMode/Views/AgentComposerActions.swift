@@ -86,37 +86,17 @@ extension AgentComposerActions {
 
         // Composer props carry the source session identity in submitTarget, so replacing
         // an idle session also invalidates the equatable view's retained actions.
-        let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak agentModeVM, weak composerUI] tabID in
-            guard let agentModeVM, let composerUI, isCurrent() else { return false }
-            return !composerUI.hasPendingSubmission(tabID: tabID)
-                && tabID == (active ? agentModeVM.currentTabID : currentTabID)
+        let showsTab: @MainActor (UUID) -> Bool = { [weak agentModeVM] tabID in
+            guard let agentModeVM, isCurrent() else { return false }
+            return tabID == (active ? agentModeVM.currentTabID : currentTabID)
+        }
+        let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak composerUI] tabID in
+            composerUI?.hasPendingSubmission(tabID: tabID) == false && showsTab(tabID)
         }
         return AgentComposerActions(
-            queueMessage: { target, rawDraftSnapshot, delivery in
-                let tabID = target.tabID
-                await agentModeVM.w25_drainPendingDraftWrites()
-                _ = await agentModeVM.runtimeHost.w25RefreshTabSnapshot(for: tabID)
-                let liveDraftText = agentModeVM.runtimeHost.w25CachedDraftText(for: tabID)
-                guard isCurrent(),
-                      let liveSnapshot = agentModeVM.composerSessionSnapshot(for: tabID),
-                      !composerUI.hasPendingSubmission(tabID: tabID),
-                      let liveTarget = await agentModeVM.makeComposerSubmitTargetAsync(tabID: tabID, session: nil),
-                      liveTarget == target,
-                      initialSubmitTarget.map({
-                          $0.expectedSourceTabSessionIdentity == liveTarget.expectedSourceTabSessionIdentity
-                              && $0.expectedPersistentBindingIdentity == liveTarget.expectedPersistentBindingIdentity
-                      }) ?? true,
-                      liveDraftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
-                      || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
-                else {
-                    if delivery == .steerWhenReady,
-                       agentModeVM.composerSessionSnapshot(for: tabID)?.runState.isActive != true
-                    {
-                        return .notEligible
-                    }
-                    return .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
-                }
-                return await agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, delivery: delivery)
+            queueMessage: { target, text, sequence in
+                guard isCurrent() else { return false }
+                return agentModeVM.moveComposerInputToQueue(target, text: text, acknowledgingThrough: sequence, delivery: .afterTurn)
             },
             cancelQueuedMessage: { tabID, id in
                 guard isCurrent() else { return false }
@@ -142,25 +122,25 @@ extension AgentComposerActions {
             },
             loadDraft: { tabID in
                 guard isCurrent() else { return .init(text: "", restorationSequence: 0) }
-                let cached = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID)
-                let text = !cached.snapshot.text.isEmpty
-                    ? cached.snapshot.text
-                    : (
-                        agentModeVM.tabDraftText[tabID]?.text
-                            ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
-                            ?? ""
-                    )
-                let restorationSequence = cached.snapshot.restorationSequence
+                let snapshot = agentModeVM.runtimeHost.w25CachedDraftState(
+                    for: tabID,
+                    fallbackText: agentModeVM.tabDraftText[tabID]?.text
+                        ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText ?? ""
+                ).snapshot
+                let restorationSequence = snapshot.restorationSequence
                 if restorationSequence > 0 {
                     agentModeVM.runtimeHost.w25EnqueueDraftOp { host in
                         host.w25AcknowledgeDraftLedger(tabID: tabID, through: restorationSequence)
                     }
                 }
-                return AgentComposerDraftSnapshot(text: text, restorationSequence: restorationSequence)
+                return AgentComposerDraftSnapshot(text: snapshot.text, restorationSequence: restorationSequence)
             },
-            send: { attempt, text in
+            send: { attempt, text, sequence, waits in
                 guard isCurrent() else { return .rejected(.missingSession) }
-                return agentModeVM.enqueuePresentedComposerInput(attempt, text: text, active: active, presentationStore: composerUI)
+                return agentModeVM.enqueuePresentedComposerInput(
+                    attempt, text: text, active: active, presentationStore: composerUI,
+                    acknowledgingThrough: sequence, waits: waits
+                )
             },
             cancelRun: { target in
                 guard isCurrent() else { return }
@@ -170,23 +150,24 @@ extension AgentComposerActions {
                 guard isCurrent() else { return }
                 _ = await agentModeVM.cancelOracleBackground(target: target)
             },
-            beginAttachmentPaste: { tabID in
+            prepareFileAttachment: { tabID in
+                // A message sent while the file is read is refused, so it must not cost the file.
                 guard tabID == currentTabID,
                       attachmentAdmission(tabID),
-                      matchesCapturedSession(tabID: tabID)
-                else { return nil }
-                return agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
-            },
-            prepareFileAttachment: { tabID in
-                guard tabID == currentTabID,
                       matchesCapturedSession(tabID: tabID, allowMissingWhenActive: true),
                       let intake = agentModeVM.prepareAttachmentIntake(
                           tabID: tabID,
                           allowCreatingSession: active,
-                          admission: { attachmentAdmission(tabID) }
+                          admission: { showsTab(tabID) }
                       )
                 else { return nil }
-                return { urls in await intake(urls, []) }
+                return { urls in
+                    let hold = urls.isEmpty ? nil : agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
+                    return Task { @MainActor in
+                        defer { hold?.cancel() }
+                        await intake(urls, [])
+                    }
+                }
             },
             acknowledgeAttachmentNotice: { notice in
                 guard isCurrent(), notice.tabID == currentTabID,

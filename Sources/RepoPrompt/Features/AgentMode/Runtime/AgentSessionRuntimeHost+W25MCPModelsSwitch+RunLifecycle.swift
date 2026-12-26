@@ -556,6 +556,8 @@ extension AgentSessionRuntimeHost {
         awaitsExecutor: Bool,
         allowsPendingStartWithdrawal: Bool
     ) -> (result: AgentSessionComposerSubmitClaimResult, acceptedLog: W25SubmitClaimAcceptedSnapshot?) {
+        // Files added or removed just before Return belong to this message.
+        w25DrainPendingDraftOps()
         let target = attempt.target
         let source = scope.sessions[target.tabID]
         let foregroundDraftCarrier: ComposeTabState? = if source?.isUnsentForegroundComposer == true,

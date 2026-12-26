@@ -196,7 +196,7 @@ struct W25HostSnapshotCache {
     var linkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:]
     var passiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     var pendingUpdatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPendingUpdates] = [:]
-    var optimisticDraftTextByTabID: [UUID: String] = [:]
+    var optimisticDrafts: [UUID: AgentSessionDraftRuntime.DraftSnapshotPayload] = [:]
     var pendingDraftOps: [@AgentSessionActor @Sendable (AgentSessionRuntimeHost) -> Void] = []
     var isDraftDrainScheduled = false
     var drafts: AgentSessionDraftRuntime?
@@ -510,34 +510,46 @@ extension AgentSessionRuntimeHost {
         return .init(workspace: workspace, selection: presentation.selection, promptText: presentation.promptText)
     }
 
-    nonisolated func w25SetOptimisticDraftText(_ text: String, for tabID: UUID) {
-        w25SnapshotCache.withLock { $0.optimisticDraftTextByTabID[tabID] = text }
+    nonisolated func w25SetOptimisticDraft(_ draft: AgentSessionDraftRuntime.DraftSnapshotPayload, for tabID: UUID) {
+        w25SnapshotCache.withLock { $0.optimisticDrafts[tabID] = draft }
     }
 
-    nonisolated func w25ClearOptimisticDraftText(ifMatching text: String, for tabID: UUID) {
+    nonisolated func w25ClearOptimisticDraft(ifMatching draft: AgentSessionDraftRuntime.DraftSnapshotPayload, for tabID: UUID) {
         w25SnapshotCache.withLock { cache in
-            if cache.optimisticDraftTextByTabID[tabID] == text {
-                cache.optimisticDraftTextByTabID.removeValue(forKey: tabID)
+            if cache.optimisticDrafts[tabID] == draft {
+                cache.optimisticDrafts.removeValue(forKey: tabID)
             }
         }
     }
 
-    nonisolated func w25CachedDraftState(for tabID: UUID) -> AgentSessionDraftRuntime.CachedDraftState {
+    nonisolated func w25CachedDraftState(
+        for tabID: UUID, fallbackText: @autoclosure () -> String = ""
+    ) -> AgentSessionDraftRuntime.CachedDraftState {
         let (state, optimistic) = w25SnapshotCache.withLock { cache in
-            (cache.drafts?.cachedDraftState(for: tabID), cache.optimisticDraftTextByTabID[tabID])
+            (cache.drafts?.cachedDraftState(for: tabID), cache.optimisticDrafts[tabID])
         }
         guard let state else {
             return AgentSessionDraftRuntime.CachedDraftState(
-                snapshot: .init(text: optimistic ?? "", restorationSequence: 0),
+                snapshot: optimistic ?? .init(text: fallbackText(), restorationSequence: 0),
                 composerTextVersion: 0,
                 replacementSequence: 0,
                 pendingAttachments: [],
                 pendingTaggedFiles: []
             )
         }
-        guard let optimistic else { return state }
+        // Pending editor text includes only the returns that editor has seen.
+        let snapshot: AgentSessionDraftRuntime.DraftSnapshotPayload
+        if let optimistic, optimistic.restorationSequence >= state.replacementSequence {
+            snapshot = optimistic
+        } else if state.snapshot.restorationSequence == 0, state.snapshot.text.isEmpty {
+            let fallback = fallbackText()
+            guard !fallback.isEmpty else { return state }
+            snapshot = .init(text: fallback, restorationSequence: 0)
+        } else {
+            return state
+        }
         return AgentSessionDraftRuntime.CachedDraftState(
-            snapshot: .init(text: optimistic, restorationSequence: state.snapshot.restorationSequence),
+            snapshot: snapshot,
             composerTextVersion: state.composerTextVersion,
             replacementSequence: state.replacementSequence,
             pendingAttachments: state.pendingAttachments,

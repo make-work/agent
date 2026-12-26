@@ -5,7 +5,7 @@ import RepoPromptAgentRuntime
 extension AgentModeViewModel {
     typealias QueueComposerMessageResult = AgentSessionRuntimeHost.W25QueueResult
 
-    private func w25MakeQueueAdmission(for tabID: UUID) -> AgentSessionRuntimeHost.W25QueueAdmission {
+    func w25MakeQueueAdmission(for tabID: UUID) -> AgentSessionRuntimeHost.W25QueueAdmission {
         let host = runtimeHost
         let uiDisabledReason = composerSubmitDisabledReason(tabID: tabID, snapshot: composerSessionSnapshot(for: tabID))
         let skillCatalog = skillCatalog
@@ -41,6 +41,25 @@ extension AgentModeViewModel {
 
     private func publishQueueWorkflow(tabID: UUID, workflow: AgentWorkflowDefinition?) {
         if currentTabID == tabID { selectedWorkflow = workflow }
+    }
+
+    /// Moves the composer's input into one queue entry. This takes its turn in the draft order: every edit made
+    /// until now belongs to the message, every later one to the next draft. A refusal returns the text.
+    /// False moves nothing, because the editor shows a chat that this tab no longer has.
+    func moveComposerInputToQueue(
+        _ target: AgentComposerSubmitTarget, text: String, acknowledgingThrough sequence: UInt64,
+        delivery: AgentQueuedComposerTurn.Delivery, completion: @escaping @Sendable (QueueComposerMessageResult) -> Void = { _ in }
+    ) -> Bool {
+        let host = runtimeHost
+        guard sequence >= host.w25CachedDraftState(for: target.tabID).replacementSequence else { return false }
+        let admission = w25MakeQueueAdmission(for: target.tabID)
+        host.w25SetOptimisticDraft(.init(text: "", restorationSequence: sequence), for: target.tabID)
+        host.w25EnqueueDraftOp { host in
+            completion(host.w25QueueComposerInput(
+                text, for: target, acknowledgingThrough: sequence, delivery: delivery, admission: admission
+            ))
+        }
+        return true
     }
 
     @discardableResult

@@ -161,6 +161,7 @@ struct AgentComposerView: View, Equatable {
     @State var isInputEmpty: Bool = true
     @State var chromeOcclusion: CGFloat = 0
     @State var isSyncingDraftFromSession: Bool = false
+    @State private var inputWasTaken = false
     @State var showCodexToolsPopover: Bool = false
     @State var showPermissionPopover: Bool = false
     @State var showClaudeToolsPopover: Bool = false
@@ -468,7 +469,10 @@ struct AgentComposerView: View, Equatable {
         .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
-            guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
+            // The message took the draft with it. By now this tab can have another chat's draft.
+            let isTakenInput = newValue.isEmpty && inputWasTaken
+            inputWasTaken = false
+            guard let tabID = currentTabID, !isSyncingDraftFromSession, !isTakenInput else { return }
             actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
         }
         .onChange(of: props.draftReplacementSequence) { _, replacement in
@@ -794,32 +798,21 @@ struct AgentComposerView: View, Equatable {
         guard !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || hasPendingAttachments || props.hasSelectedWorkflow
         else { return false }
-        setLocalInputText(liveText)
-        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        Task { @MainActor in
-            _ = await queueComposerSnapshot(target, text: liveText, delivery: .afterTurn)
+        guard actions.queueMessage(target, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) else {
+            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
+            return true
         }
+        clearTakenInput(tabID: tabID)
         return true
     }
 
-    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, delivery: AgentQueuedComposerTurn.Delivery) async -> Bool {
-        let revision = submissionLatch.inputRevision
-        switch await actions.queueMessage(target, text, delivery) {
-        case .queued:
-            if delivery == .steerWhenReady { displayedPresence(for: target.tabID)?.setHere(true) }
-            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
-                setLocalInputText("", isExternalUpdate: true)
-                resetTextFieldTrigger = true
-            }
-            return true
-        case let .refused(message):
-            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
-                loadDraftFromSession(for: target.tabID)
-            }
-            showSteeringUnsupportedNotice(message)
-            return true
-        case .notEligible:
-            return false
+    /// The message has the input now. The next key starts a new draft, even before the next redraw.
+    func clearTakenInput(tabID: UUID) {
+        inputWasTaken = !localInputText.isEmpty
+        let isCleared = nativeComposerEditor.clear(matching: AnyHashable(tabID))
+        setLocalInputText("", isExternalUpdate: !isCleared)
+        if !isCleared {
+            resetTextFieldTrigger.toggle()
         }
     }
 

@@ -10429,6 +10429,14 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             var second = try XCTUnwrap(reopened.latestAnswer(interactionID: askInteraction.id, questionID: "q1"))
             second.selectedOptionLabels.append("Review")
             reopened.updateAskUserDraft(interactionID: askInteraction.id, questionID: "q1", draft: second)
+            // Deselect and reselect before Submit. A union of drafts would also lose the deselection.
+            var third = try XCTUnwrap(reopened.latestAnswer(interactionID: askInteraction.id, questionID: "q1"))
+            third.selectedOptionLabels.removeAll { $0 == "Review" }
+            reopened.updateAskUserDraft(interactionID: askInteraction.id, questionID: "q1", draft: third)
+            var final = try XCTUnwrap(reopened.latestAnswer(interactionID: askInteraction.id, questionID: "q1"))
+            XCTAssertEqual(final.selectedOptionLabels, ["Test"])
+            final.selectedOptionLabels.append("Review")
+            reopened.updateAskUserDraft(interactionID: askInteraction.id, questionID: "q1", draft: final)
             guard case let .askUser(answer)? = reopened.transcript.snapshot?.pendingInteraction else {
                 return XCTFail("Expected immediate answer feedback")
             }
@@ -10684,7 +10692,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             actions.storeDraft(tabID, "rejected text", 0)
             let blockedTarget = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tabID, session: session))
             let attempt = AgentComposerSubmitAttempt(id: UUID(), target: blockedTarget, inputRevision: 1, noticeRevision: 0, rawDraftSnapshot: "rejected text")
-            guard case let .accepted(submission) = actions.send(attempt, "rejected text") else {
+            guard case let .accepted(submission) = actions.send(attempt, "rejected text", 0, false) else {
                 return XCTFail("Exact inactive send refused")
             }
             XCTAssertTrue(composerStore.hasPendingSubmission(tabID: tabID))

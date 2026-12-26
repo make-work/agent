@@ -33,6 +33,8 @@ enum AgentNotificationActionOutcome: Equatable {
     case ineligible
     case invalidInput
     case windowUnavailable
+    /// The reply couldn't be used. Its text is in the chat's draft.
+    case replyReturned
 }
 
 /// Capability surface the resolver uses. `AgentModeViewModel` conforms by forwarding to the same

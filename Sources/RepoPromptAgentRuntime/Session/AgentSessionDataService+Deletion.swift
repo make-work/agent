@@ -344,6 +344,7 @@ package extension AgentSessionDataService {
         // Publish the irreversible fact before the reporter hop: a late admitted write must be
         // withdrawn even while committed cleanup is suspended. A refused attempt never sets this.
         committedSessionDeletionFileURLs.insert(fileURL)
+        if let location { AgentUnsentTextStore.shared.discard(sessionID, in: location.workspaceID) }
         AgentSessionAttachmentStore.removeQueuedFileProtection(sessionURL: fileURL)
         if exactOwner != nil { pendingOwnedSubagentIndexPrunes.insert(fileURL) }
         // The reporter callbacks can suspend while this path is registered to a different workspace.

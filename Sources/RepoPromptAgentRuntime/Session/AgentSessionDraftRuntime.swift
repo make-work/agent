@@ -330,6 +330,12 @@ package final class AgentSessionDraftRuntime {
         // The chat's own file already returned these. Taking text drops their IDs, so the copies must be known by then.
         let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
         guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
+        // During a switch the tab still has the old chat's ID, but its composer goes to the next one.
+        if let chatID = session.activeAgentSessionID, !session.bindingTransitionInProgress,
+           unsentTextStore.moveKept(ofChat: chatID, to: session.tabID, in: workspaceID)
+        {
+            session.composerState.returnedToChatID = chatID
+        }
         unsentTextStore.drop(session.tabID, in: workspaceID) {
             $0.takenOverRecoveredIDs.isEmpty && $0.draft.queuedID.map(returned.contains) == true
         }
@@ -380,6 +386,24 @@ package final class AgentSessionDraftRuntime {
             Self.preserveQueuedEditor(session)
             scope.persistence.scheduleSave(for: session)
         }
+    }
+
+    /// Its tab shows another chat now, so the text waits for its own chat.
+    package func keep(_ text: String, forChat sessionID: UUID) {
+        guard let workspaceID else { return }
+        unsentTextStore.keep(text, ofChat: sessionID, in: workspaceID)
+        if let session = scope?.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }) {
+            takeUnsentText(for: session)
+        }
+    }
+
+    /// The tab has another chat now. A draft that came back to the previous one waits there again.
+    package func returnDraftToItsChat(from session: AgentTabSession) {
+        guard workspaceID != nil, let chatID = session.composerState.returnedToChatID, chatID != session.activeAgentSessionID else { return }
+        let text = session.draftText
+        session.draftText = ""
+        ledger.retireRecovery(tabID: session.tabID)
+        keep(text, forChat: chatID)
     }
 
     /// Whether a tab without a session needs one to show its saved text.
