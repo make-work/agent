@@ -2317,13 +2317,25 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 host.scope.presentation.detach(attachment)
             }
             host.w25Aux.runPresentationAttachments.removeAll()
-            host.scope.drafts.restore(tabID: tabID, text: "returned", message: "", strategy: .prependAlways)
+            host.scope.drafts.restore(tabID: tabID, text: "returned", message: "Not sent", strategy: .prependAlways)
         }
         agent.synchronizeRunPresentationAttachments(previous: [:], showsReturnedText: true)
         try await AsyncTestWait.waitUntil("show the returned text") {
             agent.draftRestorationEvent?.operation?.fragments.map(\.text) == ["returned"]
         }
         XCTAssertEqual(agent.draftRestorationEvent?.text, "returned\nsaved\ntyped")
+        XCTAssertEqual(agent.draftRestorationEvent?.message, "Not sent")
+        // The editor can load the text before the window is attached. The reason is still missing then, but only once.
+        let messages = await AgentSessionActor.run { () -> [String?] in
+            for attachment in host.w25Aux.runPresentationAttachments.values {
+                host.scope.presentation.detach(attachment)
+            }
+            host.w25Aux.runPresentationAttachments.removeAll()
+            host.scope.drafts.restore(tabID: tabID, text: "again", message: "Not sent again", strategy: .prependAlways)
+            host.w25AcknowledgeDraftLedger(tabID: tabID, through: .max)
+            return (0 ..< 2).map { _ in host.w25UnseenReturn(tabID: tabID)?.message }
+        }
+        XCTAssertEqual(messages, ["Not sent again", nil])
 
         // The user typed on from text that came back unseen. The editor must not get that text once more.
         let (moved, unseen) = await AgentSessionActor.run {

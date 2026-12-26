@@ -66,6 +66,9 @@ package final class AgentSessionDraftRuntime {
         )
     }
 
+    /// Why text came back while no window was attached to its chat. The next window that attaches takes it.
+    package var missedReturnMessages: [UUID: String] = [:]
+
     private var writingDraftTabID: UUID?
     private nonisolated let draftCache = OSAllocatedUnfairLock(initialState: [UUID: CachedDraftState]())
 
@@ -1016,6 +1019,7 @@ package final class AgentSessionDraftRuntime {
         // A synchronous presentation observer may replace the tab while handling draftChanged.
         // Never deliver this originating restoration event to that replacement.
         if let scope, let receivingSession, scope.sessions[tabID] === receivingSession {
+            if !message.isEmpty, !scope.presentation.hasPresenter(for: receivingSession) { missedReturnMessages[tabID] = message }
             scope.presentation.draftRestored(receivingSession, event: event)
         }
         return event

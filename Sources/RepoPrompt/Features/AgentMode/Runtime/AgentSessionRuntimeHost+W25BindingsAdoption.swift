@@ -939,10 +939,14 @@ extension AgentSessionRuntimeHost {
     }
 
     /// The editor adds only the parts it has not seen, so this can repeat an event that did arrive.
+    /// The reason is shown once, also if the editor has loaded the text by now. For other tabs it is out of date later.
     func w25UnseenReturn(tabID: UUID) -> AgentComposerDraftRestorationEvent? {
-        guard let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments, !fragments.isEmpty else { return nil }
+        let message = scope.drafts.missedReturnMessages[tabID] ?? ""
+        scope.drafts.missedReturnMessages.removeAll()
+        let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments ?? []
+        guard !fragments.isEmpty || !message.isEmpty else { return nil }
         let text = scope.drafts.text(for: tabID)
-        return .init(id: UUID(), tabID: tabID, text: text, message: "", strategy: .replaceAlways, operation: .init(
+        return .init(id: UUID(), tabID: tabID, text: text, message: message, strategy: .replaceAlways, operation: .init(
             rejectedDraftText: "", draftTextBeforeRestoration: "", composedDraftText: text, fragments: fragments
         ))
     }
