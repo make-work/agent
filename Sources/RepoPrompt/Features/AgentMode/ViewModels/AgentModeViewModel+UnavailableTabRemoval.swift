@@ -221,7 +221,7 @@ extension AgentModeViewModel {
         workspace: WorkspaceModel
     ) -> Bool {
         guard sessions[tabID] === session,
-              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID) ?? w25_tabSessionSnapshotsByTabID[tabID],
+              let snapshot = w25_liveTabSnapshot(for: tabID, session: session),
               snapshot.terminalFailure == .missingPayload,
               snapshot.persistentBinding == origin.writer.restoration.bindingIdentity,
               snapshot.bindingTransitionGeneration == origin.writer.restoration.bindingTransitionGeneration,
@@ -294,41 +294,55 @@ extension AgentModeViewModel {
                     )
             },
             detach: {
-                guard self.sessions[tabID] === session else { return true }
-                if let snapshot = self.w25_tabSessionSnapshotsByTabID[tabID] {
-                    guard snapshot.persistentBinding == target.origin.writer.restoration.bindingIdentity,
-                          snapshot.bindingTransitionGeneration == target.origin.writer.restoration.bindingTransitionGeneration
-                    else { return false }
-                }
-                let workspace = self.workspaceManager?.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
-                if let workspace {
-                    guard !workspace.composeTabs.contains(where: { $0.id == tabID }),
-                          workspace.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab) == (target.archiving ? [target.carrier] : [])
-                    else { return false }
-                }
-                self.transcriptRestoration.removeTab(tabID)
-                self.detachUnavailableRuntimeSession(tabID: tabID)
-                guard self.sessions[tabID] !== session else { return false }
-                if self.sessions[tabID] == nil {
-                    self.removePendingUIRefresh(for: tabID)
-                    self.tabDraftText.removeValue(forKey: tabID)
-                    self.draftRestorationLedger.remove(tabID: tabID)
-                    if !target.archiving { AgentUnsentTextStore.shared.discard(tabID, in: workspaceID) }
-                }
-                let host = self.runtimeHost
-                let expectedRestoration = target.origin.writer.restoration
-                let archiving = target.archiving
-                Task {
-                    _ = await host.w25_detachUnavailableSession(
-                        tabID: tabID,
-                        membership: membership,
-                        expectedRestoration: expectedRestoration,
-                        archiving: archiving,
-                        workspaceID: workspaceID
-                    )
-                }
-                return self.sessions[tabID] !== session
+                await self.performUnavailableTabDetachment(
+                    tabID: tabID,
+                    workspaceID: workspaceID,
+                    session: session,
+                    target: target,
+                    membership: membership
+                )
             }
         )
+    }
+
+    private func performUnavailableTabDetachment(
+        tabID: UUID,
+        workspaceID: UUID,
+        session: TabSession,
+        target: AgentUnavailableTabRemovalTarget,
+        membership: AgentSessionRuntimeStore.MembershipIdentity
+    ) async -> Bool {
+        guard sessions[tabID] === session else { return true }
+        if let snapshot = w25_liveTabSnapshot(for: tabID, session: session) {
+            guard snapshot.persistentBinding == target.origin.writer.restoration.bindingIdentity,
+                  snapshot.bindingTransitionGeneration == target.origin.writer.restoration.bindingTransitionGeneration
+            else { return false }
+        }
+        let workspace = workspaceManager?.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+        if let workspace {
+            guard !workspace.composeTabs.contains(where: { $0.id == tabID }),
+                  workspace.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab) == (target.archiving ? [target.carrier] : [])
+            else { return false }
+        }
+        transcriptRestoration.removeTab(tabID)
+        detachUnavailableRuntimeSession(tabID: tabID)
+        guard sessions[tabID] !== session else { return false }
+        if sessions[tabID] == nil {
+            removePendingUIRefresh(for: tabID)
+            tabDraftText.removeValue(forKey: tabID)
+            draftRestorationLedger.remove(tabID: tabID)
+            if !target.archiving { AgentUnsentTextStore.shared.discard(tabID, in: workspaceID) }
+        }
+        let host = runtimeHost
+        let expectedRestoration = target.origin.writer.restoration
+        let archiving = target.archiving
+        let detached = await host.w25_detachUnavailableSession(
+            tabID: tabID,
+            membership: membership,
+            expectedRestoration: expectedRestoration,
+            archiving: archiving,
+            workspaceID: workspaceID
+        )
+        return detached && sessions[tabID] !== session
     }
 }

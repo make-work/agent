@@ -1442,7 +1442,7 @@ extension AgentModeViewModel {
     }
 
     func updateBindingsFromSessionAsync(_ session: TabSession, rebuildsTranscript: Bool = true) async {
-        providerSwitchPreviewDidChange(session)
+        await providerSwitchPreviewDidChangeAsync(session)
         let resolvedTabID = w25TabID(for: session)
         #if DEBUG
             test_updateBindingsCallCount += 1
@@ -1536,7 +1536,7 @@ extension AgentModeViewModel {
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
             if let session = outcome.session {
-                providerSwitchPreviewDidChange(session)
+                await providerSwitchPreviewDidChangeAsync(session)
             }
         }
     }

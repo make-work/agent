@@ -1444,6 +1444,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             window.renameSession(tabID: f.session.tabID, to: "Renamed while shared")
             return window.workspaceManager?.composeTab(with: f.session.tabID)?.name
         }
+        await window.test_waitForPendingRenames()
         XCTAssertEqual(renamedTabName, "Renamed while shared")
         XCTAssertFalse(f.session.isDirty, "A rename cannot choose between two owners")
         XCTAssertFalse(duplicate.isDirty)
@@ -1454,6 +1455,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         await MainActor.run {
             window.renameSession(tabID: f.session.tabID, to: "Renamed after sharing")
         }
+        await window.test_waitForPendingRenames()
         try await f.settleSaves()
         try await f.assertSaved(name: "Renamed after sharing", messages: messages)
     }

@@ -38,7 +38,7 @@ extension AgentModeViewModel {
     @MainActor
     final class WorkspaceAdoptionState {
         /// Readiness stays withheld through teardown/discard after the queued owner is cleared.
-        fileprivate var destructiveOwner: SessionIndexOwner?
+        var destructiveOwner: SessionIndexOwner?
         fileprivate var fencedLegacyHost: AgentSessionRuntimeHost?
         fileprivate var current: WorkspaceAdoption?
     }
@@ -234,16 +234,22 @@ extension AgentModeViewModel {
         sourceItemsRevision: Int,
         retriedAttemptID: UUID? = nil
     ) -> AgentPersistedLoadAttempt? {
-        guard let tabID = w25TabID(for: session),
-              let scope = transcriptPresentationScope(for: session)
-        else { return nil }
+        guard let owner = currentPaneOwner else { return nil }
+        let transition = commitToken.transition
+        let scope = AgentSessionPresentationScope(
+            owner: owner,
+            tabID: transition.tabID,
+            sessionIdentity: transition.sessionIdentity,
+            binding: transition.binding,
+            bindingTransitionGeneration: transition.transitionGeneration
+        )
         let attempt = transcriptRestoration.admit(
             in: scope,
             commitToken: commitToken,
             sourceItemsRevision: sourceItemsRevision,
             retriedAttemptID: retriedAttemptID
         )
-        ui.statusPills.cacheRestorationRecord(.init(scope: scope, phase: .loading(attempt)), for: tabID)
+        ui.statusPills.cacheRestorationRecord(.init(scope: scope, phase: .loading(attempt)), for: transition.tabID)
         syncTranscriptUIState()
         return attempt
     }
@@ -866,7 +872,7 @@ extension AgentModeViewModel {
         }
         // Apply to bindings if this is the active tab
         if tabID == currentTabID {
-            applySessionToBindings(session)
+            await applySessionToBindingsAsync(session)
         }
 
         let postLoadState = await host.w25EnsureSessionPostLoadState(
@@ -1113,6 +1119,7 @@ extension AgentModeViewModel {
             previousReadiness,
             transitionGeneration,
             transitionToken,
+            membership,
             hasPendingQuestionUI,
             isCompressedHistoryRevealed,
             initialPerformanceSnapshot
@@ -1193,7 +1200,7 @@ extension AgentModeViewModel {
             }
 
             guard routeActivationIsCurrent(), await visitIsCurrent(), payload.sessionID == sessionID,
-                  persistentBindingTransitionIsCurrent(transitionToken)
+                  await routeHost.w25_persistentBindingTransitionIsCurrent(transitionToken)
             else {
                 return .sessionNotFound
             }
@@ -1296,6 +1303,7 @@ extension AgentModeViewModel {
             generation: transitionGeneration,
             previousReadiness: previousReadiness,
             transitionToken: transitionToken,
+            membership: membership,
             workspaceMatches: workspaceManager?.activeWorkspaceID == workspace.id,
             carrierSessionID: workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
         )

@@ -49,6 +49,7 @@ extension AgentModeViewModel {
         guard let sourceTabID = currentTabID else {
             return .blocked(message: "")
         }
+        await w25_awaitPendingInitialStartLocation(for: sourceTabID)
         guard let target = makeComposerSubmitTarget(tabID: sourceTabID, session: nil) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
@@ -60,7 +61,8 @@ extension AgentModeViewModel {
         text: String, target: AgentComposerSubmitTarget, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
         peerInput: (any AgentPeerComposerInput)? = nil, createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
-        await runtimeHost.w25SubmitUserTurnCreatingSessionIfNeeded(
+        await w25_awaitPendingInitialStartLocation(for: target.tabID)
+        return await runtimeHost.w25SubmitUserTurnCreatingSessionIfNeeded(
             text: text, target: target, draftOrigin: draftOrigin, peerInput: peerInput,
             createOverride: w25CreateOverride(createAndActivateSessionTab),
             ui: w25FirstSendExecutionBridge, bridge: w25UserTurnBridge, local: w25LocalComposerBridge
@@ -71,7 +73,8 @@ extension AgentModeViewModel {
     func executeComposerSubmitAttempt(
         text: String, claim: AgentComposerSubmitClaim, createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
-        await runtimeHost.w25ExecuteComposerSubmitAttempt(
+        await w25_awaitPendingInitialStartLocation(for: claim.attempt.target.tabID)
+        return await runtimeHost.w25ExecuteComposerSubmitAttempt(
             text: text, claim: claim, createOverride: w25CreateOverride(createAndActivateSessionTab),
             ui: w25FirstSendExecutionBridge, bridge: w25UserTurnBridge, local: w25LocalComposerBridge
         )

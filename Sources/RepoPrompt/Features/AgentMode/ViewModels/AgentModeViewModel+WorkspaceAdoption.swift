@@ -318,9 +318,11 @@ extension AgentModeViewModel {
             await releaseSessionWorktreeOwnership(sessionID: sessionID)
         }
         if !preservesOrigin || outgoing.route.identity.routeID != windowID {
+            let incomingTabIDs = Set((workspaceManager?.activeWorkspace ?? workspace)?.composeTabs.map(\.id) ?? [])
             await applyEditsApprovalStore.cleanupWindowScopes(
                 windowID: windowID,
-                reason: "Cancelled due to workspace switch"
+                reason: "Cancelled due to workspace switch",
+                excludingTabIDs: incomingTabIDs
             )
         }
         logAgentSessionDiscoveryAdoption(owner: owner, workspace: workspace, stage: 3)
@@ -368,6 +370,15 @@ extension AgentModeViewModel {
             if bypassesAgentSessionPersistenceSuppressionForTesting {
                 destination.w25_setBypassesPersistenceSuppressionOverrideSync(true)
             }
+            destination.w25_setProviderSwitchExactOwnerProbeSync(providerSwitchExactOwnerProbe)
+            destination.w25_setOpenProviderSwitchPreviewTargetSync(
+                providerSwitchPreview.map { ($0.tabID, $0.destination) }
+            )
+            #if DEBUG
+                if let providerSwitchStart = test_providerSwitchStart {
+                    destination.w25_setProviderSwitchStartOverrideSync(providerSwitchStart)
+                }
+            #endif
             await w25_drainPendingDraftWrites()
             let retryDraftsToMove = destination !== outgoing ? retryDraftTexts() : [:]
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
@@ -1414,13 +1425,85 @@ extension AgentModeViewModel {
         }
     }
 
+    func installRuntimeSessionAsync(_ session: TabSession) async {
+        await w25_sessionMutationTailTask?.value
+        let host = runtimeHost
+        let previous = w25_cachedSessionsByTabID
+        let snapshot = await host.w25_installSessionSync(session)
+        guard runtimeHost === host else { return }
+        applyRuntimeSessionMutation {
+            w25_cachedSessionsByTabID[snapshot.tabID] = session
+            w25_tabIDBySessionObjectID[ObjectIdentifier(session)] = snapshot.tabID
+            w25_applyTabSessionSnapshot(snapshot)
+        }
+        await synchronizeRunPresentationAttachmentsAsync(previous: previous)
+    }
+
+    func removeRuntimeSession(tabID: UUID) {
+        let host = runtimeHost
+        let scopeID = w25_runtimeScopeID ?? host.scope.id
+        applyRuntimeSessionMutation(removing: { $0 == tabID }) {
+            if let prev = w25_tabSessionSnapshotsByTabID[tabID], let sessionID = prev.activeAgentSessionID,
+               Self.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID == scopeID
+            {
+                Self.w25_liveWorktreeBindingsBySessionID.removeValue(forKey: sessionID)
+            }
+            if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
+                host.scope.markPendingRemoval(removed)
+                w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
+            }
+            w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
+            w25_pendingWorktreeMergeReviewByTabID.removeValue(forKey: tabID)
+            w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
+            w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
+        }
+        let prior = w25_sessionMutationTailTask
+        w25_sessionMutationTailTask = Task { [weak host] in
+            await prior?.value
+            await host?.w25_removeSession(tabID: tabID)
+        }
+    }
+
+    func clearRuntimeSessions() {
+        let host = runtimeHost
+        let scopeID = w25_runtimeScopeID ?? host.scope.id
+        applyRuntimeSessionMutation(removing: { _ in true }) {
+            Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)
+            for removed in w25_cachedSessionsByTabID.values {
+                host.scope.markPendingRemoval(removed)
+            }
+            w25_cachedSessionsByTabID.removeAll()
+            w25_tabIDBySessionObjectID.removeAll()
+            w25_tabSessionSnapshotsByTabID.removeAll()
+            w25_pendingWorktreeMergeReviewByTabID.removeAll()
+            w25_activeWorktreeMergeConflictByTabID.removeAll()
+            w25_pendingUserTurnStateByTabID.removeAll()
+        }
+        let prior = w25_sessionMutationTailTask
+        w25_sessionMutationTailTask = Task { [weak host] in
+            await prior?.value
+            await host?.w25_clearAllSessions()
+        }
+    }
+
     func w25_applySessionSnapshotChange(tabID: UUID, snapshot: W25TabSessionSnapshot?) {
         if let snapshot {
+            guard let live = runtimeHost.w25_liveSession(for: tabID),
+                  ObjectIdentifier(live) == snapshot.sessionObjectID,
+                  !runtimeHost.scope.isPendingRemoval(live)
+            else { return }
             w25_applyTabSessionSnapshot(snapshot)
-            if let live = runtimeHost.w25_liveSession(for: tabID) {
-                w25_cachedSessionsByTabID[tabID] = live
-            }
+            w25_cachedSessionsByTabID[tabID] = live
         } else {
+            if let live = runtimeHost.w25_liveSession(for: tabID),
+               !runtimeHost.scope.isPendingRemoval(live)
+            {
+                if let current = runtimeHost.w25_cachedTabSnapshot(for: tabID) {
+                    w25_applyTabSessionSnapshot(current)
+                    w25_cachedSessionsByTabID[tabID] = live
+                }
+                return
+            }
             let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
             if let prev = w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID),
                let prevSessionID = prev.activeAgentSessionID,
@@ -1527,6 +1610,12 @@ extension AgentModeViewModel {
             sessionNamesBySessionID: sessionNamesBySessionID,
             workspaceFileContextStore: workspaceFileContextStore,
             agentAvailability: promptManager?.apiSettingsViewModel?.agentAvailability,
+            agentAvailabilityProvider: { [weak settings = promptManager?.apiSettingsViewModel] in
+                settings?.agentAvailabilitySnapshot
+            },
+            liveCarrierSnapshotProvider: { [weak workspaceManager] in
+                workspaceManager?.w25_carrierSnapshot()
+            },
             suppressesAgentSessionPersistence: suppressesAgentSessionPersistence,
             bypassesSuppressionForTesting: bypassesAgentSessionPersistenceSuppressionForTesting,
             isRestoringState: isRestoringState,

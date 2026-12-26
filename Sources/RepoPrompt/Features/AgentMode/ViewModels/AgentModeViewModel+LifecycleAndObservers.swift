@@ -956,7 +956,7 @@ extension AgentModeViewModel {
             intent: .providerStart
         )
         if let recoveryClaim = target.recoveryClaim {
-            let snapshot = w25_tabSessionSnapshotsByTabID[target.tabID]
+            let snapshot = w25_liveTabSnapshot(for: target.tabID)
             let snapshotIsAuthoritativeForHandle = target.creationHandle.map { handle in
                 snapshot?.persistentBinding == handle.bindingToken.bindingIdentity
                     && snapshot?.bindingTransitionGeneration == handle.bindingToken.bindingTransitionGeneration
@@ -964,9 +964,7 @@ extension AgentModeViewModel {
                     && snapshot?.isInterrupted == false
                     && snapshot?.terminalFailure == nil
             } ?? false
-            let claimState = runtimeHost.w25SnapshotCache.withLock {
-                $0.provisionalClaimStateByRecoveryID[recoveryClaim.identity.recoveryID]
-            } ?? .provisional
+            let claimState = recoveryClaim.liveState
             if claimState == .accepted, let handle = target.creationHandle,
                freshSessionCreationIsCurrent(handle),
                snapshotIsAuthoritativeForHandle

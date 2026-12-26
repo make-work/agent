@@ -284,7 +284,7 @@ extension AgentModeViewModel {
         let resolvedTabID = w25_tabID(for: session) ?? tabID
         return AgentWorkspaceLookupContextSource(
             activeAgentSessionID: composerSourceAgentSessionID(tabID: tabID, session: session),
-            worktreeBindings: w25_tabSessionSnapshotsByTabID[resolvedTabID]?.worktreeBindings ?? []
+            worktreeBindings: w25_liveTabSnapshot(for: resolvedTabID)?.worktreeBindings ?? []
         ).identity
     }
 
@@ -302,7 +302,7 @@ extension AgentModeViewModel {
         guard let store = promptManager?.workspaceFileContextStore else { return nil }
         guard let tabID else { return .init(store: store, lookupSource: nil) }
         let resolvedTabID = w25_tabID(for: session) ?? tabID
-        let snapshot = w25_tabSessionSnapshotsByTabID[resolvedTabID]
+        let snapshot = w25_liveTabSnapshot(for: resolvedTabID)
         let source: AgentWorkspaceLookupContextSource? = snapshot?.isWorktreeBindingTransitionInProgress == true ? nil : .init(
             activeAgentSessionID: composerSourceAgentSessionID(tabID: tabID, session: session),
             worktreeBindings: snapshot?.worktreeBindings ?? []
@@ -436,6 +436,13 @@ extension AgentModeViewModel {
     }
 
     func session(for tabID: UUID, createIfNeeded: Bool) async -> TabSession? {
+        await w25_sessionMutationTailTask?.value
+        if workspaceAdoptionState.destructiveOwner != nil,
+           Self.performingWorkspaceAdoptionFor.get() != ObjectIdentifier(self)
+        {
+            _ = await awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceManager?.activeWorkspaceID)
+            await w25_sessionMutationTailTask?.value
+        }
         let host = runtimeHost
         let explicitSessionID = explicitActiveSessionID(for: tabID)
         let isForegroundDraft = workspaceManager.flatMap { manager in
@@ -585,9 +592,10 @@ extension AgentModeViewModel {
 
     func markSessionAsFreshlyCreatedAsync(_ session: TabSession) async {
         guard let tabID = w25_tabID(for: session) else { return }
-        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], !snapshot.isCreating {
+        if let snapshot = w25_liveTabSnapshot(for: tabID), !snapshot.isCreating {
             return
         }
+        guard await runtimeHost.w25_markSessionAsFreshlyCreated(tabID: tabID) else { return }
         let isLiveSession = sessions[tabID] === session
         if isLiveSession { transcriptRestoration.invalidateBinding(for: tabID) }
         sessionIndexStore.removeSortDate(forTabID: tabID)
@@ -596,7 +604,6 @@ extension AgentModeViewModel {
             workspaceSwitchInFlight = false
             setActiveTranscriptBindingsHydrated(true)
         }
-        _ = await runtimeHost.w25_markSessionAsFreshlyCreated(tabID: tabID)
         if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
             w25_applyTabSessionSnapshot(snapshot)
         }
@@ -937,13 +944,16 @@ extension AgentModeViewModel {
         let index = ownerValidatedSessionIndex
         let directorySnapshot = sessionDirectory.snapshot
         var indexed: [UUID: UUID] = [:]
+        let allLiveTabIDs = Set(w25_tabSessionSnapshotsByTabID.keys)
+            .union(w25_cachedSessionsByTabID.keys)
+            .union(runtimeHost.w25SnapshotCache.withLock { $0.sessionsByTabID.keys })
         var tabIDs: Set<UUID> = []
         for id in sessionIDs {
             if let tabID = index[id]?.tabID {
                 indexed[id] = tabID
                 tabIDs.insert(tabID)
             }
-            for (tabID, snap) in w25_tabSessionSnapshotsByTabID where snap.activeAgentSessionID == id {
+            for tabID in allLiveTabIDs where w25_liveTabSnapshot(for: tabID)?.activeAgentSessionID == id {
                 tabIDs.insert(tabID)
             }
             if let scopeID = w25_runtimeScopeID {
@@ -959,7 +969,7 @@ extension AgentModeViewModel {
             #if DEBUG
                 test_persistentBindingClaimRowsVisited += 1
             #endif
-            if let id = w25_tabSessionSnapshotsByTabID[tabID]?.activeAgentSessionID
+            if let id = w25_liveTabSnapshot(for: tabID)?.activeAgentSessionID
                 ?? w25_runtimeScopeID.flatMap({ directorySnapshot.entry(scopeID: $0, tabID: tabID)?.sessionID })
             {
                 live[tabID] = id
@@ -1005,8 +1015,11 @@ extension AgentModeViewModel {
             test_persistentBindingResolutionSnapshotBuildCount &+= 1
         #endif
         var liveClaimsByTabID: [UUID: UUID] = [:]
-        for (tabID, snap) in w25_tabSessionSnapshotsByTabID {
-            if let sessionID = snap.activeAgentSessionID {
+        let allLiveTabIDs = Set(w25_tabSessionSnapshotsByTabID.keys)
+            .union(w25_cachedSessionsByTabID.keys)
+            .union(runtimeHost.w25SnapshotCache.withLock { $0.sessionsByTabID.keys })
+        for tabID in allLiveTabIDs {
+            if let sessionID = w25_liveTabSnapshot(for: tabID)?.activeAgentSessionID {
                 liveClaimsByTabID[tabID] = sessionID
             }
         }
@@ -1150,9 +1163,9 @@ extension AgentModeViewModel {
     ) throws -> TabSession? {
         switch persistentBindingResolution(for: sessionID, using: snapshot) {
         case let .unique(tabID):
-            let boundID = w25_tabSessionSnapshotsByTabID[tabID]?.activeAgentSessionID
+            let boundID = w25_liveTabSnapshot(for: tabID)?.activeAgentSessionID
                 ?? w25_runtimeScopeID.flatMap { sessionDirectory.snapshot.entry(scopeID: $0, tabID: tabID)?.sessionID }
-            guard let session = sessions[tabID], boundID == sessionID else { return nil }
+            guard let session = sessions[tabID] ?? runtimeHost.w25_liveSession(for: tabID), boundID == sessionID else { return nil }
             return session
         case .notFound:
             return nil
@@ -1162,7 +1175,7 @@ extension AgentModeViewModel {
     }
 
     func persistentBindingTransitionIsCurrent(_ token: PersistentBindingTransitionToken) -> Bool {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[token.tabID] else { return false }
+        guard let snapshot = w25_liveTabSnapshot(for: token.tabID) else { return false }
         return snapshot.tabID == token.tabID
             && snapshot.sessionObjectID == token.sessionIdentity
             && snapshot.persistentBinding == token.binding
@@ -1255,7 +1268,9 @@ extension AgentModeViewModel {
         }
         let targetCurrentSessionID = pre.targetCurrentSessionID
         let targetToken = pre.targetToken
+        let targetMembership = pre.targetMembership
         let sourceToken = pre.sourceToken
+        let sourceMembership = pre.sourceMembership
         let sourceReadiness = pre.sourceReadiness
         let sourceWorkspaceID = workspaceManager?.activeWorkspaceID
         var transitionsFinished = false
@@ -1276,6 +1291,7 @@ extension AgentModeViewModel {
                 targetTransitionGeneration: targetToken.transitionGeneration,
                 sourceTabID: sourceTabID,
                 sourceToken: sourceToken,
+                sourceMembership: sourceMembership,
                 sourceReadiness: sourceReadiness,
                 sourceWorkspaceBindingMatches: sourceWorkspaceBindingMatches
             )
@@ -1303,12 +1319,12 @@ extension AgentModeViewModel {
 
             try await checkPreparedOwner()
             guard await visitIsCurrent(),
-                  await runtimeHost.w25_persistentBindingTransitionIsCurrent(targetToken)
+                  await runtimeHost.w25_persistentBindingTransitionIsCurrent(targetToken, expectedMembership: targetMembership)
             else {
                 throw PersistentBindingMutationError.staleTransition
             }
             if let sourceToken,
-               await !runtimeHost.w25_persistentBindingTransitionIsCurrent(sourceToken)
+               await !runtimeHost.w25_persistentBindingTransitionIsCurrent(sourceToken, expectedMembership: sourceMembership)
             {
                 throw PersistentBindingMutationError.staleTransition
             }
@@ -1349,7 +1365,7 @@ extension AgentModeViewModel {
             }
             func validateRebindCommit() async throws {
                 let sourceCurrent: Bool = if let sourceToken {
-                    await runtimeHost.w25_persistentBindingTransitionIsCurrent(sourceToken)
+                    await runtimeHost.w25_persistentBindingTransitionIsCurrent(sourceToken, expectedMembership: sourceMembership)
                 } else {
                     true
                 }
@@ -1358,7 +1374,7 @@ extension AgentModeViewModel {
                       bindingCommitIsCurrent?() != false,
                       workspaceManager?.activeWorkspaceID == sourceWorkspaceID,
                       !workspaceLink || workspaceManager?.isSwitchingWorkspace == false,
-                      await runtimeHost.w25_persistentBindingTransitionIsCurrent(targetToken),
+                      await runtimeHost.w25_persistentBindingTransitionIsCurrent(targetToken, expectedMembership: targetMembership),
                       sourceCurrent
                 else { throw PersistentBindingMutationError.staleTransition }
                 if let owners, await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: requestedSessionID) {
@@ -1451,6 +1467,14 @@ extension AgentModeViewModel {
             }
         #endif
         if let existingTask = loadStart.existingTask {
+            if let admittedAttempt,
+               !loadStart.isRetiring,
+               transcriptRestoration.record(for: tabID)?.phase == .loading(admittedAttempt),
+               transcriptRestoration.settle(admittedAttempt, exit: .cancelled, missingOrigin: nil),
+               let settled = transcriptRestoration.record(for: tabID)
+            {
+                ui.statusPills.cacheRestorationRecord(settled, for: tabID)
+            }
             Self.logCodexDebug("[AgentModeVM][PersistedLoad] join inflight tab=\(tabID)")
             await existingTask.value
             #if DEBUG
@@ -1567,6 +1591,14 @@ extension AgentModeViewModel {
         case let .joinExisting(existingTask):
             readyContinuation.finish()
             persistedLoadTask.cancel()
+            if let admittedAttempt,
+               !loadStart.isRetiring,
+               transcriptRestoration.record(for: tabID)?.phase == .loading(admittedAttempt),
+               transcriptRestoration.settle(admittedAttempt, exit: .cancelled, missingOrigin: nil),
+               let settled = transcriptRestoration.record(for: tabID)
+            {
+                ui.statusPills.cacheRestorationRecord(settled, for: tabID)
+            }
             Self.logCodexDebug("[AgentModeVM][PersistedLoad] join inflight tab=\(tabID)")
             await existingTask.value
             #if DEBUG

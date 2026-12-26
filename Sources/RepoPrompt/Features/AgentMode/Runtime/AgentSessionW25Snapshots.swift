@@ -34,7 +34,13 @@ struct W25HostWorkspaceInputs {
     var sessionNamesBySessionID: [UUID: String] = [:]
     var workspaceFileContextStore: WorkspaceFileContextStore?
     var agentAvailability: AgentModelCatalog.AvailabilityContext?
+    var agentAvailabilityProvider: (@Sendable () -> AgentModelCatalog.AvailabilityContext?)?
+    var liveCarrierSnapshotProvider: (@Sendable () -> WorkspaceManagerViewModel.W25CarrierWorkspaceSnapshot?)?
     var suppressesAgentSessionPersistence: Bool = false
+
+    var liveAgentAvailability: AgentModelCatalog.AvailabilityContext? {
+        agentAvailabilityProvider?() ?? agentAvailability
+    }
     var bypassesSuppressionForTesting: Bool = false
     var isRestoringState: Bool = false
     var currentTabID: UUID?
@@ -148,9 +154,14 @@ struct W25ProviderSwitchTabCache {
     let bannerActionTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget?
     let defaultTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
     let resolvingTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let defaultTransitionAdmissionOwningClaim: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let resolvingTransitionAdmissionOwningClaim: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let isExactProviderSwitchOwner: Bool
     let sessionSnapshot: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot
     let instructionsForCurrentAgent: [String]
     let provenanceForCurrentAgent: [String]
+    let instructionsForPreviewDestination: [String]?
+    let previewDestinationForInstructions: AgentProviderKind?
     let stopFence: AgentRunStartStopFence
     let sourceItemsRevision: Int
     let draftMutationGeneration: UInt64
@@ -182,10 +193,13 @@ struct W25HostSnapshotCache {
     var drafts: AgentSessionDraftRuntime?
     var persistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     var bypassesSuppressionOverride: Bool?
+    var providerSwitchExactOwnerProbe: (@AgentSessionActor @Sendable (AgentTabSession) -> Bool)?
+    var openProviderSwitchPreviewTarget: (tabID: UUID, destination: AgentProviderKind)?
     #if DEBUG
         var testAfterConfiguredCreationAcknowledgement: (@Sendable (AgentSessionCreationHandle) async -> Void)?
         var testAfterMCPControlRegistration: (@Sendable (UUID) async -> Void)?
         var testAfterProviderInputAugmentation: (@Sendable () async -> Void)?
+        var testProviderSwitchStart: (@AgentSessionActor (AgentTabSession, String, String) async -> Void)?
     #endif
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport = {
         #if DEBUG
@@ -650,7 +664,7 @@ extension AgentSessionRuntimeHost {
             ),
             restorationReadiness: mirror.restorationReadiness,
             createdByOverseerSessionID: mirror.createdByOverseerSessionID,
-            isLaneQuiescent: base?.isLaneQuiescent ?? !mirror.runState.isActive,
+            isLaneQuiescent: mirror.isLaneQuiescent,
             oversightLocationLabel: base?.oversightLocationLabel,
             observerEndpoint: matchingCachedEndpoint,
             autoWakeOnUpdates: mirror.autoWakeOnUpdates,
@@ -706,7 +720,7 @@ extension AgentSessionRuntimeHost {
             updated.lastTerminalCommitID = base.lastTerminalCommitID
             updated.acpModelParameterSelections = base.acpModelParameterSelections
             updated.activeComposerSubmitAttemptID = base.activeComposerSubmitAttemptID
-            updated.blocksProviderOperations = base.blocksProviderOperations
+            updated.blocksProviderOperations = mirror.blocksProviderOperations
             updated.hasDraftIntake = base.hasDraftIntake
             updated.isUntouchedForNewSessionSwallow = base.isUntouchedForNewSessionSwallow
             updated.workflowSessionPolicy = base.workflowSessionPolicy
@@ -726,6 +740,7 @@ extension AgentSessionRuntimeHost {
                     bindingTransitionGeneration: mirror.bindingTransitionGeneration
                 )
             }
+            updated.blocksProviderOperations = mirror.blocksProviderOperations
             updated.isPreparingInitialWorktree = mirror.isPreparingInitialWorktree
             updated.isChangingExecutionLocation = mirror.isChangingExecutionLocation
         }

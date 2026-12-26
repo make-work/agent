@@ -74,7 +74,7 @@ extension AgentSessionRuntimeHost {
             currentWorkspaceID: { [weak aux] in aux?.workspaceInputs.activeWorkspaceID },
             prepareSession: { _ in },
             availabilityFailure: { [weak aux] agent in
-                guard let availability = aux?.workspaceInputs.agentAvailability else { return nil }
+                guard let availability = aux?.workspaceInputs.liveAgentAvailability else { return nil }
                 return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
                     ? nil : "\(agent.displayName) is unavailable."
             },
@@ -203,7 +203,12 @@ extension AgentSessionRuntimeHost {
             preparation: AgentProviderSwitchSendPreparation?,
             providerInput: AgentSessionProviderInputRuntime
         ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
-            guard let environment = w25_makeLegacyStartEnvironment(providerInput: providerInput) else { return nil }
+            guard var startEnvironment = w25_makeLegacyStartEnvironment(providerInput: providerInput) else { return nil }
+            startEnvironment.test_startOverride = { [weak self] session, augmented, original in
+                guard let override = self?.w25SnapshotCache.withLock({ $0.testProviderSwitchStart }) else { return false }
+                await override(session, augmented, original)
+                return true
+            }
             return await w25_startDebugAgentRun(
                 tabID: tabID,
                 initialMessage: text,
@@ -214,7 +219,7 @@ extension AgentSessionRuntimeHost {
                 directStartOptions: options,
                 startOutcome: outcome,
                 providerSwitchPreparation: preparation,
-                environment: environment
+                environment: startEnvironment
             )
         }
     #endif

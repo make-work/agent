@@ -25,12 +25,12 @@ extension AgentModeViewModel {
             periodicIdleWakeRequiresOversight: mirror.periodicIdleWakeEnabled && !mirror.periodicIdleWakeAllowsStandalone,
             periodicIdleWakeIntervalSeconds: mirror.periodicIdleWakeIntervalSeconds,
             isPreparingInitialWorktree: mirror.isPreparingInitialWorktree,
-            pendingInitialStartLocation: base.pendingInitialStartLocation,
-            executionLocationFailure: base.executionLocationFailure,
-            defersProviderLockUntilSend: base.defersProviderLockUntilSend,
-            hasPendingHandoffPayload: base.hasPendingHandoffPayload,
+            pendingInitialStartLocation: mirror.pendingInitialStartLocation,
+            executionLocationFailure: mirror.executionLocationFailure,
+            defersProviderLockUntilSend: mirror.defersProviderLockUntilSend,
+            hasPendingHandoffPayload: mirror.hasPendingHandoffPayload,
             hasSentFirstMessage: mirror.hasSentFirstMessage,
-            hasWorktreeBindings: !mirror.worktreeBindings.isEmpty || base.hasWorktreeBindings,
+            hasWorktreeBindings: !mirror.worktreeBindings.isEmpty,
             isChangingExecutionLocation: mirror.isChangingExecutionLocation,
             isMCPControlledOrOriginated: mirror.isMCPOriginated || mirror.isMCPControlled,
             parentSessionID: mirror.parentSessionID,
@@ -292,7 +292,9 @@ extension AgentModeViewModel {
             }
         }
         let host = runtimeHost
-        Task { [weak self] in
+        let previousTask = w25_pendingInitialStartLocationTasks[tabID]
+        let task = Task { [weak self] in
+            await previousTask?.value
             _ = await self?.session(for: tabID)
             let (changed, updatedSnapshot) = await host.w25SelectInitialStartLocation(selection, tabID: tabID)
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
@@ -304,6 +306,12 @@ extension AgentModeViewModel {
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
         }
+        w25_pendingInitialStartLocationTasks[tabID] = task
+    }
+
+    func w25_awaitPendingInitialStartLocation(for tabID: UUID?) async {
+        guard let tabID, let task = w25_pendingInitialStartLocationTasks[tabID] else { return }
+        await task.value
     }
 
     func setInterviewFirst(_ enabled: Bool) {

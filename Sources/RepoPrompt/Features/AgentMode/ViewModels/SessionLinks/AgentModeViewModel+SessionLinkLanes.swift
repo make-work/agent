@@ -23,7 +23,14 @@ extension AgentModeViewModel {
 
     func agentSessionLinkChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
         let indexEntries = ownerValidatedSessionIndex
-        let loadedSessionIDs = Set(w25_tabSessionSnapshotsByTabID.values.filter(\.hasLoadedPersistedState).compactMap(\.activeAgentSessionID))
+        let liveTabIDs = Set(w25_tabSessionSnapshotsByTabID.keys)
+            .union(w25_cachedSessionsByTabID.keys)
+            .union(runtimeHost.w25SnapshotCache.withLock { $0.tabSnapshots.keys })
+            .union(runtimeHost.w25SnapshotCache.withLock { $0.sessionsByTabID.keys })
+        let liveSnapshots = liveTabIDs.compactMap { tabID in
+            w25_liveTabSnapshot(for: tabID)
+        }
+        let loadedSessionIDs = Set(liveSnapshots.filter(\.hasLoadedPersistedState).compactMap(\.activeAgentSessionID))
         var records = indexEntries.values.filter { !loadedSessionIDs.contains($0.id) }.map { entry in
             AgentSessionLaneChildRetirementRecord(
                 sessionID: entry.id, parentSessionID: entry.parentSessionID,
@@ -31,7 +38,7 @@ extension AgentModeViewModel {
                 source: .sessionIndex
             )
         }
-        for snapshot in w25_tabSessionSnapshotsByTabID.values {
+        for snapshot in liveSnapshots {
             guard let sessionID = snapshot.activeAgentSessionID else { continue }
             let indexed = indexEntries[sessionID]
             records.append(.init(
@@ -363,7 +370,7 @@ extension AgentModeViewModel {
     private func agentSessionLinkLaneIsQuiescentAndRetirable(
         endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[endpoint.tabID],
+        guard let snapshot = w25_liveTabSnapshot(for: endpoint.tabID),
               snapshot.activeAgentSessionID == endpoint.sessionID,
               agentSidebarOversightTargetEndpoint(tabID: endpoint.tabID, expectedSessionID: endpoint.sessionID) == endpoint,
               snapshot.isLaneQuiescent,

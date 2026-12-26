@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import OSLog
 import RepoPromptAgentProviderContracts
 import RepoPromptWorkspaceContext
@@ -54,25 +55,44 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         case accepted
     }
 
+    private struct LockedState: Sendable {
+        var state: State = .provisional
+        var recoveryMutation: RecoveryMutation = .removeTab
+    }
+
     let identity: AgentProvisionalAdmissionIdentity
+    private let lockedState = OSAllocatedUnfairLock(initialState: LockedState())
+
+    nonisolated var liveState: State {
+        lockedState.withLock(\.state)
+    }
+
     @AgentSessionActor
-    private(set) var state: State = .provisional
+    var state: State {
+        lockedState.withLock(\.state)
+    }
 
     /// A reused tab survives discard. Retain its exact compensation across retries.
     @AgentSessionActor
-    private(set) var recoveryMutation: RecoveryMutation = .removeTab
+    var recoveryMutation: RecoveryMutation {
+        lockedState.withLock(\.recoveryMutation)
+    }
 
     @AgentSessionActor
     func retainExistingTabBinding(wasForegroundDraft: Bool = false) {
-        guard state == .provisional else { return }
-        recoveryMutation = .clearBinding(.init(wasForegroundDraft: wasForegroundDraft))
+        lockedState.withLock { box in
+            guard box.state == .provisional else { return }
+            box.recoveryMutation = .clearBinding(.init(wasForegroundDraft: wasForegroundDraft))
+        }
     }
 
     @AgentSessionActor
     func retainProvisionalRename(applied: String, original: String) {
-        guard state == .provisional, case var .clearBinding(restore) = recoveryMutation else { return }
-        restore.rename = .init(applied: applied, original: original)
-        recoveryMutation = .clearBinding(restore)
+        lockedState.withLock { box in
+            guard box.state == .provisional, case var .clearBinding(restore) = box.recoveryMutation else { return }
+            restore.rename = .init(applied: applied, original: original)
+            box.recoveryMutation = .clearBinding(restore)
+        }
     }
 
     init(identity: AgentProvisionalAdmissionIdentity) {
@@ -94,54 +114,70 @@ final class AgentProvisionalAdmissionClaim: Equatable {
     @AgentSessionActor
     @discardableResult
     func markComplete() -> Bool {
-        switch state {
-        case .provisional, .recoveringWorkspace, .workspaceRecovered:
-            state = .complete
-            return true
-        case .blockedManual, .complete, .accepted:
-            return false
+        lockedState.withLock { box in
+            switch box.state {
+            case .provisional, .recoveringWorkspace, .workspaceRecovered:
+                box.state = .complete
+                return true
+            case .blockedManual, .complete, .accepted:
+                return false
+            }
         }
     }
 
     @AgentSessionActor
     @discardableResult
     func markBlockedForManualRecovery(_ category: WorkspacePersistenceFailureCategory) -> Bool {
-        switch state {
-        case .recoveringWorkspace:
-            state = .blockedManual(category)
-            return true
-        case let .blockedManual(existing) where existing == category:
-            return true
-        case .blockedManual:
-            return false
-        case .provisional, .workspaceRecovered, .complete, .accepted:
-            return false
+        lockedState.withLock { box in
+            switch box.state {
+            case .recoveringWorkspace:
+                box.state = .blockedManual(category)
+                return true
+            case let .blockedManual(existing) where existing == category:
+                return true
+            case .blockedManual:
+                return false
+            case .provisional, .workspaceRecovered, .complete, .accepted:
+                return false
+            }
         }
     }
 
     @AgentSessionActor
     @discardableResult
     func resumeBlockedWorkspaceRecovery() -> Bool {
-        guard case .blockedManual = state else { return false }
-        state = .recoveringWorkspace
-        return true
+        lockedState.withLock { box in
+            guard case .blockedManual = box.state else { return false }
+            box.state = .recoveringWorkspace
+            return true
+        }
+    }
+
+    @discardableResult
+    nonisolated func markAcceptedSync() -> Bool {
+        lockedState.withLock { box in
+            guard box.state == .provisional else { return false }
+            box.state = .accepted
+            return true
+        }
     }
 
     @AgentSessionActor
     @discardableResult
     func markAccepted() -> Bool {
-        transition(from: .provisional, to: .accepted)
+        markAcceptedSync()
     }
 
     static func == (lhs: AgentProvisionalAdmissionClaim, rhs: AgentProvisionalAdmissionClaim) -> Bool {
         lhs.identity == rhs.identity
     }
 
-    @AgentSessionActor
     private func transition(from expected: State, to replacement: State) -> Bool {
-        guard state == expected else { return false }
-        state = replacement
-        return true
+        lockedState.withLock { box in
+            guard box.state == expected else { return false }
+            box.state = replacement
+            return true
+        }
     }
 }
 

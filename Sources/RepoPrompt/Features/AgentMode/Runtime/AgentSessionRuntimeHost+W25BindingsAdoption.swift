@@ -625,9 +625,15 @@ extension AgentSessionRuntimeHost {
         workspaceActivation != nil
     }
 
-    func w25_persistentBindingTransitionIsCurrent(_ token: AgentPersistentBindingTransitionToken) async -> Bool {
-        guard let session = scope.sessions[token.tabID] else { return false }
-        return token.matches(session)
+    func w25_persistentBindingTransitionIsCurrent(
+        _ token: AgentPersistentBindingTransitionToken,
+        expectedMembership: AgentSessionRuntimeStore.MembershipIdentity? = nil
+    ) async -> Bool {
+        guard let session = scope.sessions[token.tabID], token.matches(session) else { return false }
+        if let expectedMembership {
+            guard !scope.isRetiring, scope.holds(expectedMembership, for: session) else { return false }
+        }
+        return true
     }
 
     // MARK: - Workspace Adoption & Compose Tab Removal
@@ -946,11 +952,24 @@ extension AgentSessionRuntimeHost {
             let admissionIsCurrent: (() -> Bool)? = expectedClaims?[tabID].map { expected in
                 { claim(for: tabID) == expected }
             }
+            let syncOperationIsCurrent: (@AgentSessionActor () -> Bool)?
+            if hasExactProof {
+                let expectedClaim = expectedClaims?[tabID]
+                syncOperationIsCurrent = { [weak self] in
+                    guard let self, !self.scope.isRetiring else { return false }
+                    if let expectedClaim {
+                        return claim(for: tabID) == expectedClaim
+                    }
+                    return true
+                }
+            } else {
+                syncOperationIsCurrent = nil
+            }
             switch await scope.persistence.flushSaveRequired(
                 for: tabID,
                 workspaceID: workspaceID,
                 admissionIsCurrent: admissionIsCurrent,
-                operationIsCurrent: nil
+                operationIsCurrent: syncOperationIsCurrent
             ) {
             case .success:
                 if let operationIsCurrent, !(await operationIsCurrent()) {

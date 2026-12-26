@@ -1229,6 +1229,11 @@ import XCTest
                 reason: "bind-context-file-authority-test"
             )
             XCTAssertTrue(result.didSwitch)
+            _ = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            addTeardownBlock { @MainActor in
+                window.beginClose()
+                await window.tearDown()
+            }
             return Fixture(
                 window: window,
                 workspace: workspace,

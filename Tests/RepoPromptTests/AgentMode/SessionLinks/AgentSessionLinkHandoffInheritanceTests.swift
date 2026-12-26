@@ -4258,8 +4258,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         }
                         vm.test_providerSwitchRetirement = { _ in await MainActor.run { retirements += 1 } }
                         let replacementCarrier = (drift == "slot" || drift == "binding") ? try switchCarrier(padding: 1) : nil
-                        // This is the synchronous button entry. No await permits its task to
-                        // enter before the fixture changes the clicked identity or pending slot.
+                        let bannerGate = TestReleaseFence(name: "deferred provider switch banner")
+                        vm.test_beforeProviderSwitchBannerAction = {
+                            await bannerGate.enterAndWait()
+                        }
+                        defer {
+                            bannerGate.release()
+                            vm.test_beforeProviderSwitchBannerAction = nil
+                        }
+                        // This is the synchronous button entry. Hold its task at entry until the
+                        // fixture finishes mutating the clicked identity or pending slot off-main.
                         let action = try XCTUnwrap(vm.requestProviderSwitchBannerAction(for: session, discard: discard))
                         let live: AgentTabSession
                         if drift == "object" {
@@ -4280,6 +4288,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 }
                             }
                         }
+                        bannerGate.release()
                         let (sourceSlot, liveSlot, sourceRows, liveRows) = await AgentSessionActor.run {
                             (session.pendingHandoff, live.pendingHandoff, session.items.map(\.id), live.items.map(\.id))
                         }
@@ -5621,19 +5630,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
-                    let compact = AgentSelfCompactState(
-                        active: .init(idempotencyKey: "live", note: "Keep going."),
-                        latest: .malformedRecovery(at: unresolved ? Date() : .distantPast)
-                    )
-                    let provider = await AgentSessionActor.run {
+                    let (provider, compact) = await AgentSessionActor.run {
                         let provider = session.selectedAgent
                         session.appendItem(.user("next", sequenceIndex: session.nextSequenceIndex))
                         session.appendItem(.assistant("done", sequenceIndex: session.nextSequenceIndex))
                         session.runState = .completed
                         session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed)
+                        let compact = AgentSelfCompactState(
+                            active: .init(idempotencyKey: "live", note: "Keep going."),
+                            latest: .malformedRecovery(at: unresolved ? Date() : .distantPast)
+                        )
                         session.selfCompactState = compact
                         vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
-                        return provider
+                        return (provider, compact)
                     }
                     var retirements = 0
                     vm.test_providerSwitchRetirement = { _ in await MainActor.run { retirements += 1 } }
@@ -6466,12 +6475,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let installedProbe = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
                 defer { vm.providerSwitchExactOwnerProbe = installedProbe }
                 vm.providerSwitchExactOwnerProbe = nil
+                await AgentSessionActor.run { vm.test_runtimeHost.w25_refreshSnapshotCache(for: session) }
                 XCTAssertNotNil(vm.providerSwitchDiscardBlocker(preview))
                 vm.providerSwitchExactOwnerProbe = { _ in false }
+                await AgentSessionActor.run { vm.test_runtimeHost.w25_refreshSnapshotCache(for: session) }
                 XCTAssertNotNil(vm.providerSwitchDiscardBlocker(preview))
                 vm.providerSwitchExactOwnerProbe = { candidate in candidate === session }
+                await AgentSessionActor.run { vm.test_runtimeHost.w25_refreshSnapshotCache(for: session) }
                 XCTAssertNil(vm.providerSwitchDiscardBlocker(preview))
                 vm.providerSwitchExactOwnerProbe = installedProbe
+                await AgentSessionActor.run { vm.test_runtimeHost.w25_refreshSnapshotCache(for: session) }
                 await AgentSessionActor.run {
                     session.draftText = "draft changed after preview"
                     vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
