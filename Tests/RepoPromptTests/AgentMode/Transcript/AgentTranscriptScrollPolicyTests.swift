@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 import os
@@ -1032,6 +1033,14 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         feed.count = 1200
         try await waitForLayout([pane]) { feed.visibleFrameCount > 0 }
         feed.holdWitness = true
+        // Deliver a row synchronously while the deadline invalidates the hosted view.
+        var deliveredDuringFinish = false
+        let observation = feed.objectWillChange.sink {
+            guard feed.deadlineFinish != nil, !deliveredDuringFinish, let row = feed.heldWitness else { return }
+            deliveredDuringFinish = true
+            row()
+        }
+        defer { observation.cancel() }
         let started = ContinuousClock.now
         feed.command = .bottom(UUID())
         try await waitForLayout([pane]) { feed.settled == 1 }
@@ -1042,6 +1051,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(held.completed, 0)
         let fallback = try XCTUnwrap(feed.deadlineFinish)
         XCTAssertGreaterThanOrEqual(started.duration(to: fallback), Reveal.deadline)
+        XCTAssertTrue(deliveredDuringFinish)
         try XCTUnwrap(feed.heldWitness)()
         XCTAssertEqual(feed.completed, 1)
         XCTAssertFalse(feed.gate.isInFlight)
@@ -1611,7 +1621,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
 
         let gate = ProgrammaticScrollGate()
         var admittedBottomCommandID: UUID?
-        @Published var finish: (() -> Void)?
+        var finish: (() -> Void)?
         var holdWitness = false
         var heldWitness: (() -> Void)?
         var holdDeadline = false
@@ -1822,8 +1832,13 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 case .finish, .finishInPlace: break
                 }
                 if case .deadline = event { feed.deadlineFinish = .now }
+                // Consume the completion before publishing. A layout callback can reenter in willSet.
                 feed.finish = nil
-                if feed.restoringPane == nil { feed.pending = nil }
+                if feed.restoringPane == nil {
+                    feed.pending = nil
+                } else {
+                    feed.objectWillChange.send() // Release the resize anchor but keep observing the row.
+                }
                 if landing == .finish { driver.scrollToBottom(animated: false) }
                 if pending.id == feed.admittedBottomCommandID {
                     feed.completed += 1
