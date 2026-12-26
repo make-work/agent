@@ -13,9 +13,9 @@ extension WindowState {
     // MARK: - Window Management
 
     private var navigationWindowIsUnused: Bool {
-        !isClosing && !restoreLifetime.hasAcceptedRestore && !workspaceManager.isSwitchingWorkspace &&
+        !isClosing && (!restoreLifetime.hasAcceptedRestore || restoreLifetime.redundantRestore) && !workspaceManager.isSwitchingWorkspace &&
             workspaceManager.activeWorkspaceSwitch == nil && workspaceManager.activeWorkspaceID == nil &&
-            commandQueue.isEmpty && !isProcessingCommandQueue && pendingRestorePlacement == nil &&
+            commandQueue.isEmpty && !isProcessingCommandQueue && (pendingRestorePlacement == nil || restoreLifetime.redundantRestore) &&
             nsWindow?.attachedSheet == nil
     }
 
@@ -54,7 +54,8 @@ extension WindowState {
         case let .mcp(id): request == id
         case nil: false
         }
-        guard ownsRequest, navigationWindowIsUnused else {
+        let duplicate = restoreLifetime.redundantRestore && request == sceneID && !supersededStartupRestore
+        guard ownsRequest || duplicate, navigationWindowIsUnused else {
             unusedNavigationRequest = nil
             return false
         }

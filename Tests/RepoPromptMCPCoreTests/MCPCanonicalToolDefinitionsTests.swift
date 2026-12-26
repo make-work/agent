@@ -115,6 +115,18 @@ final class MCPCanonicalToolDefinitionsTests: XCTestCase {
         XCTAssertTrue(worktree.contains("relative to the target's default repository"), worktree)
     }
 
+    func testWorkspaceSwitchDocumentsOwnerRebindingForBothWindowModes() throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "manage_workspaces"))
+        let properties = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+        let flag = try XCTUnwrap(properties["open_in_new_window"]?.objectValue?["description"]?.stringValue)
+        for text in [definition.description, flag] {
+            XCTAssertTrue(text.contains("either value or omission"))
+            XCTAssertTrue(text.contains("return another window_id and rebind to it"))
+            XCTAssertTrue(text.contains("Headless rejects true"))
+        }
+        XCTAssertFalse(definition.description.contains("switch the target window to a workspace"))
+    }
+
     func testCanonicalDefinitionsMatchReadableGeneratedReviewSnapshot() throws {
         let root = try RepoRoot.url()
         let snapshotURL = root.appendingPathComponent("docs/spec/mcp-domain-canonical-tool-definitions.generated.json")

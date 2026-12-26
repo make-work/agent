@@ -1690,6 +1690,9 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 var peer = created
                 peer.composeTabs[0].promptText = "Replica draft"
                 replica.workspaceManager.workspaces = [peer]
+                #if DEBUG
+                    replica.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
+                #endif
                 let switchResult = await replica.workspaceManager.switchWorkspace(to: peer, saveState: false, reason: "worktreeRecoveryReplica")
                 XCTAssertTrue(switchResult.didSwitch)
             }

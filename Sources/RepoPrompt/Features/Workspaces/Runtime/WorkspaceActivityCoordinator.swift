@@ -28,6 +28,9 @@ final class WorkspaceActivityCoordinator {
 
     private var workspaceManagersByOwnerID: [UUID: WeakWorkspaceManager] = [:]
     private var activationWorkspaceIDByLeaseID: [UUID: UUID] = [:]
+    private var activationOwnerIDByLeaseID: [UUID: UUID] = [:]
+    private var activationWaiters: [UUID: [UUID: AsyncStream<Void>.Continuation]] = [:]
+    var windowOpenIsReserved: ((UUID, UUID) -> Bool)?
     private nonisolated let deletionLeaseMirror = OSAllocatedUnfairLock(initialState: [UUID: UUID]())
     private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:] {
         didSet {
@@ -53,6 +56,9 @@ final class WorkspaceActivityCoordinator {
 
     func unregister(ownerID: UUID) {
         workspaceManagersByOwnerID.removeValue(forKey: ownerID)
+        for (leaseID, owner) in activationOwnerIDByLeaseID where owner == ownerID {
+            resumeActivationWaiters(leaseID)
+        }
     }
 
     /// Includes the outgoing editor until a switch or the final close save has settled.
@@ -92,6 +98,49 @@ final class WorkspaceActivityCoordinator {
         deletionLeaseIDByWorkspaceID[workspaceID] != nil
     }
 
+    func isOwnedByAnotherWindow(workspaceID: UUID, ownerID: UUID) -> Bool {
+        if windowOpenIsReserved?(workspaceID, ownerID) == true { return true }
+        if workspaceManagersByOwnerID.contains(where: { id, entry in
+            guard id != ownerID, let manager = entry.value, !manager.isPreparingForWindowClose else { return false }
+            return manager.activeWorkspaceID == workspaceID
+        }) { return true }
+        return competingActivation(workspaceID: workspaceID, ownerID: ownerID) != nil
+    }
+
+    private func competingActivation(workspaceID: UUID, ownerID: UUID) -> UUID? {
+        activationOwnerIDByLeaseID.first { leaseID, otherOwnerID in
+            otherOwnerID != ownerID && activationWorkspaceIDByLeaseID[leaseID] == workspaceID
+                && workspaceManagersByOwnerID[otherOwnerID]?.value?.isPreparingForWindowClose == false
+        }?.key
+    }
+
+    /// An uncommitted switch can still be declined. Keep the saved row until
+    /// the competing switch has either published its final selection or rolled back.
+    func waitForCompetingActivation(workspaceID: UUID, ownerID: UUID) async {
+        while !Task.isCancelled, let leaseID = competingActivation(workspaceID: workspaceID, ownerID: ownerID) {
+            let waiterID = UUID()
+            let (stream, continuation) = AsyncStream<Void>.makeStream()
+            activationWaiters[leaseID, default: [:]][waiterID] = continuation
+            var iterator = stream.makeAsyncIterator()
+            _ = await iterator.next()
+            activationWaiters[leaseID]?[waiterID] = nil
+        }
+    }
+
+    private func resumeActivationWaiters(_ leaseID: UUID) {
+        guard let waiters = activationWaiters.removeValue(forKey: leaseID) else { return }
+        for waiter in waiters.values { waiter.finish() }
+    }
+
+    func beginWindowActivation(workspaceID: UUID, ownerID: UUID, isSystemWorkspace: Bool) -> ActivationLease? {
+        guard isSystemWorkspace || !isOwnedByAnotherWindow(workspaceID: workspaceID, ownerID: ownerID),
+              let lease = beginActivation(workspaceID: workspaceID)
+        else { return nil }
+        if !isSystemWorkspace { activationOwnerIDByLeaseID[lease.id] = ownerID }
+        return lease
+    }
+
+    /// Nonvisual work does not reserve a window.
     func beginActivation(workspaceID: UUID) -> ActivationLease? {
         guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
               laneRetirementClaims[workspaceID] == nil
@@ -104,6 +153,8 @@ final class WorkspaceActivityCoordinator {
     func endActivation(_ lease: ActivationLease) {
         guard activationWorkspaceIDByLeaseID[lease.id] == lease.workspaceID else { return }
         activationWorkspaceIDByLeaseID.removeValue(forKey: lease.id)
+        activationOwnerIDByLeaseID.removeValue(forKey: lease.id)
+        resumeActivationWaiters(lease.id)
     }
 
     func claimLaneRetirement(workspaceID: UUID) -> UUID? {

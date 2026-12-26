@@ -21,6 +21,8 @@ final class AppCommandLifetime {
     let id = UUID()
     let command: AppCommand
     private(set) var folderRoute: FolderRouteState
+    private(set) var forwardedWorkspaceID: UUID?
+    private(set) var forwardedTabID: UUID?
     private var phase: Phase
     private var hasRetried = false
     private var hasForwarded = false
@@ -91,7 +93,7 @@ final class AppCommandLifetime {
 
     /// Transfer the completion obligation, not a new copy of the command.
     /// The destination's enqueue path handles rejection by an already-closed window.
-    func transfer(to windowID: Int, route: FolderRouteState, from ownerID: Int) -> Bool {
+    func transfer(to windowID: Int, route: FolderRouteState, workspaceID: UUID? = nil, tabID: UUID? = nil, from ownerID: Int) -> Bool {
         guard isExecuting(in: ownerID) else { return false }
         guard canForward(to: windowID) else {
             finish(.failed(.routeChangedAfterRetry), in: ownerID)
@@ -100,6 +102,8 @@ final class AppCommandLifetime {
         hasForwarded = true
         attemptedWindowIDs.insert(windowID)
         folderRoute = route
+        forwardedWorkspaceID = workspaceID
+        forwardedTabID = tabID
         phase = .queued(windowID: windowID)
         return true
     }
