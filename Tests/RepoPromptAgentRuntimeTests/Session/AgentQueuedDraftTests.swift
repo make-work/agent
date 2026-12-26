@@ -1,9 +1,35 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentQueuedDraftTests: XCTestCase {
+    @AgentSessionActor
+    func testRefusedResidentPhotoReturnsOnlyItsCaptionAboveTheMacDraft() async throws {
+        let photo = AgentFileAttachment(source: .url("https://example.invalid/photo.jpg"), kind: .image)
+        for caption in ["Look at <this> & keep &lt;", "", AgentMCPResidentTaskEnvelope.frame("literal")] {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = AgentTabSession(tabID: UUID())
+            scope.replaceSessions([session.tabID: session])
+            let frame = AgentMCPResidentTaskEnvelope.frame(caption)
+            let row = AgentChatItem.user(frame, attachments: [photo])
+            session.appendItem(row)
+            let opening = try XCTUnwrap(AgentRunOpeningInput(rowID: row.id, session: session, startOutcome: nil))
+            XCTAssertNil(opening.typedText)
+            session.draftText = "Mac draft"
+            scope.drafts.makeRunHooks().restoreRouteRefusedUnsentTurn(
+                session, opening.rowID, "Refused", .init(typedText: opening.typedText)
+            )
+            XCTAssertEqual(session.draftText, caption.isEmpty ? "Mac draft" : caption + "\nMac draft")
+            XCTAssertEqual(session.pendingFileAttachments, [photo])
+            XCTAssertFalse(session.items.contains { $0.id == row.id })
+            XCTAssertEqual(row.returnedText(typed: frame), frame)
+            let local = AgentChatItem.user(frame, attachments: [photo], userInputOrigin: .localComposer)
+            XCTAssertEqual(local.returnedText(typed: nil), frame)
+        }
+    }
+
     func testOnlyManagedReadableCopiesSurviveRecovery() throws {
         let temp = FileManager.default.temporaryDirectory
         let root = AgentAttachmentStore.managedStorageRootURL(for: temp)
