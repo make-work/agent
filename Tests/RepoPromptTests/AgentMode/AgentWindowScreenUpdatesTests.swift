@@ -101,6 +101,17 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         }
     }
 
+    /// `showLatest()` draws only after every refresh in flight has been applied, so none of them can pick up later rows.
+    private func drawRefreshesInFlight(_ updates: AgentWindowScreenUpdates) async throws {
+        let drawn = ObservableObjectPublisher()
+        var isDrawn = false
+        let observation = drawn.sink { isDrawn = true }
+        defer { observation.cancel() }
+        updates.redraw(drawn)
+        updates.showLatest()
+        try await AsyncTestWait.waitUntil("refreshes in flight are drawn") { isDrawn }
+    }
+
     private func loadChat(tabID: UUID, in viewModel: AgentModeViewModel) async throws {
         let session = await viewModel.session(for: tabID)
         let binding = await viewModel.test_installPersistentSessionBinding(
@@ -1013,7 +1024,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         try await AsyncTestWait.waitUntil("running state reaches view model") {
             viewModel.runState == .running
         }
-        updates.run()
+        try await drawRefreshesInFlight(updates)
         let redraws = Redraws(fixture.ui)
 
         func rebuild(with text: String) async {
