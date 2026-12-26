@@ -8082,6 +8082,76 @@ final class DelegationCommitFenceTests: XCTestCase {
         XCTAssertTrue(hasLiveScope)
     }
 
+    func testCardButtonsDecideOnceOnTheSessionActorForWhatTheCardShowed() async throws {
+        let window = WindowState()
+        addTeardownBlock { @MainActor in await window.tearDown() }
+        await window.workspaceManager.awaitInitialized()
+        await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
+        let requester = UUID()
+        let tab = ComposeTabState(name: "Requester", activeAgentSessionID: requester)
+        var workspace = WorkspaceModel(name: "Requester", repoPaths: [], isSavedWorkspace: false)
+        workspace.isEphemeral = true
+        workspace.composeTabs = [tab]
+        window.workspaceManager.workspaces.append(workspace)
+        let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: tab.id) }
+        await window.agentModeViewModel.test_installLiveSession(session)
+        let binding = await window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: requester, on: session)
+        _ = try XCTUnwrap(binding)
+        let (runtime, frontDoor, request) = try await AgentSessionActor.run {
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: {
+                // Every card action looks up its presenter here.
+                XCTAssertTrue(AgentSessionActor.shared.isCurrentExecutionContextOnActor())
+                return [window]
+            }, notifyCatalogChanged: { _ in })
+            let provenance = SessionAdminScopeLifecycleTests.FakeProvenance()
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: provenance)
+            // This card has no stored request to apply, so the inventory is never read.
+            let inventory = SessionAdminOrganizingOperationTests.FakeInventory(
+                organizer: .init(), provenance: provenance, links: .init(), now: Date()
+            )
+            let frontDoor = AgentSessionAdministrationFrontDoor(
+                core: AgentSessionAdministrationCore(scopes: runtime, projector: projector),
+                scopes: runtime, projector: projector, inventory: inventory,
+                liveBoundSession: { DelegationScopeRuntime.loadedPresentation(forTab: $0, in: [window])?.sessionID }
+            )
+            let request = try runtime.requestScope(
+                requesterSessionID: requester, requesterTabID: tab.id, kind: .tree(rootSessionID: requester),
+                capabilities: [.observe, .organize], guardrails: .init(), reason: nil, idempotencyKey: nil
+            ).get()
+            return (runtime, frontDoor, request)
+        }
+        let actions = DelegationApprovalActions(
+            windowID: window.windowID, tabID: tab.id, sessionID: requester, runtime: runtime, frontDoor: { frontDoor }
+        )
+
+        async let click = actions.grant(request, capabilities: [.observe], threshold: 5)
+        async let secondClick = actions.grant(request, capabilities: [.observe], threshold: 5)
+        let granted = await [click, secondClick].compactMap { try? $0.get() }
+        let live = await AgentSessionActor.run { runtime.allLiveScopes() }
+        XCTAssertEqual(granted.count, 1)
+        XCTAssertEqual(live, granted)
+        XCTAssertEqual(live.first?.grant.capabilities, [.observe])
+
+        let scope = try XCTUnwrap(granted.first)
+        let kept = UUID(), unticked = UUID()
+        let card = try await AgentSessionActor.run { () throws -> PendingBatchConfirmation in
+            guard case let .created(card) = runtime.confirmations.request(
+                scope: scope, operation: .adminSetGroup, idempotencyKey: "card", granteeTabID: tab.id, reason: .bulkThreshold,
+                items: [kept, unticked].map { .init(sessionID: $0, title: "Chat", effect: "Group") }
+            ) else { throw CancellationError() }
+            return card
+        }
+        // The user unticks an item and applies at once. That tick has not been stored yet.
+        async let apply: Void = actions.apply(card, unticked: [unticked])
+        async let secondApply: Void = actions.apply(card, unticked: [unticked])
+        _ = await (apply, secondApply)
+        await actions.setItem(unticked, ticked: true, on: card)
+        await actions.deny(card)
+        let decided = await AgentSessionActor.run { runtime.confirmations.confirmations[card.id] }
+        XCTAssertEqual(decided?.state, .approved)
+        XCTAssertEqual(decided?.approvedSessionIDs, [kept])
+    }
+
     @AgentSessionActor
     func testModelAndEffortCannotCommitAfterTargetLeavesScopeDuringHostSuspension() async throws {
         for operation in [DomainAgentSessionTargetOperation.adminSetModel, .adminSetEffort] {

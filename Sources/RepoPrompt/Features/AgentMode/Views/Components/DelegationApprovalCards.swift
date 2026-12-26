@@ -41,13 +41,17 @@ struct DelegationApprovalSlot: View {
         }
         .task(id: "\(tabID?.uuidString ?? "-")|\(sessionID?.uuidString ?? "-")") {
             guard let tabID else { return }
-            runtime.cancelStaleRequests(tabID: tabID, currentSessionID: sessionID)
-            runtime.confirmations.invalidateStaleConfirmations(tabID: tabID, currentSessionID: sessionID)
+            await cardActions(tabID).cancelStale()
         }
+    }
+
+    private func cardActions(_ tabID: UUID) -> DelegationApprovalActions {
+        .init(windowID: windowID, tabID: tabID, sessionID: sessionID, runtime: runtime)
     }
 
     @ViewBuilder
     private func content(tabID: UUID) -> some View {
+        let actions = cardActions(tabID)
         let requests = presentation.pendingRequests(forTab: tabID, sessionID: sessionID)
         let cards = sessionID.map { presentation.pendingConfirmations(forTab: tabID, sessionID: $0) } ?? []
         if !requests.isEmpty || !cards.isEmpty {
@@ -56,76 +60,93 @@ struct DelegationApprovalSlot: View {
                     DelegationScopeApprovalCard(
                         request: request,
                         authorityUnavailableReason: presentation.scopeSnapshot.authorityUnavailableReason,
-                        onApprove: { capabilities, threshold in
-                            guard let presentedSessionID = sessionID else { return .failure(.unknownScope) }
-                            var guardrails = request.guardrails
-                            guardrails.bulkConfirmationThreshold = threshold
-                            return runtime.approve(
-                                requestID: request.id, presentedWindowID: windowID,
-                                presentedTabID: tabID, presentedSessionID: presentedSessionID,
-                                capabilities: capabilities, guardrails: guardrails
-                            )
-                        },
-                        onDeny: { runtime.deny(requestID: request.id, reason: "Denied by user") },
-                        onGrantAll: { threshold in
-                            guard let presentedSessionID = sessionID else { return .failure(.unknownScope) }
-                            var guardrails = request.guardrails
-                            guardrails.bulkConfirmationThreshold = threshold
-                            return runtime.approve(
-                                requestID: request.id, presentedWindowID: windowID,
-                                presentedTabID: tabID, presentedSessionID: presentedSessionID,
-                                guardrails: guardrails, grantAllForSession: true
-                            )
-                        }
+                        onApprove: { await actions.grant(request, capabilities: $0, threshold: $1) },
+                        onDeny: { Task { await actions.deny(request) } },
+                        onGrantAll: { await actions.grant(request, threshold: $0, allForSession: true) }
                     )
                 }
                 ForEach(cards) { card in
                     BatchConfirmationCard(
                         confirmation: card,
-                        onToggle: { itemSessionID, ticked in
-                            guard currentPresentation(card, tabID: tabID) != nil else { return }
-                            runtime.confirmations.setItem(itemSessionID, ticked: ticked, confirmationID: card.id)
-                        },
+                        onToggle: { item, ticked in Task { await actions.setItem(item, ticked: ticked, on: card) } },
                         // Approval applies the stored request to the ticked items right away; the
-                        // agent reads the outcome through `confirmation_status`. Both actions run
-                        // only while the tab is still bound to the session that requested the card.
-                        onApprove: {
-                            guard let presented = currentPresentation(card, tabID: tabID) else { return }
-                            let frontDoor = AgentSessionLinkRuntimeBridge.shared.sessionAdministrationFrontDoor
-                            Task {
-                                // The presenter can change between the button callback and this task.
-                                guard currentPresentation(card, tabID: tabID) == presented else { return }
-                                await frontDoor.approveAndApply(
-                                    confirmationID: card.id, presentedTabID: tabID, presentedSessionID: presented
-                                )
-                            }
-                        },
-                        onDeny: {
-                            guard let presented = currentPresentation(card, tabID: tabID) else { return }
-                            AgentSessionLinkRuntimeBridge.shared.sessionAdministrationFrontDoor.denyConfirmation(
-                                confirmationID: card.id, presentedTabID: tabID, presentedSessionID: presented
-                            )
-                        }
+                        // agent reads the outcome through `confirmation_status`.
+                        onApprove: { unticked in Task { await actions.apply(card, unticked: unticked) } },
+                        onDeny: { Task { await actions.deny(card) } }
                     )
                 }
             }
         }
     }
+}
+
+/// What the cards' buttons do, for the request, tab and session that were shown. Each action checks and
+/// decides in one step on the session actor, so a second click finds the request already decided.
+struct DelegationApprovalActions {
+    let windowID: Int
+    let tabID: UUID
+    let sessionID: UUID?
+    let runtime: DelegationScopeRuntime
+    var frontDoor: @AgentSessionActor @Sendable () -> AgentSessionAdministrationFrontDoor = {
+        AgentSessionLinkRuntimeBridge.shared.sessionAdministrationFrontDoor
+    }
+
+    @AgentSessionActor
+    func cancelStale() {
+        // The tab may show another session by now; that one has its own call.
+        guard !Task.isCancelled else { return }
+        runtime.cancelStaleRequests(tabID: tabID, currentSessionID: sessionID)
+        runtime.confirmations.invalidateStaleConfirmations(tabID: tabID, currentSessionID: sessionID)
+    }
+
+    @AgentSessionActor
+    func grant(
+        _ request: DelegationScopeRequest, capabilities: Set<DomainDelegationScopeCapability>? = nil,
+        threshold: Int, allForSession: Bool = false
+    ) -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial> {
+        guard let sessionID else { return .failure(.unknownScope) }
+        var guardrails = request.guardrails
+        guardrails.bulkConfirmationThreshold = threshold
+        return runtime.approve(
+            requestID: request.id, presentedWindowID: windowID, presentedTabID: tabID, presentedSessionID: sessionID,
+            capabilities: capabilities, guardrails: guardrails, grantAllForSession: allForSession
+        )
+    }
+
+    @AgentSessionActor
+    func deny(_ request: DelegationScopeRequest) {
+        runtime.deny(requestID: request.id, reason: "Denied by user")
+    }
+
+    @AgentSessionActor
+    func setItem(_ itemSessionID: UUID, ticked: Bool, on card: PendingBatchConfirmation) {
+        guard isShown(card) else { return }
+        runtime.confirmations.setItem(itemSessionID, ticked: ticked, confirmationID: card.id)
+    }
+
+    @AgentSessionActor
+    func apply(_ card: PendingBatchConfirmation, unticked: Set<UUID>) async {
+        guard isShown(card), let stored = runtime.confirmations.confirmations[card.id]?.untickedSessionIDs else { return }
+        // Approve exactly what the card showed: the last tick may still be on its way.
+        for item in stored.symmetricDifference(unticked) {
+            runtime.confirmations.setItem(item, ticked: !unticked.contains(item), confirmationID: card.id)
+        }
+        await frontDoor().approveAndApply(confirmationID: card.id, presentedTabID: tabID, presentedSessionID: sessionID)
+    }
+
+    @AgentSessionActor
+    func deny(_ card: PendingBatchConfirmation) {
+        guard isShown(card) else { return }
+        frontDoor().denyConfirmation(confirmationID: card.id, presentedTabID: tabID, presentedSessionID: sessionID)
+    }
 
     /// Re-read the unique physical presenter, including the window and rendered session. The
     /// front door repeats the binding check before applying the stored request.
-    private func currentPresentation(_ card: PendingBatchConfirmation, tabID: UUID) -> UUID? {
-        guard let presentedSessionID = sessionID,
-              let presentation = DelegationScopeRuntime.loadedPresentation(
-                  forTab: tabID, in: WindowStatesManager.shared.allWindows
-              ),
-              presentation.window.windowID == windowID,
-              presentation.sessionID == presentedSessionID,
-              runtime.confirmations.isCurrentPresentation(
-                  confirmationID: card.id, tabID: tabID, sessionID: presentedSessionID
-              )
-        else { return nil }
-        return presentedSessionID
+    @AgentSessionActor
+    private func isShown(_ card: PendingBatchConfirmation) -> Bool {
+        guard let sessionID else { return false }
+        return runtime.explicitPresentationWindow(tabID: tabID, sessionID: sessionID)?.windowID == windowID
+            && runtime.confirmations.isCurrentPresentation(confirmationID: card.id, tabID: tabID, sessionID: sessionID)
     }
 }
 
@@ -172,7 +193,7 @@ struct DelegationActiveScopesSection: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Stop auto-approving") { runtime.endSessionWideApproval(sessionID: sessionID) }
+                        Button("Stop auto-approving") { Task { await runtime.endSessionWideApproval(sessionID: sessionID) } }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                     }
@@ -199,7 +220,10 @@ struct DelegationActiveScopesSection: View {
                         Text("The original source is untouched. This approves new root grants with the displayed membership, capabilities and limits, not old IDs or unrelated authority. \(offer.retainedOtherRows) other rows remain preserved for separate recovery.")
                             .font(.caption2).foregroundStyle(.secondary)
                         Button("Approve new live grants from these descriptions") {
-                            runtime.approveContinuityRecovery(sourceID: offer.id)
+                            Task { @AgentSessionActor in
+                                guard runtime.continuityRecoveryOffers.contains(offer) else { return }
+                                runtime.approveContinuityRecovery(sourceID: offer.id)
+                            }
                         }.buttonStyle(.bordered).controlSize(.small)
                     }
                 }
@@ -233,7 +257,7 @@ struct DelegationActiveScopesSection: View {
                                 .lineLimit(2)
                         }
                         Spacer()
-                        Button("Revoke") { runtime.revoke(scopeID: scope.id) }
+                        Button("Revoke") { Task { await runtime.revoke(scopeID: scope.id) } }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                     }
@@ -264,21 +288,22 @@ struct DelegationScopeApprovalCard: View {
     let request: DelegationScopeRequest
     let authorityUnavailableReason: String?
     /// Approved capabilities (a subset of the request) and the user's bulk-card threshold.
-    let onApprove: (Set<DomainDelegationScopeCapability>, Int) -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>
+    let onApprove: (Set<DomainDelegationScopeCapability>, Int) async -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>
     let onDeny: () -> Void
-    let onGrantAll: ((Int) -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>)?
+    let onGrantAll: ((Int) async -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>)?
 
     @State private var selected: Set<DomainDelegationScopeCapability>
     /// Only the user may loosen the agent's (already clamped) threshold.
     @State private var threshold: Int
     @State private var approvalFailure: DomainDelegationScopeDenial?
+    @State private var isDeciding = false
 
     init(
         request: DelegationScopeRequest,
         authorityUnavailableReason: String? = nil,
-        onApprove: @escaping (Set<DomainDelegationScopeCapability>, Int) -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>,
+        onApprove: @escaping (Set<DomainDelegationScopeCapability>, Int) async -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>,
         onDeny: @escaping () -> Void,
-        onGrantAll: ((Int) -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>)? = nil
+        onGrantAll: ((Int) async -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>)? = nil
     ) {
         self.request = request
         self.authorityUnavailableReason = authorityUnavailableReason
@@ -359,29 +384,35 @@ struct DelegationScopeApprovalCard: View {
             HStack {
                 Button("Deny", action: onDeny)
                     .buttonStyle(.bordered)
+                    .disabled(isDeciding)
                 Spacer()
                 if let onGrantAll {
                     Button("Grant all for this session") {
-                        switch onGrantAll(threshold) {
-                        case .success: approvalFailure = nil
-                        case let .failure(denial): approvalFailure = denial
-                        }
+                        decide { [threshold] in await onGrantAll(threshold) }
                     }
                     .buttonStyle(.bordered)
-                    .disabled(authorityUnavailableReason != nil)
+                    .disabled(isDeciding || authorityUnavailableReason != nil)
                     .hoverTooltip("Grant every capability permitted for the scope shown above, without expiry, and approve this session's later requests without asking again until the app quits. Existing capacity and bulk-change limits remain. Stop auto-approving or revoke any time in Active delegations. Human-only actions remain excluded.")
                 }
                 Button("Grant") {
-                    switch onApprove(selected, threshold) {
-                    case .success: approvalFailure = nil
-                    case let .failure(denial): approvalFailure = denial
-                    }
+                    decide { [selected, threshold] in await onApprove(selected, threshold) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selected.isEmpty || authorityUnavailableReason != nil)
+                .disabled(isDeciding || selected.isEmpty || authorityUnavailableReason != nil)
             }
         }
         .agentApprovalSurface(strokeOpacity: 0.32)
+    }
+
+    /// Ignores a second click. After a grant the buttons stay off, because the card is about to go.
+    private func decide(_ grant: @escaping () async -> Result<DomainDelegationScopeRecord, DomainDelegationScopeDenial>) {
+        guard !isDeciding else { return }
+        isDeciding = true
+        Task {
+            guard case let .failure(denial) = await grant() else { return }
+            approvalFailure = denial
+            isDeciding = false
+        }
     }
 
     private func binding(for capability: DomainDelegationScopeCapability) -> Binding<Bool> {
@@ -449,8 +480,27 @@ struct DelegationScopeApprovalCard: View {
 struct BatchConfirmationCard: View {
     let confirmation: PendingBatchConfirmation
     let onToggle: (UUID, Bool) -> Void
-    let onApprove: () -> Void
+    /// Receives the items the card shows as unticked.
+    let onApprove: (Set<UUID>) -> Void
     let onDeny: () -> Void
+
+    /// What the checkboxes show. The stored ticks follow a moment later.
+    @State private var unticked: Set<UUID>
+
+    init(
+        confirmation: PendingBatchConfirmation, onToggle: @escaping (UUID, Bool) -> Void,
+        onApprove: @escaping (Set<UUID>) -> Void, onDeny: @escaping () -> Void
+    ) {
+        self.confirmation = confirmation
+        self.onToggle = onToggle
+        self.onApprove = onApprove
+        self.onDeny = onDeny
+        _unticked = State(initialValue: confirmation.untickedSessionIDs)
+    }
+
+    private var tickedCount: Int {
+        confirmation.itemSessionIDs.subtracting(unticked).count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -462,7 +512,7 @@ struct BatchConfirmationCard: View {
                         .font(.headline)
                     Text("Requested by \(DelegationDisplayNames.sessionTitle(confirmation.granteeSessionID) ?? confirmation.granteeSessionID.uuidString)")
                         .font(.caption)
-                    Text("\(confirmation.approvedSessionIDs.count) of \(confirmation.items.count) selected · \(reasonText)")
+                    Text("\(tickedCount) of \(confirmation.items.count) selected · \(reasonText)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -473,8 +523,11 @@ struct BatchConfirmationCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(confirmation.items) { item in
                         Toggle(isOn: Binding(
-                            get: { !confirmation.untickedSessionIDs.contains(item.sessionID) },
-                            set: { onToggle(item.sessionID, $0) }
+                            get: { !unticked.contains(item.sessionID) },
+                            set: { ticked in
+                                if ticked { unticked.remove(item.sessionID) } else { unticked.insert(item.sessionID) }
+                                onToggle(item.sessionID, ticked)
+                            }
                         )) {
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(item.title).lineLimit(1)
@@ -493,9 +546,9 @@ struct BatchConfirmationCard: View {
                 Button("Deny", action: onDeny)
                     .buttonStyle(.bordered)
                 Spacer()
-                Button("Apply to selected", action: onApprove)
+                Button("Apply to selected") { onApprove(unticked) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(confirmation.approvedSessionIDs.isEmpty)
+                    .disabled(tickedCount == 0)
             }
         }
         .padding(12)
