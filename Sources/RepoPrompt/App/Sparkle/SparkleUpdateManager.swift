@@ -686,7 +686,6 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     private func publishAvailableUpdate(from item: SUAppcastItem, fileURL: URL) {
-        let installedMarketingVersion = updater.hostBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let notice = AvailableUpdateNotice(
             channel: .stable,
             version: Self.sanitizeVersionString(item.displayVersionString),
@@ -694,8 +693,7 @@ final class SparkleUpdaterManager: ObservableObject {
             shortCommitSHA: nil,
             date: item.date,
             releaseNotes: item.releaseNotesURL?.absoluteString ?? item.itemDescription,
-            downloadURL: fileURL,
-            installedVersion: installedMarketingVersion
+            downloadURL: fileURL
         )
         if availableUpdate != notice {
             availableUpdate = notice

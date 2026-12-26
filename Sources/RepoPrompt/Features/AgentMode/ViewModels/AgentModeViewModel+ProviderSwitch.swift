@@ -860,9 +860,12 @@ extension AgentModeViewModel {
     }
 
     func cancelProviderSwitchPreview() {
-        let host = runtimeHost
-        Task { [weak host] in
-            await host?.w25_endProviderSwitchMutationIfPreparing()
+        if let mutation = providerSwitchMutation, mutation.phase == .preparing,
+           mutation.previewID == providerSwitchPreview?.id
+        {
+            Task { [weak host = runtimeHost] in
+                await host?.w25_endProviderSwitchMutationIfPreparing(mutation.id)
+            }
         }
         providerSwitchPreview = nil
     }

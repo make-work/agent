@@ -2200,6 +2200,7 @@ import XCTest
                     XCTAssertNil(store.transcript, "Clicking a running active-tab session in the sidebar must not pop up the read-only modal")
                     XCTAssertEqual(window.promptManager.activeComposeTabID, lane.id)
                     let sidebarProjection = try XCTUnwrap(viewModel.ui.sharedSession.current)
+                    await sidebarProjection.transcript.awaitInitialRefreshIfNeeded()
                     XCTAssertEqual(sidebarProjection.transcript.snapshot?.workingRows.first?.text, original.text)
 
                     let reader = sidebarProjection.transcript
@@ -2250,11 +2251,13 @@ import XCTest
                     ))
                     XCTAssertFalse(AgentWindowSessionProjection.canPresent(viewModel, tabID: lane.id, expectedSessionID: sessionID))
                     sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
-                    let pendingAfterConflictDecline = await AgentSessionActor.run { writer.session.pendingApproval?.id }
-                    XCTAssertEqual(pendingAfterConflictDecline, approval.id)
+                    // Restore the transient conflict in the same turn. A published rebind permanently invalidates the reader.
                     XCTAssertTrue(window.workspaceManager.replaceComposeTabCarriers(
                         workspaceID: workspace.id, composeTabs: carriers.composeTabs, stashedTabs: carriers.stashedTabs
                     ))
+                    let pendingAfterConflictDecline = await AgentSessionActor.run { writer.session.pendingApproval?.id }
+                    XCTAssertEqual(pendingAfterConflictDecline, approval.id)
+                    XCTAssertTrue(sidebarProjection.isCurrent())
                     let resolver = viewModel.ui.sharedSession.resolveActions
                     viewModel.ui.sharedSession.resolveActions = { _, _ in nil }
                     sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
@@ -2897,6 +2900,7 @@ import XCTest
                     let attempt = try await AgentSessionActor.run {
                         try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: id)
                     }
+                    XCTAssertFalse(AgentWindowSessionProjection.canPresent(vm, tabID: child.id, expectedSessionID: id))
                     vm.onTabChanged(child.id)
                     XCTAssertEqual(vm.ui.sharedSession.unavailableTabID, child.id)
                     XCTAssertNil(vm.ui.sharedSession.current)
@@ -2907,6 +2911,7 @@ import XCTest
                         vm.ui.sharedSession.current != nil
                     }
                     let reader = try XCTUnwrap(vm.ui.sharedSession.current?.transcript)
+                    await reader.awaitInitialRefreshIfNeeded()
                     XCTAssertEqual(reader.snapshot?.workingRows.first?.text, message.text)
                     let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == workspace.id })
                     window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = UUID()

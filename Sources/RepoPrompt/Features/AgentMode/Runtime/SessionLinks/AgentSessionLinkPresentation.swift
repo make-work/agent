@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -166,9 +167,10 @@ final class AgentSessionLinkPresentation: ObservableObject {
         Task { @MainActor in self.update(linkSnapshot: linkSnapshot) }
     }
 
-    nonisolated func apply(sidebarOversightSnapshot: SidebarOversightSnapshot) {
+    @AgentSessionActor
+    func apply(sidebarOversightSnapshot: SidebarOversightSnapshot) {
         sidebarOversightSnapshotLock.withLock { $0 = sidebarOversightSnapshot }
-        Task { @MainActor in self.update(sidebarOversightSnapshot: sidebarOversightSnapshot) }
+        Task { @MainActor in self.update(sidebarOversightSnapshot: self.latestSidebarOversightSnapshot) }
     }
 
     func update(scopeSnapshot: ScopeSnapshot) {
@@ -186,8 +188,8 @@ final class AgentSessionLinkPresentation: ObservableObject {
         self.linkSnapshot = linkSnapshot
     }
 
+    /// Sparse runtime changes merge into the locked snapshot. UI delivery can lag behind it.
     func update(sidebarOversightSnapshot: SidebarOversightSnapshot) {
-        sidebarOversightSnapshotLock.withLock { $0 = sidebarOversightSnapshot }
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
         sidebarObserverIndex = nil
     }

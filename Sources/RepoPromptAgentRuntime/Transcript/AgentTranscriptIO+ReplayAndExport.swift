@@ -551,6 +551,16 @@ extension AgentTranscriptIO {
         let turnID: UUID?
     }
 
+    /// Automatic continuation has no new user input. Require the latest request to survive
+    /// projection and the export budget before retiring the old provider.
+    package static func buildRelocationTranscriptXML(from transcript: AgentTranscript, latestUser: AgentChatItem?) -> String? {
+        guard let request = transcript.turns.last(where: { $0.request != nil })?.request,
+              !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let latestUser, latestUser.id != request.id || latestUser.text != request.text { return nil }
+        let export = renderForkTranscript(from: transcript)
+        return export.lastUserText == request.text ? export.xml : nil
+    }
+
     package static func buildForkTranscriptXML(
         from transcript: AgentTranscript,
         upToRowID: UUID? = nil,
@@ -558,6 +568,19 @@ extension AgentTranscriptIO {
         maxToolArgsCharacters: Int = 2000,
         preserveIntermediateAssistantNarration: Bool = false
     ) -> String {
+        renderForkTranscript(
+            from: transcript, upToRowID: upToRowID, maxTranscriptItems: maxTranscriptItems,
+            maxToolArgsCharacters: maxToolArgsCharacters, preserveIntermediateAssistantNarration: preserveIntermediateAssistantNarration
+        ).xml
+    }
+
+    private static func renderForkTranscript(
+        from transcript: AgentTranscript,
+        upToRowID: UUID? = nil,
+        maxTranscriptItems: Int = 200,
+        maxToolArgsCharacters: Int = 2000,
+        preserveIntermediateAssistantNarration: Bool = false
+    ) -> (xml: String, lastUserText: String?) {
         let entries = handoffExportEntries(
             from: transcript,
             upToRowID: upToRowID,
@@ -741,9 +764,11 @@ extension AgentTranscriptIO {
         }
 
         var lines = ["<transcript>"]
+        var lastUserText: String?
         for output in outputs {
             switch output {
             case let .tagged(tag, text):
+                if tag == "user" { lastUserText = text }
                 lines.append("<\(tag)>\(escapeTranscriptXML(text))</\(tag)>")
             case let .rawXML(xml):
                 lines.append(xml)
@@ -753,7 +778,7 @@ extension AgentTranscriptIO {
             lines.append("<note>\(droppedCount) item\(droppedCount == 1 ? "" : "s") omitted to fit \(maxTranscriptItems) item budget.</note>")
         }
         lines.append("</transcript>")
-        return lines.joined(separator: "\n")
+        return (lines.joined(separator: "\n"), lastUserText)
     }
 
     /// Encode dynamic XML fields. XML 1.0 cannot represent disallowed scalars

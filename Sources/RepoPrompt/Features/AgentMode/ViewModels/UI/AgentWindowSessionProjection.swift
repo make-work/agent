@@ -57,7 +57,8 @@ final class AgentWindowSessionProjection: Identifiable {
               destination.sessions[tabID] == nil
         else { return nil }
         _ = destination.sessionDirectory.flushPendingBatch()
-        guard let entry = destination.sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
+        guard !AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID),
+              let entry = destination.sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
               (entry.bindingTabID ?? entry.tabID) == tabID,
               let writerIdentity = entry.writerIdentity
         else { return nil }
@@ -126,12 +127,13 @@ final class AgentWindowSessionProjection: Identifiable {
     private var isWriterCurrentInDirectory: Bool {
         guard let destination else { return false }
         _ = destination.sessionDirectory.flushPendingBatch()
-        guard let entry = destination.sessionDirectory.uniqueEntry(
-            forSessionID: sessionID,
-            workspaceID: identity.workspaceID
-        ),
-            entry.writerIdentity == identity,
-            (entry.bindingTabID ?? entry.tabID) == tabID
+        guard !AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID),
+              let entry = destination.sessionDirectory.uniqueEntry(
+                  forSessionID: sessionID,
+                  workspaceID: identity.workspaceID
+              ),
+              entry.writerIdentity == identity,
+              (entry.bindingTabID ?? entry.tabID) == tabID
         else { return false }
         return true
     }
@@ -507,7 +509,8 @@ final class AgentWindowSessionProjection: Identifiable {
               hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
         else { return false }
         _ = destination.sessionDirectory.flushPendingBatch()
-        guard let entry = destination.sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
+        guard !AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID),
+              let entry = destination.sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID),
               (entry.bindingTabID ?? entry.tabID) == tabID,
               entry.writerIdentity != nil
         else { return false }
@@ -784,8 +787,7 @@ extension AgentModeViewModel {
               sessions[tabID] == nil,
               runtimeHost.w25_cachedTabSnapshot(for: tabID) == nil,
               let sessionID = explicitActiveSessionID(for: tabID) else { return false }
-        let blocked = AgentSessionDeletionRegistry.isDeletionInProgressSnapshot(sessionID: sessionID)
-            || AgentSessionDeletionRegistry.isPermanentlyDeletedSnapshot(sessionID: sessionID)
+        let blocked = AgentSessionDeletionRegistry.blocksNewOversightSnapshot(sessionID: sessionID)
         _ = sessionDirectory.flushPendingBatch()
         let localScopeID = w25EnsureScopeIDCached()
         let entries = sessionDirectory.entries(forSessionID: sessionID).filter {
@@ -799,10 +801,12 @@ extension AgentModeViewModel {
         let host = runtimeHost
         let owners = preparedSessionRuntimes
         let recoveryTask = Task { [weak self] in
-            let recovered = await host.w25WaitForUnavailableSessionRecovery(
-                sessionID: sessionID,
-                preparedSessionRuntimes: owners
-            )
+            // The deletion may already have failed by the time this task starts.
+            let recovered = if blocked {
+                await AgentSessionDeletionRegistry.shared.waitForDeletionAttemptToSettle(sessionID: sessionID) == nil
+            } else {
+                await host.w25WaitForUnavailableSessionRecovery(sessionID: sessionID, preparedSessionRuntimes: owners)
+            }
             guard !Task.isCancelled, recovered, let self, isCurrent() else { return }
             onTabChanged(tabID)
         }

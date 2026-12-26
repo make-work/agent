@@ -20,6 +20,15 @@ extension AgentComposerActions {
         let currentTabID: UUID? = if case let .tab(id) = subject { id } else { agentModeVM.currentTabID }
         let active = subject.isCurrent
         let initialTargetTabID: UUID? = active ? agentModeVM.currentTabID : currentTabID
+        let modelOwner = agentModeVM.modelSelectionOwner(for: currentTabID)
+        /// A menu acts only on the chat it was opened for.
+        func canUseSettingsMenu() -> Bool {
+            isCurrent() && (!active || agentModeVM.currentTabID == currentTabID)
+                && agentModeVM.modelSelectionOwner(for: currentTabID) == modelOwner
+        }
+        func canUseModelMenu() -> Bool {
+            modelOwner != nil && canUseSettingsMenu()
+        }
         let initialHasExactSnapshot = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0) } != nil
         let initialSubmitTarget: AgentComposerSubmitTarget? = initialTargetTabID.flatMap { tabID in
             agentModeVM.composerSessionSnapshot(for: tabID) != nil
@@ -49,11 +58,12 @@ extension AgentComposerActions {
             composerUI.isConfiguring = true
             Task { @MainActor in
                 defer { composerUI.isConfiguring = false }
-                guard isCurrent() else { return }
+                guard canUseModelMenu() else { return }
                 guard let preflight = await agentModeVM.runtimeHost.w25PrepareComposerConfigure(
                     tabID: tabID,
                     parameters: parameters
                 ) else { return }
+                guard canUseModelMenu() else { return }
                 guard !preflight.isActive else {
                     reportFailure("Wait for this run to settle before changing its model settings.")
                     return
@@ -97,7 +107,7 @@ extension AgentComposerActions {
                               && $0.expectedPersistentBindingIdentity == liveTarget.expectedPersistentBindingIdentity
                       }) ?? true,
                       liveDraftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
-                          || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
+                      || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
                 else {
                     if delivery == .steerWhenReady,
                        agentModeVM.composerSessionSnapshot(for: tabID)?.runState.isActive != true
@@ -135,9 +145,11 @@ extension AgentComposerActions {
                 let cached = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID)
                 let text = !cached.snapshot.text.isEmpty
                     ? cached.snapshot.text
-                    : (agentModeVM.tabDraftText[tabID]?.text
-                        ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
-                        ?? "")
+                    : (
+                        agentModeVM.tabDraftText[tabID]?.text
+                            ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
+                            ?? ""
+                    )
                 let restorationSequence = cached.snapshot.restorationSequence
                 if restorationSequence > 0 {
                     agentModeVM.runtimeHost.w25EnqueueDraftOp { host in
@@ -226,7 +238,7 @@ extension AgentComposerActions {
                 return !agentModeVM.isProviderPickerLocked(tabID: currentTabID) || agent == selectedAgent
             },
             selectAgentModel: { agent, rawModel in
-                guard isCurrent() else { return }
+                guard canUseModelMenu() else { return }
                 if !active {
                     if agentModeVM.requestProviderSwitchSelection(agent: agent, model: rawModel, tabID: currentTabID) { return }
                     let selectedAgent = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0)?.selectedAgent }
@@ -241,11 +253,10 @@ extension AgentComposerActions {
                 guard !composerUI.props.areModelControlsDisabled,
                       agentModeVM.canSelectAgentInCurrentChat(agent) else { return }
                 AgentModelCatalog.updateLastUsedEffortIfEncoded(agentKind: agent, rawModel: rawModel)
-                agentModeVM.selectedAgent = agent
-                agentModeVM.selectModel(rawModel: rawModel)
+                agentModeVM.selectAgentModel(agent, rawModel: rawModel)
             },
             reviewAgentModel: { agent, model, intent in
-                guard isCurrent() else { return false }
+                guard canUseModelMenu() else { return false }
                 return agentModeVM.requestProviderSwitchSelection(agent: agent, model: model, tabID: currentTabID, cursorParameterIntent: intent)
             },
             reasoningEffortOptionsForCurrentSelection: {
@@ -268,17 +279,21 @@ extension AgentComposerActions {
                 return option?.supportedReasoningEfforts ?? []
             },
             selectReasoningEffort: { effort in
-                guard isCurrent() else { return }
+                guard canUseModelMenu() else { return }
                 if active { agentModeVM.selectReasoningEffort(effort) } else { configure(effort: effort?.rawValue) }
             },
             selectACPModelParameter: { target, openCodeDiscoveryKey in
+                guard canUseModelMenu() else { return }
                 if active {
                     agentModeVM.selectACPModelParameter(target, openCodeDiscoveryKey: openCodeDiscoveryKey)
-                } else if isCurrent() {
+                } else {
                     configure(parameters: [target])
                 }
             },
-            clearCursorModelParameter: { if active { agentModeVM.clearCursorModelParameter($0) } else { openInWorkspace() } },
+            clearCursorModelParameter: { identity in
+                guard canUseModelMenu() else { return }
+                if active { agentModeVM.clearCursorModelParameter(identity) } else { openInWorkspace() }
+            },
             canMutateCursorModel: { tabID in
                 guard isCurrent(),
                       let tabID,
@@ -291,15 +306,11 @@ extension AgentComposerActions {
                 return agentModeVM.canSelectAgentInCurrentChat(.cursor)
             },
             setAutoEditEnabled: { enabled in
-                guard isCurrent() else { return }
-                if active {
-                    agentModeVM.setAutoEditEnabled(enabled)
-                } else if let tabID = currentTabID {
-                    Task { await agentModeVM.runtimeHost.w25SetAutoEditEnabled(enabled, tabID: tabID) }
-                }
+                guard canUseSettingsMenu() else { return }
+                agentModeVM.setAutoEditEnabled(enabled, tabID: currentTabID)
             },
             setProviderPermissionLevel: { id in
-                guard isCurrent() else { return }
+                guard canUseSettingsMenu() else { return }
                 agentModeVM.setProviderPermissionLevel(id)
             },
             applyCodexToolSettingMutation: { mutation in
@@ -311,7 +322,7 @@ extension AgentComposerActions {
                 agentModeVM.applyClaudeToolSettingMutation(mutation)
             },
             setClaudeEffortLevel: { level in
-                guard isCurrent() else { return }
+                guard canUseSettingsMenu() else { return }
                 if active { agentModeVM.setClaudeEffortLevel(level) } else { configure(effort: level.rawValue) }
             },
             openCLIProvidersSettings: {

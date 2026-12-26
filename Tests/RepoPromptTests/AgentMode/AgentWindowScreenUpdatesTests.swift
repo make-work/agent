@@ -115,6 +115,179 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         }
     }
 
+    func testRemovingTabReleasesPendingTurnAttachmentStorage() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let tabID = UUID()
+        /// Isolate the presentation copy from runtime ownership and persistence.
+        func projectPendingTurn() async {
+            let (session, snapshot) = await AgentSessionActor.run {
+                let session = AgentTabSession(tabID: tabID)
+                session.pendingTaggedFileAttachments = [
+                    .init(relativePath: "file", displayName: String(repeating: "attachment", count: 512))
+                ]
+                return (session, host.w25_makeTabSessionSnapshot(session))
+            }
+            vm.w25_applyTabSessionSnapshot(snapshot, staging: session)
+        }
+        await projectPendingTurn()
+        // A long native Swift string bridges to its heap storage on macOS.
+        weak var payload: NSString?
+        autoreleasepool {
+            payload = vm.w25_tabSessionSnapshotsByTabID[tabID]?.pendingUserTurnState.taggedFileAttachments.first?.displayName as NSString?
+        }
+        autoreleasepool { XCTAssertEqual(payload?.length, 5120) }
+        vm.w25_removeSessionMirrorOnly(tabID: tabID)
+        XCTAssertNil(payload)
+    }
+
+    func testLateFullSnapshotCannotHideNewSessionOrReplaceItsHost() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let earlier = await host.w25_bootstrapSnapshot()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let session = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: tabID)
+            session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            session.hasLoadedPersistedState = true
+            return session
+        }
+        await vm.installRuntimeSessionAsync(session)
+        defer { vm.removeRuntimeSession(tabID: tabID) }
+        vm.w25_applyBootstrapSnapshot(earlier)
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertEqual(AgentModeViewModel.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID, host.scope.id)
+
+        let other = try await makeFixture()
+        let foreign = await other.viewModel.runtimeHost.w25_bootstrapSnapshot()
+        vm.w25_applyBootstrapSnapshot(foreign)
+        XCTAssertEqual(vm.w25_runtimeScopeID, host.scope.id)
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertNil(vm.sessions[other.tabID])
+    }
+
+    func testRetiredSessionRefreshCannotRestoreMembershipOrDisplaceReplacement() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let tabID = fixture.tabID
+        let retired = try XCTUnwrap(vm.sessions[tabID])
+        await AgentSessionActor.run {
+            retired.pendingTaggedFileAttachments = [.init(relativePath: "old", displayName: "Retired")]
+        }
+        vm.removeRuntimeSession(tabID: tabID)
+        await vm.w25_sessionMutationTailTask?.value
+
+        /// Resume a run-state refresh captured before removal, then deliver the queued notifications.
+        func deliverLateRefresh() async {
+            let late = await host.w25PrepareUpdateBindingsSnapshot(
+                session: retired, rebuildsTranscript: true, currentTabID: tabID, allowHeadlessFallback: false,
+                currentPresentationTabID: tabID, hasWorkspaceManager: true, activeSessionIDForTab: nil,
+                revision: vm.activeTranscriptPresentation.revision, restorationStore: vm.transcriptRestoration,
+                includeDebugSummary: false
+            )
+            XCTAssertFalse(vm.cacheCurrentBindings(late))
+            vm.w25_applySessionSnapshotChange(tabID: tabID)
+            vm.w25_applyAllTabSessionSnapshots()
+        }
+        await deliverLateRefresh()
+        XCTAssertNil(host.w25_liveSession(for: tabID))
+        XCTAssertNil(host.w25_cachedTabSnapshot(for: tabID))
+        XCTAssertNil(vm.sessions[tabID])
+        XCTAssertNil(vm.w25_tabSessionSnapshotsByTabID[tabID])
+
+        try await loadChat(tabID: tabID, in: vm)
+        let replacement = try XCTUnwrap(vm.sessions[tabID])
+        XCTAssertFalse(replacement === retired)
+        await vm.w25_testAppendMockTranscriptMessage(tabID: tabID, role: .user, text: "Replacement")
+        await finishRebuild(of: tabID, in: vm)
+        await deliverLateRefresh()
+        XCTAssertTrue(host.w25_liveSession(for: tabID) === replacement)
+        XCTAssertTrue(vm.sessions[tabID] === replacement)
+        XCTAssertEqual(vm.w25_tabSessionSnapshotsByTabID[tabID]?.sessionObjectID, ObjectIdentifier(replacement))
+        let visible = await vm.fetchVisibleTabPresentationSnapshot(for: tabID)
+        XCTAssertEqual(visible?.presentation.visibleRows.last?.text, "Replacement")
+        XCTAssertEqual(fixture.lastRowText, "Replacement")
+    }
+
+    func testLateTabMetadataPreservesReplacementAndReboundTranscript() async throws {
+        for replaceObject in [true, false] {
+            let fixture = try await makeFixture()
+            let vm = fixture.viewModel
+            let host = vm.runtimeHost
+            let tabID = fixture.tabID
+            let original = try XCTUnwrap(vm.sessions[tabID])
+            let captured = await host.w25_tabSessionSnapshot(forTabID: tabID)
+            let late = try XCTUnwrap(captured)
+            let binding = try XCTUnwrap(late.persistentBinding)
+            if replaceObject {
+                vm.removeRuntimeSession(tabID: tabID)
+                await vm.w25_sessionMutationTailTask?.value
+                vm.w25_applyTabSessionSnapshot(late)
+                XCTAssertNil(vm.w25_tabSessionSnapshotsByTabID[tabID])
+            }
+            let current = await vm.session(for: tabID)
+            XCTAssertEqual(current !== original, replaceObject)
+            let rebound = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: binding.sessionID, workspaceID: binding.workspaceID)
+            let bindings = await AgentSessionActor.run {
+                _ = current.beginPersistentBindingTransition()
+                current.installPersistentSessionBinding(rebound)
+                current.hasLoadedPersistedState = true
+                current.recordRestorationAuthoritative(.persistedPayloadApplied)
+                current.markCurrentBindingHydrated()
+                var history = AgentTranscriptIO.buildTranscript(
+                    from: [.user("Earlier"), .assistant("History")], terminalState: .completed, compact: false
+                )
+                history.turns[0].retentionTier = .archived
+                let live = AgentTranscriptIO.buildTranscript(from: [.user("Current", sequenceIndex: 3)], terminalState: .running, compact: false)
+                let transcript = AgentTranscript(turns: history.turns + live.turns, nextSequenceIndex: 4)
+                AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(transcript, to: current)
+                host.w25_refreshSnapshotCache(for: current)
+                return host.w25BuildBindingsSnapshot(for: current, revision: 1, restorationStore: nil)
+            }
+            // Transcript delivery can win the race with the metadata for the new binding.
+            vm.w25ApplyBindingsSnapshot(bindings)
+            let archive = fixture.ui.transcript.snapshot.archivedBlocks
+            XCTAssertFalse(archive.isEmpty)
+            vm.w25_applySessionSnapshotChange(tabID: tabID)
+            vm.w25_applyTabSessionSnapshot(late)
+            vm.syncTranscriptUIState()
+            XCTAssertTrue(vm.sessions[tabID] === current)
+            XCTAssertEqual(vm.w25_tabIDBySessionObjectID[ObjectIdentifier(current)], tabID)
+            XCTAssertEqual(vm.w25_tabSessionSnapshotsByTabID[tabID]?.persistentBinding, rebound)
+            XCTAssertEqual(fixture.ui.statusPills.cachedBindingsSnapshot(for: tabID)?.persistentSessionBindingIdentity, rebound)
+            XCTAssertEqual(fixture.ui.transcript.snapshot.archivedBlocks, archive)
+            XCTAssertEqual(fixture.lastRowText, "Current")
+        }
+    }
+
+    func testClosedTabRejectsLateTranscriptEvenAfterTabIDIsReused() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let tabID = fixture.tabID
+        let cache = fixture.ui.statusPills
+        let late = try XCTUnwrap(cache.cachedBindingsSnapshot(for: tabID))
+        XCTAssertEqual(late.transcriptPresentation.visibleRows.last?.text, "Start")
+        vm.removeRuntimeSession(tabID: tabID)
+        XCTAssertNil(cache.cachedBindingsSnapshot(for: tabID))
+        XCTAssertNil(cache.cachedTranscriptFacts(for: tabID))
+        vm.w25ApplyBindingsSnapshot(late)
+        XCTAssertNil(cache.cachedBindingsSnapshot(for: tabID))
+
+        let replacement = await AgentSessionActor.run { AgentTabSession(tabID: tabID) }
+        await vm.installRuntimeSessionAsync(replacement)
+        let current = await vm.runtimeHost.w25BuildBindingsSnapshot(
+            for: replacement, revision: vm.activeTranscriptPresentation.revision, restorationStore: vm.transcriptRestoration
+        )
+        vm.w25ApplyUpdateBindingsSnapshot(current)
+        vm.w25ApplyUpdateBindingsSnapshot(late)
+        XCTAssertEqual(cache.cachedBindingsSnapshot(for: tabID)?.sessionIdentity, ObjectIdentifier(replacement))
+        XCTAssertEqual(cache.cachedTranscriptFacts(for: tabID)?.sessionIdentity, ObjectIdentifier(replacement))
+    }
+
     private func makeWindow() -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)

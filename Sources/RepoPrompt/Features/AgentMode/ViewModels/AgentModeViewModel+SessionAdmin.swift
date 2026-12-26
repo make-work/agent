@@ -136,18 +136,37 @@ extension AgentModeViewModel {
         let host = prepared.host
         let sessionID = prepared.sessionID
         let validatedName = prepared.validatedName
-        let prior = w25_renamePersistenceTasksByTabID[tabID]
-        let task = Task { @MainActor [weak self, weak host] in
-            await prior?.value
-            guard let self, let host else { return }
-            await finishRenameSessionAsync(
+        return enqueueRename(tabID: tabID, host: host) { viewModel, host in
+            await viewModel.finishRenameSessionAsync(
                 sessionID: sessionID,
                 tabID: tabID,
                 validatedName: validatedName,
                 host: host
             )
         }
-        w25_renamePersistenceTasksByTabID[tabID] = task
+    }
+
+    @discardableResult
+    private func enqueueRename(
+        tabID: UUID,
+        host: AgentSessionRuntimeHost,
+        operation: @escaping @MainActor (AgentModeViewModel, AgentSessionRuntimeHost) async -> Void
+    ) -> Task<Void, Never> {
+        let prior = w25_renamePersistenceTasksByTabID[tabID]?.task
+        let id = UUID()
+        let task = Task { @MainActor [weak self, weak host] in
+            await prior?.value
+            guard let self else { return }
+            defer {
+                if w25_renamePersistenceTasksByTabID[tabID]?.id == id {
+                    w25_renamePersistenceTasksByTabID[tabID] = nil
+                }
+            }
+            if let host {
+                await operation(self, host)
+            }
+        }
+        w25_renamePersistenceTasksByTabID[tabID] = (id, task)
         return task
     }
 
@@ -185,19 +204,14 @@ extension AgentModeViewModel {
             entry.name = name
             applyLocalSessionIndexUpsert(entry)
         }
-        let host = runtimeHost
-        let prior = w25_renamePersistenceTasksByTabID[tabID]
-        let task = Task { @MainActor [weak self, weak host] in
-            await prior?.value
-            guard let self, let host else { return }
-            await saveRenamedSessionAsync(sessionID, tabID: tabID, name: name, source: source, host: host)
+        enqueueRename(tabID: tabID, host: runtimeHost) { viewModel, host in
+            await viewModel.saveRenamedSessionAsync(sessionID, tabID: tabID, name: name, source: source, host: host)
         }
-        w25_renamePersistenceTasksByTabID[tabID] = task
     }
 
     #if DEBUG
         func test_waitForPendingRenames() async {
-            let pending = Array(w25_renamePersistenceTasksByTabID.values)
+            let pending = w25_renamePersistenceTasksByTabID.values.map(\.task)
             for task in pending {
                 await task.value
             }

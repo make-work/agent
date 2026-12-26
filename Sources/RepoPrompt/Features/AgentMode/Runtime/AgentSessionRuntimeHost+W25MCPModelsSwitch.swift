@@ -106,10 +106,10 @@ extension AgentSessionRuntimeHost {
 
     func w25_setAutoEditEnabled(
         _ enabled: Bool,
-        tabID: UUID,
+        owner: AgentModeViewModel.ModelSelectionOwner,
         approvalStore: ApplyEditsApprovalStore
     ) -> Bool {
-        guard let session = scope.sessions[tabID] else { return false }
+        guard let session = w25SettingTargetSync(owner) else { return false }
         return scope.interactions(routeID: routeID, approvalStore: approvalStore)
             .setAutoEditEnabled(enabled, for: session) != nil
     }
@@ -125,19 +125,22 @@ extension AgentSessionRuntimeHost {
         return W25PermissionLevelUpdate(providerID: providerID, shouldNotifyChange: shouldNotify)
     }
 
-    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        providerBindingService.applyCodexToolSettingMutation(mutation)
+    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
+        await providerBindingService.applyCodexToolSettingMutation(mutation)
     }
 
     func w25_applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
         providerBindingService.applyClaudeToolSettingMutation(mutation)
     }
 
-    func w25_setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel, tabID: UUID?) -> W25ClaudeEffortResult {
-        guard let tabID else {
+    func w25_setClaudeEffortLevel(
+        _ level: ClaudeCodeEffortLevel, owner: AgentModeViewModel.ModelSelectionOwner?
+    ) -> W25ClaudeEffortResult {
+        guard let owner else {
             providerBindingService.setClaudeEffortLevel(level)
             return .notClaudeSession
         }
+        guard let tabID = w25SettingTargetSync(owner)?.tabID else { return .unsupported }
         switch scope.administration.setClaudeEffortLevel(
             level,
             tabID: tabID,
@@ -591,16 +594,17 @@ extension AgentSessionRuntimeHost {
 
     func w25_selectACPModelParameter(
         _ target: ACPModelParameterSelection,
-        tabID: UUID,
+        owner: AgentModeViewModel.ModelSelectionOwner,
         selectedAgent: AgentProviderKind,
         selectedModelRaw: String,
         isMCPControlled: Bool,
         workspacePath: String?,
         openCodeParameters: OpenCodeACPModelParameterSnapshot?
     ) -> Bool {
-        scope.administration.selectACPModelParameter(
+        guard w25SettingTargetSync(owner) != nil else { return false }
+        return scope.administration.selectACPModelParameter(
             target,
-            tabID: tabID,
+            tabID: owner.tabID,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
             isMCPControlled: isMCPControlled,
@@ -611,14 +615,15 @@ extension AgentSessionRuntimeHost {
 
     func w25_clearCursorModelParameter(
         _ identity: ACPModelParameterIdentity,
-        tabID: UUID,
+        owner: AgentModeViewModel.ModelSelectionOwner,
         selectedAgent: AgentProviderKind,
         selectedModelRaw: String,
         isMCPControlled: Bool
     ) -> AgentSessionAdministrationRuntime.ClearCursorModelParameterResult? {
-        scope.administration.clearCursorModelParameter(
+        guard w25SettingTargetSync(owner) != nil else { return nil }
+        return scope.administration.clearCursorModelParameter(
             identity,
-            tabID: tabID,
+            tabID: owner.tabID,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
             isMCPControlled: isMCPControlled
@@ -1397,9 +1402,9 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_endProviderSwitchMutationIfPreparing() {
-        if let mutation = scope.handoff.providerSwitchMutation, mutation.phase == .preparing {
-            scope.handoff.endProviderSwitchMutation(mutation.id)
+    func w25_endProviderSwitchMutationIfPreparing(_ id: UUID) {
+        if let mutation = scope.handoff.providerSwitchMutation, mutation.id == id, mutation.phase == .preparing {
+            scope.handoff.endProviderSwitchMutation(id)
         }
     }
 

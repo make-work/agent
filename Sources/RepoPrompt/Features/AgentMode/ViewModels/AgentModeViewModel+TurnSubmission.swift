@@ -61,6 +61,7 @@ extension AgentModeViewModel {
         text: String, target: AgentComposerSubmitTarget, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
         peerInput: (any AgentPeerComposerInput)? = nil, createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
+        await modelSelectionTask?.value
         await w25_awaitPendingInitialStartLocation(for: target.tabID)
         return await runtimeHost.w25SubmitUserTurnCreatingSessionIfNeeded(
             text: text, target: target, draftOrigin: draftOrigin, peerInput: peerInput,
@@ -73,6 +74,7 @@ extension AgentModeViewModel {
     func executeComposerSubmitAttempt(
         text: String, claim: AgentComposerSubmitClaim, createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
+        await modelSelectionTask?.value
         await w25_awaitPendingInitialStartLocation(for: claim.attempt.target.tabID)
         return await runtimeHost.w25ExecuteComposerSubmitAttempt(
             text: text, claim: claim, createOverride: w25CreateOverride(createAndActivateSessionTab),
@@ -337,7 +339,10 @@ extension AgentModeViewModel {
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil,
         stopFence: AgentRunStartStopFence? = nil
     ) async -> UserTurnSubmissionResult {
-        await runtimeHost.w25SubmitUserTurn(
+        let host = runtimeHost
+        await modelSelectionTask?.value
+        guard runtimeHost === host else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+        return await host.w25SubmitUserTurn(
             text: text, tabID: tabID, codexAttemptID: codexAttemptID,
             rawDraftText: rawDraftText, composerOrigin: composerOrigin, isLocalComposerInput: isLocalComposerInput,
             providerSwitchClaim: providerSwitchClaim, remoteAttachments: remoteAttachments, remoteInterviewFirst: remoteInterviewFirst,

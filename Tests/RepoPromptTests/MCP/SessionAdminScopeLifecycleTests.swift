@@ -10329,6 +10329,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let projection = try XCTUnwrap(vm.ui.sharedSession.current)
             XCTAssertTrue(projection.isRetainedSession)
             XCTAssertTrue(projection.isSubagent)
+            await projection.transcript.awaitInitialRefreshIfNeeded()
             XCTAssertTrue(projection.canSend)
             XCTAssertEqual(projection.transcript.snapshot?.providerDisplayName, AgentProviderKind.claudeCode.displayName)
             XCTAssertEqual(projection.transcript.snapshot?.effortDisplayName, "High")

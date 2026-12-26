@@ -497,6 +497,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_makeBootstrapSnapshot() -> W25HostBootstrapSnapshot {
+        _ = w25_refreshAllSnapshotCaches()
         let isPreservable = route.identity.kind == .independent
             && !scope.isRetiring
             && workspaceActivation?.owns(scope: scope, route: route) == true
@@ -508,8 +509,7 @@ extension AgentSessionRuntimeHost {
             workspaceActivation: workspaceActivation,
             isRetiring: scope.isRetiring,
             isPreservable: isPreservable,
-            saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs,
-            tabSnapshots: w25_makeAllTabSessionSnapshots()
+            saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs
         )
     }
 
@@ -731,11 +731,14 @@ extension AgentSessionRuntimeHost {
 
     func w25_refreshSnapshotCache(for session: AgentTabSession) {
         let tabID = session.tabID
+        // A queued refresh can outlive its session. Only scope changes remove cached membership.
+        guard scope.sessions[tabID] === session else { return }
         let snapshot = w25_makeTabSessionSnapshot(session)
         let interaction = w25_makeTabInteractionSnapshot(session)
         let payloads = session.ephemeralToolResultPayloadByItemID
         let providerSwitch = w25_makeProviderSwitchTabCache(session)
         let routeToolSupport = effectiveWorkflowRouteToolSupport
+        let pending = w25PendingUpdatesSync(for: session)
         w25SnapshotCache.withLock { cache in
             cache.tabSnapshots[tabID] = snapshot
             cache.sessionsByTabID[tabID] = session
@@ -743,7 +746,21 @@ extension AgentSessionRuntimeHost {
             cache.rawToolResultPayloads[tabID] = payloads
             cache.providerSwitchByTabID[tabID] = providerSwitch
             cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+            if let pending { cache.pendingUpdatesByEndpoint[pending.endpoint] = pending.updates }
         }
+    }
+
+    /// Whether "Wake now" would be accepted depends on the session, so its answer is refreshed with it.
+    /// Costs one lookup while nothing is pending.
+    private func w25PendingUpdatesSync(
+        for session: AgentTabSession
+    ) -> (endpoint: DomainAgentSessionLinkEndpointIdentity, updates: AgentMonitorPendingUpdates)? {
+        guard let links = scope.linkExecution, let sessionID = session.activeAgentSessionID,
+              let endpoint = links.agentSessionLinkPassiveNoticesBySessionID[sessionID]?.observerEndpoint,
+              endpoint.tabID == session.tabID
+        else { return nil }
+        let outbound = scope.presentation.monitorProps(for: endpoint)?.outbound ?? []
+        return (endpoint, links.agentSessionLinkPendingUpdatesProjection(for: endpoint, outbound: outbound))
     }
 
     func w25_refreshAllSnapshotCaches() -> [UUID: W25TabSessionSnapshot] {
@@ -1576,90 +1593,44 @@ extension AgentSessionRuntimeHost {
         scope.sessions[tabID]?.quietTranscriptDisplayCache = nil
     }
 
-    func w25_applySelectedAgentChange(
-        tabID: UUID,
-        selectedAgent: AgentProviderKind
-    ) async -> W25SelectionChangeResult {
-        guard let session = scope.sessions[tabID] else {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: selectedAgent,
-                selectedModelRaw: "",
-                selectedReasoningEffortRaw: nil,
-                snapshot: nil
-            )
-        }
-        if !session.permitsMCPProviderSelection(selectedAgent) {
-            let message: String = if session.selectedAgent.usesClaudeNativeRuntime {
-                "Fork (⑂) or start a new chat to switch away from Claude."
-            } else {
-                "Fork (⑂) or start a new chat to switch from \(session.selectedAgent.displayName)."
-            }
-            return .init(
-                applied: false,
-                revertLockedMessage: message,
-                selectedAgent: session.selectedAgent,
-                selectedModelRaw: session.selectedModelRaw,
-                selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-                snapshot: w25_makeTabSessionSnapshot(session)
-            )
-        }
-        let previousAgent = session.selectedAgent
-        if previousAgent != selectedAgent {
-            codexCoordinator.handleProviderSwitch(from: previousAgent, to: selectedAgent, session: session)
-            claudeCoordinator.handleProviderIdentityTransitionSync(
-                session: session,
-                from: previousAgent,
-                to: selectedAgent
-            )
-        }
-        session.selectedAgent = selectedAgent
-        codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-        scope.persistence.scheduleSave(for: session.tabID)
-        return .init(
-            applied: true,
-            revertLockedMessage: nil,
-            selectedAgent: session.selectedAgent,
-            selectedModelRaw: session.selectedModelRaw,
-            selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-            snapshot: w25_makeTabSessionSnapshot(session)
-        )
+    /// The chat a setting was clicked for, or `nil` once its tab holds another one.
+    func w25SettingTargetSync(_ owner: AgentModeViewModel.ModelSelectionOwner) -> AgentTabSession? {
+        guard let session = scope.sessions[owner.tabID], ObjectIdentifier(session) == owner.session,
+              session.persistentSessionBindingIdentity == owner.binding,
+              session.bindingTransitionGeneration == owner.generation, !session.bindingTransitionInProgress,
+              !scope.isRetiring else { return nil }
+        return session
     }
 
-    func w25_applySelectedModelChange(
-        tabID: UUID,
-        selectedModelRaw: String
-    ) async -> W25SelectionChangeResult {
-        guard let session = scope.sessions[tabID] else {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: .codexExec,
-                selectedModelRaw: selectedModelRaw,
-                selectedReasoningEffortRaw: nil,
-                snapshot: nil
-            )
+    func w25_applyModelSelection(
+        owner: AgentModeViewModel.ModelSelectionOwner,
+        agent selectedAgent: AgentProviderKind,
+        model: String,
+        changingProvider: Bool
+    ) -> W25SelectionChangeResult? {
+        guard let session = w25SettingTargetSync(owner) else { return nil }
+        let allowed = (changingProvider ? session.permitsMCPProviderSelection(selectedAgent) : session.selectedAgent == selectedAgent)
+            && (session.pendingHandoff.providerSwitchDelivery == nil || session.selectedModelRaw == model)
+        if allowed {
+            let previousAgent = session.selectedAgent
+            if previousAgent != selectedAgent {
+                codexCoordinator.handleProviderSwitch(from: previousAgent, to: selectedAgent, session: session)
+                claudeCoordinator.handleProviderIdentityTransitionSync(
+                    session: session,
+                    from: previousAgent,
+                    to: selectedAgent
+                )
+                session.selectedAgent = selectedAgent
+            }
+            session.selectedModelRaw = model
+            codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
+            session.isDirty = true
+            scope.persistence.scheduleSave(for: session)
+            claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "modelPicker")
         }
-        if session.pendingHandoff.providerSwitchDelivery != nil, selectedModelRaw != session.selectedModelRaw {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: session.selectedAgent,
-                selectedModelRaw: session.selectedModelRaw,
-                selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-                snapshot: w25_makeTabSessionSnapshot(session)
-            )
-        }
-        session.selectedModelRaw = selectedModelRaw
-        codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-        scope.persistence.scheduleSave(for: session.tabID)
-        claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
-            for: session,
-            reason: "modelPicker"
-        )
+        w25_refreshSnapshotCache(for: session)
         return .init(
-            applied: true,
+            applied: allowed,
             revertLockedMessage: nil,
             selectedAgent: session.selectedAgent,
             selectedModelRaw: session.selectedModelRaw,
@@ -1669,19 +1640,10 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_applySelectedReasoningEffortChange(
-        tabID: UUID,
+        owner: AgentModeViewModel.ModelSelectionOwner,
         selectedReasoningEffortRaw: String?
-    ) async -> W25SelectionChangeResult {
-        guard let session = scope.sessions[tabID] else {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: .codexExec,
-                selectedModelRaw: "",
-                selectedReasoningEffortRaw: selectedReasoningEffortRaw,
-                snapshot: nil
-            )
-        }
+    ) -> W25SelectionChangeResult? {
+        guard let session = w25SettingTargetSync(owner) else { return nil }
         session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
         if session.selectedAgent == .codexExec,
@@ -1717,25 +1679,6 @@ extension AgentSessionRuntimeHost {
 
     func w25_markSkillCatalogDirty(folder: String, reason: String) async {
         w25_resolvedSkillCatalog().markDirty(folder: folder, reason: reason)
-    }
-
-    func w25_installPendingUserTurnState(
-        _ pendingState: AgentModeViewModel.PendingUserTurnState,
-        tabID: UUID
-    ) async {
-        guard let destinationSession = scope.sessions[tabID] else { return }
-        destinationSession.selectedWorkflow = pendingState.workflow
-        destinationSession.pendingFileAttachments = pendingState.attachments
-        destinationSession.pendingTaggedFileAttachments = pendingState.taggedFileAttachments
-        destinationSession.pendingInitialStartLocation = pendingState.initialStartLocation
-    }
-
-    func w25_clearPendingUserTurnState(tabID: UUID) async {
-        guard let session = scope.sessions[tabID] else { return }
-        session.selectedWorkflow = nil
-        session.pendingFileAttachments.removeAll()
-        session.pendingTaggedFileAttachments.removeAll()
-        session.pendingInitialStartLocation = .local
     }
 
     func w25_reconcileCustomWorkflows(

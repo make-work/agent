@@ -37,11 +37,8 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 
-    func setEnabled(_ enabled: Bool, defaults: UserDefaults) {
-        if defaults === UserDefaults.standard {
-            setEnabledInGlobalSettingsStore(enabled)
-            return
-        }
+    func setEnabled(_ enabled: Bool, injectedDefaults defaults: UserDefaults) {
+        precondition(defaults !== UserDefaults.standard)
         switch self {
         case .goalSupport:
             CodexGoalSupport.setEnabled(enabled, defaults: defaults)
@@ -84,28 +81,41 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 
-    private func setEnabledInGlobalSettingsStore(_ enabled: Bool) {
-        Task {
-            await MainActor.run {
-                switch self {
-                case .goalSupport:
-                    GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
-                case .computerUse:
-                    GlobalSettingsStore.shared.setCodexComputerUseEnabled(enabled)
-                case .reasoningSummaries:
-                    GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(enabled)
-                case .memories:
-                    GlobalSettingsStore.shared.setCodexMemoriesEnabled(enabled)
-                case .apps:
-                    GlobalSettingsStore.shared.setCodexAppsEnabled(enabled)
-                case .plugins:
-                    GlobalSettingsStore.shared.setCodexPluginsEnabled(enabled)
-                case .mcpElicitation:
-                    GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
-                case .toolSuggestions:
-                    GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
-                }
-            }
+    @MainActor
+    func setEnabledInGlobalSettingsStore(_ enabled: Bool) {
+        switch self {
+        case .goalSupport:
+            GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
+        case .computerUse:
+            GlobalSettingsStore.shared.setCodexComputerUseEnabled(enabled)
+        case .reasoningSummaries:
+            GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(enabled)
+        case .memories:
+            GlobalSettingsStore.shared.setCodexMemoriesEnabled(enabled)
+        case .apps:
+            GlobalSettingsStore.shared.setCodexAppsEnabled(enabled)
+        case .plugins:
+            GlobalSettingsStore.shared.setCodexPluginsEnabled(enabled)
+        case .mcpElicitation:
+            GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
+        case .toolSuggestions:
+            GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
+        }
+    }
+}
+
+extension CodexToolSettingMutation {
+    var booleanPreference: (preference: CodexAgentModeBooleanPreference, enabled: Bool)? {
+        switch self {
+        case let .goalSupport(enabled): (.goalSupport, enabled)
+        case let .computerUse(enabled): (.computerUse, enabled)
+        case let .reasoningSummaries(enabled): (.reasoningSummaries, enabled)
+        case let .memories(enabled): (.memories, enabled)
+        case let .apps(enabled): (.apps, enabled)
+        case let .plugins(enabled): (.plugins, enabled)
+        case let .mcpElicitation(enabled): (.mcpElicitation, enabled)
+        case let .toolSuggestions(enabled): (.toolSuggestions, enabled)
+        case .bashTool, .searchTool, .mcpServer: nil
         }
     }
 }

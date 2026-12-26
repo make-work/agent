@@ -532,8 +532,17 @@ final class AgentStatusPillsUIStore: ObservableObject {
         cachedUnwindingAttemptTabIDs.removeAll()
     }
 
-    func clearTabCaches(for tabID: UUID) {
-        cachedSessionSnapshotsByTabID.removeValue(forKey: tabID)
+    func clearTabCaches(for tabID: UUID, ownedBy previous: W25TabSessionSnapshot? = nil) {
+        /// Pills and transcript bindings arrive independently, sometimes before tab metadata.
+        func owns(_ snapshot: AgentStatusPillsSessionSnapshot?) -> Bool {
+            guard let previous, let snapshot else { return true }
+            return snapshot.sessionIdentity == previous.sessionObjectID
+                && snapshot.persistentSessionBindingIdentity == previous.persistentBinding
+        }
+        if owns(cachedSessionSnapshotsByTabID[tabID]) {
+            cachedSessionSnapshotsByTabID.removeValue(forKey: tabID)
+        }
+        guard owns(cachedBindingsSnapshotsByTabID[tabID]?.statusPillsSnapshot) else { return }
         cachedBindingsSnapshotsByTabID.removeValue(forKey: tabID)
         cachedTranscriptFactsByTabID.removeValue(forKey: tabID)
         cachedQuietDisplayByTabID.removeValue(forKey: tabID)

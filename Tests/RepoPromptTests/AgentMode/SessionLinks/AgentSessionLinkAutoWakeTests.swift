@@ -14271,8 +14271,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             scope.replaceSessions(sessions)
             let refreshedSnapshots = viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
             await MainActor.run {
-                for (tabID, snapshot) in refreshedSnapshots {
-                    viewModel.w25_applySessionSnapshotChange(tabID: tabID, snapshot: snapshot)
+                for tabID in refreshedSnapshots.keys {
+                    viewModel.w25_applySessionSnapshotChange(tabID: tabID)
                 }
             }
             viewModel.test_linkExecution.agentSessionLinkPeriodicObserverIsLive = { $0.windowID == window + 100 }

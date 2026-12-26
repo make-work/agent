@@ -4,6 +4,31 @@ import XCTest
 
 @MainActor
 final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCase {
+    func testBindingBurstDoesNotRescanWindowSessionIndex() async {
+        let window = WindowState(automaticProviderModelDiscoveryEnabled: false)
+        await window.workspaceManager.awaitInitialized()
+        let model = window.agentModeViewModel
+        let store = model.sessionIndexStore
+        let delegate = Delegate(workspaceID: id(1))
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: delegate.workspaceID, activationEpoch: 1)
+        store.delegate = delegate
+        defer { store.delegate = model }
+        store.test_installOwnerState(owner: owner, latestOwner: owner)
+        _ = store.ownerValidatedSessionIndex
+        XCTAssertGreaterThan(delegate.ownerReads, 0)
+
+        // Bracket the tasks enqueued by synchronous notification delivery on the same executor.
+        let before = Task { @MainActor in delegate.ownerReads }
+        let other = NSObject()
+        for _ in 0 ..< 100 {
+            NotificationCenter.default.post(name: .agentSessionBindingDidChange, object: other)
+            NotificationCenter.default.post(name: .agentSessionBindingDidChange, object: model)
+        }
+        let after = Task { @MainActor in delegate.ownerReads }
+        let reads = await after.value - before.value
+        XCTAssertEqual(reads, 0)
+    }
+
     func testCombinedIndexAndSortDateReplacementNotifiesOnceAfterBothValuesSettle() {
         let workspaceID = id(1)
         let tabID = id(2)
@@ -465,8 +490,10 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
             self.workspaceID = workspaceID
         }
 
+        private(set) var ownerReads = 0
         var activeWorkspaceIDForSessionIndexOwnership: UUID? {
-            workspaceID
+            ownerReads += 1
+            return workspaceID
         }
 
         var activeWorkspaceIDForWorkspaceUnloadValidation: UUID? {

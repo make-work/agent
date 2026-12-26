@@ -1168,18 +1168,22 @@ extension AgentModeViewModel {
         )
         if let endpoint {
             props = overlayLiveAutoWakePolicy(props, endpoint: endpoint, tabID: tabID)
-            if let cachedPending = runtimeHost.w25_cachedPendingUpdates(for: endpoint) {
-                props.pendingUpdates = cachedPending
+            let passive = runtimeHost.w25_cachedPassiveNotices(for: sessionID)
+            let matchingPassive = passive?.observerEndpoint == endpoint ? passive : nil
+            // The rows on screen name the updates. Whether a wake would be accepted is the session's
+            // answer; until it has one, the wake is not offered.
+            let answer = runtimeHost.w25_cachedPendingUpdates(for: endpoint)
+            let refusal: AgentMonitorWakeNowRefusal? = if let answer {
+                answer.wakeNowRefusal
             } else {
-                let passive = runtimeHost.w25_cachedPassiveNotices(for: sessionID)
-                let matchingPassive = passive?.observerEndpoint == endpoint ? passive : nil
-                props.pendingUpdates = AgentMonitorPendingUpdates.make(
-                    snapshot: matchingPassive,
-                    outbound: props.outbound,
-                    wakeNowRefusal: matchingPassive == nil ? .noPendingUpdates : nil,
-                    routineWakeDeferredUntil: nil
-                )
+                matchingPassive == nil ? .noPendingUpdates : .notReady
             }
+            props.pendingUpdates = AgentMonitorPendingUpdates.make(
+                snapshot: matchingPassive,
+                outbound: props.outbound,
+                wakeNowRefusal: refusal,
+                routineWakeDeferredUntil: answer?.routineWakeDeferredUntil
+            )
             if let mirror = (w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID))?.liveProjectionMirror(),
                mirror.createdByOverseerSessionID == nil,
                AgentSessionLinkEndpointEligibility.addDisabledReason(

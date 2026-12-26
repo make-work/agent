@@ -758,8 +758,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("apply preparing") { probe.entered }
                 await AgentSessionActor.run { session.codexRolloutPath = "/foreign/change" }
                 vm.cancelProviderSwitchPreview()
-                XCTAssertNil(vm.providerSwitchMutation)
                 XCTAssertNil(vm.providerSwitchPreview)
+                try await AsyncTestWait.waitUntil("preparing mutation cancelled while probe is held") {
+                    vm.providerSwitchMutation == nil
+                }
+                XCTAssertNil(vm.providerSwitchMutation)
                 probe.open()
                 let result = await operation.value
                 XCTAssertFalse(result)

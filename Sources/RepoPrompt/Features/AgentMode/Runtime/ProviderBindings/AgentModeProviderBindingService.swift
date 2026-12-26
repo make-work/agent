@@ -297,8 +297,8 @@ final class AgentModeProviderBindingService {
         preferences.setPermissionLevel(id)
     }
 
-    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        preferences.applyCodexToolSettingMutation(mutation)
+    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
+        await preferences.applyCodexToolSettingMutation(mutation)
     }
 
     func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {

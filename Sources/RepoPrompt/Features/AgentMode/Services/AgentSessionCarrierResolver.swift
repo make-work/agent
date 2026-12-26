@@ -148,7 +148,7 @@ enum AgentSessionCarrierResolver {
                 let vm = fence.window.agentModeViewModel
                 let indexSnapshot = vm.sessionIndexStore.w25_snapshot()
                 let presentationSnapshot = vm.w25_presentationWindowState.withLock { $0 }
-                return !fence.window.isClosingSnapshot
+                return fence.runtimeIsCurrent() && !fence.window.isClosingSnapshot
                     && fence.window.workspaceManager.w25_carrierSnapshot().activeWorkspaceID == fence.workspaceID
                     && indexSnapshot.owner == fence.owner
                     && indexSnapshot.latestOwner == fence.latestOwner
@@ -160,9 +160,10 @@ enum AgentSessionCarrierResolver {
         @AgentSessionActor
         func isCurrentAsync() async -> Bool {
             let capturedFences = fences
-            return await MainActor.run {
+            let windowsAreCurrent = await MainActor.run {
                 Self.fencesAreCurrentOnMain(capturedFences)
             }
+            return windowsAreCurrent && capturedFences.allSatisfy { $0.runtimeIsCurrent() }
         }
 
         @MainActor
@@ -187,6 +188,14 @@ enum AgentSessionCarrierResolver {
         let latestOwner: AgentModeViewModel.SessionIndexOwner?
         let isAwaitingWorkspaceAdoption: Bool
         let sessionListCacheReady: Bool
+        let scopeID: UUID
+        let scopePending: Bool
+
+        @AgentSessionActor
+        func runtimeIsCurrent() -> Bool {
+            let scope = window.agentModeViewModel.w25_currentRuntimeScope
+            return scope.id == scopeID && scope.isAwaitingWorkspaceAdoption == scopePending
+        }
     }
 
     private struct PhysicalKey: Hashable {
@@ -757,7 +766,10 @@ enum AgentSessionCarrierResolver {
         for item in phase1 {
             let windowKey = ObjectIdentifier(item.window)
             scopesByWindow[windowKey] = item.runtimeScope
-            validOwnerByWindow[windowKey] = item.validOwner
+            // An empty scope has no directory rows to carry its adoption fence to the window.
+            let scopePending = item.runtimeScope.isAwaitingWorkspaceAdoption
+            let validOwner = item.validOwner && !scopePending
+            validOwnerByWindow[windowKey] = validOwner
             activeWorkspaceIDByWindow[windowKey] = item.workspace?.id
             snapshot.fences.append(WindowFence(
                 window: item.window,
@@ -765,11 +777,13 @@ enum AgentSessionCarrierResolver {
                 owner: item.owner,
                 latestOwner: item.latestOwner,
                 isAwaitingWorkspaceAdoption: item.isAwaitingWorkspaceAdoption,
-                sessionListCacheReady: item.sessionListCacheReady
+                sessionListCacheReady: item.sessionListCacheReady,
+                scopeID: item.runtimeScope.id,
+                scopePending: scopePending
             ))
             var entries: [UUID: AgentSessionIndexEntry] = [:]
             for id in ids {
-                if let entry = item.ownerEntries[id], let workspace = item.workspace {
+                if validOwner, let entry = item.ownerEntries[id], let workspace = item.workspace {
                     entries[id] = entry
                     tabIDs.insert(entry.tabID)
                     snapshot.metadata[id, default: []].append(
@@ -906,7 +920,7 @@ enum AgentSessionCarrierResolver {
                     window: window, workspaceID: workspace.id, workspaceName: workspace.name,
                     sessionID: effectiveID, tab: tab, stashedTabID: carrier.stashedTabID,
                     entry: entry,
-                    hasCurrentMetadataOwner: item.validOwner && (item.sessionListCacheReady || entry != nil)
+                    hasCurrentMetadataOwner: phase2.validOwnerByWindow[windowKey] == true && (item.sessionListCacheReady || entry != nil)
                 ))
             }
         }

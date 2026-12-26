@@ -507,6 +507,10 @@ final class AgentSessionWorktreeRuntime {
                         switch await effects.stageRecovery(command) {
                         case let .staged(staged): handoffRollback = (previousHandoff, staged)
                         case .unchanged: break
+                        case .refused where session.pendingSelfWorktreeRelocation?.phase == .applying:
+                            throw TransitionError.unavailable(
+                                "The conversation could not be recovered for the new worktree. Automatic continuation stopped. The previous location is unchanged."
+                            )
                         case .refused: throw TransitionError.stale
                         }
                     }

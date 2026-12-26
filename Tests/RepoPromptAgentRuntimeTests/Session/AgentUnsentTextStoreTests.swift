@@ -282,6 +282,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
             window.finishLoading(session)
             await load?.value
             XCTAssertEqual(session.draftText, "Queued")
+            await window.save() // No write may still use the folder when it is removed.
         }
     }
 

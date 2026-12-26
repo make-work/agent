@@ -509,8 +509,6 @@ extension AgentModeViewModel {
             let previousSessions = w25_cachedSessionsByTabID
             if resolved.created {
                 applyRuntimeSessionMutation(syncAttachments: false) {
-                    w25_cachedSessionsByTabID[tabID] = resolved.session
-                    w25_tabIDBySessionObjectID[ObjectIdentifier(resolved.session)] = tabID
                     w25_applyTabSessionSnapshot(resolved.snapshot)
                 }
                 if let scope = transcriptPresentationScope(for: resolved.session) {
@@ -518,8 +516,6 @@ extension AgentModeViewModel {
                     if tabID == currentTabID, !isActiveUISyncSuppressed { syncTranscriptUIState() }
                 }
             } else {
-                w25_cachedSessionsByTabID[tabID] = resolved.session
-                w25_tabIDBySessionObjectID[ObjectIdentifier(resolved.session)] = tabID
                 w25_applyTabSessionSnapshot(resolved.snapshot)
             }
             if resolved.created {
@@ -743,7 +739,9 @@ extension AgentModeViewModel {
         if invalidateAsyncWork {
             removePendingUIRefresh(for: tabID)
         }
-        let result = await runtimeHost.w25_installPersistentSessionBinding(
+        let host = runtimeHost
+        let staging = host.w25_liveSession(for: tabID) == nil ? explicitSession : nil
+        let result = await host.w25_installPersistentSessionBinding(
             tabID: tabID,
             explicitSession: explicitSession,
             expectedMembership: expectedMembership,
@@ -778,8 +776,9 @@ extension AgentModeViewModel {
                 )
             }
         )
+        guard runtimeHost === host else { return result }
         if let snapshot = result.snapshot {
-            w25_applyTabSessionSnapshot(snapshot)
+            w25_applyTabSessionSnapshot(snapshot, staging: staging)
         }
         if result.binding != nil || (sessionID == nil && freshCreationWorkspaceID == nil && freshCreation == nil) {
             if sessions[tabID] != nil || w25_tabSessionSnapshotsByTabID[tabID] != nil {
@@ -796,7 +795,12 @@ extension AgentModeViewModel {
                 sessionID: result.binding?.sessionID ?? sessionID
             )
             if tabID == currentTabID {
-                publishLoadingTranscriptPresentation(tabID: tabID)
+                if result.creationHandle != nil, let session = sessions[tabID] {
+                    // A first save only gives the chat an ID. Its messages may already be on screen.
+                    applySessionToBindings(session)
+                } else {
+                    publishLoadingTranscriptPresentation(tabID: tabID)
+                }
             }
         }
         return result

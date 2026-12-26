@@ -1480,12 +1480,6 @@ extension AgentSessionRuntimeHost {
         let changed = w25LinkExecution.setWakePolicy(change, for: endpoint)
         if changed, let session = scope.sessions[endpoint.tabID] {
             w25_refreshSnapshotCache(for: session)
-            let pending = scope.presentation.monitorProps(for: endpoint).map {
-                w25LinkExecution.agentSessionLinkPendingUpdatesProjection(for: endpoint, outbound: $0.outbound)
-            }
-            w25SnapshotCache.withLock { cache in
-                cache.pendingUpdatesByEndpoint[endpoint] = pending
-            }
         }
         return changed
     }
