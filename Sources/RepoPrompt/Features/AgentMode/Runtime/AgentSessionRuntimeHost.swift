@@ -804,16 +804,13 @@ final class AgentSessionRuntimeHost {
 
 extension AgentSessionRuntimeHost {
     private func observeProviderPermissionPreferences() {
-        // The settings setter posts synchronously. Hold admission before a rapid off/on
-        // can race controller retirement, even when the last presenter has detached.
+        // Arrives on the thread that changed the setting. Read the setting there, so a rapid off/on
+        // is not missed, and queue the revocation on the actor before the setter returns: a run
+        // started later comes after it. Every admission also reads the setting itself.
         computerUseObservation = NotificationCenter.default.publisher(for: .codexComputerUseDidChange)
-            .sink { [weak self] _ in
-                guard let self,
-                      !CodexComputerUseWorkflow.isEnabled(
-                          persistedValue: GlobalSettingsStore.sharedSessionSettings().codexComputerUseEnabledStored
-                      )
-                else { return }
-                handleCodexComputerUseDisabled()
+            .sink { @Sendable [weak self] _ in
+                guard !CodexComputerUseWorkflow.isEnabled else { return }
+                Task { @AgentSessionActor [weak self] in self?.handleCodexComputerUseDisabled() }
             }
         guard let secureStore = providerBindingService.preferences.securePermissions else { return }
         providerPermissionObservation = NotificationCenter.default

@@ -68,10 +68,10 @@ enum AgentSavedSessionTargetLoader {
         sessionID: UUID,
         workspaces: [WorkspaceModel],
         readRecord: (UUID, WorkspaceModel) async throws -> AgentSessionMetadataRecord?,
-        currentMetadata: (UUID) -> LiveMetadata?,
-        currentWorkspace: (UUID) -> WorkspaceModel?,
-        isAvailable: () -> Bool,
-        isCurrent: (Target) -> Bool
+        currentMetadata: @AgentSessionActor (UUID) -> LiveMetadata?,
+        currentWorkspace: @AgentSessionActor (UUID) -> WorkspaceModel?,
+        isAvailable: @AgentSessionActor () -> Bool,
+        isCurrent: @AgentSessionActor (Target) -> Bool
     ) async -> Result<Target, Failure> {
         guard !Task.isCancelled else { return .failure(.changed) }
         guard isAvailable() else { return .failure(.missing) }

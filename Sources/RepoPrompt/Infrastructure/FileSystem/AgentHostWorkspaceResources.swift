@@ -105,6 +105,7 @@ struct AgentHostWorkspaceResources {
 
     /// Visible chats need a canonical workspace document even when its project files
     /// are unavailable. Root loading grants a separate capability for this host.
+    /// The checks belong to the caller's actor, so they are awaited there.
     /// Agents get every folder or none. `keepsAvailableFolders` serves outside apps, whose tools
     /// go on with the folders that are there, as in a window; see `Lease.hasEveryFolder`.
     func prepareVisibleWorkspace(

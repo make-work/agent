@@ -9957,6 +9957,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             let receipt = try? await controller.startUserTurnWithPreparedPermissions(
                 text: released.text(""), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil
             ) {
+                XCTAssertTrue(AgentSessionActor.shared.isCurrentExecutionContextOnActor(), "The retry reads and changes the session")
                 let retry = try runtime.agentSessionLinkRetryPendingBaseline(
                     for: session, dispatchID: claim.dispatchID, claim: XCTUnwrap(released.claim), proof: proof
                 )
