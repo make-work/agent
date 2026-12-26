@@ -994,7 +994,9 @@ extension AgentSessionRuntimeHost {
         sessionIndexStore: AgentWorkspaceSessionIndexStore,
         inputs: W25HostWorkspaceInputs,
         callbacks: W25HostPresentationCallbacks
-    ) async -> W25HostBootstrapSnapshot {
+    ) async -> W25HostBootstrapSnapshot? {
+        // Shutdown can win while the presenter drains the outgoing editor.
+        guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return nil }
         w25Aux.hasExplicitWorkspaceInputsUpdate = true
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks

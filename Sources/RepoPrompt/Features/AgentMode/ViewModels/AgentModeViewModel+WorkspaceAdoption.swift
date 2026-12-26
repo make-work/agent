@@ -395,7 +395,7 @@ extension AgentModeViewModel {
                 }
             }
         }
-        // The last check. From here on the host is installed.
+        // The destination must still admit the move after the outgoing editor drains.
         guard adoptionIsCurrent() else {
             abandonPreparedDestination()
             settleRefusedDestination("destination changed before its host was installed")
@@ -430,7 +430,7 @@ extension AgentModeViewModel {
             #endif
             let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
             let movedWorkspace = workspace.map { workspaceManager?.workspace(withID: $0.id) ?? $0 }
-            let adoptedSnapshot = await destination.w25_adoptDestinationHost(
+            guard let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 movedDrafts: movedDrafts,
                 of: Set(movedWorkspace?.composeTabs.map(\.id) ?? []),
                 from: outgoing,
@@ -438,7 +438,11 @@ extension AgentModeViewModel {
                 sessionIndexStore: sessionIndexStore,
                 inputs: w25_captureWorkspaceInputs(),
                 callbacks: w25_makeHostPresentationCallbacks(for: destination)
-            )
+            ) else {
+                abandonPreparedDestination()
+                settleRefusedDestination("destination retired before installation")
+                return
+            }
             let typedDrafts = movedDrafts == nil ? [:] : draftTextsToMove()
             workspaceHostBinding.host = destination
             w25_applyBootstrapSnapshot(adoptedSnapshot)

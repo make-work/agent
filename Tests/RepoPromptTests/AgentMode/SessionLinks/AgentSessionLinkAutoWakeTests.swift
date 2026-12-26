@@ -2500,6 +2500,25 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await AsyncTestWait.waitUntil("show the closed window's text", timeout: 10) {
             await AgentSessionActor.run { otherHost.scope.drafts.text(for: fifthTabID) } == "closing"
         }
+
+        // Quit retires the retained host after destination validation but before the move.
+        let presenter = otherWindow.agentModeViewModel
+        try await activateVisibleLifetimeWorkspace(first, in: otherWindow)
+        let outgoing = presenter.runtimeHost
+        await addVisibleLifetimeHostCleanup(outgoing)
+        presenter.test_beforeMovingDrafts = {
+            presenter.test_beforeMovingDrafts = nil
+            presenter.storeDraftText(for: fifthTabID, "still here")
+            await AgentSessionActor.run {
+                outgoing.w25DrainPendingDraftOps()
+                _ = otherHost.beginFinalShutdown()
+            }
+        }
+        try await activateVisibleLifetimeWorkspace(fifth, in: otherWindow, expectsHost: false)
+        XCTAssertTrue(presenter.runtimeHost === outgoing)
+        XCTAssertEqual(presenter.refusedWorkspaceActivationOwner?.workspaceID, fifth.id)
+        XCTAssertNil(presenter.workspaceAdoptionState.installWaiters)
+        XCTAssertEqual(outgoing.w25CachedDraftText(for: fifthTabID), "still here")
     }
 
     func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() async {
