@@ -5932,6 +5932,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             if codexController != nil {
                 settings.isCodexConnected = true
             }
+            // A start reads a copy that otherwise changes in a later main queue block.
+            settings.refreshAgentAvailability()
             let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
             let activations = AgentWorkspaceSessionIndexStore()
             activations.receiveWorkspaceSwitchNotification(canonicalWorkspaceSnapshot)
