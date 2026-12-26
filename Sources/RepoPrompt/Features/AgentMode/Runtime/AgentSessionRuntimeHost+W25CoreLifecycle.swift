@@ -169,39 +169,6 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_setDraftRestorationLedger(_ ledger: AgentComposerDraftRestorationLedger) async {
-        scope.drafts.ledger = ledger
-    }
-
-    func w25_setMonitorPillProps(_ props: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps]) async {
-        scope.presentation.monitorPropsByEndpoint = props
-    }
-
-    func w25_setLinkPromptInventory(_ inventory: [UUID: AgentSessionLinkPublishedPromptInventory]) async {
-        scope.linkExecution?.agentSessionLinkPromptInventoryBySessionID = inventory
-    }
-
-    func w25_setLinkRunCatalogProjection(
-        _ projection: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection]
-    ) async {
-        w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint = projection }
-        scope.linkExecution?.agentSessionLinkRunCatalogProjectionByEndpoint = projection
-    }
-
-    func w25_setLinkPromptInventoryHolds(
-        _ holds: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold]
-    ) async {
-        scope.linkExecution?.agentSessionLinkPromptInventoryHoldsByEndpoint = holds
-    }
-
-    func w25_setLinkNextPromptInventoryHoldToken(_ token: UInt64) async {
-        scope.linkExecution?.agentSessionLinkNextPromptInventoryHoldToken = token
-    }
-
-    func w25_setLinkPassiveNotices(_ notices: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot]) async {
-        scope.linkExecution?.agentSessionLinkPassiveNoticesBySessionID = notices
-    }
-
     func w25_setLinkPeriodicObserverIsLive(
         _ isLive: @escaping @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool
     ) async {

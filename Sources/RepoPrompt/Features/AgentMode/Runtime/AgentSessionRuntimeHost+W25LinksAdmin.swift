@@ -546,8 +546,13 @@ extension AgentSessionRuntimeHost {
         return session
     }
 
-    func w25SessionMatches(tabID: UUID, session: AgentTabSession?) async -> Bool {
-        scope.sessions[tabID] === session
+    func w25FinishDeletedSessionDraft(tabID: UUID, session: AgentTabSession?) -> Bool {
+        guard scope.sessions[tabID] === session else { return false }
+        w25DrainPendingDraftOps()
+        if scope.drafts.pendingTabDrafts[tabID] == nil {
+            scope.drafts.ledger.remove(tabID: tabID)
+        }
+        return true
     }
 
     func w25SessionMatchesSync(tabID: UUID, session: AgentTabSession?) -> Bool {
@@ -1655,6 +1660,9 @@ extension AgentSessionRuntimeHost {
 
     func w25PrunePromptStateAndReturnLiveEndpointsSync() -> Set<DomainAgentSessionLinkEndpointIdentity> {
         let liveEndpoints = w25LiveEndpointsSync()
+        for endpoint in scope.presentation.monitorProjectionStorage.keys where !liveEndpoints.contains(endpoint) {
+            scope.presentation.monitorProjectionStorage[endpoint] = nil
+        }
         w25LinkExecution.agentSessionLinkPrunePromptState(liveSessionIDs: Set(scope.sessions.values.compactMap(\.activeAgentSessionID)))
         return liveEndpoints
     }

@@ -630,7 +630,6 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 )
             })
         )
-        fixture.viewModel.agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = publishedInventory
         let storedProps = fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
         let hold = try await AgentSessionActor.run {
             fixture.viewModel.test_linkExecution.agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = publishedInventory
@@ -652,8 +651,8 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         }
         await AgentSessionActor.run {
             fixture.viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(hold, for: endpoint, publishing: nil)
+            fixture.viewModel.test_linkExecution.agentSessionLinkPromptInventoryBySessionID.removeValue(forKey: endpoint.sessionID)
         }
-        fixture.viewModel.agentSessionLinkPromptInventoryBySessionID.removeValue(forKey: endpoint.sessionID)
         try await AgentSessionActor.run {
             XCTAssertThrowsError(try fixture.viewModel.test_linkExecution.mcpResidentLaneStateCounts(
                 for: endpoint, hasOutboundLinks: true, props: storedProps

@@ -439,7 +439,7 @@ extension AgentSessionRuntimeHost {
         if !outcome.hadRuntime { publish(tabID, outcome.previousText) }
     }
 
-    func w25AcknowledgeDraftLedger(tabID: UUID, through sequence: UInt64) async {
+    func w25AcknowledgeDraftLedger(tabID: UUID, through sequence: UInt64) {
         scope.drafts.ledger.acknowledge(tabID: tabID, through: sequence)
     }
 

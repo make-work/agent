@@ -177,6 +177,30 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(otherPending, ["X"])
     }
 
+    func testLoadingDraftBetweenTwoRefusalsPreservesBothRecoverySequences() async throws {
+        let vm = await makeViewModel()
+        let tab = UUID(), other = UUID()
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        await restoreDraft(on: vm, tabID: tab, text: "First", message: "", strategy: .prependAlways)
+        await restoreDraft(on: vm, tabID: other, text: "Other tab", message: "", strategy: .prependAlways)
+        let loaded = actions.loadDraft(tab)
+        XCTAssertEqual(loaded.text, "First")
+        XCTAssertGreaterThan(loaded.restorationSequence, 0)
+        await vm.w25_drainPendingDraftWrites()
+
+        await restoreDraft(on: vm, tabID: tab, text: "Second", message: "", strategy: .prependAlways)
+        let operation = try XCTUnwrap(vm.draftRestorationEvent?.operation)
+        // The editor has only seen the first return. Its next save must keep the second one.
+        actions.storeDraft(tab, "Still typing", loaded.restorationSequence)
+        await vm.w25_drainPendingDraftWrites()
+        let (stored, remaining) = await AgentSessionActor.run {
+            (vm.test_drafts.text(for: tab), vm.test_drafts.ledger.tabs[other]?.pendingFragments.map(\.text))
+        }
+        XCTAssertEqual(operation.fragments.map(\.sequence), [loaded.restorationSequence + 1])
+        XCTAssertEqual(stored, "Second\nStill typing")
+        XCTAssertEqual(remaining, ["Other tab"])
+    }
+
     func testStaleEditorStorePreservesRecoveryPendingAtTabSwitch() async {
         let viewModel = await makeViewModel()
         let tabID = UUID()
