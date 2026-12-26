@@ -871,6 +871,8 @@ extension AgentComposerView {
             if let generation { pendingSubmissionStore.pendingSubmissions[attempt.id]?.manualPresenceGeneration = generation }
             // The editor only observes this submission after handing off its input.
             clearTakenInput(tabID: submitTarget.tabID)
+            // Now rather than at the next redraw, or a refusal could return the text next to itself.
+            actions.storeDraft(submitTarget.tabID, "", acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
             if restoreFocus { composerFocusRestoreRequest = UUID() }
             Task { @MainActor in
                 let submissionResult = await submission.value

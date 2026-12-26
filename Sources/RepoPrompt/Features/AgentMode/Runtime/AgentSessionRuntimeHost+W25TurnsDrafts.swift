@@ -1046,6 +1046,17 @@ extension AgentSessionRuntimeHost {
         return result
     }
 
+    /// Returns the text of an accepted send that could not be claimed.
+    func w25ReturnRejectedComposerInput(_ text: String, tabID: UUID, sessionID: UUID?, message: String) {
+        w25DrainPendingDraftOps()
+        if let sessionID, let current = scope.sessions[tabID]?.activeAgentSessionID, current != sessionID {
+            // The tab has another chat now. Its composer only gets the reason.
+            scope.drafts.restore(tabID: tabID, text: "", message: message, strategy: .prependAlways, isReturned: false)
+            return
+        }
+        w25ReturnComposerText(text, tabID: tabID, message: message)
+    }
+
     /// Puts the text above whatever the composer has now. A closing chat saves it instead, with the composer's
     /// files if they belong to this text.
     func w25ReturnComposerText(_ text: String, tabID: UUID, message: String, ownsFiles: Bool = true) {

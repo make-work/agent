@@ -30,25 +30,37 @@ extension AgentModeViewModel {
         ui.composer.pendingSubmissions[attempt.id] = pending
         if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = pending }
         let host = runtimeHost
+        /// The editor gave its text away when it saw this submission accepted.
+        @MainActor func returnText() async {
+            await host.w25ReturnRejectedComposerInput(
+                attempt.rawDraftSnapshot, tabID: target.tabID, sessionID: target.expectedSourceAgentSessionID,
+                message: Self.staleComposerSubmitTargetMessage
+            )
+        }
         let task = Task<UserTurnSubmissionResult, Never> { @MainActor [weak self, queueing] in
-            guard let self else {
-                presentationStore.pendingSubmissions[attempt.id] = nil
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
+            var outcome = QueueComposerMessageResult.notEligible
             if let queueing {
-                var outcome = QueueComposerMessageResult.notEligible
                 for await result in queueing {
                     outcome = result
                 }
-                if outcome != .notEligible {
-                    if outcome == .queued {
-                        recordManualComposerResult(.submitted, attemptID: attempt.id)
-                    }
-                    ui.composer.pendingSubmissions[attempt.id] = nil
-                    if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = nil }
-                    // A refusal has already returned the text, with its reason.
-                    return outcome == .queued ? .submitted : .blocked(message: "")
+            }
+            guard let self else {
+                presentationStore.pendingSubmissions[attempt.id] = nil
+                if outcome == .notEligible {
+                    await returnText()
                 }
+                return outcome == .queued ? .submitted : .blocked(message: "")
+            }
+            if outcome != .notEligible {
+                if outcome == .queued {
+                    recordManualComposerResult(.submitted, attemptID: attempt.id)
+                }
+                ui.composer.pendingSubmissions[attempt.id] = nil
+                if presentationStore !== ui.composer {
+                    presentationStore.pendingSubmissions[attempt.id] = nil
+                }
+                // A refusal has already returned the text, with its reason.
+                return outcome == .queued ? .submitted : .blocked(message: "")
             }
             switch await claimComposerSubmitAttempt(
                 attempt,
@@ -64,10 +76,13 @@ extension AgentModeViewModel {
                     )
                 }
                 return await retainedTask.value
-            case let .rejected(rejection):
+            case .rejected:
                 ui.composer.pendingSubmissions[attempt.id] = nil
-                if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = nil }
-                return .blocked(message: rejection.diagnosticReason)
+                if presentationStore !== ui.composer {
+                    presentationStore.pendingSubmissions[attempt.id] = nil
+                }
+                await returnText()
+                return .blocked(message: "")
             }
         }
         return .accepted(task)

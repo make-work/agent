@@ -180,6 +180,34 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
+    /// The editor is empty as soon as a send is accepted. The claim follows later and can still fail.
+    func testSendThatCannotBeClaimedGivesTheTextBackOnceAboveNewerTyping() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+        let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+        session.composerSubmissionToken = UUID()
+        let wasBlocked = await Task { @MainActor in
+            vm.storeDraftText(for: tab, "run")
+            let attempt = AgentComposerSubmitAttempt(
+                id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "run"
+            )
+            guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
+                attempt, text: "run", active: false, presentationStore: vm.ui.composer
+            ) else { return false }
+            vm.storeDraftText(for: tab, "")
+            vm.storeDraftText(for: tab, "run tests")
+            let result = await submission.value
+            return result == .blocked(message: "") && !vm.ui.composer.hasPendingSubmission(tabID: tab)
+        }.value
+        XCTAssertTrue(wasBlocked)
+        XCTAssertEqual(session.draftText, "run\nrun tests")
+        XCTAssertNil(session.activeComposerSubmitAttempt)
+        try await AsyncTestWait.waitUntil("the reason is shown") {
+            await MainActor.run { vm.draftRestorationEvent?.message == AgentModeViewModel.staleComposerSubmitTargetMessage }
+        }
+    }
+
     func testCancelledAttachmentIntakeCannotLeaveQueueBlockedInEitherOrder() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
