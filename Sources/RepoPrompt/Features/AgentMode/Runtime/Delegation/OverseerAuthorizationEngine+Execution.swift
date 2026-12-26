@@ -292,15 +292,8 @@ extension OverseerAuthorizationEngine {
         projector: any DelegationMembershipProjector
     ) throws -> [DelegationScopeReservation] {
         guard let scopes, !waives(.worktreeQuota) else { return [] }
-        let desired = desiredIDs.compactMap { census.ownership.record(worktreeID: $0) }
-        // Until recovery finishes, a missing creator could belong to a different capped scope.
-        if !projector.ownershipAccountingReady(),
-           desired.count != desiredIDs.count || desired.contains(where: { $0.createdBySessionID == nil }),
-           scopes.allLiveScopes().contains(where: { !$0.grant.unrestricted && $0.grant.guardrails.maxWorktrees != nil })
-        {
-            throw SessionAdminHostError.usageEvidenceUnavailable
-        }
-        let reactivated = desired.filter { $0.releasedAt != nil && $0.createdBySessionID != nil }
+        let reactivated = desiredIDs.compactMap { census.ownership.record(worktreeID: $0) }
+            .filter { $0.releasedAt != nil && $0.createdBySessionID != nil }
         var records = try scopes.scopeChain(from: scope.id)
             + DelegationSpawnAdmission.guardrailScopes(forCreator: target, scopes: scopes, projector: projector)
         for creator in Set(reactivated.compactMap(\.createdBySessionID)) {
