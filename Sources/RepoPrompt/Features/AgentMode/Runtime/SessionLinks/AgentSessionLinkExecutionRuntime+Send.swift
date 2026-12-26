@@ -863,14 +863,7 @@ extension AgentSessionLinkExecutionRuntime {
         requestUIRefresh(tabID: tabID, urgent: true)
 
         func undo(_ failure: AgentSessionLinkSendFailure) async -> AgentSessionLinkSendTransactionOutcome {
-            if failure == .persistenceIndeterminate {
-                // Preserve the uncertain write for Review, without implying a provider received it.
-                if let index = liveSession.items.firstIndex(where: { $0.id == userItem.id }) {
-                    liveSession.mutateItem(at: index) { $0.dispatchedProviderText = nil }
-                }
-            } else {
-                rollbackNoncomposerStagedRow(session: liveSession, anchorRollback: anchorRollback)
-            }
+            rollbackNoncomposerStagedRow(session: liveSession, anchorRollback: anchorRollback)
             if let checkout {
                 // Save the recovered draft together with removal, before the queue can lose its writer.
                 let moved = liveSession.worktreeBindings != checkout
@@ -966,13 +959,8 @@ extension AgentSessionLinkExecutionRuntime {
                   !liveSession.runState.isActive, liveSession.activeRunOwnership == nil
             else { return .blocked(.persistenceIndeterminate) }
             if handoff.providerSwitchDelivery == .sending {
-                // Uncertain staging writes already dropped the proof. Only our still-unbound
-                // staging can return to ready together with the row removal in one save.
-                guard handoff.isStagedForSend, handoff.providerSwitchDispatch != nil else {
-                    liveSession.pendingHandoff.isStagedForSend = false
-                    liveSession.pendingHandoff.providerSwitchDispatch = nil
-                    return await undo(.persistenceIndeterminate)
-                }
+                // Even if the staging save committed before throwing, no runner received
+                // this input. Confirm ready and the row removal in the same write.
                 liveSession.pendingHandoff.providerSwitchDelivery = .ready
                 liveSession.pendingHandoff.isStagedForSend = false
             }
