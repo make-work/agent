@@ -226,6 +226,35 @@ final class AgentSessionLinkCensusStore {
         else if !parents.isEmpty { changed.send(parents) }
     }
 
+    /// A save changes a child's name and activity, not who its parent is or whether it counts.
+    private func refreshDetails(of ids: Set<UUID>) {
+        guard let runtime, tabs != nil else { return }
+        let activations = runtime.retainedExecutionHosts.compactMap { host -> AgentSessionHostWorkspaceActivation? in
+            guard let activation = host.workspaceActivation,
+                  activation.key.owner.workspaceID == workspaceID, activation.isCurrent else { return nil }
+            return activation
+        }
+        for id in ids {
+            // Windows on one workspace each have an index; the newest save wins, as in `rebuild`.
+            let entry = activations.compactMap { activation -> AgentSessionIndexEntry? in
+                let snapshot = activation.activations.w25_snapshot()
+                return snapshot.owner?.workspaceID == workspaceID ? snapshot.ownerValidatedSessionIndex[id] : nil
+            }.max { $0.savedAt < $1.savedAt }
+            guard let entry else { continue }
+            var session: AgentTabSession?
+            if case let .unique(writer) = runtime.resolveWriter(sessionID: id) {
+                session = writer.session
+            }
+            let title = session.flatMap { session in
+                activations.compactMap { $0.oversightTitle(tabID: session.tabID, sessionID: id) }.first
+            }
+            guard census.updateDetails(
+                for: id, parent: entry.parentSessionID, name: title ?? entry.name,
+                activity: session?.lastActivityAt ?? entry.savedAt
+            ) else { return rebuild() }
+        }
+    }
+
     private func handleSessionRunStateChanged(_ session: AgentTabSession) {
         guard let id = session.activeAgentSessionID,
               let parent = census.updateRunning(session.runState.isActive, for: id, activity: session.lastActivityAt)
@@ -240,9 +269,13 @@ final class AgentSessionLinkCensusStore {
         #endif
         indexObservationTasks[id] = Task { [weak self, weak index] in
             guard !Task.isCancelled, let changes = await index?.observeSnapshotChanges() else { return }
-            for await _ in changes {
+            for await sessionIDs in changes {
                 guard !Task.isCancelled else { return }
-                self?.rebuild()
+                if let sessionIDs {
+                    self?.refreshDetails(of: sessionIDs)
+                } else {
+                    self?.rebuild()
+                }
             }
         }
     }

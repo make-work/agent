@@ -270,7 +270,7 @@ extension AgentModeViewModel {
         let mcpControlledTabIDs: Set<UUID>
         let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
         let sessionSignatures: [AgentSessionSidebarTabSignature]
-        let sessionIndex: [UUID: AgentSessionIndexEntry]
+        let sessionIndexRevision: UInt64?
         let sessionListSortDates: [UUID: Date]
         /// Baseline revision (nil once released) and owner-pending state; a baseline-only change must
         /// invalidate consumers even when index and transcript inputs are unchanged.
