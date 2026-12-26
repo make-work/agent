@@ -836,13 +836,13 @@ enum AgentsMapDirectSendRouting {
         runtimeStore: AgentSessionRuntimeStore
     ) async -> AgentsMapLiveStateProjection.Content {
         var windows: [AgentsMapLiveStateProjection.WindowEntry] = []
-        var openWorkspaceIDs: Set<UUID> = []
+        var openScopes: [UUID: AgentSessionRuntimeStore.Scope] = [:]
         var sessions: [String: AgentsMapLiveStateProjection.SessionEntry] = [:]
         var busyParents: Set<UUID> = []
 
         // 1. Open windows and their loaded sessions.
         for case let window? in openWindows {
-            openWorkspaceIDs.insert(window.workspaceID)
+            openScopes[window.workspaceID] = window.scope
             let activeSessionID: UUID? = window.activeTabID.flatMap { tabID in
                 window.scope.sessions[tabID]?.activeAgentSessionID ?? window.fallbackActiveSessionID
             }
@@ -885,7 +885,8 @@ enum AgentsMapDirectSendRouting {
 
             let boundSessions = host.scope.sessions.values.lazy.filter { $0.activeAgentSessionID != nil }
             let metadata = activation.workspaceLease?.snapshot.document.metadata
-            if !openWorkspaceIDs.contains(workspaceID),
+            let openScope = openScopes[workspaceID]
+            if openScope == nil,
                !boundSessions.isEmpty,
                metadata?.isEphemeral != true,
                windowlessWorkspaceIDs.insert(workspaceID).inserted
@@ -904,7 +905,8 @@ enum AgentsMapDirectSendRouting {
             }
 
             for session in boundSessions {
-                guard let sessionID = session.activeAgentSessionID else { continue }
+                // An adopted host may still have the title from before the open tab's rename.
+                guard openScope?.sessions[session.tabID] !== session, let sessionID = session.activeAgentSessionID else { continue }
                 let key = sessionID.uuidString
                 if sessions[key] != nil,
                    case let .unique(writer) = runtimeStore.resolveWriter(sessionID: sessionID),
