@@ -515,7 +515,7 @@ final class WorkspaceManagerRemoteActivationService: WorkspaceActivationService 
 /// Immutable value snapshot of live session state projected into `RemoteSessionRecord`.
 /// Keeps Remote snapshot projection decoupled from live `AgentTabSession` references
 /// and ready to read from `AgentSessionDirectory`.
-struct RemoteLiveSessionSnapshot: Equatable {
+struct RemoteLiveSessionSnapshot {
     let sessionID: UUID
     let tabID: UUID
     let workspaceID: UUID

@@ -1198,41 +1198,50 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertEqual(ended.sessions.first { $0.sessionID == fixture.entry.id }?.runState, .completed)
     }
 
-    func testProviderLockAloneInvalidatesThePhoneProjectionOnce() async throws {
+    func testQuestionChangedDuringSnapshotAndReversedBeforeNextPollUpdatesReplay() async throws {
         let fixture = try await makeActiveRunFixture(windowCount: 1, chatCount: 1)
         let gateway = fixture.gateway
         let session = fixture.session
-        await AgentSessionActor.run {
-            session.runState = .idle
-            session.hasSentFirstMessage = false
+        let question = AgentAskUserPendingState(interaction: .init(
+            title: "Context Builder", questions: [.init(id: "root", question: "Which folder?")]
+        ))
+        func checkReplay(after cursor: UInt64, pending: Bool) async throws -> UInt64 {
+            let events = await gateway.test_replayEvents(after: cursor)
+            let rows = events.compactMap { event -> RemoteSessionSummary? in
+                guard case let .session(row) = event.payload, row.sessionID == fixture.entry.id else { return nil }
+                return row
+            }
+            let row = try XCTUnwrap(rows.last)
+            XCTAssertEqual(row.pendingInteraction?.id, pending ? question.id.uuidString : nil)
+            XCTAssertTrue(events.contains { event in
+                switch event.payload {
+                case let .attention(item): pending && item.id == question.id
+                case let .attentionRemoved(id): !pending && id == question.id
+                default: false
+                }
+            })
+            return try XCTUnwrap(events.last?.sequence)
         }
-        await gateway.test_publishLiveStateChanges()
-        await AgentSessionActor.run { session.hasSentFirstMessage = true }
-        await gateway.test_publishLiveStateChanges()
-        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
-        await gateway.test_publishLiveStateChanges()
-        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
-    }
 
-    func testConnectedPollSkipsUnchangedChatsAndNoticesTranscriptAndIndexChanges() async throws {
-        let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 30)
-        let gateway = fixture.gateway
-        await gateway.test_publishLiveStateChanges()
-        for _ in 0 ..< 5 { await gateway.test_publishLiveStateChanges() }
-        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
-
-        let session = fixture.session
-        await AgentSessionActor.run { session.transcript = .empty }
-        await gateway.test_publishLiveStateChanges()
-        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
-        await gateway.test_publishLiveStateChanges()
-        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
-
-        fixture.updateRunningEntry(in: 0) { $0.name = "Changed online" }
-        await gateway.test_publishLiveStateChanges()
-        XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
-        let events = await gateway.test_replayEvents(after: 0)
-        XCTAssertTrue(sessionNames(in: events).contains("Changed online"))
+        var cursor: UInt64 = 0
+        for initiallyPending in [false, true] {
+            await AgentSessionActor.run { session.pendingAskUser = initiallyPending ? question : nil }
+            await gateway.test_publishLiveStateChanges()
+            let baseline = await gateway.test_replayEvents(after: cursor)
+            cursor = baseline.last?.sequence ?? cursor
+            // Force a snapshot, then change only the question between admission and row capture.
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+            gateway.test_beforeLiveSnapshot = {
+                await AgentSessionActor.run { session.pendingAskUser = initiallyPending ? nil : question }
+            }
+            await gateway.test_publishLiveStateChanges()
+            gateway.test_beforeLiveSnapshot = nil
+            cursor = try await checkReplay(after: cursor, pending: !initiallyPending)
+            await AgentSessionActor.run { session.pendingAskUser = initiallyPending ? question : nil }
+            await gateway.test_publishLiveStateChanges()
+            cursor = try await checkReplay(after: cursor, pending: initiallyPending)
+        }
+        await AgentSessionActor.run { session.pendingAskUser = nil }
     }
 
     func testChangeDuringActiveRunIsPublished() async throws {
