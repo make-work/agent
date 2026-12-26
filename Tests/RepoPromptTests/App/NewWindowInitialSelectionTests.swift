@@ -9518,6 +9518,8 @@ import XCTest
         }
 
         func testModelPickReachesItsChatAfterAWorkspaceSwitch() async throws {
+            let lastUsed = UserDefaults.standard.object(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+            defer { UserDefaults.standard.set(lastUsed, forKey: AgentModeViewModel.lastUsedModelsByAgentKey) }
             let tab = ComposeTabState(name: "Left chat", activeAgentSessionID: UUID())
             try await Fixture.run(seeds: aardvarkSeeds(tabs: [tab])) { fixture in
                 let window = fixture.makeWindow()
