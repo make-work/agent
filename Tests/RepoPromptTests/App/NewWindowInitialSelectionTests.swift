@@ -1269,6 +1269,55 @@ import XCTest
             }
         }
 
+        /// The first window has left the project but still holds its host, so both windows match the chat's host.
+        func testLinkOpensInTheWindowShowingTheProjectWhenAnotherStillHoldsItsHost() async throws {
+            let sessionID = UUID()
+            let tabs = [ComposeTabState(name: "Selected"), ComposeTabState(name: "Linked", activeAgentSessionID: sessionID)]
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: tabs)) { fixture in
+                let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.base.appendingPathComponent("windows.json"))
+                let first = fixture.makeWindow(), second = fixture.makeWindow()
+                for window in [first, second] {
+                    window.windowStatesManager = registry
+                    registry.registerWindowState(window)
+                }
+                defer { for window in [first, second] {
+                    registry.unregisterWindowState(window)
+                } }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let workspace = try await openAardvark(in: first, fixture: fixture, savingSessionsFor: [tabs[1]])
+                let vm = first.agentModeViewModel
+                _ = await vm.ensureSessionReady(tabID: tabs[1].id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+
+                let (held, adoption) = AsyncStream<Void>.makeStream()
+                defer { adoption.finish() }
+                vm.test_beforeWorkspaceSwitchAdoption = { _ in for await _ in held {} }
+                let other = try XCTUnwrap(first.workspaceManager.workspace(withID: Fixture.requestedID))
+                let left = await first.workspaceManager.requestWorkspaceSwitch(to: other, saveState: false, silent: true)
+                XCTAssertTrue(left.didSwitch)
+                _ = try await openAardvark(in: second, fixture: fixture)
+                XCTAssertTrue(second.agentModeViewModel.runtimeHost === vm.runtimeHost, "Both windows must hold the chat's host")
+                XCTAssertTrue(registry.allWindows.first === first)
+                XCTAssertEqual(second.promptManager.activeComposeTabID, tabs[0].id)
+                try await AsyncTestWait.waitUntil("the second window presents the chat") {
+                    let evidence = await AgentSessionCarrierResolver.judge(
+                        windows: [first, second], sessionID: sessionID, workspaceID: workspace.id
+                    )
+                    return evidence.presenter?.location.window === second
+                }
+
+                let url = try XCTUnwrap(URL(
+                    string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(workspace.id)&session_id=\(sessionID)"
+                ))
+                await AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: fixture.runtime.workspaceStore).route(url: url)
+                XCTAssertEqual(second.promptManager.activeComposeTabID, tabs[1].id)
+                XCTAssertEqual(first.workspaceManager.activeWorkspaceID, other.id)
+
+                adoption.finish()
+                let settled = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                XCTAssertTrue(settled)
+            }
+        }
+
         func testTablessSessionOpensClosedWorkspaceWithoutSwitchingExistingWindow() async throws {
             let original = Fixture.model(id: Fixture.aardvarkID, name: "Original")
             var destination = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")

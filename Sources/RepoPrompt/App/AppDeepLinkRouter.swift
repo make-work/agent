@@ -186,25 +186,21 @@ final class AppDeepLinkRouter {
                 forSessionIDs: [sessionID], includeLocation: false
             )[sessionID] ?? []
         }, isAvailable: { candidate in
-            guard let window = self.windowStatesManager.allWindows.first(where: {
-                Self.presents($0, routeID: candidate.windowID) && !$0.isClosing
-            }), window.workspaceManager.isInitialized,
-            let workspace = window.workspaceManager.activeWorkspace,
-            workspace.id == candidate.workspaceID else { return false }
+            guard let window = self.window(presenting: candidate.windowID, workspaceID: candidate.workspaceID),
+                  window.workspaceManager.isInitialized,
+                  let workspace = window.workspaceManager.activeWorkspace else { return false }
             return workspace.composeTabs.contains {
                 $0.id == candidate.tabID && $0.activeAgentSessionID == sessionID
             }
         }, prepareNavigation: { route in
-            guard let window = self.windowStatesManager.allWindows.first(where: {
-                Self.presents($0, routeID: route.windowID) && !$0.isClosing
-            }), self.isReady(window) else { return }
+            guard let window = self.window(presenting: route.windowID, workspaceID: route.workspaceID),
+                  self.isReady(window) else { return }
             if window.promptManager.activeComposeTabID != route.tabID {
                 await window.promptManager.switchComposeTab(route.tabID)
             }
         }, navigate: { route in
-            guard let window = self.windowStatesManager.allWindows.first(where: {
-                Self.presents($0, routeID: route.windowID) && !$0.isClosing
-            }), window.promptManager.activeComposeTabID == route.tabID else { return }
+            guard let window = self.window(presenting: route.windowID, workspaceID: route.workspaceID),
+                  window.promptManager.activeComposeTabID == route.tabID else { return }
             let background = MCPBackgroundModeCoordinator.shared
             Self.revealLoadedSession(
                 minimized: window.nsWindow?.isMiniaturized == true,
@@ -218,6 +214,13 @@ final class AppDeepLinkRouter {
     /// A live chat names the host it runs on, whose number differs from the ID of the window showing it.
     private static func presents(_ window: WindowState, routeID: Int?) -> Bool {
         window.agentModeViewModel.runtimeHost.route.identity.routeID == routeID
+    }
+
+    /// A window keeps its old host until its next project is ready, so the host alone can name two windows.
+    private func window(presenting routeID: Int?, workspaceID: UUID) -> WindowState? {
+        windowStatesManager.allWindows.first {
+            !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID && Self.presents($0, routeID: routeID)
+        }
     }
 
     static func revealLoadedSession(
@@ -694,7 +697,7 @@ final class AppDeepLinkRouter {
             trace.mark(.matchEnd)
             guard !matches.isEmpty else { return false }
             guard matches.count == 1, let match = matches.first,
-                  let window = windowStatesManager.allWindows.first(where: { Self.presents($0, routeID: match.windowID) }) else { return true }
+                  let window = self.window(presenting: match.windowID, workspaceID: id) else { return true }
             guard showing(window), !match.isDeletionInProgress, !match.bindingTransitionInProgress,
                   isReady(window), showing(window),
                   await hasOpenCarrier(tabID: match.tabID, presenter: match.eligibilityInput.hasLoadedPersistedState ? window : nil)
