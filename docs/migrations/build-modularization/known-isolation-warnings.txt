@@ -33,7 +33,6 @@ Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.sw
 Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'activeAgentRunWaitDrain' can not be mutated from a nonisolated context
 Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'featurePreferencesProvider' can not be mutated from a nonisolated context
 Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift: global actor 'AgentSessionActor'-isolated property 'preferenceDefaults' can not be mutated from a nonisolated context
-Sources/RepoPrompt/Features/AgentMode/Runtime/ProviderBindings/AgentProviderPreferenceSnapshotStore.swift: global actor 'AgentSessionActor'-isolated property 'defaults' can not be mutated from a nonisolated context
 Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSelfMCPToolService.swift: global actor 'AgentSessionActor'-isolated property 'resolveObserverEndpoint' can not be mutated from a nonisolated context
 Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'canonicalCommand' can not be mutated from a nonisolated context
 Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift: global actor 'AgentSessionActor'-isolated property 'resolveSpawnParentSessionID' can not be mutated from a nonisolated context
@@ -59,11 +58,9 @@ Sources/RepoPrompt/App/WindowStateManager.swift: global actor 'AgentSessionActor
 Sources/RepoPrompt/App/WindowStateManager.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor
 Sources/RepoPrompt/App/WindowStatesManager+AgentSessionLinks.swift: global actor 'AgentSessionActor'-isolated static property 'agentHostRecoveryWarningPrefix' can not be referenced from the main actor
 Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ComposerUI.swift: global actor 'AgentSessionActor'-isolated class property 'loadingAdmissionFailureMessage' can not be referenced from the main actor
-Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ProviderBindings.swift: global actor 'AgentSessionActor'-isolated property 'defaults' can not be referenced from the main actor
 Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+TranscriptRestoration.swift: global actor 'AgentSessionActor'-isolated class property 'loadingAdmissionFailureMessage' can not be referenced from the main actor
 Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel.swift: global actor 'AgentSessionActor'-isolated property 'runToolCanceller' can not be referenced from the main actor
 Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor
-Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentProviderPermissionsSettingsViewModel.swift: global actor 'AgentSessionActor'-isolated property 'defaults' can not be referenced from the main actor
 Sources/RepoPrompt/Features/AgentMode/Views/AgentModeChatDetailView+TranscriptRendering.swift: global actor 'AgentSessionActor'-isolated static property 'shared' can not be referenced from the main actor
 Sources/RepoPrompt/Features/AgentMode/Views/Components/DelegationApprovalCards.swift: global actor 'AgentSessionActor'-isolated static property 'autoApproveAllRequestsKey' can not be referenced from the main actor
 Sources/RepoPrompt/Features/Chat/Services/OracleBackgroundControl.swift: global actor 'AgentSessionActor'-isolated class property 'shared' can not be referenced from the main actor

@@ -6,7 +6,8 @@ import RepoPromptAIContracts
 final class AgentProviderPreferenceSnapshotStore {
     typealias CodexMCPServerEntriesProvider = @Sendable () -> [MCPIntegrationHelper.CodexServerEntry]
 
-    let defaults: UserDefaults
+    /// `UserDefaults` is documented as thread-safe.
+    nonisolated(unsafe) let defaults: UserDefaults
     let securePermissions: AgentPermissionSecureStore?
 
     private let codexMCPServerEntriesProvider: CodexMCPServerEntriesProvider
