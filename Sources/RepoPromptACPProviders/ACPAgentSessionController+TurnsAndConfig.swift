@@ -363,13 +363,19 @@ extension ACPAgentSessionController {
                     await debugSuspendConfigurationMutationPostcheckIfNeeded()
                 #endif
                 guard hasLiveProviderSession, self.sessionID == sessionID else { throw ControllerError.transportClosed }
-                // Never overwrite a different-base report that arrived after this acknowledgement.
+                // A newer conflicting report remains authoritative and blocks the prompt.
                 if let reported = discoveredSessionModels,
-                   reported.currentModelRaw != baseModel,
                    let reportSequence = reported.currentModelInboundSequence,
                    reportSequence > selectionResponse.inboundSequence
                 {
-                    throw ControllerError.protocolViolation("newer ACP configuration state no longer confirms requested model '\(baseModel)'")
+                    guard reported.currentModelRaw == baseModel else {
+                        throw ControllerError.protocolViolation("newer ACP configuration state no longer confirms requested model '\(baseModel)'")
+                    }
+                    if let resolvedEffort, let effortSequence = reported.currentEffortInboundSequence,
+                       effortSequence > selectionResponse.inboundSequence, reported.currentEffortRaw != resolvedEffort.rawValue
+                    {
+                        throw ControllerError.protocolViolation("newer ACP configuration state no longer confirms requested effort '\(resolvedEffort.rawValue)'")
+                    }
                 }
                 // The selection was already validated as a snapshot member; never append
                 // recovery options here — an appended compound would lack effortVariant

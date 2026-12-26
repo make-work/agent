@@ -151,6 +151,10 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.5", reportedEffort: nil)
     }
 
+    func testNewerConflictingEffortBlocksPromptAndKeepsReportedEffort() async throws {
+        try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.6", reportedEffort: "high")
+    }
+
     private func checkNewerReport(requested: String, reportedBase: String, reportedEffort: String?) async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
@@ -214,7 +218,8 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         let failure = await selectionTask.value
         let reported = await controller.currentDiscoveredSessionModels()
         let requestedBase = requested == "grok-4.6-max" ? "grok-4.6" : requested
-        XCTAssertTrue(failure?.contains("no longer confirms requested model '\(requestedBase)'") == true, "unexpected failure: \(failure ?? "none")")
+        let conflict = reportedBase == requestedBase ? "effort 'max'" : "model '\(requestedBase)'"
+        XCTAssertTrue(failure?.contains("no longer confirms requested \(conflict)") == true, "unexpected failure: \(failure ?? "none")")
         XCTAssertEqual(reported?.currentModelRaw, reportedBase)
         XCTAssertEqual(reported?.currentEffortRaw, reportedEffort)
         XCTAssertEqual(reported?.options, initial.options)
