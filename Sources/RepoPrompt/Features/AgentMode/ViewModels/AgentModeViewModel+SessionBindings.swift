@@ -217,20 +217,27 @@ extension AgentModeViewModel {
             severity: .warning, title: "Chat is still archived",
             message: "Another operation is using this chat. Try restoring it again when that finishes."
         )
-        if ui.sessionSidebar.selectionState.notice == refusal { ui.sessionSidebar.dismissBulkActionNotice() }
+        func clearRefusal() {
+            if ui.sessionSidebar.selectionState.notice == refusal {
+                ui.sessionSidebar.dismissBulkActionNotice()
+            }
+        }
+        clearRefusal()
         if presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: workspace) {
             return false
         }
         guard let sessionID, let owners = preparedSessionRuntimes else { return true }
         let host = runtimeHost
         let released = await host.w25_prepareStashedRuntimeVisit(owners, sessionID: sessionID, tabID: tabID, workspaceID: workspaceID)
-        guard !Task.isCancelled, let current = workspaceManager?.activeWorkspace, current.id == workspaceID else { return false }
+        guard !Task.isCancelled, let current = workspaceManager?.activeWorkspace, current.id == workspaceID,
+              current.stashedTabs.contains(where: { $0.tab.id == tabID }) else { return false }
         guard host === runtimeHost, released else {
             if !presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: current) {
                 ui.sessionSidebar.setActionNotice(refusal)
             }
             return false
         }
+        clearRefusal()
         return true
     }
 
