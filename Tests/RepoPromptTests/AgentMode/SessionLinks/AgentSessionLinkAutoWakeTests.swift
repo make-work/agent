@@ -2342,7 +2342,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let (moved, unseen) = await AgentSessionActor.run {
             host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
             host.scope.drafts.restore(tabID: tabID, text: "X", message: "", strategy: .prependAlways)
-            host.w25MoveDrafts([tabID: "X more"])
+            host.w25MoveDrafts([tabID: "X more"], of: [], from: host)
             return (host.scope.drafts.text(for: tabID), host.w25UnseenReturn(tabID: tabID))
         }
         XCTAssertEqual(moved, "X more")
@@ -2351,7 +2351,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         // The user types on while the text is moved, and a message comes back at the same time.
         await AgentSessionActor.run {
             host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
-            host.w25MoveDrafts([tabID: "ab"])
+            host.w25MoveDrafts([tabID: "ab"], of: [], from: host)
             host.scope.drafts.restore(tabID: tabID, text: "X", message: "", strategy: .prependAlways)
         }
         host.w25ReplaceMovedText("ab", with: "abc", tabID: tabID)

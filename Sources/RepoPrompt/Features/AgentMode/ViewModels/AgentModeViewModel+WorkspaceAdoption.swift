@@ -427,8 +427,11 @@ extension AgentModeViewModel {
                 await test_beforeMovingDrafts?()
             #endif
             let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
+            let movedWorkspace = workspace.map { workspaceManager?.workspace(withID: $0.id) ?? $0 }
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 movedDrafts: movedDrafts,
+                of: Set(movedWorkspace?.composeTabs.map(\.id) ?? []),
+                from: outgoing,
                 owner: owner,
                 sessionIndexStore: sessionIndexStore,
                 inputs: w25_captureWorkspaceInputs(),

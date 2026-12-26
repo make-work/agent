@@ -918,7 +918,10 @@ extension AgentSessionRuntimeHost {
 
     /// The editor can already show one of this host's tabs, but it has loaded from the previous host. What was typed
     /// there goes below the text saved here. Where the two differ, the editor has to load again before it can save.
-    func w25MoveDrafts(_ typedTexts: [UUID: String]) {
+    func w25MoveDrafts(_ typedTexts: [UUID: String], of tabIDs: Set<UUID>, from outgoing: AgentSessionRuntimeHost) {
+        for tabID in tabIDs {
+            scope.drafts.ledger.continueCount(tabID: tabID, after: outgoing.scope.drafts.ledger)
+        }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
             let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
@@ -968,6 +971,8 @@ extension AgentSessionRuntimeHost {
 
     func w25_adoptDestinationHost(
         movedDrafts: [UUID: String]?,
+        of tabIDs: Set<UUID>,
+        from outgoing: AgentSessionRuntimeHost,
         owner: AgentModeViewModel.SessionIndexOwner,
         sessionIndexStore: AgentWorkspaceSessionIndexStore,
         inputs: W25HostWorkspaceInputs,
@@ -977,7 +982,7 @@ extension AgentSessionRuntimeHost {
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks
         w25_installLockBackedPersistenceSaverIfNeeded()
-        if let movedDrafts { w25MoveDrafts(movedDrafts) }
+        if let movedDrafts { w25MoveDrafts(movedDrafts, of: tabIDs, from: outgoing) }
         scope.retainExecutableHost()
         for session in scope.sessions.values {
             w25_installRestorationRecoveryObserverSync(on: session)
