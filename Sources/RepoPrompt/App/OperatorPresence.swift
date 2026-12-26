@@ -177,7 +177,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private var sessionModes: [String: String]?
     private(set) var records: [UUID: Record] = [:]
     private var cachedLiveResolutions: [UUID: Resolution] = [:]
-    fileprivate var sessionIDBySessionIdentity: [ObjectIdentifier: UUID] = [:]
+    private var sessionIDBySessionIdentity: [ObjectIdentifier: UUID] = [:]
     fileprivate var windows: [UUID: Set<Int>] = [:]
     fileprivate var presenters: [UUID: NSHashTable<WindowOperatorPresence>] = [:]
     private var lastGeneration: UInt64 = 0
@@ -344,6 +344,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         inputMonitor.map(NSEvent.removeMonitor)
         inputMonitor = nil
         cachedLiveResolutions.removeAll()
+        sessionIDBySessionIdentity.removeAll()
         Array(records.keys).forEach(drop)
         manager?.allWindows.forEach { $0.operatorPresence.clear() }
     }
@@ -517,13 +518,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
     }
 
     private func refreshLiveResolution(_ sessionID: UUID) async {
-        guard isActive, customResolve == nil else {
-            if isActive { refresh(sessionID) }
-            return
-        }
-        guard let manager, !manager.isTerminating else {
+        guard isActive else { return }
+        guard customResolve == nil, let manager, !manager.isTerminating else {
             cachedLiveResolutions.removeValue(forKey: sessionID)
-            refresh(sessionID)
+            applyResolvedRefresh(sessionID)
             return
         }
         let resolved = await manager.agentRuntimeStore.w25ResolveOperatorPresenceCarrier(sessionID: sessionID)
@@ -549,7 +547,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 initialMonitorProps: snapshot.initialMonitorProps
             )
             cachedLiveResolutions[sessionID] = .live(carrier)
-            sessionIDBySessionIdentity[snapshot.sessionIdentity] = sessionID
         }
         applyResolvedRefresh(sessionID)
     }
@@ -557,7 +554,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     /// One changed writer. A replacement always starts Away.
     func refresh(_ sessionID: UUID) {
         guard isActive else { return }
-        if customResolve == nil {
+        if customResolve == nil, manager?.isTerminating == false {
             Task { [weak self] in
                 await self?.refreshLiveResolution(sessionID)
             }
@@ -579,15 +576,15 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 peerClosed(sessionID)
             }
         case let .live(carrier):
-            if let identity = carrier.sessionIdentity {
-                sessionIDBySessionIdentity[identity] = sessionID
-            }
             if let record = records[sessionID], record.carrier.writer == carrier.writer, record.carrier.endpoint == carrier.endpoint {
                 proveOpenTabIfHidden(record)
             } else {
                 drop(sessionID)
                 let record = Record(carrier, generation: nextGeneration(), now: now)
                 records[sessionID] = record
+                if let identity = carrier.sessionIdentity {
+                    sessionIDBySessionIdentity[identity] = sessionID
+                }
                 if let props = carrier.initialMonitorProps {
                     outboundLinksChanged(props, endpoint: carrier.endpoint)
                 } else if let runtime = carrier.runtime {
@@ -664,7 +661,11 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     private func drop(_ sessionID: UUID) {
         published.withLock { $0.entries[sessionID] = nil }
-        records.removeValue(forKey: sessionID).map(endSharing)
+        guard let record = records.removeValue(forKey: sessionID) else { return }
+        if let identity = record.carrier.sessionIdentity, sessionIDBySessionIdentity[identity] == sessionID {
+            sessionIDBySessionIdentity[identity] = nil
+        }
+        endSharing(record)
     }
 
     /// Also stops an unwritten Away message, which `set` alone would let through.
@@ -1575,9 +1576,6 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
             clear()
             presentationGeneration &+= 1
             self.pane = pane
-            if let sessionIdentity = scope.sessionIdentity {
-                index.sessionIDBySessionIdentity[sessionIdentity] = binding.sessionID
-            }
             target = Target(
                 windowID: windowID,
                 workspaceID: workspaceID,

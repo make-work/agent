@@ -394,6 +394,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         operatorPresenceMenu.stop()
+        WindowStatesManager.shared.operatorPresenceIndex.stop()
         // Synchronous lock-backed oversight freeze, before any async teardown can run: quitting
         // closes every window, and an unfrozen bridge would treat that cascade as ordinary
         // lifecycle and delete exactly the saved oversight the next launch is supposed to restore.
@@ -446,6 +447,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         WindowStatesManager.shared.signalTermination()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         operatorPresenceMenu.stop()
+        WindowStatesManager.shared.operatorPresenceIndex.stop()
         ProcessTermination.beginAppTerminationFastPath()
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
