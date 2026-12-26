@@ -263,7 +263,8 @@ package extension AgentTabSession {
 
     /// Only structural source replacements and stamping carry quiet certificates. Group
     /// stamped positions by the turn's request (or leading requestless row) without storing bodies.
-    private func rebuildPeerAssistantPositions() {
+    private func rebuildMessagePositions() {
+        indexedUserItemID = nil
         peerAssistantPositions.removeAll()
         stampedPeerAssistantPositions.removeAll()
         guard var turnID = items.first?.id else {
@@ -271,7 +272,10 @@ package extension AgentTabSession {
             return
         }
         for (index, item) in items.enumerated() {
-            if item.kind == .user { turnID = item.id }
+            if item.kind == .user {
+                indexedUserItemID = item.id
+                turnID = item.id
+            }
             guard Self.isFinishedPeerAssistant(item) else { continue }
             peerAssistantPositions.insert(index)
             if item.quietCheckInWakeID != nil { stampedPeerAssistantPositions[turnID, default: []].insert(index) }
@@ -305,7 +309,7 @@ package extension AgentTabSession {
         uiState.codexAssistantCache = nil
         repairStoredSourceItemsIfNeeded(diagnosticContext: "rebuildSourceItemDerivedState")
         syncNextSequenceIndexFromItems()
-        rebuildPeerAssistantPositions()
+        rebuildMessagePositions()
         liveItemIDs = Set(items.map(\.id))
         switch payloadUpdate {
         case .rebuildFromSource:
@@ -652,6 +656,9 @@ package extension AgentTabSession {
         suppressSourceItemsChanged = true
         items[index] = compactedItem
         suppressSourceItemsChanged = false
+        if previousItem.kind != compactedItem.kind, previousItem.kind == .user || compactedItem.kind == .user {
+            rebuildMessagePositions()
+        }
         nextSequenceIndex = max(nextSequenceIndex, compactedItem.sequenceIndex + 1)
         updateToolCorrelationIndexes(
             previousItem: previousItem,
@@ -854,6 +861,7 @@ package extension AgentTabSession {
             return
         }
         let appendedIndex = items.count
+        if newItem.kind == .user { indexedUserItemID = newItem.id }
         suppressSourceItemsChanged = true
         items.append(newItem)
         suppressSourceItemsChanged = false
@@ -915,7 +923,7 @@ package extension AgentTabSession {
         if previousItem.kind == .user || updatedItem.kind == .user
             || previousItem.quietCheckInWakeID != updatedItem.quietCheckInWakeID
         {
-            rebuildPeerAssistantPositions()
+            rebuildMessagePositions()
         } else {
             updatePeerAssistantPosition(updatedItem, at: index)
         }
@@ -992,7 +1000,7 @@ package extension AgentTabSession {
         // Keep provider-accepted evidence if a later UI cleanup removes its bubble.
         automationTurnAudit.removeAll { $0.turnID == removed.id && !$0.providerTurnAccepted }
         reconcileIncrementalEphemeralPayload(previousItem: removed, updatedItem: nil)
-        rebuildPeerAssistantPositions()
+        rebuildMessagePositions()
         rebuildToolCorrelationIndexes()
         finishIncrementalSourceItemsMutation(.remove(index: index, itemKind: removed.kind))
         lastActivityAt = Date()
