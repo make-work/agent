@@ -22,6 +22,10 @@ import RepoPromptShared
 final class AgentSessionDeletionRegistry {
     private nonisolated static let sharedStatesLock = OSAllocatedUnfairLock<[UUID: State]>(initialState: [:])
 
+    nonisolated static func blocksNewOversightSnapshot(sessionID: UUID) -> Bool {
+        sharedStatesLock.withLock { $0[sessionID] != nil }
+    }
+
     nonisolated static func isDeletionInProgressSnapshot(sessionID: UUID) -> Bool {
         if case .inProgress = sharedStatesLock.withLock({ $0[sessionID] }) { return true }
         return false
