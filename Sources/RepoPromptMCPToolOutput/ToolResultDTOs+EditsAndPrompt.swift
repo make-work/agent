@@ -919,7 +919,6 @@ package extension ToolResultDTOs {
         package let effectiveTokens: Int? // Tokens for the actual prompt being sent
         package let fullFilesTokens: Int? // Tokens if full files were included
 
-
         private enum CodingKeys: String, CodingKey {
             case prompt
             case lines

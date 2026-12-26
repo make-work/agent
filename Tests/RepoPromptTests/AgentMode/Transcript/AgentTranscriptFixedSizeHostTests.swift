@@ -244,7 +244,7 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
         XCTAssertEqual(recorder.observedOuterPreference, 0)
     }
 
-    func testHostedChildAutoLayoutViewUpdatesInsideFixedSizeHost() throws {
+    func testHostedChildAutoLayoutViewUpdatesInsideFixedSizeHost() {
         final class AutoLayoutChildView: NSView {
             let label = NSTextField(labelWithString: "Initial")
             let widthConstraint: NSLayoutConstraint

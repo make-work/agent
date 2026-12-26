@@ -991,7 +991,7 @@ extension CodexNativeSessionController {
         )
     }
 
-    // A scoped completion can outlive the mirror entry. Legacy output may omit the turn ID.
+    /// A scoped completion can outlive the mirror entry. Legacy output may omit the turn ID.
     private func commandHasEnded(_ rawID: String, params: [String: Any]) -> Bool {
         let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
         if commandExecutionMirrorStateByItemID[id]?.completed == true { return true }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Immutable runtime configuration for the Grok Build ACP provider (`grok agent stdio`).
-package struct GrokBuildAgentConfig: Sendable {
+package struct GrokBuildAgentConfig {
     /// Process-local MCP import isolation shared by Grok's ACP and one-shot launch adapters.
     package static let importIsolationEnvironment: [String: String] = [
         "GROK_CLAUDE_MCPS_ENABLED": "0",

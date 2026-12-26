@@ -649,9 +649,11 @@ extension ServerNetworkManager {
             isModelRoute: identity.modelRouteToken != nil
         ) else { return false }
         return target.window == identity.windowStateIdentity && target.server == identity.serverViewModelIdentity
-            && (expectedServerViewModelIdentity == nil
-                || expectedServerViewModelIdentity == target.server
-                || expectedServerViewModelIdentity == target.serverViewModel)
+            && (
+                expectedServerViewModelIdentity == nil
+                    || expectedServerViewModelIdentity == target.server
+                    || expectedServerViewModelIdentity == target.serverViewModel
+            )
     }
 
     func validateToolDispatchAuthorization(

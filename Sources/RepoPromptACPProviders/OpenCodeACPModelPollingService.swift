@@ -107,7 +107,7 @@ package struct OpenCodeACPModelDiscoveryResult: Equatable {
 /// exists at a time; identical jobs coalesce on a single queue entry per key and never join a
 /// different key's result. The queue is FIFO.
 package actor OpenCodeACPModelPollingService {
-    package struct Registry: Sendable {
+    package struct Registry {
         let update: @Sendable (ACPDiscoveredSessionModels) -> Bool
         let snapshot: @Sendable () -> ACPDiscoveredSessionModels?
         let snapshotAfterWarm: @Sendable () async -> ACPDiscoveredSessionModels?

@@ -21,7 +21,7 @@ package enum AgentsMapDirectSendCLI {
         case outcomeUnknown
     }
 
-    enum OutboundRequest: Sendable {
+    enum OutboundRequest {
         case agentsMap(AgentsMapDirectSend.Document)
         case externalClient(ExternalClientSend.Request)
     }
@@ -141,7 +141,7 @@ package enum AgentsMapDirectSendCLI {
             let op = object["op"] as? String
             let replyShape: ReplyShape = if op == "resolve" || (!externalClient && op == "revoke") {
                 .lookup
-            } else if !externalClient && op == "pending" {
+            } else if !externalClient, op == "pending" {
                 .pending
             } else {
                 .receipt

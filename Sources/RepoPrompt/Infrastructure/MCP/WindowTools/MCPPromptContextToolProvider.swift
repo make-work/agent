@@ -122,7 +122,7 @@ final class MCPPromptContextToolProvider {
         }
         let resolvedContext: MCPResolvedTabContextSnapshot = if operation == .export {
             try await withPromptExportPhase(.promptExportSelectionDrain) {
-                return if let appContext {
+                if let appContext {
                     selectionRefreshedContext(appContext.resolvedTabContext)
                 } else {
                     try await dependencies.context.resolveTabContextSnapshot(

@@ -4,7 +4,7 @@ import RepoPromptCodexProvider
 
 /// Frozen model policy, shared by interactive selection and saved-session hydration.
 /// Preference lookup belongs to composition; resolving a selection never reads a VM.
-struct AgentCodexSelectionPolicy: Equatable, Sendable {
+struct AgentCodexSelectionPolicy: Equatable {
     let options: [CodexReasoningEffort]
     let defaultEffort: CodexReasoningEffort?
     let lastUsed: CodexReasoningEffort?

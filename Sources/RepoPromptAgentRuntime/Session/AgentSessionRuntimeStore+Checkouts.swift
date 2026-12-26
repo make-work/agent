@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// The checkout a chat works in.
-package struct AgentSessionCheckout: Sendable {
+package struct AgentSessionCheckout {
     package var state: AgentSessionWorktreeBindingState = .unhydrated
     /// Changes with the state, so that switching away and back is noticed too.
     package var generation: UInt64 = 0

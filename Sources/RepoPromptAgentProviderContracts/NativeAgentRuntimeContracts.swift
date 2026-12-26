@@ -18,7 +18,7 @@ package struct NativeAgentRuntimeEventStreamHandle {
     }
 }
 
-package struct NativeAgentRuntimePermissionPolicy: Equatable, Sendable {
+package struct NativeAgentRuntimePermissionPolicy: Equatable {
     package let mode: String
     package let allowsSessionToolGrants: Bool
     package let requiresRestart: Bool
@@ -30,7 +30,7 @@ package struct NativeAgentRuntimePermissionPolicy: Equatable, Sendable {
     }
 }
 
-package enum NativeAgentRuntimePermissionAdmission: Sendable {
+package enum NativeAgentRuntimePermissionAdmission {
     case stale
     case manual
     case automatic

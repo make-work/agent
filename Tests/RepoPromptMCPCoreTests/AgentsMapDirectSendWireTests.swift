@@ -364,8 +364,8 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(JSONEncoder().encode(decodedPendingTarget)), decodedPendingTarget)
 
         // pending response round-trip (waiting and none) and strict validation
-        let interaction = AgentsMapDirectSend.PendingInteraction(
-            id: UUID(uuidString: id)!,
+        let interaction = try AgentsMapDirectSend.PendingInteraction(
+            id: XCTUnwrap(UUID(uuidString: id)),
             kind: .question,
             text: "Choose strategy",
             freeText: true,

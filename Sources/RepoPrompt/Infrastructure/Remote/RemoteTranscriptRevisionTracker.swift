@@ -98,7 +98,7 @@ struct RemoteTranscriptRevisionFingerprint: Equatable {
 /// this instance alive; a full application restart begins a new revision epoch.
 @MainActor
 final class RemoteTranscriptRevisionTracker {
-    enum LiveOwnerToken: Hashable, Sendable {
+    enum LiveOwnerToken: Hashable {
         case object(ObjectIdentifier)
         case incarnation(UUID)
     }

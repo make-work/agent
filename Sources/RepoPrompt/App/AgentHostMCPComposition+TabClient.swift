@@ -82,7 +82,7 @@ private actor MCPTabClientLeaseCache {
             if let canonical = await store.canonicalWorkspaceSnapshot(workspaceID) {
                 (canonical, .canonical)
             } else {
-                (await store.workspaceSnapshot(workspaceID), .readOverlay)
+                await (store.workspaceSnapshot(workspaceID), .readOverlay)
             }
         guard let snapshot, snapshot.health != .removed else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
@@ -101,7 +101,7 @@ private actor MCPTabClientLeaseCache {
             let probe = WorkspaceRootDirectoryProbe()
             var anyReturned = false
             for path in missing {
-                if (try? await probe.run(paths: [path], attemptID: UUID(), checkpoint: nil)) == nil {
+                if await (try? probe.run(paths: [path], attemptID: UUID(), checkpoint: nil)) == nil {
                     anyReturned = true
                     break
                 }
@@ -123,8 +123,8 @@ private actor MCPTabClientLeaseCache {
                 snapshot, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: true,
                 authority: snapshotAuthority, isCurrent: { true }
             )
-            let previous = entries.updateValue(
-                Entry(lease: lease, attachment: await resources.runtimeAttachment, paths: paths),
+            let previous = await entries.updateValue(
+                Entry(lease: lease, attachment: resources.runtimeAttachment, paths: paths),
                 forKey: workspaceID
             )
             if let previous {
@@ -429,11 +429,10 @@ extension MCPBoundTab {
         case .applyEdits, .fileActions:
             let tab = content(resources)
             let basis = try await tab.basis(lookupSource, resources: resources)
-            let reply: Value
-            if tool == .applyEdits {
-                reply = try await MCPTabFiles.applyEdits(args) { try await files(resources, basis: basis) }
+            let reply: Value = if tool == .applyEdits {
+                try await MCPTabFiles.applyEdits(args) { try await files(resources, basis: basis) }
             } else {
-                reply = try await MCPTabFiles.performFileAction(args) { try await files(resources, basis: basis) }
+                try await MCPTabFiles.performFileAction(args) { try await files(resources, basis: basis) }
             }
             try await tab.validate(basis)
             return reply
@@ -457,9 +456,15 @@ extension MCPBoundTab {
         let lease: AgentHostWorkspaceResources.Lease
         let lookup: WorkspaceLookupContext
         let basis: MCPTabContent.Basis
-        var chat: UUID? { basis.source.activeAgentSessionID }
+        var chat: UUID? {
+            basis.source.activeAgentSessionID
+        }
+
         /// Set when the chat works in its own checkout.
-        var checkout: WorkspaceSessionRootLifetimeSnapshot? { basis.checkout }
+        var checkout: WorkspaceSessionRootLifetimeSnapshot? {
+            basis.checkout
+        }
+
         let resources: MCPTabClientResources
 
         var files: WorkspaceFileContextStore {
@@ -474,9 +479,8 @@ extension MCPBoundTab {
     }
 
     func source(_ resources: MCPTabClientResources, basis captured: MCPTabContent.Basis? = nil) async throws -> Source {
-        var basis: MCPTabContent.Basis
-        if let captured { basis = captured }
-        else { basis = try await content(resources).basis(lookupSource, resources: resources) }
+        var basis: MCPTabContent.Basis = if let captured { captured }
+        else { try await content(resources).basis(lookupSource, resources: resources) }
         let held = try await resources.lease(.init(workspaceID: workspaceID, contextID: tabID ?? UUID()))
         let lease: AgentHostWorkspaceResources.Lease = if let context {
             try await held.capture(context: context)
@@ -603,7 +607,7 @@ extension MCPBoundTab {
         let content = content(resources)
         let lookup = source.lookup
         let linesHold = await content.settledLines(in: read.linePaths(lookup))
-        guard (try? await requireCurrent(source)) != nil else { return try Task.checkCancellation() }
+        guard await (try? requireCurrent(source)) != nil else { return try Task.checkCancellation() }
         _ = try? await content.changeSelection(from: self, madeFor: source.basis, onlyIf: linesHold) { read.added(to: $0, lookup: lookup) }
     }
 
@@ -694,7 +698,7 @@ extension MCPBoundTab {
             advertiseArtifacts: { artifacts, _ in
                 guard let identity else { return }
                 let offers = resources.gitArtifactAdvertisements
-                guard !artifacts.isEmpty, (try? await requireCurrent(source)) != nil,
+                guard !artifacts.isEmpty, await (try? requireCurrent(source)) != nil,
                       let capability = await reviewGitContext(workspace, source: source, selection: selection, resources: resources).artifactCapability,
                       (try? offers.replace(identity: identity, capability: capability, artifacts: artifacts)) != nil
                 else { return offers.invalidate(identity: identity) }
@@ -952,10 +956,22 @@ struct MCPTabContent {
         var chatPromptIDs: [UUID]?
         var copyPresetID: UUID?
         var copyCustomizations: CopyCustomizations?
-        var text: String { tab.promptText }
-        var selection: StoredSelection { tab.selection }
-        var agentSessionID: UUID? { tab.activeAgentSessionID }
-        var activeChatID: UUID? { tab.activeChatSessionID }
+        var text: String {
+            tab.promptText
+        }
+
+        var selection: StoredSelection {
+            tab.selection
+        }
+
+        var agentSessionID: UUID? {
+            tab.activeAgentSessionID
+        }
+
+        var activeChatID: UUID? {
+            tab.activeChatSessionID
+        }
+
         var note: String?
     }
 
@@ -998,9 +1014,8 @@ struct MCPTabContent {
         let chat = source.activeAgentSessionID
         let lookup = resources.checkout
         let generation = chat.flatMap { id in context.map { lookup(id, $0).generation } }
-        let workspace: WorkspaceModel
-        if let open = holders.first?.workspaces.first(where: { $0.id == workspaceID }) { workspace = open }
-        else { workspace = try await self.workspace() }
+        let workspace: WorkspaceModel = if let open = holders.first?.workspaces.first(where: { $0.id == workspaceID }) { open }
+        else { try await self.workspace() }
         let basis = Basis(workspaceID: workspaceID, tabID: tabID, source: source, folders: workspace.repoPaths, checkoutIsCurrent: {
             guard let chat, let context else { return true }
             let current = lookup(chat, context)
@@ -1131,7 +1146,9 @@ struct MCPTabContent {
             asking.cancel()
             limit.cancel()
         }
-        for await result in answers { return try result.get() }
+        for await result in answers {
+            return try result.get()
+        }
         try Task.checkCancellation()
         return nil
     }

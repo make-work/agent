@@ -526,10 +526,10 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     /// Internal tracking token to prevent race conditions when overlapping tool calls occur
-    var activeToolToken: UUID? = nil
+    var activeToolToken: UUID?
     /// Connection that owns the legacy single active-tool slot.
     /// This keeps disconnect cleanup from cancelling a newer same-name tool owned by another connection.
-    var activeToolConnectionID: UUID? = nil
+    var activeToolConnectionID: UUID?
     /// Whether this window's tools are registered and available for routing.
     /// The value becomes true only after domain registration succeeds.
     @Published private(set) var windowToolsEnabled: Bool = false {

@@ -356,7 +356,6 @@ package extension ToolOutputFormatter {
                 if !otherParts.isEmpty {
                     out.append("Other: \(otherParts.joined(separator: ", "))")
                 }
-
             }
 
             // Invalid paths

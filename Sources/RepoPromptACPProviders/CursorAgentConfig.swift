@@ -1,12 +1,12 @@
 import Foundation
 import RepoPromptProcess
 
-package enum CursorAgentCommandSelection: Equatable, Sendable {
+package enum CursorAgentCommandSelection: Equatable {
     case automatic
     case exact(String)
 }
 
-package struct CursorAgentConfig: Sendable {
+package struct CursorAgentConfig {
     package static let promptOnlySessionModeID = "ask"
 
     package let commandSelection: CursorAgentCommandSelection

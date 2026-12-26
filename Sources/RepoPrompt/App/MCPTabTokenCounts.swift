@@ -76,7 +76,9 @@ actor MCPTabTokenCounts {
                 count.outcome = .failure(error)
             }
             count.task = nil
-            for call in count.waiting { call.finish() }
+            for call in count.waiting {
+                call.finish()
+            }
             count.waiting = []
         }
         if !startedEarlier { count.task = task }
@@ -98,8 +100,7 @@ actor MCPTabTokenCounts {
             }
         }
         let known: ToolResultDTOs.PromptContextDTO? = request.asksForContent ? nil : try? count.outcome?.get()
-        var reply: ToolResultDTOs.PromptContextDTO
-        if let known { reply = known } else { reply = try await request.render(files, partial: true) }
+        var reply: ToolResultDTOs.PromptContextDTO = if let known { known } else { try await request.render(files, partial: true) }
         reply.tokenAccounting = reply.tokenAccounting.map {
             .init(
                 status: known == nil ? $0.status : "stale", source: $0.source,

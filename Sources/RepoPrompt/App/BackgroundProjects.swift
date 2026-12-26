@@ -4,7 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// A project whose agents stay loaded while no window shows it.
-struct BackgroundProject: Equatable, Identifiable, Sendable {
+struct BackgroundProject: Equatable, Identifiable {
     /// The workspace ID.
     let id: UUID
     let name: String
