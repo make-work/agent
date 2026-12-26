@@ -938,7 +938,10 @@ extension AgentSessionRuntimeHost {
         }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
-            let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
+            // A different editor can type the same prefix without ever loading this draft.
+            // Keep its input as a separate suffix so replacing it cannot erase the saved text.
+            let continued = saved.isEmpty || (outgoing.scope.drafts === scope.drafts && typed.hasPrefix(saved))
+            let text = continued ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
             if text != saved { scope.drafts.write(tabID: tabID, text: text) }
             // What came back unseen is in the text already.
             if text != typed || scope.drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == false {

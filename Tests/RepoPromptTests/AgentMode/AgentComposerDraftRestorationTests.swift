@@ -224,6 +224,25 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
+    func testReplacingMovedInputWithASharedPrefixPreservesTheUnseenDraft() async throws {
+        let oldWindow = await makeViewModel(), newWindow = await makeViewModel()
+        defer { withExtendedLifetime((oldWindow, newWindow)) {} }
+        let old = oldWindow.runtimeHost, new = newWindow.runtimeHost
+        let tab = UUID()
+        await AgentSessionActor.run {
+            new.scope.drafts.store(tabID: tab, text: "abc")
+            old.scope.drafts.store(tabID: tab, text: "abcd")
+            new.w25MoveDrafts([tab: "abcd"], of: [tab], from: old)
+        }
+        new.w25ReplaceMovedText("abcd", with: "z", tabID: tab)
+        XCTAssertEqual(new.w25CachedDraftText(for: tab), "abc\nz")
+        await AgentSessionActor.run {
+            new.w25DrainPendingDraftOps()
+            XCTAssertEqual(new.scope.drafts.text(for: tab), "abc\nz")
+        }
+        XCTAssertGreaterThan(new.w25CachedDraftState(for: tab).replacementSequence, 0)
+    }
+
     func testNewHostContinuesTheCountTheEditorHasSeen() async throws {
         let tab = UUID()
         // A new window's first host drops its drafts before they are moved.
