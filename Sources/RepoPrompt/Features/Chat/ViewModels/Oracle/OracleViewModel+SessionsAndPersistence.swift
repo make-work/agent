@@ -1404,6 +1404,8 @@ extension OracleViewModel {
         // ------------------------------------------------------------------
         var sessionCopy = session
         sessionCopy.messages = storedMessages
+        // An empty live transcript after deleting the last row is not an unloaded stub.
+        if !session.isListStub { sessionCopy.messageCount = nil }
         sessionCopy.savedAt = Date()
         sessionCopy.selectedFilePaths = sessionSelectedFilePaths
         sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs

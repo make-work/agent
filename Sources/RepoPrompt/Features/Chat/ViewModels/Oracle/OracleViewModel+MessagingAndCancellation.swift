@@ -36,19 +36,27 @@ extension OracleViewModel {
     }
 
     @MainActor
-    func removeMessage(_ messageId: UUID) async {
-        // If removing the last AI message, skip partial parse,
-        // because the user wants to discard it entirely:
-        guard let sessionID = sessionIDByMessageId[messageId] ?? currentSessionID,
-              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
-        if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser {
-            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true)
-            guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
+    func removeMessage(_ messageId: UUID, from sessionID: UUID) async {
+        // A pinned transcript and its fork can display the same message ID.
+        let generation = sessionSwitchGeneration
+        func stillDisplayed() -> Bool {
+            let focused = currentSessionID == sessionID && generation == sessionSwitchGeneration && sessionSwitchInProgressID == nil
+            return (focused || isSessionPinned(sessionID)) && sessions.contains { $0.id == sessionID } &&
+                messageStore[sessionID]?.contains { $0.id == messageId } == true
+        }
+        guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+              !Task.isCancelled, stillDisplayed() else { return }
+        if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser, activeQueryId(for: sessionID) == messageId {
+            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true, preserveGlobalRetryTask: sessionID != currentSessionID)
+            guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+                  !Task.isCancelled, stillDisplayed(), messageStore[sessionID]?.last?.id == messageId else { return }
         }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
         }
-        sessionIDByMessageId.removeValue(forKey: messageId)
+        if sessionIDByMessageId[messageId] == sessionID {
+            sessionIDByMessageId.removeValue(forKey: messageId)
+        }
 
         // if no more AI messages exist, reset the current query ID:
         if runStateBySession[sessionID]?.activeQueryId == messageId {
