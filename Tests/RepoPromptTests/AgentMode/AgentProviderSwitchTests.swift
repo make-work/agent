@@ -120,10 +120,14 @@ import RepoPromptAgentRuntime
                 vm.test_setCurrentTabIDOverride(second.tabID)
             }
             await vm.modelSelectionTask?.value
-            XCTAssertEqual(preferences.revision(for: .claude), revision + 1)
+            // One click counts twice: once directly, then once when the shared store reports the write to every window.
+            try await AsyncTestWait.waitUntil("the permission write was reported back") {
+                await AgentSessionActor.run { preferences.revision(for: .claude) == revision + 2 }
+            }
             try await AsyncTestWait.waitUntil("auto-edit reached the first chat") {
                 await AgentSessionActor.run { first.autoEditEnabled == picked }
             }
+            XCTAssertEqual(preferences.revision(for: .claude), revision + 2)
             XCTAssertEqual(second.autoEditEnabled, secondAutoEdit)
         }
 
