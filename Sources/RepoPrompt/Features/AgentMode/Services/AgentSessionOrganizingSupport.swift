@@ -897,7 +897,10 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         var projected = 0
         for (row, observation) in zip(rows, observations) {
             try await Self.projectionCheckpoint(projected: projected, budget: read.budget)
-            guard capture.isCurrent() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
+            // Validate against the same window state as captureAsync, once per projection batch.
+            if projected.isMultiple(of: 64) {
+                guard await capture.isCurrentAsync() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
+            }
             projected += 1
             let sessionID = row.sessionID
             if case .bindingConflict = observation {
@@ -952,7 +955,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             }
         }
         try await Self.projectionCheckpoint(projected: 0, budget: read.budget)
-        guard capture.isCurrent() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
+        guard await capture.isCurrentAsync() else { throw AgentSessionInventoryReadFailure.incomplete(.sessionsChangedDuringRead) }
         let details = Dictionary(uniqueKeysWithValues: unresolved.keys.compactMap { id in
             capture.bindingConflictDetail(for: id).map { (id, $0) }
         })

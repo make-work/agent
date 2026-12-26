@@ -78,9 +78,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
             invocationID: invocation.invocationID, routeToken: token,
             authorization: authorization, windowIdentity: windowIdentity
         )
+        // A window catalog can dispatch through its registered route owner or its server.
         if let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
            ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
-           ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity
+           proof.matchesWindowServer(ObjectIdentifier(window.mcpServer), route: window.mcpServer.routeResources)
         {
             proof.observedScope = window.agentModeViewModel.runtimeSessionStore
         }
@@ -180,6 +181,12 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
         return commit()
     }
 
+    private func matchesWindowServer(_ server: ObjectIdentifier, route: MCPHostRouteResources) -> Bool {
+        server == windowIdentity.serverViewModelIdentity
+            || (!route.isClosing && ObjectIdentifier(route) == windowIdentity.serverViewModelIdentity
+                && route.catalogHandle == windowIdentity.catalogRegistrationHandle)
+    }
+
     /// Called under the proof lock. Validate the owner captured by admission,
     /// never a replacement host or the window that happened to present the original session.
     /// Flips to `@AgentSessionActor` at W4.
@@ -199,13 +206,9 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
             ) == endpoint
         }
         let inventory = MCPRoutingInventory.shared.snapshot
-        guard !inventory.isTerminating,
-              let window = inventory.window(withID: endpoint.windowID),
+        guard let window = inventory.agentWindow(withID: endpoint.windowID),
               window.windowIdentity == windowIdentity.windowStateIdentity,
-              (window.serverIdentity == windowIdentity.serverViewModelIdentity
-                  || (!window.route.isClosing
-                      && ObjectIdentifier(window.route) == windowIdentity.serverViewModelIdentity
-                      && window.route.catalogHandle == windowIdentity.catalogRegistrationHandle)),
+              matchesWindowServer(window.serverIdentity, route: window.route),
               window.route.runRouteBindings.hasCurrentMapping(
                   runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
               ),
