@@ -795,11 +795,11 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await AsyncTestWait.waitUntil("The saved text is read") { AgentUnsentTextStore.shared.isRead(workspace.id) }
             vm.storeDraftText(for: tab.id, "First")
             await vm.w25_drainPendingDraftWrites()
+            let oracleInvocations = await OracleBackgroundInvocationRegistry()
 
             // Reserve the drain, as if the session actor were busy when the user typed and quit.
             vm.runtimeHost.w25SnapshotCache.withLock { $0.isDraftDrainScheduled = true }
             vm.storeDraftText(for: tab.id, "First and last")
-            let oracleInvocations = OracleBackgroundInvocationRegistry()
             owner.signalTermination(oracleInvocations: oracleInvocations)
             await AgentUnsentTextStore.shared.flushAll()
             XCTAssertEqual(try savedTexts(), [tab.id.uuidString: ["First"]], "The first write does not wait for the edit")
