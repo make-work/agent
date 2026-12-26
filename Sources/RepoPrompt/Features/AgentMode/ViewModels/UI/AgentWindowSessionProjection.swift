@@ -734,7 +734,8 @@ final class AgentWindowSessionStore: ObservableObject {
         host.w25EnqueueDraftOp { [self] host in
             guard host.w25TabHolds(sessionID, in: workspaceID, tabID: tabID),
                   let session = host.scope.sessions[tabID], !session.bindingTransitionInProgress,
-                  session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative else {
+                  session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative
+            else {
                 if !enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text) {
                     store.keep(text, ofChat: sessionID, in: workspaceID)
                 }

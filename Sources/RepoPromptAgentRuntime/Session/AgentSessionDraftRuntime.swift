@@ -935,7 +935,8 @@ package final class AgentSessionDraftRuntime {
         if !draft.text.isEmpty {
             pendingTabDrafts[tabID] = remaining
         } else if destination.workspaceID == nil,
-                  let savedIn = incoming?.tabIDs.contains(tabID) == true ? incoming?.workspaceID : workspaceID {
+                  let savedIn = incoming?.tabIDs.contains(tabID) == true ? incoming?.workspaceID : workspaceID
+        {
             // Keep the saved copy until the arriving host opens its unsent text.
             _ = unsentTextStore.claim(tabID, in: savedIn, for: destination) {
                 $0.owner === self && $0.draft == draft

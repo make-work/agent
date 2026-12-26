@@ -204,7 +204,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(actions.loadDraft(tab).text, "Returned\nTyping")
     }
 
-    func testWorkspaceMoveTakesAttachmentOnlyDraftOnceWithoutTouchingOtherTabs() async throws {
+    func testWorkspaceMoveTakesAttachmentOnlyDraftOnceWithoutTouchingOtherTabs() async {
         let oldWindow = await makeViewModel(), newWindow = await makeViewModel()
         defer { withExtendedLifetime((oldWindow, newWindow)) {} }
         let old = oldWindow.runtimeHost, new = newWindow.runtimeHost
@@ -224,7 +224,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
-    func testReplacingMovedInputWithASharedPrefixPreservesTheUnseenDraft() async throws {
+    func testReplacingMovedInputWithASharedPrefixPreservesTheUnseenDraft() async {
         let oldWindow = await makeViewModel(), newWindow = await makeViewModel()
         defer { withExtendedLifetime((oldWindow, newWindow)) {} }
         let old = oldWindow.runtimeHost, new = newWindow.runtimeHost
