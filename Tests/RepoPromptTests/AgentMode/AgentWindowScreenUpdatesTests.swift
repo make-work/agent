@@ -437,6 +437,9 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
 
         await fixture.viewModel.w25_testAppendMockTranscriptMessage(tabID: fixture.tabID, role: .user, text: "Last")
         await fixture.viewModel.test_drainScheduledDerivedTranscriptRefresh(tabID: fixture.tabID)
+        try await AsyncTestWait.waitUntil("the background rebuild publishes its rows") {
+            fixture.lastRowText == "Last"
+        }
         XCTAssertEqual(fixture.lastRowText, "Last", "The background rebuild shows its rows without another change")
     }
 
