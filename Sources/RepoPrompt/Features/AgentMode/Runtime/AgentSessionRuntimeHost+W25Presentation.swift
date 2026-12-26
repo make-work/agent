@@ -140,6 +140,8 @@ extension AgentTabSession {
             hasLoadedPersistedState: hasLoadedPersistedState,
             bindingTransitionInProgress: bindingTransitionInProgress,
             sourceItemsRevision: sourceItemsRevision,
+            isItemsEmpty: items.isEmpty,
+            isArchivedBlocksEmpty: archivedTranscriptSnapshot.blocks.isEmpty,
             archivedTranscriptSnapshot: archivedTranscriptSnapshot,
             qualifiedRestorationReadiness: qualifiedRestorationReadiness,
             localConversationOrigin: localConversationOrigin,
@@ -1155,31 +1157,21 @@ extension AgentSessionRuntimeHost {
         store.admit(in: presentationScope, commitToken: commitToken, sourceItemsRevision: sourceItemsRevision, retriedAttemptID: retriedAttemptID)
     }
 
-    func w25PrepareRetryTranscriptRestoration(
-        tabID: UUID, target: AgentTranscriptRetryTarget, expectedScope: AgentSessionPresentationScope,
-        restorationStore: AgentTranscriptRestorationStore, suppressesPersistence: Bool
-    ) async -> (result: AgentTranscriptRetryResult, replacement: AgentPersistedLoadAttempt?, session: AgentTabSession?) {
-        guard let session = scope.sessions[tabID],
-              let record = restorationStore.record(for: tabID), record.scope == expectedScope
-        else { return (.stale, nil, nil) }
-        guard session.sourceItemsRevision == target.sourceItemsRevision, !suppressesPersistence,
+    func w25PrepareAdmittedRetryTranscriptRestoration(
+        tabID: UUID, session: AgentTabSession,
+        expectedTransition: AgentPersistentBindingTransitionToken,
+        suppressesPersistence: Bool
+    ) -> (ready: Bool, isRetiring: Bool) {
+        guard !scope.isRetiring, scope.sessions[tabID] === session else { return (false, scope.isRetiring) }
+        guard !suppressesPersistence,
               session.items.isEmpty, session.archivedTranscriptSnapshot.blocks.isEmpty,
               !session.runState.isActive, !session.hasBindingBlockingInteraction,
-              let binding = session.persistentSessionBindingIdentity
-        else { return (.notRetryable, nil, nil) }
-        switch record.phase {
-        case let .loading(attempt) where attempt.retriedAttemptID == target.attemptID:
-            return (.alreadyLoading, nil, nil)
-        case let .settled(attempt, exit) where attempt.attemptID == target.attemptID:
-            guard exit == .missingPayload || exit == .loadFailed || exit == .cancelled else { return (.notRetryable, nil, nil) }
-        default:
-            return (.stale, nil, nil)
-        }
+              expectedTransition.matches(session)
+        else { return (false, false) }
         session.hasLoadedPersistedState = false
         session.resetInterruptedRestorationToPending()
-        let commitToken = AgentPersistedHydrationCommitToken(transition: session.persistentBindingTransitionToken(), requestedSessionID: binding.sessionID)
-        let replacement = restorationStore.admit(in: expectedScope, commitToken: commitToken, sourceItemsRevision: session.sourceItemsRevision, retriedAttemptID: target.attemptID)
-        return (.started, replacement, session)
+        w25_refreshSnapshotCache(for: session)
+        return (true, false)
     }
 
     func w25SettleCancelledSavedLoadAttempt(
@@ -1194,7 +1186,7 @@ extension AgentSessionRuntimeHost {
         }
         guard isCurrent else { return false }
         session.recordRestorationInterrupted()
-        if let attempt { _ = restorationStore.settle(attempt, exit: .cancelled, missingOrigin: nil) }
+        w25_refreshSnapshotCache(for: session)
         return true
     }
 

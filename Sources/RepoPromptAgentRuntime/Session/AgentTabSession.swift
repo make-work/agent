@@ -247,6 +247,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let bindingTransitionInProgress: Bool
         package let hasLoadedPersistedState: Bool
         package let restorationReadiness: AgentSessionRestorationReadiness
+        package let localConversationOrigin: AgentLocalConversationOrigin?
+        package let sourceItemsRevision: Int
+        package let isItemsEmpty: Bool
+        package let isArchivedBlocksEmpty: Bool
+        package let hasBindingBlockingInteraction: Bool
+        package let isComposerStartPending: Bool
         package let permitsBoundOperationAndSave: Bool
         package let operationAdmissionFailureMessage: String?
         package let selectedAgent: AgentProviderKind
@@ -329,6 +335,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             bindingTransitionInProgress: bindingTransitionInProgress,
             hasLoadedPersistedState: hasLoadedPersistedState,
             restorationReadiness: readiness,
+            localConversationOrigin: localConversationOrigin,
+            sourceItemsRevision: sourceItemsRevision,
+            isItemsEmpty: items.isEmpty,
+            isArchivedBlocksEmpty: uiState.archivedTranscriptSnapshot.blocks.isEmpty,
+            hasBindingBlockingInteraction: hasBindingBlockingInteraction,
+            isComposerStartPending: isComposerStartPending,
             permitsBoundOperationAndSave: permitsBoundOperationAndSave,
             operationAdmissionFailureMessage: operationAdmissionFailureMessage,
             selectedAgent: selectedAgent,
@@ -810,6 +822,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Wait/question state
     package var waitingPrompt: String? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -841,6 +854,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package private(set) var pendingApproval: AgentApprovalRequest? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -954,9 +968,16 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
     package var codexHookGateBindingMemo: CodexHookGateBindingIdentity?
-    package var codexHookGateActiveBinding: CodexHookGateBindingIdentity?
+    package var codexHookGateActiveBinding: CodexHookGateBindingIdentity? {
+        didSet {
+            if (oldValue == nil) != (codexHookGateActiveBinding == nil) {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
     package var pendingPermissionsRequest: AgentPermissionsRequest? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -976,6 +997,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package var pendingApplyEditsReview: PendingApplyEditsReview? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -985,6 +1007,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -1068,8 +1091,20 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         oversight.invalidatePeriodicIdleSpan()
     }
 
-    package var queuedUserInputRequests: [AgentRequestUserInputRequest] = []
-    package var queuedMCPElicitationRequests: [AgentMCPElicitationRequest] = []
+    package var queuedUserInputRequests: [AgentRequestUserInputRequest] = [] {
+        didSet {
+            if oldValue.isEmpty != queuedUserInputRequests.isEmpty {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
+    package var queuedMCPElicitationRequests: [AgentMCPElicitationRequest] = [] {
+        didSet {
+            if oldValue.isEmpty != queuedMCPElicitationRequests.isEmpty {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
     package var askUserContinuation: CheckedContinuation<AgentAskUserResponse, Error>?
     package var askUserTimeoutTask: Task<Void, Never>?
     package var askUserDeadline: DomainInteractionBroker.Deadline?
@@ -1706,7 +1741,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     /// Instruction steering coordination state
     package var instructionWait: AgentInstructionWait? {
-        didSet { noteMonitorObservationInputsChanged() }
+        didSet {
+            if (oldValue == nil) != (instructionWait == nil) {
+                syncLiveProjectionMirror()
+            }
+            noteMonitorObservationInputsChanged()
+        }
     }
 
     /// Read-only projections; installation, consumption and cleanup own the exact wait record.
@@ -2520,7 +2560,13 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var sourceItemsRevision: Int = 0
+    package var sourceItemsRevision: Int = 0 {
+        didSet {
+            if oldValue != sourceItemsRevision {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
 
     /// Sequence tracking
     package var nextSequenceIndex: Int = 0
@@ -2700,7 +2746,13 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// replacement for the earned restoration proof. Installation/removal follows scope membership.
     package var workspaceAdoptionPending: Predicate = { false }
 
-    package var unboundConversationOrigin: LocalConversationOrigin?
+    package var unboundConversationOrigin: LocalConversationOrigin? {
+        didSet {
+            if oldValue != unboundConversationOrigin {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
 
     package var activeCreationSaveOwnerID: UUID? {
         didSet {

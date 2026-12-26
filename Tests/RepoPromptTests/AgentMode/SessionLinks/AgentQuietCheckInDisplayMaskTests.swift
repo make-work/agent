@@ -612,9 +612,9 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         }
         // Real reveal/window writers may overlap flattened archive rows but must not revive
         // the canonical quiet alias, nor drop the surviving ordinary synthetic conclusion.
+        await vm.setCompressedHistoryVisibilityAsync(tabID: sessionTabID, isRevealed: true)
+        await vm.setTranscriptWindowExpandedAsync(tabID: sessionTabID, isExpanded: true)
         let revealed = await MainActor.run {
-            vm.setCompressedHistoryVisibility(tabID: sessionTabID, isRevealed: true)
-            vm.setTranscriptWindowExpanded(tabID: sessionTabID, isExpanded: true)
             vm.syncTranscriptUIState()
             return vm.ui.transcript.snapshot
         }
@@ -2589,9 +2589,9 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
             let logBefore = try await service.execute(args: ["op": .string("get_log"), "session_id": .string(sessionID.uuidString)])
             let before = try readers(f.session.transcript)
             await publishSyncedTranscriptPresentation(vm: vm, session: f.session, refreshDerived: false, forceRevision: true)
+            await vm.setCompressedHistoryVisibilityAsync(tabID: sessionTabID, isRevealed: true)
+            await vm.setTranscriptWindowExpandedAsync(tabID: sessionTabID, isExpanded: true)
             let local = await MainActor.run {
-                vm.setCompressedHistoryVisibility(tabID: sessionTabID, isRevealed: true)
-                vm.setTranscriptWindowExpanded(tabID: sessionTabID, isExpanded: true)
                 vm.syncTranscriptUIState()
                 return vm.ui.transcript.snapshot
             }

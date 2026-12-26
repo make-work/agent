@@ -91,7 +91,7 @@ extension AgentModeViewModel {
         pendingTabIDForLoad = nil
 
         let hasUnshownDraft = w25_tabSessionSnapshotsByTabID[tabID]?.hasUnshownDraftText == true
-            || (workspaceManager?.activeWorkspaceID.map { AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: $0) } ?? false)
+            || (workspaceManager?.activeWorkspaceID.map { runtimeHost.w25CurrentUnsentTextStore.hasRecordedInput(for: tabID, in: $0) } ?? false)
         if let existingSession = sessions[tabID] {
             let isAlreadyLoaded = w25_liveTabSnapshot(for: tabID, session: existingSession)?.hasLoadedPersistedState == true
             if isAlreadyLoaded {
@@ -1524,7 +1524,7 @@ extension AgentModeViewModel {
         if let admittedAttempt {
             guard loadStart.captureSucceeded, let commitToken = hydrationToken else {
                 if !loadStart.isRetiring {
-                    settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                    await settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
                 }
                 return
             }
@@ -1533,7 +1533,7 @@ extension AgentModeViewModel {
                 transition: commitToken.transition
             ) else {
                 if !loadStart.isRetiring {
-                    settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                    await settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
                 }
                 return
             }
@@ -1546,7 +1546,7 @@ extension AgentModeViewModel {
                           transition: hydrationToken.transition
                       )
                 else {
-                    settleUnstartedPersistedLoadFailure(
+                    await settleUnstartedPersistedLoadFailure(
                         for: session,
                         commitToken: hydrationToken,
                         startRevision: startRevision
@@ -1638,7 +1638,7 @@ extension AgentModeViewModel {
             readyContinuation.finish()
             persistedLoadTask.cancel()
             if let admittedAttempt, !loadStart.isRetiring {
-                settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                await settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
             }
             #if DEBUG
                 logLoadTask(outcome: "skipped")
