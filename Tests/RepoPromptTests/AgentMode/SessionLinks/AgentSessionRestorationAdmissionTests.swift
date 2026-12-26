@@ -1903,28 +1903,25 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
-        let replacementSnapshot = await AgentSessionActor.run {
-            let preview = AgentTabSession(tabID: tabID)
-            preview.installPersistentSessionBinding(.init(tabID: tabID, sessionID: replacementSessionID, workspaceID: workspaceID))
-            return fixture.vm.test_runtimeHost.w25_makeTabSessionSnapshot(preview)
-        }
-        var rebindTask: Task<Void, Never>?
-        var didRebind = false
-        let observer = fixture.manager.$workspaces.sink { [weak vm = fixture.vm] proposed in
-            guard !didRebind, let vm,
+        // The host owns the binding, so the rebind has to finish there before the removal goes on.
+        let rebound = DispatchSemaphore(value: 0)
+        var rebind: DispatchTimeoutResult?
+        let observer = fixture.manager.$workspaces.sink { proposed in
+            guard rebind == nil,
                   let original = proposed.first(where: { $0.id == workspaceID }),
                   !original.composeTabs.contains(where: { $0.id == tabID })
             else { return }
-            didRebind = true
-            vm.w25_applyTabSessionSnapshot(replacementSnapshot)
-            rebindTask = Task { @MainActor in
-                _ = await vm.test_installPersistentSessionBinding(sessionID: replacementSessionID, on: missing)
+            Task { @AgentSessionActor in
+                _ = missing.beginPersistentBindingTransition()
+                missing.installPersistentSessionBinding(.init(tabID: tabID, sessionID: replacementSessionID, workspaceID: workspaceID))
+                rebound.signal()
             }
+            rebind = rebound.wait(timeout: .now() + 10)
         }
         defer { observer.cancel() }
 
         let outcome = await fixture.vm.removeUnavailableTab(target)
-        await rebindTask?.value
+        XCTAssertEqual(rebind, .success)
         XCTAssertEqual(outcome, .workspaceSaveUnconfirmed)
         XCTAssertTrue(fixture.vm.sessions[tabID] === missing)
         let activeSessionID = await AgentSessionActor.run { missing.activeAgentSessionID }
