@@ -758,7 +758,8 @@ final class AppDeepLinkRouter {
             sessionID: sessionID, workspaces: [workspace],
             readRecord: { try await AgentSessionDataService.shared.metadataRecordForSessionID($0, for: $1) },
             currentMetadata: { _ in nil }, currentWorkspace: { _ in workspace },
-            isAvailable: available, isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
+            isAvailable: { [windowStatesManager] in !Task.isCancelled && !windowStatesManager.isTerminatingSnapshot },
+            isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
         )
         trace.mark(.savedLookupEnd)
         guard available() else { return }
