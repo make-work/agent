@@ -1122,7 +1122,7 @@ extension AgentModeViewModel {
                             message: "The chat was recreated before durable cleanup."
                         )
                     })
-                    durableTabIDs.forEach { AgentUnsentTextStore.shared.discard($0, in: workspaceID) }
+                    durableTabIDs.forEach { runtimeHost.w25CurrentUnsentTextStore.discard($0, in: workspaceID) }
                     let failures = await agentSessionsBatchDeleter(durableTabIDs, removalWorkspace)
                     issues.append(contentsOf: failures.map { tabID, failure in
                         .init(tabID: tabID, reason: reason, message: failure.localizedDescription)
@@ -1220,7 +1220,7 @@ extension AgentModeViewModel {
                         message: "The chat was recreated before durable cleanup."
                     )
                 })
-                durableTabIDs.forEach { AgentUnsentTextStore.shared.discard($0, in: workspaceID) }
+                durableTabIDs.forEach { runtimeHost.w25CurrentUnsentTextStore.discard($0, in: workspaceID) }
                 let failures = await agentSessionsBatchDeleter(durableTabIDs, durableWorkspace)
                 for tabID in failures.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
                     guard let failure = failures[tabID] else { continue }
@@ -1443,6 +1443,7 @@ extension AgentModeViewModel {
     func removeRuntimeSession(tabID: UUID) {
         let host = runtimeHost
         let scopeID = w25_runtimeScopeID ?? host.scope.id
+        let original = sessions[tabID]
         host.w25_removeCachedTabSync(tabID: tabID)
         ui.transcript.clearObservedRestorationRecoveryNotice(for: tabID)
         applyRuntimeSessionMutation(removing: { $0 == tabID }) {
@@ -1463,7 +1464,7 @@ extension AgentModeViewModel {
         let prior = w25_sessionMutationTailTask
         w25_sessionMutationTailTask = Task { [weak host] in
             await prior?.value
-            await host?.w25_removeSession(tabID: tabID)
+            await host?.w25_removeSession(tabID: tabID, matching: original)
         }
     }
 
@@ -1562,10 +1563,9 @@ extension AgentModeViewModel {
         w25_sessionDirectory = snapshot.directory
         w25_runtimeScopeID = snapshot.scopeID
         w25_cachedSkillCatalog = snapshot.skillCatalog
-        w25_hasCanonicalWorkspaceActivation = snapshot.hasWorkspaceActivation
+        w25_workspaceActivation = snapshot.workspaceActivation
         w25_isHostPreservable = snapshot.isPreservable
         w25_hostIsRetiring = snapshot.isRetiring
-        w25_cachedProviderSwitchMutation = snapshot.providerSwitchMutation
         w25_saveInFlightSessionIDs = snapshot.saveInFlightSessionIDs
         w25_applyAllTabSessionSnapshots(snapshot.tabSnapshots)
     }
@@ -1625,6 +1625,9 @@ extension AgentModeViewModel {
             bypassesSuppressionForTesting: bypassesAgentSessionPersistenceSuppressionForTesting,
             isRestoringState: isRestoringState,
             currentTabID: currentTabID,
+            currentTabProvider: { [state = w25_presentationWindowState, hostID = ObjectIdentifier(runtimeHost)] in
+                state.withLock { $0.runtimeHostObjectID == hostID ? $0.currentTabID : nil }
+            },
             provisionalClaims: [],
             attachmentWorkspaceDirectory: attachmentWorkspaceDirectoryProvider(),
             attachmentRootOverride: sessionAttachmentsRootOverride?(),
@@ -1805,6 +1808,22 @@ extension AgentModeViewModel {
         box.value?.captureVisualWorkspaceSnapshot(workspaceID: workspaceID)
     }
 
+    private static func w25_ensureSessionBoundToTab(
+        _ box: W25WeakViewModelBox,
+        session: AgentTabSession,
+        membership: AgentSessionRuntimeStore.Membership,
+        workspaceID: UUID
+    ) async -> AgentSessionPersistenceRuntime.Admission? {
+        guard let viewModel = box.value, viewModel.workspaceManager?.activeWorkspaceID == workspaceID else { return nil }
+        let result = await viewModel.w25_installPersistentSessionBinding(
+            sessionID: nil, tabID: session.tabID, explicitSession: session, expectedMembership: membership,
+            mutationTarget: .compareAndSet(workspaceID: workspaceID), invalidateAsyncWork: true,
+            freshCreationWorkspaceID: workspaceID
+        )
+        guard let binding = result.binding, let creation = result.creationHandle else { return nil }
+        return .init(sessionID: binding.sessionID, creation: creation)
+    }
+
     func w25_makeHostPresentationCallbacks() -> W25HostPresentationCallbacks {
         let box = W25WeakViewModelBox(self)
         return W25HostPresentationCallbacks(
@@ -1861,6 +1880,9 @@ extension AgentModeViewModel {
             },
             onCaptureVisualWorkspace: { workspaceID in
                 await Self.w25_captureVisualWorkspace(box, workspaceID: workspaceID)
+            },
+            onEnsureSessionBoundToTab: { session, membership, workspaceID in
+                await Self.w25_ensureSessionBoundToTab(box, session: session, membership: membership, workspaceID: workspaceID)
             }
         )
     }

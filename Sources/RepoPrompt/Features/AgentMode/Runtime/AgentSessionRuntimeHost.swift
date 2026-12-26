@@ -327,15 +327,24 @@ final class AgentSessionRuntimeHost {
         scope.onSessionsDidChange = { [weak self] changedTabIDs in
             self?.w25_refreshSnapshotCaches(for: changedTabIDs)
         }
+        scope.handoff.onProviderSwitchMutationChanged = { [weak self] mutation in
+            self?.w25SnapshotCache.withLock { $0.providerSwitchMutation = mutation }
+        }
         codexCoordinator.setActiveAgentRunWaitDrain(makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()
         didCompleteBootstrapSetup = true
         let routeToolSupport = effectiveWorkflowRouteToolSupport
         let drafts = scope.drafts
+        let currentSwitchMutation = scope.handoff.providerSwitchMutation
         w25SnapshotCache.withLock {
             $0.effectiveWorkflowRouteToolSupport = routeToolSupport
             $0.drafts = drafts
+            $0.providerSwitchMutation = currentSwitchMutation
         }
+    }
+
+    nonisolated func w25_cachedProviderSwitchMutation() -> AgentSessionHandoffRuntime.ProviderSwitchMutation? {
+        w25SnapshotCache.withLock(\.providerSwitchMutation)
     }
 
     /// Synchronous bootstrap constructor callable from `@MainActor` during window construction.
@@ -438,13 +447,18 @@ final class AgentSessionRuntimeHost {
         scope.onSessionsDidChange = { [weak self] changedTabIDs in
             self?.w25_refreshSnapshotCaches(for: changedTabIDs)
         }
+        scope.handoff.onProviderSwitchMutationChanged = { [weak self] mutation in
+            self?.w25SnapshotCache.withLock { $0.providerSwitchMutation = mutation }
+        }
         codexCoordinator.setActiveAgentRunWaitDrain(activeAgentRunWaitDrain ?? pendingActiveAgentRunWaitDrain ?? makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()
         let routeToolSupport = effectiveWorkflowRouteToolSupport
         let drafts = scope.drafts
+        let currentSwitchMutation = scope.handoff.providerSwitchMutation
         w25SnapshotCache.withLock {
             $0.effectiveWorkflowRouteToolSupport = routeToolSupport
             $0.drafts = drafts
+            $0.providerSwitchMutation = currentSwitchMutation
         }
     }
 

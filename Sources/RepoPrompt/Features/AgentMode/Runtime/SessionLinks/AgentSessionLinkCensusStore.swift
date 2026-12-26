@@ -104,15 +104,12 @@ final class AgentSessionLinkCensusStore {
     private var tabs: AgentSessionLinkSubagentCensus.TabMembership?
     private var metadata: [AgentSessionMeta]?
     private(set) var available = false
-    private struct IndexSnapshot: @unchecked Sendable {
-        let ready: Bool
-        let entries: [UUID: AgentSessionIndexEntry]
-    }
-
     private var bindings: Task<Void, Never>?
     private var subscriptions: [AnyCancellable] = []
-    private var cachedIndexSnapshots: [ObjectIdentifier: IndexSnapshot] = [:]
-    private var indexObservationTasks: [Task<Void, Never>] = []
+    private var indexObservationTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    #if DEBUG
+        private(set) var indexObservationStarts = 0
+    #endif
     private(set) var census = AgentSessionLinkSubagentCensus()
     let changed = PassthroughSubject<Set<UUID>, Never>()
 
@@ -131,7 +128,7 @@ final class AgentSessionLinkCensusStore {
 
     deinit {
         bindings?.cancel()
-        indexObservationTasks.forEach { $0.cancel() }
+        indexObservationTasks.values.forEach { $0.cancel() }
     }
 
     func acceptTabs(_ claims: [DomainProtectedAgentIdentity], revision: UInt64) {
@@ -174,49 +171,28 @@ final class AgentSessionLinkCensusStore {
         var titles: [UUID: String] = [:]
         if reconcile {
             subscriptions.removeAll()
-            indexObservationTasks.forEach { $0.cancel() }
-            indexObservationTasks.removeAll()
         }
         var activeIndexIDs: Set<ObjectIdentifier> = []
         for host in runtime.retainedExecutionHosts {
             guard let activation = host.workspaceActivation, activation.key.owner.workspaceID == workspaceID, activation.isCurrent else { continue }
             let index = activation.activations
             let indexID = ObjectIdentifier(index)
-            activeIndexIDs.insert(indexID)
-            let needsObserve = reconcile
-            let workspaceID = workspaceID
-            let task = Task { [weak self, weak index] in
-                guard let index else { return }
-                let snapshot = await MainActor.run { () -> IndexSnapshot in
-                    let isReady = index.sessionListCacheReadyOwner?.workspaceID == workspaceID && index.ownerValidatedSessionListCacheReady
-                    let indexEntries = index.sessionIndexOwner?.workspaceID == workspaceID ? index.ownerValidatedSessionIndex : [:]
-                    return IndexSnapshot(ready: isReady, entries: indexEntries)
+            if activeIndexIDs.insert(indexID).inserted {
+                if indexObservationTasks[indexID] == nil { observeIndex(index, id: indexID) }
+                let snapshot = index.w25_snapshot()
+                if snapshot.readyOwner?.workspaceID == workspaceID, snapshot.ownerValidatedSessionListCacheReady { ready = true }
+                if snapshot.owner?.workspaceID == workspaceID {
+                    entries.merge(snapshot.ownerValidatedSessionIndex) { $0.savedAt > $1.savedAt ? $0 : $1 }
                 }
-                self?.applyCachedIndexSnapshot(snapshot, for: indexID)
-                if needsObserve, let store = self {
-                    let tokenIDs = await MainActor.run { [weak store] () -> [UUID] in
-                        let first = index.$sessionIndex.dropFirst().sink { [weak store] _ in
-                            Task { @AgentSessionActor [weak store] in store?.rebuild() }
-                        }
-                        let second = index.$sessionListCacheReady.removeDuplicates().dropFirst().sink { [weak store] _ in
-                            Task { @AgentSessionActor [weak store] in store?.rebuild() }
-                        }
-                        return [W25MainActorCancellables.retain(first), W25MainActorCancellables.retain(second)]
-                    }
-                    store.storeMainIndexSubscriptionTokens(tokenIDs)
-                }
-            }
-            indexObservationTasks.append(task)
-            if let snapshot = cachedIndexSnapshots[indexID] {
-                if snapshot.ready { ready = true }
-                entries.merge(snapshot.entries) { $0.savedAt > $1.savedAt ? $0 : $1 }
             }
             for session in host.scope.sessions.values {
                 guard let id = session.activeAgentSessionID else { continue }
                 titles[id] = activation.oversightTitle(tabID: session.tabID, sessionID: id)
             }
         }
-        cachedIndexSnapshots = cachedIndexSnapshots.filter { activeIndexIDs.contains($0.key) }
+        for id in indexObservationTasks.keys where !activeIndexIDs.contains(id) {
+            indexObservationTasks.removeValue(forKey: id)?.cancel()
+        }
         if reconcile {
             for session in sessions {
                 session.parentSessionIDDidChangeSignal
@@ -257,22 +233,17 @@ final class AgentSessionLinkCensusStore {
         changed.send([parent])
     }
 
-    private func applyCachedIndexSnapshot(_ snapshot: IndexSnapshot, for indexID: ObjectIdentifier) {
-        cachedIndexSnapshots[indexID] = snapshot
-        rebuild()
-    }
-
-    private func storeMainIndexSubscriptionTokens(_ tokenIDs: [UUID]) {
-        for tokenID in tokenIDs {
-            AnyCancellable { W25MainActorCancellables.cancel(tokenID) }.store(in: &subscriptions)
-        }
-    }
-
-    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
-        publisher.dropFirst().sink { [weak self] _ in
-            Task { [weak self] in
+    // A rebuild consumes snapshots. Only an index publication can request another read.
+    private func observeIndex(_ index: AgentWorkspaceSessionIndexStore, id: ObjectIdentifier) {
+        #if DEBUG
+            indexObservationStarts += 1
+        #endif
+        indexObservationTasks[id] = Task { [weak self, weak index] in
+            guard !Task.isCancelled, let changes = await index?.observeSnapshotChanges() else { return }
+            for await _ in changes {
+                guard !Task.isCancelled else { return }
                 self?.rebuild()
             }
-        }.store(in: &subscriptions)
+        }
     }
 }

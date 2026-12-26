@@ -11699,6 +11699,11 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 WindowStatesManager.shared.attachAgentSessionLinkBridge()
             }
             try await observerFixture.installCarriers()
+            if placement == "historical" {
+                // Publish the visible sibling in the same save as the carrier. The saved
+                // target belongs in the index but must never own the visible tab.
+                targetFixture.carriers?.composeTabs[0].activeAgentSessionID = UUID()
+            }
             try await targetFixture.installCarriers()
             let observerVM = observerFixture.window.agentModeViewModel
             await observerVM.test_ensureRuntimeBootstrapped()
@@ -11746,12 +11751,20 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let keys = KeyManager()
             let targetSettings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
             targetSettings.isClaudeCodeConnected = true
+            // The fake peer installs its exact receipt directly. Keep listener lifetime
+            // independent of the shared server lease unless a real socket is under test.
+            let targetTransport = realCatalog ? nil : MCPService(
+                controller: ServerController(), hostBootstrapOperation: {},
+                controllerStartOperation: {}, controllerFullShutdownOperation: {}
+            )
+            addTeardownBlock { await targetTransport?.fullShutdown() }
             manager.test_savedHostProviderEnvironments[targetID] = .init(
                 resources: .live(), settings: targetSettings,
                 claudeControllerFactory: { _, _, _, _ in
                     flowState.providerStarts += 1
                     return controller
-                }
+                },
+                mcpTransport: targetTransport
             )
             addTeardownBlock { @MainActor in
                 manager.test_savedHostProviderEnvironments.removeValue(forKey: targetID)
@@ -11817,7 +11830,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             // Workspace activation can materialize the selected row. Remove only this disposable
             // runtime to reproduce the never-visited saved carrier, not a fake live endpoint.
             targetVM.test_removeSession(tabID: targetTab.id)
-            await targetVM.test_runtimeHost.w25_removeSession(tabID: targetTab.id)
+            await targetVM.w25_sessionMutationTailTask?.value
             if placement == "stashed" {
                 // Exercise the real mutation owner rather than racing a caller-local stash
                 // replacement against the domain workspace projection's save preparation.
@@ -11826,15 +11839,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 XCTAssertTrue(stashedWorkspace.stashedTabs.contains { $0.tab.id == targetTab.id })
                 targetFixture.carriers = stashedWorkspace
                 targetVM.test_removeSession(tabID: targetTab.id)
-                await targetVM.test_runtimeHost.w25_removeSession(tabID: targetTab.id)
+                await targetVM.w25_sessionMutationTailTask?.value
             } else if placement == "historical" {
-                var placed = workspace
-                placed.composeTabs[0].activeAgentSessionID = UUID()
-                targetFixture.carriers = placed
-                try await targetFixture.installCarriers()
-                _ = try await targetFixture.persistActiveCarriers()
-                targetVM.test_removeSession(tabID: targetTab.id)
-                await targetVM.test_runtimeHost.w25_removeSession(tabID: targetTab.id)
+                XCTAssertNotEqual(targetTab.activeAgentSessionID, targetID)
             } else if placement == "inactive" {
                 let created = try targetFixture.window.workspaceManager.createPersistentWorkspace(name: "Unrelated visible workspace", repoPaths: [])
                 let other = try await created.publishedWorkspace()
@@ -11995,7 +12002,13 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     presentedTabID: endpoint.tabID, presentedSessionID: requesterID
                 ).get()
             }
-            addTeardownBlock { @AgentSessionActor in _ = bridge.delegationScopes.revoke(scopeID: granted.id) }
+            addTeardownBlock { @AgentSessionActor in
+                _ = bridge.delegationScopes.revoke(scopeID: granted.id)
+                // A thrown assertion can skip the normal synthetic terminal events.
+                // Release both event readers before the host drains join the runs.
+                await controller.completeLastTurn(status: .cancelled)
+                await observerController.completeLastTurn(status: .cancelled)
+            }
             if duringRun == "revoke-after-delivery" {
                 try await AsyncTestWait.waitUntil("accepted delivery reports revoked authority", timeout: 15) {
                     await AgentSessionActor.run { flowState.decisions.contains { $0.contains("delivery_accepted_scope_revoked") } }
@@ -12015,15 +12028,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             try await AsyncTestWait.waitUntil("one approval automatically prepares, links and dispatches", timeout: 15) {
                 await AgentSessionActor.run {
-                    flowState.decisions.contains {
-                        $0.contains("task_delivered")
-                            || $0.contains("refused")
-                            || $0.contains("failed")
-                            || $0.contains("not_dispatched")
-                            || $0.contains("caller_changed")
-                            || $0.contains("scope_revoked")
-                            || $0.contains("continuation_cancelled")
-                    }
+                    bridge.delegationScopes.overseeInitialOutcome(requestID: requestID) != nil
                 }
             }
             let delivered = await AgentSessionActor.run { flowState.decisions.contains { $0.contains("task_delivered") } }

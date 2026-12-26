@@ -241,11 +241,19 @@ extension AgentModeViewModel {
         let host = runtimeHost
         let previousIntake = Self.attachmentIntakeTail
         let store = attachmentStore
+        // Protect the tab immediately, including the gap before the runtime acquires its hold.
+        let original = sessions[tabID]
+        pendingFileIntakesByTabID[tabID, default: 0] += 1
         let intake = Task { [weak self] in
-            if preparedFence == nil, let self, runtimeHost === host {
+            defer {
+                if let self, let count = pendingFileIntakesByTabID[tabID] {
+                    pendingFileIntakesByTabID[tabID] = count > 1 ? count - 1 : nil
+                }
+            }
+            if original == nil, preparedFence == nil, let self, runtimeHost === host {
                 _ = await session(for: tabID)
             }
-            guard let hold = await host.w25AcquireAttachmentIntakeHold(tabID: tabID, preparedFence: preparedFence) else {
+            guard let hold = await host.w25AcquireAttachmentIntakeHold(tabID: tabID, original: original, preparedFence: preparedFence) else {
                 completion?(false)
                 return
             }

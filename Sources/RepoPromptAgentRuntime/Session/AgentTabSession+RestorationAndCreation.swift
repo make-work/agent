@@ -370,7 +370,7 @@ package extension AgentTabSession {
 }
 
 /// A captured creation owner. Construction stays with allocation consumption or an exact ready retry.
-package struct AgentSessionCreationHandle: Equatable {
+package struct AgentSessionCreationHandle: Equatable, Sendable {
     package let workspaceID: UUID
     package let session: AgentTabSession
     package let bindingToken: AgentSessionRestorationBindingToken

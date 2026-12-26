@@ -1635,7 +1635,11 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25ClosedBindingTabIDsSync(previous: [UUID: AgentTabSession]) -> [UUID] {
-        previous.filter { tabID, session in scope.sessions[tabID] == nil && session.activeAgentSessionID != nil }.map(\.key)
+        previous.compactMap { tabID, session in
+            guard session.activeAgentSessionID != nil else { return nil }
+            guard let current = scope.sessions[tabID] else { return tabID }
+            return current === session && scope.isPendingRemoval(session) ? tabID : nil
+        }
     }
 
     func w25NotifyBindingEndedSync(tabIDs: [UUID]) {

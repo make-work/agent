@@ -242,7 +242,14 @@ extension AgentModeViewModel {
                 ))
             }
         #endif
+        let nextScope = snapshot.isInstalledInScope
+            ? transcriptPresentationScope(for: snapshot.transcriptFacts)
+            : nil
         guard contentChanged || performanceChanged || forceRevision else {
+            if activeTranscriptPresentationScope != nextScope {
+                activeTranscriptPresentationScope = nextScope
+                if !isActiveUISyncSuppressed { syncTranscriptUIState() }
+            }
             return false
         }
         var performanceSnapshot = candidateSnapshot.performanceSnapshot
@@ -258,9 +265,7 @@ extension AgentModeViewModel {
             ? currentSnapshot.revision &+ 1
             : currentSnapshot.revision
         ui.statusPills.cacheBindingsSnapshot(snapshot)
-        activeTranscriptPresentationScope = snapshot.isInstalledInScope
-            ? transcriptPresentationScope(for: snapshot.transcriptFacts)
-            : nil
+        activeTranscriptPresentationScope = nextScope
         activeTranscriptPresentation = AgentTranscriptPresentationSnapshot(
             tabID: candidateSnapshot.tabID,
             revision: nextRevision,
@@ -426,42 +431,34 @@ extension AgentModeViewModel {
 
     func setCompressedHistoryVisibility(tabID: UUID, isRevealed: Bool) {
         guard sessions[tabID] != nil else { return }
+        Task { [weak self] in await self?.setCompressedHistoryVisibilityAsync(tabID: tabID, isRevealed: isRevealed) }
+    }
+
+    func setCompressedHistoryVisibilityAsync(tabID: UUID, isRevealed: Bool) async {
+        guard sessions[tabID] != nil else { return }
         let host = runtimeHost
-        let revision = activeTranscriptPresentation.revision
-        let restorationStore = transcriptRestoration
-        Task { [weak self] in
-            guard let snapshot = await host.w25SetCompressedHistoryVisibility(
-                tabID: tabID,
-                isRevealed: isRevealed,
-                revision: revision,
-                restorationStore: restorationStore
-            ),
-                let self,
-                ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
-                w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
-            else { return }
-            _ = publishTranscriptPresentation(from: snapshot)
-        }
+        guard let snapshot = await host.w25SetCompressedHistoryVisibility(
+            tabID: tabID, isRevealed: isRevealed, revision: activeTranscriptPresentation.revision, restorationStore: transcriptRestoration
+        ), ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
+            w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
+        else { return }
+        _ = publishTranscriptPresentation(from: snapshot)
     }
 
     func setTranscriptWindowExpanded(tabID: UUID, isExpanded: Bool) {
         guard sessions[tabID] != nil else { return }
+        Task { [weak self] in await self?.setTranscriptWindowExpandedAsync(tabID: tabID, isExpanded: isExpanded) }
+    }
+
+    func setTranscriptWindowExpandedAsync(tabID: UUID, isExpanded: Bool) async {
+        guard sessions[tabID] != nil else { return }
         let host = runtimeHost
-        let revision = activeTranscriptPresentation.revision
-        let restorationStore = transcriptRestoration
-        Task { [weak self] in
-            guard let snapshot = await host.w25SetTranscriptWindowExpanded(
-                tabID: tabID,
-                isExpanded: isExpanded,
-                revision: revision,
-                restorationStore: restorationStore
-            ),
-                let self,
-                ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
-                w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
-            else { return }
-            _ = publishTranscriptPresentation(from: snapshot)
-        }
+        guard let snapshot = await host.w25SetTranscriptWindowExpanded(
+            tabID: tabID, isExpanded: isExpanded, revision: activeTranscriptPresentation.revision, restorationStore: transcriptRestoration
+        ), ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
+            w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
+        else { return }
+        _ = publishTranscriptPresentation(from: snapshot)
     }
 
     private func syncActiveTranscriptFollowBindings(
@@ -664,9 +661,20 @@ extension AgentModeViewModel {
     }
 
     func applySessionToBindings(_ session: TabSession) {
-        Task { [weak self] in
-            await self?.applySessionToBindingsAsync(session)
+        if let tabID = w25TabID(for: session),
+           let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session),
+           let mirror = session.liveProjectionMirror(),
+           cached.persistentSessionBindingIdentity == mirror.persistentBinding,
+           cached.bindingTransitionGeneration == mirror.bindingTransitionGeneration,
+           cached.bindingTransitionInProgress == mirror.bindingTransitionInProgress,
+           cached.hasLoadedPersistedState == mirror.hasLoadedPersistedState,
+           cached.transcriptFacts.qualifiedRestorationReadiness == mirror.restorationReadiness,
+           cached.sourceItemsRevision == mirror.sourceItemsRevision
+        {
+            w25ApplyBindingsSnapshot(cached)
         }
+        Task { [weak self] in await self?.applySessionToBindingsAsync(session) }
     }
 
     func applySessionToBindingsAsync(_ session: TabSession) async {

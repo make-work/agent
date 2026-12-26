@@ -526,12 +526,17 @@ extension AgentModeViewModel {
             sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
         }
 
+        func test_drainPendingPresentationCallbacks() {
+            runtimeHost.w25_drainPendingPresentationCallbacks()
+        }
+
         func test_flushPendingUIRefresh() {
             flushPendingUIRefresh()
         }
 
         func test_pendingUIRefreshScopes(for tabID: UUID) -> Set<UIRefreshScope> {
-            pendingUIRefreshScopesByTabID[tabID] ?? []
+            runtimeHost.w25_drainPendingPresentationCallbacks()
+            return pendingUIRefreshScopesByTabID[tabID] ?? []
         }
 
         func test_drainScheduledDerivedTranscriptRefresh(tabID: UUID) async {

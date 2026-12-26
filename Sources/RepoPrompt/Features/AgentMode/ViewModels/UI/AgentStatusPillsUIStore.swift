@@ -19,6 +19,8 @@ struct AgentW25TranscriptSessionFacts {
     let hasLoadedPersistedState: Bool
     let bindingTransitionInProgress: Bool
     let sourceItemsRevision: Int
+    let isItemsEmpty: Bool
+    let isArchivedBlocksEmpty: Bool
     let archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot
     let qualifiedRestorationReadiness: AgentSessionRestorationReadiness
     let localConversationOrigin: AgentTabSession.LocalConversationOrigin?

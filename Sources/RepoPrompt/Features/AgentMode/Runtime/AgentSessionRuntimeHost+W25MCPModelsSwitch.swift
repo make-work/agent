@@ -665,7 +665,9 @@ extension AgentSessionRuntimeHost {
         }
         scope.installDetachedNotificationSink(routeID: routeID)
         let candidates = scope.sessions.values.filter { session in
-            previousSessionObjectIDs[session.tabID] != ObjectIdentifier(session)
+            let identity = ObjectIdentifier(session)
+            return previousSessionObjectIDs[session.tabID] != identity
+                || w25Aux.runPresentationAttachments[identity] == nil
         }
         for session in candidates {
             changedTabIDs.insert(session.tabID)

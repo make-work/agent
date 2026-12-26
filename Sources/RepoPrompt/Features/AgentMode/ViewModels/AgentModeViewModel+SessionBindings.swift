@@ -91,7 +91,7 @@ extension AgentModeViewModel {
         pendingTabIDForLoad = nil
 
         let hasUnshownDraft = w25_tabSessionSnapshotsByTabID[tabID]?.hasUnshownDraftText == true
-            || (workspaceManager?.activeWorkspaceID.map { AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: $0) } ?? false)
+            || (workspaceManager?.activeWorkspaceID.map { runtimeHost.w25CurrentUnsentTextStore.hasRecordedInput(for: tabID, in: $0) } ?? false)
         if let existingSession = sessions[tabID] {
             let isAlreadyLoaded = w25_liveTabSnapshot(for: tabID, session: existingSession)?.hasLoadedPersistedState == true
             if isAlreadyLoaded {
@@ -724,6 +724,7 @@ extension AgentModeViewModel {
         sessionID: UUID?,
         tabID: UUID,
         explicitSession: TabSession? = nil,
+        expectedMembership: AgentSessionRuntimeStore.Membership? = nil,
         mutationTarget: PersistentSessionBindingMutationTarget,
         invalidateAsyncWork: Bool,
         freshCreationWorkspaceID: UUID? = nil,
@@ -745,6 +746,7 @@ extension AgentModeViewModel {
         let result = await runtimeHost.w25_installPersistentSessionBinding(
             tabID: tabID,
             explicitSession: explicitSession,
+            expectedMembership: expectedMembership,
             sessionID: sessionID,
             compareAndSetWorkspaceID: compareAndSetWorkspaceID,
             invalidateAsyncWork: invalidateAsyncWork,
@@ -779,7 +781,7 @@ extension AgentModeViewModel {
         if let snapshot = result.snapshot {
             w25_applyTabSessionSnapshot(snapshot)
         }
-        if result.binding != nil || sessionID == nil {
+        if result.binding != nil || (sessionID == nil && freshCreationWorkspaceID == nil && freshCreation == nil) {
             if sessions[tabID] != nil || w25_tabSessionSnapshotsByTabID[tabID] != nil {
                 transcriptRestoration.invalidateBinding(for: tabID)
                 if !isActiveUISyncSuppressed {
@@ -1524,7 +1526,7 @@ extension AgentModeViewModel {
         if let admittedAttempt {
             guard loadStart.captureSucceeded, let commitToken = hydrationToken else {
                 if !loadStart.isRetiring {
-                    settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                    await settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
                 }
                 return
             }
@@ -1533,7 +1535,7 @@ extension AgentModeViewModel {
                 transition: commitToken.transition
             ) else {
                 if !loadStart.isRetiring {
-                    settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                    await settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
                 }
                 return
             }
@@ -1546,7 +1548,7 @@ extension AgentModeViewModel {
                           transition: hydrationToken.transition
                       )
                 else {
-                    settleUnstartedPersistedLoadFailure(
+                    await settleUnstartedPersistedLoadFailure(
                         for: session,
                         commitToken: hydrationToken,
                         startRevision: startRevision
@@ -1638,7 +1640,7 @@ extension AgentModeViewModel {
             readyContinuation.finish()
             persistedLoadTask.cancel()
             if let admittedAttempt, !loadStart.isRetiring {
-                settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                await settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
             }
             #if DEBUG
                 logLoadTask(outcome: "skipped")

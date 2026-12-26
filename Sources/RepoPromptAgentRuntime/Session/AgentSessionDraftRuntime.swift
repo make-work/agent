@@ -234,7 +234,11 @@ package final class AgentSessionDraftRuntime {
 
     // MARK: - Unsent text
 
-    package var unsentTextStore = AgentUnsentTextStore.shared
+    package var unsentTextStore = AgentUnsentTextStore.shared {
+        didSet {
+            scope?.noteUnsentTextStoreChanged(unsentTextStore)
+        }
+    }
     private var workspaceID: UUID?
     private var isReturning = false
     private var workflow: @Sendable (String) -> AgentWorkflowDefinition? = { _ in nil }

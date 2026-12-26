@@ -474,7 +474,7 @@ extension AgentModeViewModel {
         {
             return "source_session_identity_mismatch"
         }
-        if snapshot?.operationAdmissionFailureMessage != nil {
+        if snapshot?.restorationAdmissionFailureMessage != nil {
             return "restoration_unavailable"
         }
         if validateSubmissionToken, snapshot?.composerSubmissionToken != target.expectedSubmissionToken {

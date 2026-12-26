@@ -308,7 +308,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
-        w25_cachedProviderSwitchMutation
+        runtimeHost.w25_cachedProviderSwitchMutation()
     }
 
     @Published var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
@@ -1340,14 +1340,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         lastKnownWorkspaceSnapshot?.id
     }
 
-    var tabDraftText: [UUID: AgentQueuedDraft] = [:] {
-        didSet {
-            let next = tabDraftText
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setPendingTabDrafts(next)
-            }
-        }
-    }
+    var pendingFileIntakesByTabID: [UUID: Int] = [:]
+    // Workspace retry fallback only. The host consumes its own pending draft first, including
+    // imports completed since teardown handed this window its copy.
+    var tabDraftText: [UUID: AgentQueuedDraft] = [:]
 
     var draftRestorationLedger = AgentComposerDraftRestorationLedger() {
         didSet {
@@ -1874,10 +1870,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     var w25_sessionDirectory = AgentSessionDirectory()
     var w25_runtimeScopeID: UUID?
-    var w25_hasCanonicalWorkspaceActivation = false
+    weak var w25_workspaceActivation: AgentSessionHostWorkspaceActivation?
+    var w25_hasCanonicalWorkspaceActivation: Bool { w25_workspaceActivation != nil }
     var w25_isHostPreservable = false
     var w25_hostIsRetiring = false
-    var w25_cachedProviderSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
     var w25_saveInFlightSessionIDs: Set<UUID> = []
     var w25_activeUISyncSuppressionDepth: Int = 0
     var w25_tabSessionSnapshotsByTabID: [UUID: W25TabSessionSnapshot] = [:]
@@ -1887,7 +1883,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var w25_activeWorktreeMergeConflictByTabID: [UUID: AgentSessionWorktreeMergeOperation] = [:]
     var w25_pendingUserTurnStateByTabID: [UUID: PendingUserTurnState] = [:]
     static var w25_pendingUserTurnStateByObjectID: [ObjectIdentifier: PendingUserTurnState] = [:]
-    var w25_hostContextWritesByTabID: [UUID: AgentSessionLifecycleAuthority.HostContextWrites] = [:]
     let w25_lifecycleReconciler = MainActorLifecycleProjectionReconciler()
     var w25_outstandingProvisionalTargetsCache: [UUID: MCPSessionTarget] = [:]
     var w25_initialBootstrapTask: Task<Void, Never>?
