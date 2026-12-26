@@ -2413,12 +2413,6 @@ import XCTest
                         writer.session.installRunID(runID)
                         writer.session.runState = .running
                     }
-                    addTeardownBlock {
-                        await AgentSessionActor.run {
-                            _ = writer.session.clearRunID(ifCurrent: runID)
-                            writer.session.runState = .completed
-                        }
-                    }
 
                     let runningRoute = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: carrier.id, sessionID: runningID)
                     let running = await window.routeToAgentSession(runningRoute, validatedWorkspace: active, canReadRunningTranscript: true)
@@ -2432,6 +2426,11 @@ import XCTest
                             writer.isCurrent,
                             writer.scope.presentation.hasPresenter(for: writer.session)
                         )
+                    }
+                    // The fixture joins the host before test teardown runs.
+                    await AgentSessionActor.run {
+                        _ = writer.session.clearRunID(ifCurrent: runID)
+                        writer.session.runState = .completed
                     }
                     XCTAssertEqual(idleAfterRun, idleID)
                     XCTAssertEqual(writerRunID, runID)

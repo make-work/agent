@@ -478,8 +478,9 @@ extension AgentSessionRuntimeHost {
         let release: AsyncStream<Void>.Continuation
     }
 
-    func w25AcquireAttachmentIntakeHold(tabID: UUID, preparedFence: W25AttachmentIntakeFence?) -> W25AttachmentIntakeHold? {
-        guard let session = scope.sessions[tabID] else { return nil }
+    func w25AcquireAttachmentIntakeHold(tabID: UUID, original: AgentTabSession?, preparedFence: W25AttachmentIntakeFence?) -> W25AttachmentIntakeHold? {
+        guard let session = original ?? scope.sessions[tabID],
+              scope.sessions[tabID] === session || scope.drafts.isLeaving(session) else { return nil }
         let fence = w25AttachmentFence(session)
         if let preparedFence,
            (preparedFence.identity != fence.identity || preparedFence.binding != fence.binding || preparedFence.generation != fence.generation) {

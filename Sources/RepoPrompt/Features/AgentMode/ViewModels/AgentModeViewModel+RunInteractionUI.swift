@@ -29,18 +29,19 @@ extension AgentModeViewModel {
         sessionSnapshot: AgentRunInteractionSessionSnapshot?
     ) -> AgentRunInteractionUISnapshot {
         let tabID = currentTabID
+        let live = tabID.flatMap { sessions[$0]?.liveProjectionMirror() }
         return AgentRunInteractionUISnapshot(
             currentTabID: tabID,
             runState: runState,
             runningStatusText: runningStatusText,
             activeAgentRunStartedAt: activeAgentRunStartedAt,
             waitingPrompt: waitingPrompt,
-            pendingAskUser: pendingAskUser(for: tabID),
-            pendingUserInputRequest: pendingUserInputRequest(for: tabID),
+            pendingAskUser: live.map(\.pendingAskUser) ?? pendingAskUser(for: tabID),
+            pendingUserInputRequest: live.map(\.pendingUserInputRequest) ?? pendingUserInputRequest(for: tabID),
             pendingApproval: pendingApproval(for: tabID),
             pendingCodexHookReview: pendingCodexHookReview(for: tabID),
             pendingPermissionsRequest: pendingPermissionsRequest(for: tabID),
-            pendingMCPElicitationRequest: pendingMCPElicitationRequest(for: tabID),
+            pendingMCPElicitationRequest: live.map(\.pendingMCPElicitationRequest) ?? pendingMCPElicitationRequest(for: tabID),
             pendingApplyEditsReview: pendingApplyEditsReview(for: tabID),
             pendingWorktreeMergeReview: pendingWorktreeMergeReview(for: tabID),
             activeWorktreeMergeConflict: activeWorktreeMergeConflictOperation(for: tabID),
@@ -52,14 +53,6 @@ extension AgentModeViewModel {
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw
         )
-    }
-
-    /// Whether activating `tabID` should focus its pending question instead of the composer.
-    func hasPendingQuestionForFocus(tabID: UUID) -> Bool {
-        let snapshot = makeRunInteractionUISnapshot()
-        guard snapshot.currentTabID == tabID else { return false }
-        if snapshot.pendingQuestionFocusKey != nil { return true }
-        return sessions[tabID]?.liveProjectionMirror()?.hasPendingQuestionForFocus == true
     }
 
     func syncRunInteractionUIState() {

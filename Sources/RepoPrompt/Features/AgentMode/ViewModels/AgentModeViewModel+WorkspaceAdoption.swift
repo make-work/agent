@@ -1443,6 +1443,7 @@ extension AgentModeViewModel {
     func removeRuntimeSession(tabID: UUID) {
         let host = runtimeHost
         let scopeID = w25_runtimeScopeID ?? host.scope.id
+        let original = sessions[tabID]
         host.w25_removeCachedTabSync(tabID: tabID)
         ui.transcript.clearObservedRestorationRecoveryNotice(for: tabID)
         applyRuntimeSessionMutation(removing: { $0 == tabID }) {
@@ -1463,7 +1464,7 @@ extension AgentModeViewModel {
         let prior = w25_sessionMutationTailTask
         w25_sessionMutationTailTask = Task { [weak host] in
             await prior?.value
-            await host?.w25_removeSession(tabID: tabID)
+            await host?.w25_removeSession(tabID: tabID, matching: original)
         }
     }
 
@@ -1562,7 +1563,7 @@ extension AgentModeViewModel {
         w25_sessionDirectory = snapshot.directory
         w25_runtimeScopeID = snapshot.scopeID
         w25_cachedSkillCatalog = snapshot.skillCatalog
-        w25_hasCanonicalWorkspaceActivation = snapshot.hasWorkspaceActivation
+        w25_workspaceActivation = snapshot.workspaceActivation
         w25_isHostPreservable = snapshot.isPreservable
         w25_hostIsRetiring = snapshot.isRetiring
         w25_saveInFlightSessionIDs = snapshot.saveInFlightSessionIDs

@@ -226,7 +226,7 @@ struct W25HostBootstrapSnapshot {
     let scopeID: UUID
     let routeID: Int
     let skillCatalog: AgentSkillCatalog
-    let hasWorkspaceActivation: Bool
+    let workspaceActivation: AgentSessionHostWorkspaceActivation?
     let isRetiring: Bool
     let isPreservable: Bool
     let saveInFlightSessionIDs: Set<UUID>

@@ -399,6 +399,24 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         ownerSnapshotLock.withLock { $0.owner }
     }
 
+    private var snapshotObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    func observeSnapshotChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        signal.onTermination = { [weak self] _ in
+            Task { await self?.removeSnapshotObserver(id) }
+        }
+        snapshotObservers[id] = signal
+        // Include any change between the consumer's first snapshot and registration.
+        signal.yield(())
+        return changes
+    }
+
+    private func removeSnapshotObserver(_ id: UUID) {
+        snapshotObservers[id] = nil
+    }
+
     private func syncOffMainSnapshot() {
         let current = sessionIndexOwner
         let isCurrent = current.map { isOwnerCurrent($0) } ?? false
@@ -413,6 +431,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             isOwnerCurrent: isCurrent
         )
         ownerSnapshotLock.withLock { $0 = snapshot }
+        for observer in snapshotObservers.values { observer.yield(()) }
     }
 
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
@@ -449,6 +468,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private var sidebarRestoreDeadlineTask: Task<Void, Never>?
 
     deinit {
+        for observer in snapshotObservers.values { observer.finish() }
         sidebarRestoreDeadlineTask?.cancel()
     }
 

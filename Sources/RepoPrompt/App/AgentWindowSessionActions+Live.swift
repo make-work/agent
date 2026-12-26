@@ -191,8 +191,15 @@ enum AgentSharedSessionRouter {
             }
         }
         if canReadRunningTranscript, route.interactionID == nil,
-           vm.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace)
+           vm.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace),
+           let transcript = vm.ui.runningSessionTranscript.transcript
         {
+            await transcript.awaitInitialRefreshIfNeeded()
+            guard vm.ui.runningSessionTranscript.transcript === transcript else { return .tabUnavailable }
+            guard !Task.isCancelled, canNavigate(), transcript.snapshot != nil else {
+                vm.ui.runningSessionTranscript.transcript = nil
+                return .tabUnavailable
+            }
             window.focusWindowIfPossible()
             return .routed
         }

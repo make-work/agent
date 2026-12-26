@@ -61,7 +61,7 @@ extension AgentModeViewModel {
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard endpoint.windowID == windowID,
+        guard endpoint.windowID == runtimeHost.route.identity.routeID,
               let candidate = agentSessionLinkCandidate(
                   workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
                   sessionID: endpoint.sessionID, isWindowClosing: false,
@@ -199,7 +199,7 @@ extension AgentModeViewModel {
             nil
         }
         return AgentSessionLinkEndpointCandidate(
-            windowID: windowID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
+            windowID: runtimeHost.route.identity.routeID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
             persistentBindingGeneration: identity.persistentBindingGeneration,
             bindingTransitionGeneration: identity.bindingTransitionGeneration,
             isTopLevel: snapshot.parentSessionID == nil, hasLoadedPersistedState: snapshot.hasLoadedPersistedState,
@@ -1058,11 +1058,13 @@ extension AgentModeViewModel {
     /// Oversee projections.
     func notifyAgentSessionLinkBindingsChanged(previous: [UUID: TabSession]) {
         agentSessionLinkPruneProjections()
-        Task { [runtimeHost] in
-            let closedTabIDs = await runtimeHost.w25ClosedBindingTabIDsSync(previous: previous)
+        let removed = previous.filter { sessions[$0.key] == nil }
+        guard !removed.isEmpty else { return }
+        Task { @AgentSessionActor [runtimeHost] in
+            let closedTabIDs = runtimeHost.w25ClosedBindingTabIDsSync(previous: removed)
             guard !closedTabIDs.isEmpty else { return }
-            await AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
-            await runtimeHost.w25NotifyBindingEndedSync(tabIDs: closedTabIDs)
+            AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+            runtimeHost.w25NotifyBindingEndedSync(tabIDs: closedTabIDs)
         }
     }
 

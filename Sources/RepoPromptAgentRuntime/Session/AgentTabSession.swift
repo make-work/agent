@@ -300,7 +300,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let archivedTranscriptSnapshotRevision: UInt64
         package let quietDisplayCacheInvalidationRevision: UInt64
         package let occupancyRevision: UInt64
-        package let hasPendingQuestionForFocus: Bool
+        package let pendingAskUser: AgentAskUserPendingState?
+        package let pendingUserInputRequest: AgentRequestUserInputRequest?
+        package let pendingMCPElicitationRequest: AgentMCPElicitationRequest?
 
         package func isLaneEffectivelySelected(targetSessionID: UUID) -> Bool {
             autoWakeOnUpdates || autoWakeTargetSessionIDs.contains(targetSessionID)
@@ -389,7 +391,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             archivedTranscriptSnapshotRevision: uiState.archivedTranscriptSnapshotRevision,
             quietDisplayCacheInvalidationRevision: uiState.quietDisplayCacheInvalidationRevision,
             occupancyRevision: occupancyRevision,
-            hasPendingQuestionForFocus: pendingAskUser != nil || pendingUserInputRequest != nil || pendingMCPElicitationRequest != nil
+            pendingAskUser: uiPendingAskUser,
+            pendingUserInputRequest: uiPendingUserInputRequest,
+            pendingMCPElicitationRequest: uiPendingMCPElicitationRequest
         )
         liveProjectionMirrorLock.withLock { $0 = mirror }
     }

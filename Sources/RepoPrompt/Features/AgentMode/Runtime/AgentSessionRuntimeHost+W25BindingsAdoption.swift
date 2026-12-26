@@ -573,7 +573,8 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_removeSession(tabID: UUID) async {
+    func w25_removeSession(tabID: UUID, matching original: AgentTabSession? = nil) async {
+        if let original, scope.sessions[tabID] !== original { return }
         scope.removeSession(tabID: tabID)
         _ = w25_notifySessionChanged(tabID: tabID)
     }

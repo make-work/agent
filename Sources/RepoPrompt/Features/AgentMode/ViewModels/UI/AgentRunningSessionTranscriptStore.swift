@@ -20,7 +20,7 @@ extension AgentModeViewModel {
               let sessionID = expectedSessionID ?? tab.activeAgentSessionID,
               !workspace.composeTabs.contains(where: { $0.id != tabID && $0.activeAgentSessionID == sessionID }),
               !stashedTabs.contains(where: { $0.id != tabID && $0.activeAgentSessionID == sessionID }),
-              sessions[tabID] == nil
+              sessions[tabID] == nil || (expectedSessionID != nil && tab.activeAgentSessionID != sessionID)
         else { return false }
         _ = sessionDirectory.flushPendingBatch()
         guard let entry = sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspace.id),
