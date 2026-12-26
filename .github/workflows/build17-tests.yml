@@ -66,7 +66,7 @@ jobs:
                   userdefaults_suite=f'com.repoprompt.ce.test-sandbox.pause.{number}')
               environment['SWIFT_TESTING_ENABLED'] = '0'
               log = out / f'run-{number}.log'
-              samplers, lines, began, next_sample = [], [], None, None
+              samplers, lines, seen, began, next_sample = [], [], 0, None, None
               launched = time.monotonic()
               with log.open('wb') as output:
                   process = subprocess.Popen(command, env=environment, stdout=output, stderr=subprocess.STDOUT)
@@ -74,30 +74,34 @@ jobs:
                   code = process.poll()
                   now = time.monotonic()
                   text = log.read_text(errors='replace').splitlines()
-                  for line in text[len(lines):]:
+                  for line in text[seen:]:
+                      seen += 1
                       lines.append((round(now - (began or now), 3), line[:300]))
                       if began is None and "]' started" in line:
-                          began, next_sample = now, now + 3
+                          began, next_sample = now, now + 0.3
                   ended = any(re.search(r"\]' (passed|failed) \(", line) for _, line in lines)
                   if code is not None or now - launched > 240:
                       break
-                  if os.environ['SAMPLED'] and next_sample and now >= next_sample and not ended:
-                      name = f'run-{number}-at-{now - began:04.1f}s'
+                  # spindump records first and looks symbols up afterwards. sample does it the other way round,
+                  # which takes longer than the pause.
+                  if os.environ['SAMPLED'] and next_sample and now >= next_sample:
+                      next_sample = None
+                      lines.append((round(now - began, 3), 'spindump begins'))
                       samplers.append(subprocess.Popen(
-                          ['sudo', '-n', 'sample', str(process.pid), '2', '-mayDie', '-file', str(out / (name + '.txt'))],
-                          stdout=subprocess.DEVNULL, stderr=(out / (name + '.err')).open('wb')))
-                      next_sample = now + 2.05
+                          ['sudo', '-n', 'spindump', str(process.pid), '25', '10', '-onlyTarget', '-timeline',
+                           '-o', str(out / f'run-{number}.spindump.txt')],
+                          stdout=(out / f'run-{number}.spindump.log').open('wb'), stderr=subprocess.STDOUT))
                   time.sleep(0.02)
               process.kill()
               for sampler in samplers:
                   try:
-                      sampler.wait(120)
+                      sampler.wait(240)
                   except subprocess.TimeoutExpired:
                       pass
               (out / f'run-{number}.json').write_text(json.dumps(lines))
               print(f'run {number}: exit {code}, {len(samplers)} samples')
               for at, line in lines:
-                  if 'Test Case' in line or 'error:' in line:
+                  if 'Test Case' in line or 'error:' in line or 'spindump' in line:
                       print(f'  {at:7.3f} s  {line[:220]}', flush=True)
           subprocess.run(['sudo', '-n', 'chmod', '-R', 'a+rX', str(out)])
           PY
