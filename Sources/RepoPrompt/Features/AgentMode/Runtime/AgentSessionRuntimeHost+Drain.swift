@@ -8,7 +8,9 @@ extension AgentSessionRuntimeHost {
     /// original cancellation producers. The shared shutdown deadline bounds observation, not
     /// producer lifetime. This must never be used for a workspace/presenter switch.
     func beginFinalShutdown() -> AgentSessionHostDrainRuntime {
-        beginCancellationRetirement()
+        // A retiring host no longer records edits, and the last one before Quit may still wait here.
+        w25DrainPendingDraftOps()
+        return beginCancellationRetirement()
     }
 
     /// An explicitly authorized retirement starts the original cancellation and final-save
