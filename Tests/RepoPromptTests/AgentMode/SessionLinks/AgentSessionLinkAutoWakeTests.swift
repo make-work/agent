@@ -2347,6 +2347,25 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(moved, "X more")
         XCTAssertNil(unseen)
 
+        // The user types on while the text is moved, and a message comes back at the same time.
+        await AgentSessionActor.run {
+            host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
+            host.w25MoveDrafts([tabID: "ab"])
+            host.scope.drafts.restore(tabID: tabID, text: "X", message: "", strategy: .prependAlways)
+        }
+        host.w25ReplaceMovedText("ab", with: "abc", tabID: tabID)
+        XCTAssertEqual(host.w25CachedDraftText(for: tabID), "X\nabc", "An editor that loads at once gets the same text")
+        let (once, edited) = await AgentSessionActor.run {
+            host.w25DrainPendingDraftOps()
+            let once = host.scope.drafts.text(for: tabID)
+            // The next edit of an editor that has not seen the message.
+            host.scope.drafts.store(tabID: tabID, text: "abcd")
+            return (once, host.scope.drafts.text(for: tabID))
+        }
+        XCTAssertEqual(once, "X\nabc")
+        XCTAssertEqual(edited, "X\nabcd")
+        await AgentSessionActor.run { host.scope.drafts.store(tabID: tabID, text: "X more", acknowledgingThrough: .max) }
+
         // The user goes on to another workspace while the text is moved: to a chat that kept its host, and to one never
         // opened before. That is not the same as emptying the field.
         let manager = window.workspaceManager

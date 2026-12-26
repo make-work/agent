@@ -432,11 +432,7 @@ extension AgentModeViewModel {
                     let cached = outgoing.w25CachedDraftText(for: tabID)
                     let moved = movedDrafts[tabID] ?? "", typed = cached.isEmpty ? typedDrafts[tabID] ?? "" : cached
                     guard typed != moved else { continue }
-                    let draft = destination.w25CachedDraftState(for: tabID)
-                    storeDraftText(
-                        for: tabID, AgentSessionRuntimeHost.w25ReplacingMovedText(moved, with: typed, in: draft.snapshot.text),
-                        acknowledgingThrough: draft.replacementSequence
-                    )
+                    destination.w25ReplaceMovedText(moved, with: typed, tabID: tabID)
                 }
                 // A copy left behind would come back as a new draft on the next switch.
                 if !tabIDs.isEmpty {

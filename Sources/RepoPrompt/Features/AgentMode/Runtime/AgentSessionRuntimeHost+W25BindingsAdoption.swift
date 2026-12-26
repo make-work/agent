@@ -938,6 +938,21 @@ extension AgentSessionRuntimeHost {
         return String(text.dropLast(moved.count)) + typed
     }
 
+    /// No editor wrote this text, so a message that came back during the move stays unseen, and in the text once.
+    nonisolated func w25ReplaceMovedText(_ moved: String, with typed: String, tabID: UUID) {
+        let current = w25CachedDraftState(for: tabID).snapshot
+        let draft = AgentSessionDraftRuntime.DraftSnapshotPayload(
+            text: Self.w25ReplacingMovedText(moved, with: typed, in: current.text), restorationSequence: current.restorationSequence
+        )
+        w25SetOptimisticDraft(draft, for: tabID)
+        w25EnqueueDraftOp { host in
+            let text = host.scope.drafts.text(for: tabID)
+            host.scope.drafts.write(tabID: tabID, text: Self.w25ReplacingMovedText(moved, with: typed, in: text))
+            host.w25ClearOptimisticDraft(ifMatching: draft, for: tabID)
+            if let session = host.scope.sessions[tabID] { host.w25_refreshSnapshotCache(for: session) }
+        }
+    }
+
     /// The editor adds only the parts it has not seen, so this can repeat an event that did arrive.
     /// The reason is shown once, also if the editor has loaded the text by now. For other tabs it is out of date later.
     func w25UnseenReturn(tabID: UUID) -> AgentComposerDraftRestorationEvent? {
