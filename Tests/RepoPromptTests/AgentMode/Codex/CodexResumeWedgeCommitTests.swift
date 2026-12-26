@@ -4634,13 +4634,13 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
 
     @MainActor var beforeCompatibilityRetry: (@MainActor (String) -> Void)?
 
-    @MainActor func startUserTurnWithPreparedPermissions(
+    @AgentSessionActor func startUserTurnWithPreparedPermissions(
         text: String, attachments: [AgentFileAttachment], model: String?, reasoningEffort: String?, serviceTier: String?,
         retryText: () throws -> String?
     ) async throws -> CodexTurnStartReceipt {
         var accepted = text
-        if let beforeCompatibilityRetry {
-            beforeCompatibilityRetry(text)
+        if let beforeCompatibilityRetry = await beforeCompatibilityRetry {
+            await beforeCompatibilityRetry(text)
             accepted = try retryText() ?? text
         }
         return try await startUserTurn(

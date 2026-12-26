@@ -7049,7 +7049,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         set { lock.withLock { beforeCompatibilityRetryStorage = newValue } }
     }
 
-    @MainActor func startUserTurnWithPreparedPermissions(
+    @AgentSessionActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
@@ -7059,7 +7059,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
     ) async throws -> CodexTurnStartReceipt {
         var accepted = text
         if let beforeCompatibilityRetry {
-            beforeCompatibilityRetry(text)
+            await beforeCompatibilityRetry(text)
             accepted = try retryText() ?? text
         }
         return try await startUserTurn(
