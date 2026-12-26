@@ -640,9 +640,8 @@ extension AgentSessionRuntimeHost {
         sessionID: UUID,
         message: String,
         files: [RemoteAttachmentUploads.File],
-        isTerminating: @escaping @Sendable () async -> Bool,
         authorizeDispatch: @escaping @Sendable () async throws -> Void,
-        ownsWindowCarriers: @escaping @Sendable (UUID) async -> Bool
+        activeWindows: @escaping @MainActor @Sendable () -> [WindowState]?
     ) async throws -> RemoteCommandResponse {
         let session = writer.session
         guard let command = try? writer.admitCommand().get(),
@@ -661,9 +660,10 @@ extension AgentSessionRuntimeHost {
         func revalidate() async throws {
             try Task.checkCancellation()
             try await authorizeDispatch()
-            guard await !isTerminating(),
-                  isTargetCurrent(),
-                  await ownsWindowCarriers(workspaceID)
+            guard let windows = await activeWindows(), isTargetCurrent(),
+                  AgentSessionCarrierResolver.judge(
+                      windows: windows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
+                  ).agrees
             else {
                 throw RemoteAgentControlServiceError.sessionNotFound
             }
@@ -1494,7 +1494,7 @@ extension AgentSessionRuntimeStore {
         )
     }
 
-    func w25ResolveDetachedWriters() async -> [RemoteDetachedCanonicalHostResolver.ResolvedWriter] {
+    func w25ResolveDetachedWriters(windows: [WindowState]) -> [RemoteDetachedCanonicalHostResolver.ResolvedWriter] {
         var candidates: [RemoteDetachedCanonicalHostResolver.ResolvedWriter] = []
         var seen: Set<UUID> = []
         for host in retainedExecutionHosts {
@@ -1518,13 +1518,20 @@ extension AgentSessionRuntimeStore {
                 candidates.append(Self.w25MakeResolvedDetachedWriter(writer: writer, host: host))
             }
         }
-        return candidates
+        guard !windows.isEmpty, !candidates.isEmpty else { return candidates }
+        let census = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: Set(candidates.map(\.sessionID)))
+        guard census.isCurrent() else { return [] }
+        return candidates.filter { candidate in
+            !census.ambiguousSessionIDs.contains(candidate.sessionID)
+                && census.affectedWorkspaceIDs(for: candidate.sessionID).allSatisfy { $0 == candidate.workspaceID }
+        }
     }
 
     func w25ResolveDetachedWriter(
         sessionID: UUID,
-        expectedWorkspaceID: UUID?
-    ) async -> RemoteDetachedCanonicalHostResolver.LookupResult {
+        expectedWorkspaceID: UUID?,
+        windows: [WindowState]
+    ) -> RemoteDetachedCanonicalHostResolver.LookupResult {
         switch resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID) {
         case .conflicting:
             return .conflicting
@@ -1534,6 +1541,9 @@ extension AgentSessionRuntimeStore {
             guard AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
                   let host = writer.scope.executableHost
             else { return .absent }
+            guard AgentSessionCarrierResolver.judge(
+                windows: windows, sessionID: sessionID, workspaceID: writer.identity.workspaceID, includeRuntimeOwners: false
+            ).agrees else { return .conflicting }
             return .found(Self.w25MakeResolvedDetachedWriter(writer: writer, host: host))
         }
     }
