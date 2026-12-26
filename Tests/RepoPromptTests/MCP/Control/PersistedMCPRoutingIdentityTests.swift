@@ -944,6 +944,7 @@ import RepoPromptSettingsCore
             ])
 
             window.workspaceManager.workspaces.append(target)
+            var departing: WindowSessionCaptureCandidate?
             var gapIdentity: (entry: WindowSessionEntry?, record: MCPRoutingState.ClientRecord?)?
             var gapWindowObject: [String: Any]?
             var gapStaleRoute: Int?
@@ -951,6 +952,7 @@ import RepoPromptSettingsCore
             window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { [self] id in
                 guard id == target.id else { return }
                 XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
+                departing = window.sessionCaptureCandidate()
                 gapIdentity = await recordedIdentity(window, connection, clientName: clientName)
                 gapWindowObject = await debugWindowObject(window, connection, clientName: clientName)
                 gapStaleRoute = await manager.debugPreferredWindowIDForTesting(clientName: staleClient, sessionKey: staleKey)
@@ -966,6 +968,21 @@ import RepoPromptSettingsCore
             )
             let gap = try XCTUnwrap(gapIdentity)
             XCTAssertEqual(gap.entry?.workspaceID, outgoing.id, "durable entry retains the last complete identity")
+            // A second window took the outgoing workspace during the assignment gap.
+            let fallback = try XCTUnwrap(departing)
+            var live = try XCTUnwrap(gap.entry)
+            live.lastFocusedAt = nil
+            live.lastFocused = false
+            live.sceneID = UUID()
+            live.workspaceInstanceNumber = outgoingNumber + 1
+            let owner = WindowSessionCaptureCandidate(windowID: window.windowID + 1, entry: live)
+            let candidates = [fallback, owner]
+            let snapshot = WindowSessionSnapshotBuilder.build(candidates: candidates, excludedWindowIDs: [])
+            XCTAssertEqual(snapshot.windows, [live])
+            let restore = WindowRestoreCoordinator(configuration: .init())
+            XCTAssertEqual(restore.interruptedSnapshot(candidates: candidates, excluding: [], tabHosts: [:]).windows, [live])
+            let sole = WindowSessionSnapshotBuilder.build(candidates: candidates, excludedWindowIDs: [owner.windowID])
+            XCTAssertEqual(sole.windows, try [XCTUnwrap(fallback.entry)])
             XCTAssertEqual(gap.entry?.workspaceInstanceNumber, outgoingNumber)
             XCTAssertEqual(gap.entry?.workspaceName, outgoing.name)
             XCTAssertEqual(gap.entry?.primaryRepoPath, outgoing.repoPaths.first)

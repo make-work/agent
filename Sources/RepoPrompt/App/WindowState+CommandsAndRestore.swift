@@ -386,7 +386,7 @@ extension WindowState {
                 retained.lastFocusedAt = manager.lastUserFocusedAt(forWindowID: windowID) ?? retained.lastFocusedAt
                 retained.frame = frameDescriptor ?? retained.frame
                 retained.isMiniaturized = sessionMiniaturized ?? retained.isMiniaturized
-                return WindowSessionCaptureCandidate(windowID: windowID, entry: retained)
+                return WindowSessionCaptureCandidate(windowID: windowID, entry: retained, preservesRestore: isOutgoingSwitchGap)
             }
             let entry = makeLiveSessionEntry(for: workspace)
             lastCoherentSessionEntry = workspace.isEphemeral ? nil : entry

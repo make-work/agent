@@ -119,8 +119,8 @@ struct WindowSessionCaptureCandidate {
     var awaitingTabPlacement = false
     var preservesRestore = false
 
-    /// A retained identity in an empty chooser cannot displace a live presentation,
-    /// even if the chooser remembers a later focus timestamp.
+    /// Retained restore and outgoing switch identities yield to a live presentation,
+    /// even when the retained entry has a later focus timestamp.
     static func surviving(_ candidates: [Self], excluding closed: Set<Int>) -> [Self] {
         let open = candidates.filter { !closed.contains($0.windowID) }
         let liveIDs = Set(open.compactMap { $0.preservesRestore ? nil : $0.entry?.workspaceID })
