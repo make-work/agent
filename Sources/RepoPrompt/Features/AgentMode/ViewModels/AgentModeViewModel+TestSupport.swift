@@ -231,6 +231,7 @@ extension AgentModeViewModel {
             self.workspaceManager = workspaceManager
             installPromptManagerCascadeResolvers(promptManager)
             installAgentSessionLifecycleProjectionAuthority()
+            w25_pushWorkspaceInputs()
         }
 
         func test_setAllowsScheduledDerivedTranscriptRefreshWithoutPromptManager(_ value: Bool) {
@@ -514,6 +515,7 @@ extension AgentModeViewModel {
             sessionIndexStore.setSessionIndex(entries)
             sessionIndexStore.rebuildSessionSortDatesFromIndex()
             sessionIndexStore.setSessionListCacheReadyDirectly(true)
+            w25_pushWorkspaceInputs()
         }
 
         func test_sessionTreeCascadePlan(

@@ -175,6 +175,8 @@ struct W25HostSnapshotCache {
     var unsettledProvisionalSessionIDs: Set<UUID> = []
     var providerSwitchByTabID: [UUID: W25ProviderSwitchTabCache] = [:]
     var drafts: AgentSessionDraftRuntime?
+    var persistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
+    var bypassesSuppressionOverride: Bool?
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport = {
         #if DEBUG
             return .unrestricted

@@ -553,7 +553,11 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25CommitConfiguredCreation(_ handle: AgentSessionCreationHandle) async -> AgentSessionSaveCoreResult {
-        await scope.persistence.commitConfiguredCreation(handle)
+        w25_installLockBackedPersistenceSaverIfNeeded()
+        let result = await scope.persistence.commitConfiguredCreation(handle)
+        scope.noteDirectoryStateChanged(for: handle.session)
+        w25_refreshSnapshotCache(for: handle.session)
+        return result
     }
 
     func w25CleanupACPState(session: AgentTabSession) async {
@@ -721,7 +725,11 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25CommitFirstSendCreation(_ handle: AgentSessionCreationHandle, claim: AgentSessionComposerSubmitClaim) async -> AgentSessionSaveCoreResult {
-        await scope.submissions.commitFirstSendCreation(handle, claim: claim)
+        w25_installLockBackedPersistenceSaverIfNeeded()
+        let result = await scope.submissions.commitFirstSendCreation(handle, claim: claim)
+        scope.noteDirectoryStateChanged(for: handle.session)
+        w25_refreshSnapshotCache(for: handle.session)
+        return result
     }
 
     func w25FinalizeCapturedFreshCreationSync(
@@ -1207,6 +1215,8 @@ extension AgentSessionRuntimeHost {
             session.delegationScopeID = stampScopeID
         }
         session.isDirty = true
+        scope.noteDirectoryStateChanged(for: session)
+        w25_refreshSnapshotCache(for: session)
         return true
     }
 

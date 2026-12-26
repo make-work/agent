@@ -551,9 +551,7 @@ extension AgentSessionRuntimeHost {
         func w25_testSetPersistenceSaver(
             _ saver: @escaping @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
         ) async {
-            scope.persistence.saver = { session, workspace, count in
-                try await saver(session, workspace, count)
-            }
+            await w25_setPersistenceSaver(saver)
         }
 
         func w25_testSetAfterProviderInputAugmentation(_ hook: (@Sendable () async -> Void)?) async {

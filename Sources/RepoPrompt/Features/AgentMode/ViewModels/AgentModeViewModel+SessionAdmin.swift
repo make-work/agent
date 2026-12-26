@@ -642,7 +642,7 @@ extension AgentModeViewModel {
             tabName: tab.name
         ) else { return nil }
         await installRuntimeSessionAsync(session)
-        markSessionAsFreshlyCreated(session)
+        await markSessionAsFreshlyCreatedAsync(session)
         return handle
     }
 
@@ -731,6 +731,8 @@ extension AgentModeViewModel {
     func commitConfiguredSessionCreationResult(
         handle: AgentSessionCreationHandle
     ) async -> AgentSessionSaveCoreResult {
+        await w25_initialBootstrapTask?.value
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
         let result = await runtimeHost.w25CommitConfiguredCreation(handle)
         return await publishCreationIfSaved(handle, result: result)
     }
@@ -850,10 +852,13 @@ extension AgentModeViewModel {
                 return nil
             }
         }
-        let save = if let composerClaim {
-            await host.w25CommitFirstSendCreation(creation, claim: composerClaim)
+        let save: AgentSessionSaveCoreResult
+        if let composerClaim {
+            await w25_initialBootstrapTask?.value
+            await host.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+            save = await host.w25CommitFirstSendCreation(creation, claim: composerClaim)
         } else {
-            await commitConfiguredSessionCreationResult(handle: creation)
+            save = await commitConfiguredSessionCreationResult(handle: creation)
         }
         guard case .durablySaved = save, freshSessionCreationIsCurrent(creation) else { return nil }
         // The new row is admitted to the baseline (appended within its pin group) on the next sidebar

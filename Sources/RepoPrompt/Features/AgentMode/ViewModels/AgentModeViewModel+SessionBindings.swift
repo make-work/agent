@@ -581,6 +581,26 @@ extension AgentModeViewModel {
         }
     }
 
+    func markSessionAsFreshlyCreatedAsync(_ session: TabSession) async {
+        guard let tabID = w25_tabID(for: session) else { return }
+        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], !snapshot.isCreating {
+            return
+        }
+        let isLiveSession = sessions[tabID] === session
+        if isLiveSession { transcriptRestoration.invalidateBinding(for: tabID) }
+        sessionIndexStore.removeSortDate(forTabID: tabID)
+        if currentTabID == tabID {
+            activeSessionLoadInProgressTabID = nil
+            workspaceSwitchInFlight = false
+            setActiveTranscriptBindingsHydrated(true)
+        }
+        _ = await runtimeHost.w25_markSessionAsFreshlyCreated(tabID: tabID)
+        if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
+        if sessions[tabID] === session { syncTranscriptUIState() }
+    }
+
     func session(for tabID: UUID) async -> TabSession {
         // The create-if-needed path only refuses while the canonical presenter lacks authority.
         // Never bypass it by inserting a fallback into the old scope.
@@ -686,8 +706,9 @@ extension AgentModeViewModel {
         case .runtimeOnly: nil
         case let .compareAndSet(workspaceID): workspaceID
         }
-        let hasPreparedRuntime: Bool = if let sessionID, let owners = preparedSessionRuntimes {
-            await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: sessionID)
+        let requestedSessionID = freshCreation?.sessionID ?? sessionID
+        let hasPreparedRuntime: Bool = if let requestedSessionID, let owners = preparedSessionRuntimes {
+            await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: requestedSessionID)
         } else {
             false
         }
@@ -1503,6 +1524,10 @@ extension AgentModeViewModel {
         }
         let expectedSessionID = hydrationToken?.requestedSessionID
         let loadOperationID = UUID()
+        await runtimeHost.w25_reservePersistedLoadOperation(
+            tabID: tabID,
+            loadOperationID: loadOperationID
+        )
         let persistedLoadTask = Task { [weak self, loadAttempt] in
             guard let self else { return }
             #if DEBUG
@@ -1517,17 +1542,17 @@ extension AgentModeViewModel {
                 loadOperationID: loadOperationID
             )
         }
-        await runtimeHost.w25_beginPersistedLoadTask(
-            tabID: tabID,
-            loadOperationID: loadOperationID,
-            task: persistedLoadTask
-        )
         if let loadAttempt,
            sessions[tabID] === session,
            loadAttempt.scope == transcriptPresentationScope(for: session)
         {
             transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
         }
+        await runtimeHost.w25_attachPersistedLoadTask(
+            tabID: tabID,
+            loadOperationID: loadOperationID,
+            task: persistedLoadTask
+        )
         Self.logCodexDebug(
             "[AgentModeVM][PersistedLoad] start tab=\(tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
         )

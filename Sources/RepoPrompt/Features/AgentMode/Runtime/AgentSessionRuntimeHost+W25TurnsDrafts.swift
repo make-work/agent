@@ -387,6 +387,9 @@ extension AgentSessionRuntimeHost {
 
     func w25StoreDraftText(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64, publish: @Sendable (UUID, String) -> Void) {
         let outcome = scope.drafts.performStoreDraft(tabID: tabID, text: text, acknowledgingThrough: sequence)
+        if let session = scope.sessions[tabID] {
+            w25_refreshSnapshotCache(for: session)
+        }
         if !outcome.hadRuntime { publish(tabID, outcome.previousText) }
     }
 

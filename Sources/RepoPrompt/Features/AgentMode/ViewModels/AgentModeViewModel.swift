@@ -1247,10 +1247,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
+    var w25_customPersistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     #if DEBUG
         private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false {
             didSet {
                 if bypassesAgentSessionPersistenceSuppressionForTesting != oldValue {
+                    runtimeHost.w25_setBypassesPersistenceSuppressionOverrideSync(bypassesAgentSessionPersistenceSuppressionForTesting)
                     w25_pushWorkspaceInputs()
                 }
             }
@@ -1268,10 +1270,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     } {
         didSet {
             let saver = agentSessionSaver
+            let bridged: @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL = { session, workspace, count in
+                try await saver(session, workspace, count)
+            }
+            w25_customPersistenceSaverOverride = bridged
+            runtimeHost.w25_setPersistenceSaverOverrideSync(bridged)
             Task { [runtimeHost] in
-                await runtimeHost.w25_setPersistenceSaver { session, workspace, count in
-                    try await saver(session, workspace, count)
-                }
+                await runtimeHost.w25_installLockBackedPersistenceSaverIfNeeded()
             }
         }
     }

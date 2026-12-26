@@ -566,7 +566,10 @@ extension AgentSessionLinksHostCoordinator {
             return host.workspaceActivation?.modelAvailability ?? .none
         }
         guard independent.isEmpty else { return .none }
-        return windowSnapshot.withLockUnchecked { $0.modelAvailabilityByWindowID[windowID] ?? .none }
+        let (provider, fallback) = windowSnapshot.withLockUnchecked {
+            ($0.modelAvailabilityProvidersByWindowID[windowID], $0.modelAvailabilityByWindowID[windowID])
+        }
+        return provider?() ?? fallback ?? .none
     }
 
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {

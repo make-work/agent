@@ -4242,6 +4242,10 @@ import XCTest
                 fixture.identity.sessionID
             )
 
+            _ = viewModel.makeComposerProps(tabID: fixture.leftTab.id)
+            try await waitUntil("fresh tab prepares submit target") {
+                viewModel.makeComposerProps(tabID: fixture.leftTab.id).submitTarget != nil
+            }
             let freshProps = viewModel.makeComposerProps(tabID: fixture.leftTab.id)
             let freshTarget = try XCTUnwrap(freshProps.submitTarget)
             XCTAssertEqual(freshTarget.route, .createAgentSessionFromSourceTab)
