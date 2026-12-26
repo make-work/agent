@@ -142,6 +142,33 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertNil(payload)
     }
 
+    func testLateFullSnapshotCannotHideNewSessionOrReplaceItsHost() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let earlier = await host.w25_bootstrapSnapshot()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let session = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: tabID)
+            session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            session.hasLoadedPersistedState = true
+            return session
+        }
+        await vm.installRuntimeSessionAsync(session)
+        defer { vm.removeRuntimeSession(tabID: tabID) }
+        vm.w25_applyBootstrapSnapshot(earlier)
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertEqual(AgentModeViewModel.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID, host.scope.id)
+
+        let other = try await makeFixture()
+        let foreign = await other.viewModel.runtimeHost.w25_bootstrapSnapshot()
+        vm.w25_applyBootstrapSnapshot(foreign)
+        XCTAssertEqual(vm.w25_runtimeScopeID, host.scope.id)
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertNil(vm.sessions[other.tabID])
+    }
+
     private func makeWindow() -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)

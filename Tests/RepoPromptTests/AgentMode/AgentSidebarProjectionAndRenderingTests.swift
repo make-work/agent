@@ -1773,10 +1773,10 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             }
         }
         let runtimeHost = vm.runtimeHost
-        let refreshedSnapshots = await AgentSessionActor.run {
+        _ = await AgentSessionActor.run {
             runtimeHost.w25_refreshAllSnapshotCaches()
         }
-        vm.w25_applyAllTabSessionSnapshots(refreshedSnapshots)
+        vm.w25_applyAllTabSessionSnapshots()
         WindowStatesManager.shared.registerWindowState(state)
         addTeardownBlock {
             await MainActor.run {

@@ -23,9 +23,9 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     private func syncSnapshots(_ viewModel: AgentModeViewModel) async {
-        let snapshots = viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
+        _ = viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
         await MainActor.run {
-            viewModel.w25_applyAllTabSessionSnapshots(snapshots)
+            viewModel.w25_applyAllTabSessionSnapshots()
         }
     }
 

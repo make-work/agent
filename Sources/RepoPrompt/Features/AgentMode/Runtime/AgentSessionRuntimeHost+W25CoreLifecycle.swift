@@ -530,6 +530,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_makeBootstrapSnapshot() -> W25HostBootstrapSnapshot {
+        _ = w25_refreshAllSnapshotCaches()
         let isPreservable = route.identity.kind == .independent
             && !scope.isRetiring
             && workspaceActivation?.owns(scope: scope, route: route) == true
@@ -541,8 +542,7 @@ extension AgentSessionRuntimeHost {
             workspaceActivation: workspaceActivation,
             isRetiring: scope.isRetiring,
             isPreservable: isPreservable,
-            saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs,
-            tabSnapshots: w25_makeAllTabSessionSnapshots()
+            saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs
         )
     }
 

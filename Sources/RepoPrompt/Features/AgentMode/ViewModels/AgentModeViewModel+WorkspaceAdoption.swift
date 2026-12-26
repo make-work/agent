@@ -387,7 +387,7 @@ extension AgentModeViewModel {
                 owner: owner,
                 sessionIndexStore: sessionIndexStore,
                 inputs: w25_captureWorkspaceInputs(),
-                callbacks: w25_makeHostPresentationCallbacks()
+                callbacks: w25_makeHostPresentationCallbacks(for: destination)
             )
             workspaceHostBinding.host = destination
             w25_applyBootstrapSnapshot(adoptedSnapshot)
@@ -1488,24 +1488,13 @@ extension AgentModeViewModel {
         }
     }
 
-    func w25_applySessionSnapshotChange(tabID: UUID, snapshot: W25TabSessionSnapshot?) {
-        if let snapshot {
-            guard let live = runtimeHost.w25_liveSession(for: tabID),
-                  ObjectIdentifier(live) == snapshot.sessionObjectID,
-                  !runtimeHost.scope.isPendingRemoval(live)
-            else { return }
+    func w25_applySessionSnapshotChange(tabID: UUID) {
+        let (live, snapshot) = runtimeHost.w25SnapshotCache.withLock { ($0.sessionsByTabID[tabID], $0.tabSnapshots[tabID]) }
+        if let live, !runtimeHost.scope.isPendingRemoval(live) {
+            guard let snapshot, snapshot.sessionObjectID == ObjectIdentifier(live) else { return }
             w25_applyTabSessionSnapshot(snapshot)
             w25_cachedSessionsByTabID[tabID] = live
         } else {
-            if let live = runtimeHost.w25_liveSession(for: tabID),
-               !runtimeHost.scope.isPendingRemoval(live)
-            {
-                if let current = runtimeHost.w25_cachedTabSnapshot(for: tabID) {
-                    w25_applyTabSessionSnapshot(current)
-                    w25_cachedSessionsByTabID[tabID] = live
-                }
-                return
-            }
             let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
             if let prev = w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID),
                let prevSessionID = prev.activeAgentSessionID,
@@ -1521,9 +1510,18 @@ extension AgentModeViewModel {
         }
     }
 
-    func w25_applyAllTabSessionSnapshots(_ snapshots: [UUID: W25TabSessionSnapshot]) {
-        let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
+    /// A queued notification can arrive after another install or removal. Read membership and
+    /// metadata together at delivery, including changes published by single-tab notifications.
+    func w25_applyAllTabSessionSnapshots() {
+        let host = runtimeHost
+        var (liveSessions, snapshots) = host.w25SnapshotCache.withLock { ($0.sessionsByTabID, $0.tabSnapshots) }
+        for (tabID, session) in liveSessions where host.scope.isPendingRemoval(session) {
+            liveSessions[tabID] = nil
+            snapshots[tabID] = nil
+        }
+        let scopeID = host.scope.id
         Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)
+        w25_tabIDBySessionObjectID.removeAll(keepingCapacity: true)
         w25_tabSessionSnapshotsByTabID = snapshots
         var newPendingReviews: [UUID: PendingWorktreeMergeReview] = [:]
         var newActiveConflicts: [UUID: AgentSessionWorktreeMergeOperation] = [:]
@@ -1546,11 +1544,11 @@ extension AgentModeViewModel {
         }
         w25_pendingWorktreeMergeReviewByTabID = newPendingReviews
         w25_activeWorktreeMergeConflictByTabID = newActiveConflicts
-        let liveSessions = runtimeHost.w25SnapshotCache.withLock { $0.sessionsByTabID }
-        w25_cachedSessionsByTabID = liveSessions.filter { snapshots[$0.key] != nil }
+        w25_cachedSessionsByTabID = liveSessions
     }
 
     func w25_applyBootstrapSnapshot(_ snapshot: W25HostBootstrapSnapshot) {
+        guard snapshot.scopeID == runtimeHost.scope.id else { return }
         w25_sessionDirectory = snapshot.directory
         w25_runtimeScopeID = snapshot.scopeID
         w25_cachedSkillCatalog = snapshot.skillCatalog
@@ -1558,7 +1556,7 @@ extension AgentModeViewModel {
         w25_isHostPreservable = snapshot.isPreservable
         w25_hostIsRetiring = snapshot.isRetiring
         w25_saveInFlightSessionIDs = snapshot.saveInFlightSessionIDs
-        w25_applyAllTabSessionSnapshots(snapshot.tabSnapshots)
+        w25_applyAllTabSessionSnapshots()
     }
 
     func w25_captureWorkspaceInputs() -> W25HostWorkspaceInputs {
@@ -1705,14 +1703,6 @@ extension AgentModeViewModel {
         init(_ value: AgentModeViewModel) { self.value = value }
     }
 
-    private static func w25_applySessions(_ box: W25WeakViewModelBox, _ snapshots: [UUID: W25TabSessionSnapshot]) {
-        box.value?.w25_applyAllTabSessionSnapshots(snapshots)
-    }
-
-    private static func w25_applySessionChange(_ box: W25WeakViewModelBox, _ tabID: UUID, _ snapshot: W25TabSessionSnapshot?) {
-        box.value?.w25_applySessionSnapshotChange(tabID: tabID, snapshot: snapshot)
-    }
-
     private static func w25_captureInitialThreadPresentationInput(
         _ box: W25WeakViewModelBox,
         _ tabID: UUID
@@ -1815,14 +1805,23 @@ extension AgentModeViewModel {
         return .init(sessionID: binding.sessionID, creation: creation)
     }
 
-    func w25_makeHostPresentationCallbacks() -> W25HostPresentationCallbacks {
+    private func w25_refreshSessionPresentation(from host: AgentSessionRuntimeHost?, tabID: UUID? = nil) {
+        guard runtimeHost === host else { return }
+        if let tabID {
+            w25_applySessionSnapshotChange(tabID: tabID)
+        } else {
+            w25_applyAllTabSessionSnapshots()
+        }
+    }
+
+    func w25_makeHostPresentationCallbacks(for host: AgentSessionRuntimeHost) -> W25HostPresentationCallbacks {
         let box = W25WeakViewModelBox(self)
         return W25HostPresentationCallbacks(
-            onSessionsChanged: { snapshots in
-                await Self.w25_applySessions(box, snapshots)
+            onSessionsChanged: { [weak host] in
+                await box.value?.w25_refreshSessionPresentation(from: host)
             },
-            onSessionChanged: { tabID, snapshot in
-                await Self.w25_applySessionChange(box, tabID, snapshot)
+            onSessionChanged: { [weak host] tabID in
+                await box.value?.w25_refreshSessionPresentation(from: host, tabID: tabID)
             },
             onInitialThreadPresentationInput: { tabID in
                 await Self.w25_captureInitialThreadPresentationInput(box, tabID)
@@ -1883,8 +1882,9 @@ extension AgentModeViewModel {
         usesSharedSkillCatalog: Bool = true
     ) async {
         let inputs = w25_captureWorkspaceInputs()
-        let callbacks = w25_makeHostPresentationCallbacks()
-        let snapshot = await runtimeHost.w25_installInitialComposition(
+        let host = runtimeHost
+        let callbacks = w25_makeHostPresentationCallbacks(for: host)
+        let snapshot = await host.w25_installInitialComposition(
             windowID: windowID,
             inputs: inputs,
             skillCatalog: w25_injectedSkillCatalog,
@@ -1901,6 +1901,7 @@ extension AgentModeViewModel {
             staleSubmitMessage: Self.staleComposerSubmitTargetMessage,
             startLegacyRun: nil
         )
+        guard runtimeHost === host else { return }
         w25_applyBootstrapSnapshot(snapshot)
     }
     // MARK: - Main-Actor Listener & Restoration Presentation Stores

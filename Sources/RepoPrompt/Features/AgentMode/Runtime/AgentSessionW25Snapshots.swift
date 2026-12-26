@@ -230,7 +230,6 @@ struct W25HostBootstrapSnapshot {
     let isRetiring: Bool
     let isPreservable: Bool
     let saveInFlightSessionIDs: Set<UUID>
-    let tabSnapshots: [UUID: W25TabSessionSnapshot]
 }
 
 struct W25SelectionChangeResult: Equatable {
@@ -377,8 +376,8 @@ struct W25InitialThreadPresentationInput: Sendable {
 }
 
 struct W25HostPresentationCallbacks {
-    let onSessionsChanged: @Sendable ([UUID: W25TabSessionSnapshot]) async -> Void
-    let onSessionChanged: @Sendable (UUID, W25TabSessionSnapshot?) async -> Void
+    let onSessionsChanged: @Sendable () async -> Void
+    let onSessionChanged: @Sendable (UUID) async -> Void
     let onInitialThreadPresentationInput: @Sendable (UUID) async -> W25InitialThreadPresentationInput?
     let onRestorationNoticeChanged: @Sendable (UUID, AgentSessionRestorationRecoveryNotice?) async -> Void
     let onWorktreeGateChanged: @Sendable (UUID) async -> Void
@@ -453,9 +452,9 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_notifySessionsChanged() {
-        let snapshots = w25_refreshAllSnapshotCaches()
+        _ = w25_refreshAllSnapshotCaches()
         guard let callback = w25Aux.presentationCallbacks?.onSessionsChanged else { return }
-        Task { await callback(snapshots) }
+        Task { await callback() }
     }
 
     @discardableResult
@@ -489,7 +488,7 @@ extension AgentSessionRuntimeHost {
             snapshot = nil
         }
         if let callback = w25Aux.presentationCallbacks?.onSessionChanged {
-            Task { await callback(tabID, snapshot) }
+            Task { await callback(tabID) }
         }
         return snapshot
     }
