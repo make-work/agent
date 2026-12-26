@@ -562,10 +562,6 @@ extension AgentSessionRuntimeHost {
             )
         }
 
-        func w25_testSetBeforeACPToolIdleWait(_ hook: (@Sendable () async throws -> Void)?) async {
-            w25Aux.testBeforeACPToolIdleWait = hook
-        }
-
         func w25_testSetPersistenceSaver(
             _ saver: @escaping @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
         ) async {

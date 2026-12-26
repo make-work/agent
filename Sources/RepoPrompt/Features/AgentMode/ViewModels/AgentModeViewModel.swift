@@ -932,17 +932,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
-        var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)? {
-            didSet {
-                let hook = test_beforeACPToolIdleWait
-                Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetBeforeACPToolIdleWait(
-                        hook.map { fn in { try await fn() } }
-                    )
-                }
-            }
-        }
-
         var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)? {
             didSet {
                 let hook = test_beforeScheduledACPFollowUpStart
@@ -964,9 +953,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         }
-
-        /// Replaces only the provider start of a self worktree relocation's continuation turn.
-        var test_selfWorktreeRelocationContinuationStarter: (@MainActor (TabSession, String) async -> Void)?
 
         /// Test-only live-authority seam for prompt readiness orchestration.
         var test_agentSessionLinkHasActiveOutboundLink: ((DomainAgentSessionLinkEndpointIdentity) async -> Bool)?
