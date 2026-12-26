@@ -271,6 +271,7 @@ import XCTest
                 .appendingPathComponent("WindowOracleScope-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let git = try ReviewGitRepositoryFixture(name: "WindowOracleScope", parentDirectory: directory)
+            defer { git.cleanup() }
             let mainRootRaw = try git.makeRepository(named: "repo", files: [
                 "Witness.swift": "let windowMarker = \"MAIN_MARKER\"\n"
             ])

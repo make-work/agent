@@ -196,6 +196,7 @@ extension AgentModeViewModel {
 
         func test_setCurrentTabIDOverride(_ tabID: UUID?) {
             test_currentTabIDOverride = tabID
+            w25_pushWorkspaceInputs()
         }
 
         /// Installs the real production observers for a fixture-attached prompt manager.

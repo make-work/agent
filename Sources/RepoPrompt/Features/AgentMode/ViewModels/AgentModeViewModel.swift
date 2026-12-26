@@ -1539,6 +1539,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         canonicalWorkspaceHostPreparation: CanonicalWorkspaceHostPreparation? = nil
     ) {
+        GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
         self.windowID = windowID
         workspaceHostBinding = WorkspaceHostBinding(runtimeHost)
         self.canonicalWorkspaceHostPreparation = canonicalWorkspaceHostPreparation
@@ -1691,9 +1692,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testRestorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             testPerfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
         ) {
+            GlobalSettingsStore.ensureApplicationModelIdentityPolicyInstalled()
             windowID = testWindowID
             promptManager = testPromptManager
-            workspaceFileContextStore = testWorkspaceFileContextStore
+            workspaceFileContextStore = testWorkspaceFileContextStore ?? testPromptManager?.workspaceFileContextStore
             workspaceManager = testWorkspaceManager
             oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer
