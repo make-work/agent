@@ -67,7 +67,9 @@ final class AppDomainRuntimeComposition: Sendable {
     @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
     /// Compare-only record of saved session placements. Nothing may route or link through it.
-    @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
+    #if DEBUG
+        @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
+    #endif
 
     /// Skill lists shared by every window and background chat. Entries live only while one uses them.
     /// Owned by `AgentSessionRuntimeHost.w25SharedSkillCatalogEntries` so W4 flips storage with `Runtime/`.
