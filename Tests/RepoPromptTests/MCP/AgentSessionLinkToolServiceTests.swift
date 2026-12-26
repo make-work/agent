@@ -3475,7 +3475,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(busy["result"]?.stringValue, "target_busy")
         XCTAssertEqual(
             busy["detail"]?.stringValue,
-            "The target is busy. Poll it, then retry steer with the same idempotency_key."
+            "The target was busy or changed. Poll first. Retry with the same idempotency_key only if you still want to steer or start a turn."
         )
         // The key was released, so the same instruction can be retried once the prompt is answered.
         fixture.host.steerOutcome = .delivered(AgentSessionLinkSendDelivery(
@@ -3495,7 +3495,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             "session_id": sessionID,
             "delivered": .bool(false),
             "retryable": .bool(true),
-            "detail": .string("The target is busy. Poll it, then retry steer with the same idempotency_key."),
+            "detail": .string("The target was busy or changed. Poll first. Retry with the same idempotency_key only if you still want to steer or start a turn."),
             "managed": .bool(true),
             "steered_by_session_id": .string(fixture.observer.sessionID.uuidString)
         ])

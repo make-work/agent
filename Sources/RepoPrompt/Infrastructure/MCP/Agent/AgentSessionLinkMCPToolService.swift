@@ -748,12 +748,9 @@ struct AgentSessionLinkMCPToolService {
             case .shuttingDown:
                 throw MCPError.internalError("RepoPrompt is shutting down.")
             default:
-                let detail = switch failure {
-                case .targetBusy: "The target is busy. Poll it, then retry Stop if the same run still needs stopping."
-                case .targetCreationIncomplete: "The target is still being created. Wait for it to finish, then poll."
-                case .targetRestoreUnavailable: "The target could not be restored. Ask the user to reopen it."
-                default: failure.message
-                }
+                let detail = failure == .targetBusy
+                    ? "The target is busy. Poll it, then retry Stop if the same run still needs stopping."
+                    : failure.message
                 return .object([
                     "result": .string("target_busy"),
                     "session_id": .string(targetSessionID.uuidString),

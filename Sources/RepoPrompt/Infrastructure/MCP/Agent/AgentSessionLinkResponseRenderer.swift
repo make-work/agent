@@ -594,7 +594,7 @@ enum AgentSessionLinkResponseRenderer {
         case .targetBusy where !isSteer:
             "The session could not start. The message was not delivered. You can send it again with the same idempotency_key."
         case .targetNotIdle where isSteer, .targetBusy:
-            "The target is busy. Poll it, then retry steer with the same idempotency_key."
+            "The target was busy or changed. Poll first. Retry with the same idempotency_key only if you still want to steer or start a turn."
         case .steerNotAccepted:
             failure.message + " You can retry with the same idempotency_key."
         case .persistenceIndeterminate:
