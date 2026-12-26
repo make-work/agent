@@ -150,6 +150,11 @@ extension AgentModeViewModel {
             let teardownStartMS = restorePerfRecorder.timestampMSIfEnabled()
             let teardownSessionCount = sessions.count
         #endif
+        // An earlier adoption in its last steps still installs its host. This one has to start from that host.
+        if workspaceAdoptionState.installWaiters != nil {
+            await withCheckedContinuation { workspaceAdoptionState.installWaiters?.append($0) }
+            guard sessionIndexStore.isOwnerCurrent(owner) else { return }
+        }
         let outgoing = runtimeHost
         let presenterWindowID = windowID
         let activityCoordinator = workspaceManager?.workspaceActivityCoordinator ?? WindowStatesManager.shared.workspaceActivityCoordinator
@@ -366,9 +371,21 @@ extension AgentModeViewModel {
                     return
                 }
             }
-            detachRunPresentation()
         }
+        // The last check. From here on the host is installed.
+        guard adoptionIsCurrent() else {
+            abandonPreparedDestination()
+            settleRefusedDestination("destination changed before its host was installed")
+            return
+        }
+        if preservesOrigin { detachRunPresentation() }
         if let destination {
+            workspaceAdoptionState.installWaiters = []
+            defer {
+                let waiters = workspaceAdoptionState.installWaiters
+                workspaceAdoptionState.installWaiters = nil
+                waiters?.forEach { $0.resume() }
+            }
             if let customSaver = w25_customPersistenceSaverOverride {
                 destination.w25_setPersistenceSaverOverrideSync(customSaver)
             }

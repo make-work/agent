@@ -2379,8 +2379,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
             XCTAssertEqual(leftBehind, "", "\(target.name): the text must move although another workspace is active")
 
-            // The second adoption can be refused because the first one installs its host meanwhile.
-            if let refused = agent.refusedWorkspaceActivationOwner { await agent.retryWorkspaceActivation(refused) }
+            XCTAssertNil(agent.refusedWorkspaceActivationOwner, "The second switch must wait for the first one's host, not fail")
             let isSecondReady = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: second.id)
             XCTAssertTrue(isSecondReady)
 
