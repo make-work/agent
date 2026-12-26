@@ -838,6 +838,7 @@ enum AgentsMapDirectSendRouting {
         var windows: [AgentsMapLiveStateProjection.WindowEntry] = []
         var openWorkspaceIDs: Set<UUID> = []
         var sessions: [String: AgentsMapLiveStateProjection.SessionEntry] = [:]
+        var busyParents: Set<UUID> = []
 
         // 1. Open windows and their loaded sessions.
         for window in openWindows {
@@ -867,6 +868,7 @@ enum AgentsMapDirectSendRouting {
                 let name = window.tabName(session.tabID)
                     ?? window.savedName(sessionID)
                     ?? "Untitled"
+                if session.runState.isActive, let parent = session.parentSessionID { busyParents.insert(parent) }
                 sessions[key] = makeLiveStateSessionEntry(
                     session: session,
                     workspaceID: window.workspaceID,
@@ -916,6 +918,7 @@ enum AgentsMapDirectSendRouting {
                 let name = activation.oversightTitle(tabID: session.tabID, sessionID: sessionID)
                     ?? activation.savedTitle
                     ?? "Agent Session"
+                if session.runState.isActive, let parent = session.parentSessionID { busyParents.insert(parent) }
                 sessions[key] = makeLiveStateSessionEntry(
                     session: session,
                     workspaceID: workspaceID,
@@ -924,6 +927,10 @@ enum AgentsMapDirectSendRouting {
             }
         }
 
+        // As in the native link census, only live children can be running. No history read.
+        for id in busyParents {
+            sessions[id.uuidString]?.settled = false
+        }
         return .init(windows: windows, sessions: sessions)
     }
 
@@ -959,6 +966,13 @@ enum AgentsMapDirectSendRouting {
         let lastReplyAt = liveStateLastReplyTimestamp(for: session)
             .map(AgentsMapLiveStateProjection.formatISO8601UTC)
 
+        let terminal = session.runLifecycle.lastEndedTurn
+        let outcome: String? = switch terminal?.state {
+        case .completed: "finished"
+        case .cancelled: "interrupted"
+        case .failed: "failed"
+        default: nil
+        }
         return .init(
             workspaceID: workspaceID.uuidString,
             tabID: session.tabID.uuidString,
@@ -975,7 +989,9 @@ enum AgentsMapDirectSendRouting {
             lastReplyAt: lastReplyAt,
             agentKind: session.selectedAgent.rawValue,
             agentModel: session.selectedModelRaw,
-            agentReasoningEffort: session.persistedReasoningEffortRaw
+            agentReasoningEffort: session.persistedReasoningEffortRaw,
+            settled: AgentSessionLinkDeliveryReadiness.isLocallyIdle(session),
+            lastOutcome: outcome, terminalID: terminal?.id
         )
     }
 

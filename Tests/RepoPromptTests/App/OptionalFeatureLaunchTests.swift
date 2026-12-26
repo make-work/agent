@@ -159,6 +159,70 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
     }
 
     @AgentSessionActor
+    func testSettlementFollowsQueuesHelpersAndTerminalFacts() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspace = UUID(), parentID = UUID(), childID = UUID()
+        let parent = scope.makeSession(tabID: UUID()), child = scope.makeSession(tabID: UUID())
+        parent.installPersistentSessionBinding(.init(tabID: parent.tabID, sessionID: parentID, workspaceID: workspace))
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: childID, workspaceID: workspace))
+        child.parentSessionID = parentID
+        scope.replaceSessions([parent.tabID: parent, child.tabID: child])
+        let window = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+            scope: scope, workspaceID: workspace, workspaceName: "Project", primaryRepoPath: nil,
+            isSystemWorkspace: false, activeTabID: nil, fallbackActiveSessionID: nil, tabName: { _ in nil }, savedName: { _ in nil }
+        )
+        let url = try makeTempDirectory().appendingPathComponent("live-state.json")
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let writer = AgentsMapLiveStateProjection(fileURL: url, now: { clock.withLock { $0 } }, registerAsActive: false) { nil }
+        @AgentSessionActor func readParent() async throws -> [String: Any] {
+            let content = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: store)
+            await writer.writeIfChanged(content)
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let rows = try XCTUnwrap(document["sessions"] as? [String: [String: Any]])
+            return try XCTUnwrap(rows[parentID.uuidString])
+        }
+        parent.runState = .completed
+        var row = try await readParent()
+        XCTAssertNil(row["last_outcome"])
+        XCTAssertNil(row["settled_at"])
+        child.runState = .running
+        row = try await readParent()
+        XCTAssertEqual(row["settled"] as? Bool, false)
+        child.runState = .completed
+        parent.mcpFollowUpRunPending = true
+        row = try await readParent()
+        XCTAssertEqual(row["settled"] as? Bool, false)
+        parent.mcpFollowUpRunPending = false
+        parent.waitingPrompt = "Question"
+        row = try await readParent()
+        XCTAssertEqual(row["settled"] as? Bool, false)
+        parent.waitingPrompt = nil
+        let outcomes: [(AgentSessionRunState, String)] = [(.completed, "finished"), (.cancelled, "interrupted"), (.failed, "failed")]
+        for (state, expected) in outcomes {
+            parent.runState = state
+            parent.runLifecycle.stageTerminalRevision(.init(
+                commitID: UUID(), ownership: .init(binding: .init(tabID: parent.tabID, persistentSessionID: parentID)),
+                terminalState: state, failureReason: state == .failed ? .outputLimitReached : nil, expectedRunID: nil,
+                sourceItemsRevision: 0, assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            ))
+            row = try await readParent()
+            XCTAssertEqual(row["settled"] as? Bool, true)
+            XCTAssertEqual(row["last_outcome"] as? String, expected)
+            let stamp = AgentsMapLiveStateProjection.formatISO8601UTC(clock.withLock { $0 })
+            XCTAssertEqual(row["settled_at"] as? String, stamp)
+            clock.withLock { $0.addTimeInterval(1) }
+            child.runState = child.runState == .completed ? .idle : .completed
+            row = try await readParent()
+            XCTAssertEqual(row["settled_at"] as? String, stamp)
+        }
+        parent.runLifecycle.invalidateTerminalRevisionForBindingTransition()
+        row = try await readParent()
+        XCTAssertNil(row["last_outcome"])
+    }
+
+    @AgentSessionActor
     func testCaptureLooksUpNamesOnlyForLoadedChats() async {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()

@@ -833,7 +833,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -843,7 +842,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -853,7 +851,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -865,7 +862,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -955,7 +951,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hookGateStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -990,7 +985,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1000,7 +994,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1010,7 +1003,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1020,7 +1012,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1078,6 +1069,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         syncLiveProjectionMirror()
         monitorObservationSignal.send(())
+        writerLiveStateDidChange?()
         notifyRestorationRecoveryNoticeIfChanged()
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
         scheduleReadyMessageCheck()
@@ -2504,6 +2496,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
             if oldValue != parentSessionID {
                 parentSessionIDDidChangeSignal.send(parentSessionID)
+                writerLiveStateDidChange?()
                 stateChangeSignal.send(())
             }
         }

@@ -84,6 +84,11 @@ actor AgentsMapLiveStateProjection {
         let agentKind: String
         let agentModel: String
         let agentReasoningEffort: String?
+        var settled: Bool? = nil
+        var lastOutcome: String? = nil
+        var settledAt: String? = nil
+        // Distinguish two turns ending inside one debounce interval. Never serialized.
+        var terminalID: UUID? = nil
 
         private enum CodingKeys: String, CodingKey {
             case workspaceID = "workspace_id"
@@ -102,6 +107,9 @@ actor AgentsMapLiveStateProjection {
             case agentKind = "agent_kind"
             case agentModel = "agent_model"
             case agentReasoningEffort = "agent_reasoning_effort"
+            case settled
+            case lastOutcome = "last_outcome"
+            case settledAt = "settled_at"
         }
 
         func encode(to encoder: Encoder) throws {
@@ -122,6 +130,9 @@ actor AgentsMapLiveStateProjection {
             try container.encode(agentKind, forKey: .agentKind)
             try container.encode(agentModel, forKey: .agentModel)
             try container.encode(agentReasoningEffort, forKey: .agentReasoningEffort)
+            try container.encodeIfPresent(settled, forKey: .settled)
+            try container.encodeIfPresent(lastOutcome, forKey: .lastOutcome)
+            try container.encodeIfPresent(settledAt, forKey: .settledAt)
         }
     }
 
@@ -172,6 +183,7 @@ actor AgentsMapLiveStateProjection {
     private var debounceTask: Task<Void, Never>?
     private var debounceGeneration: UInt64 = 0
     private var lastWrittenContent: Content?
+    private var settledSince: [String: String] = [:]
     private var writeCount = 0
 
     init(
@@ -363,13 +375,26 @@ actor AgentsMapLiveStateProjection {
     func writeIfChanged(_ content: Content) -> Bool {
         guard gate.withLock({ !$0.isFrozen }) else { return false }
         guard content != lastWrittenContent else { return false }
+        // Timestamp the observed transition, including a helper finishing after the parent turn.
+        let updatedAt = Self.formatISO8601UTC(now())
+        var timestamps: [String: String] = [:]
+        var rows = content.sessions
+        for (key, row) in content.sessions where row.settled == true {
+            let prior = lastWrittenContent?.sessions[key]
+            let unchanged = prior?.settled == true && prior?.terminalID == row.terminalID
+            let existing = unchanged ? settledSince[key] : nil
+            guard row.terminalID != nil || prior?.settled == false || existing != nil else { continue }
+            let stamp = existing ?? updatedAt
+            timestamps[key] = stamp
+            rows[key]?.settledAt = stamp
+        }
         let document = Document(
             version: Self.schemaVersion,
             appEpoch: appEpochString,
             pid: pid,
-            updatedAt: Self.formatISO8601UTC(now()),
+            updatedAt: updatedAt,
             windows: content.windows,
-            sessions: content.sessions
+            sessions: rows
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -382,6 +407,7 @@ actor AgentsMapLiveStateProjection {
             let data = try encoder.encode(document)
             try data.write(to: fileURL, options: .atomic)
             lastWrittenContent = content
+            settledSince = timestamps
             writeCount += 1
             return true
         } catch {
