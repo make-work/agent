@@ -733,11 +733,24 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         for destination in [AgentProviderKind.codexExec, .antigravity] {
             let raw = destination == .codexExec ? AgentModel.gpt61SolMedium.rawValue : "test-native"
             defer { AgentModelCatalogRuntime.shared.invalidate(destination) }
+            // A switched send needs dispatch proof. Supply the same transport as the visual send tests.
+            let provider: AgentSessionLinkCapturingACPProvider?
+            if destination == .antigravity {
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+                let script = try AgentSessionLinkACPServerScript.write(to: directory)
+                provider = AgentSessionLinkCapturingACPProvider(
+                    providerID: .antigravity, commandPath: script.path, environment: ["ACP_TEST_ANTIGRAVITY_PROMPT": "1"]
+                )
+            } else {
+                provider = nil
+            }
             var fits = 0, exceeds = 2_000_000
             var largest: Fixture?
             while exceeds - fits > 256 {
                 let size = (fits + exceeds) / 2
-                let fixture = try await makeFixture()
+                let fixture = try await makeFixture(acpProvider: provider)
                 seedSwitchSource(fixture, turns: [("only", String(repeating: "h", count: size))])
                 let modelID = advertiseModel(raw, agent: destination)
                 let result = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
@@ -754,10 +767,20 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 }
             }
             let fixture = try XCTUnwrap(largest, destination.rawValue)
-            guard case .delivered = await send(fixture, request: makeRequest(message: message)) else {
-                return XCTFail("\(destination.rawValue): a full-size message must be admitted after the switch")
+            defer { fixture.session.saveDebounceTask?.cancel() }
+            if provider != nil {
+                _ = await fixture.viewModel.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+                }, expectedPIDPolicyArmer: { _ in true })
             }
-            fixture.session.saveDebounceTask?.cancel()
+            let outcome = await send(fixture, request: makeRequest(message: message))
+            guard case .delivered = outcome else {
+                return XCTFail("\(destination.rawValue): a full-size message must be admitted after the switch, got \(outcome)")
+            }
+            if let provider {
+                await fixture.session.agentTask?.value
+                XCTAssertFalse(provider.promptedMessages.isEmpty)
+            }
         }
     }
 
