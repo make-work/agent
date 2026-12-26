@@ -490,12 +490,6 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         let runtimeScope: AgentSessionRuntimeStore.Scope
     }
 
-    private struct UnarchiveWorkspaceSnapshot: @unchecked Sendable {
-        let ephemeral: Bool
-        let stashes: [StashedTab]
-        let tabs: [ComposeTabState]
-    }
-
     private struct EphemeralStashVerification: @unchecked Sendable {
         let workspace: WorkspaceModel?
     }
@@ -986,91 +980,82 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             // Flush callbacks and the preceding window's save can change a same-workspace carrier.
             // Reuse the indexed resolver for this region, never the pre-await locations as authority.
             let current = await locationsAsync(for: Set(entries.map(\.0)), windows: await liveWindowsAsync(), writableOnly: true)
-            let snapshot: UnarchiveWorkspaceSnapshot? = await MainActor.run {
-                guard manager.activeWorkspaceID == workspaceID,
-                      let index = manager.workspaces.firstIndex(where: { $0.id == workspaceID })
-                else { return nil }
-                return UnarchiveWorkspaceSnapshot(
-                    ephemeral: manager.workspaces[index].isEphemeral,
-                    stashes: manager.workspaces[index].stashedTabs,
-                    tabs: manager.workspaces[index].composeTabs
-                )
-            }
-            guard let snapshot else {
-                for (id, _) in entries {
-                    outcome.failures[id] = .init(reason: "workspace_changed")
-                }
-                continue
-            }
-            let ephemeral = snapshot.ephemeral
-            let stashes = snapshot.stashes
-            var stashIndexByID: [UUID: Int] = [:]
-            for stashIndex in stashes.indices where stashIndexByID[stashes[stashIndex].id] == nil {
-                stashIndexByID[stashes[stashIndex].id] = stashIndex
-            }
-            var tabs = snapshot.tabs
-            var activeTabIDs = Set(tabs.map(\.id))
-            var removedIndexes: Set<Int> = []
-            var changed: [(UUID, Location)] = []
-            for (sessionID, original) in entries {
+            let admitted = entries.filter { sessionID, original in
                 guard !Task.isCancelled, isAuthorized(sessionID) else {
                     outcome.failures[sessionID] = .init(reason: "scope_no_longer_current")
-                    continue
+                    return false
                 }
                 guard let location = current[sessionID]?.location,
                       location.window === window, location.workspaceID == workspaceID,
-                      location.tabID == original.tabID, location.stashedTabID == original.stashedTabID,
-                      let stashID = location.stashedTabID, let stashIndex = stashIndexByID[stashID],
-                      !removedIndexes.contains(stashIndex)
+                      location.stashedTabID == original.stashedTabID, location.tab == original.tab
                 else {
                     outcome.failures[sessionID] = .init(reason: "target_changed")
-                    continue
+                    return false
                 }
-                var tab = stashes[stashIndex].tab
-                guard activeTabIDs.insert(tab.id).inserted else {
-                    outcome.failures[sessionID] = .init(reason: "tab_id_conflict")
-                    continue
-                }
-                tab.lastModified = Date()
-                removedIndexes.insert(stashIndex)
-                tabs.append(tab)
-                changed.append((sessionID, location))
+                return true
             }
-            guard !changed.isEmpty else { continue }
-            let updatedTabs = tabs
-            let remainingStashes = stashes.indices.filter { !removedIndexes.contains($0) }.map { stashes[$0] }
-            let replacementResult: (replaced: Bool, published: Bool) = await MainActor.run {
-                guard manager.replaceComposeTabCarriers(
-                    workspaceID: workspaceID,
-                    composeTabs: updatedTabs,
-                    stashedTabs: remainingStashes,
-                    dateModified: Date()
-                ) else {
-                    return (false, false)
+            guard !admitted.isEmpty else { continue }
+            // Authorization can overlap an edit. Read both lists and move only unchanged
+            // targets in the same main-actor turn as publication.
+            let (local, ephemeral) = await MainActor.run {
+                var local = AgentSessionUnarchiveOutcome()
+                guard !window.isClosing, manager.activeWorkspaceID == workspaceID,
+                      let workspace = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+                else {
+                    for (id, _) in admitted {
+                        local.failures[id] = .init(reason: "workspace_changed")
+                    }
+                    return (local, false)
                 }
-                // Synchronous publication subscribers may replace or reorder the catalog. An
-                // admitted publication is still a local effect, even if its owner has changed.
-                guard manager.activeWorkspaceID == workspaceID,
+                let stashes = workspace.stashedTabs
+                let byID = Dictionary(grouping: stashes.indices, by: { stashes[$0].id })
+                var tabs = workspace.composeTabs
+                var activeIDs = Set(tabs.map(\.id))
+                var removed: Set<Int> = []
+                for (id, original) in admitted {
+                    guard !Task.isCancelled else {
+                        local.failures[id] = .init(reason: "scope_no_longer_current")
+                        continue
+                    }
+                    guard let stashID = original.stashedTabID, let indices = byID[stashID], indices.count == 1,
+                          let index = indices.first, !removed.contains(index), stashes[index].tab == original.tab
+                    else {
+                        local.failures[id] = .init(reason: "target_changed")
+                        continue
+                    }
+                    var tab = stashes[index].tab
+                    guard activeIDs.insert(tab.id).inserted else {
+                        local.failures[id] = .init(reason: "tab_id_conflict")
+                        continue
+                    }
+                    tab.lastModified = Date()
+                    removed.insert(index)
+                    tabs.append(tab)
+                    local.restored.insert(id)
+                }
+                guard !removed.isEmpty else { return (local, workspace.isEphemeral) }
+                let replaced = manager.replaceComposeTabCarriers(
+                    workspaceID: workspaceID, composeTabs: tabs,
+                    stashedTabs: stashes.indices.compactMap { removed.contains($0) ? nil : stashes[$0] },
+                    dateModified: Date()
+                )
+                // Synchronous subscribers can supersede an admitted publication.
+                guard replaced, manager.activeWorkspaceID == workspaceID,
                       let published = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)
                 else {
-                    return (true, false)
+                    for id in local.restored {
+                        local.failures[id] = .init(reason: "target_changed", localChanges: replaced)
+                    }
+                    local.restored.removeAll()
+                    return (local, workspace.isEphemeral)
                 }
                 window.promptManager.refreshComposeTabsFromWorkspace(published.workspace)
                 manager.markWorkspaceDirty()
-                return (true, true)
+                return (local, workspace.isEphemeral)
             }
-            guard replacementResult.replaced else {
-                for (id, _) in changed {
-                    outcome.failures[id] = .init(reason: "target_changed")
-                }
-                continue
-            }
-            guard replacementResult.published else {
-                for (id, _) in changed {
-                    outcome.failures[id] = .init(reason: "target_changed", localChanges: true)
-                }
-                continue
-            }
+            outcome.failures.merge(local.failures) { _, failure in failure }
+            let changed = admitted.filter { local.restored.contains($0.0) }
+            guard !changed.isEmpty else { continue }
             let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
             guard persistence.acceptedForLifecycleAdmission, persistence.workspaceID == workspaceID else {
                 for (id, _) in changed {

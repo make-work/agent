@@ -223,7 +223,7 @@ extension AgentSessionRuntimeHost {
         expectedParentSessionID: UUID,
         targetTabID: UUID,
         targetSessionID: UUID?,
-        commitBindings: @MainActor @Sendable (UUID, [AgentSessionWorktreeBinding]) async -> Void
+        didCommit: @MainActor @Sendable (AgentTabSession, AgentSessionWorktreeRuntime.WorktreeBindingsChange) -> Void
     ) async throws -> [AgentSessionWorktreeBinding] {
         guard let sourceSession = scope.sessions[sourceTabID] else {
             throw MCPError.invalidParams(
@@ -260,7 +260,9 @@ extension AgentSessionRuntimeHost {
             )
         }
         if targetSession.worktreeBindings.isEmpty {
-            await commitBindings(targetTabID, expectedBindings)
+            if let committed = scope.worktrees.commitBindings(expectedBindings, to: targetSession) {
+                await didCommit(targetSession, committed.change)
+            }
         } else if targetSession.worktreeBindings != expectedBindings {
             throw MCPError.invalidParams(
                 "agent_run.start child worktree bindings conflict with the routed source session."
@@ -293,7 +295,7 @@ extension AgentSessionRuntimeHost {
         expectedBindings: [AgentSessionWorktreeBinding],
         targetTabID: UUID,
         targetSessionID: UUID?,
-        commitBindings: @MainActor @Sendable (UUID, [AgentSessionWorktreeBinding]) async -> Void
+        didCommit: @MainActor @Sendable (AgentTabSession, AgentSessionWorktreeRuntime.WorktreeBindingsChange) -> Void
     ) async throws {
         guard let sourceSession = scope.sessions[sourceTabID],
               sourceSession.activeAgentSessionID == expectedSourceSessionID
@@ -322,7 +324,9 @@ extension AgentSessionRuntimeHost {
             )
         }
         if targetSession.worktreeBindings.isEmpty {
-            await commitBindings(targetTabID, expectedBindings)
+            if let committed = scope.worktrees.commitBindings(expectedBindings, to: targetSession) {
+                await didCommit(targetSession, committed.change)
+            }
         } else if targetSession.worktreeBindings != expectedBindings {
             throw MCPError.invalidParams(
                 "agent_run.start target worktree bindings conflict with the explicit-tab source session."

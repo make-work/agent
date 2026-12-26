@@ -216,17 +216,28 @@ extension AgentModeViewModel {
         expectedParentSessionID: UUID,
         target: MCPSessionTarget
     ) async throws -> [AgentSessionWorktreeBinding] {
-        try await runtimeHost.w25_mcpReconcileRoutedSpawnWorktreeBindings(
+        let previousLocation = worktreeOversightLocationSnapshot(forTabID: target.tabID)
+        return try await runtimeHost.w25_mcpReconcileRoutedSpawnWorktreeBindings(
             sourceTabID: sourceTabID,
             expectedParentSessionID: expectedParentSessionID,
             targetTabID: target.tabID,
             targetSessionID: target.sessionID,
-            commitBindings: { [self] tabID, bindings in
-                if let targetSession = self.sessions[tabID] {
-                    _ = await self.commitWorktreeBindings(bindings, to: targetSession)
-                }
+            didCommit: { [self] session, change in
+                presentInheritedBindings(change, on: session, from: previousLocation)
             }
         )
+    }
+
+    private func presentInheritedBindings(
+        _ change: AgentSessionWorktreeRuntime.WorktreeBindingsChange, on session: TabSession,
+        from previousLocation: AgentSessionWorktreeRuntime.OversightLocationSnapshot?
+    ) {
+        // A different chat may now occupy the tab. Only project the original writer's current bindings.
+        guard sessions[change.tabID] === session, let live = session.liveProjectionMirror(),
+              live.activeAgentSessionID == change.sessionID,
+              live.worktreeBindings.worktreeBindingSummaries == change.bindingSummaries else { return }
+        w25_tabSessionSnapshotsByTabID[change.tabID]?.worktreeBindings = live.worktreeBindings
+        presentWorktreeBindingChange(change, from: previousLocation)
     }
 
     func mcpRequireRoutedSpawnWorktreeBindings(
@@ -248,16 +259,15 @@ extension AgentModeViewModel {
         expectedBindings: [AgentSessionWorktreeBinding],
         target: MCPSessionTarget
     ) async throws {
+        let previousLocation = worktreeOversightLocationSnapshot(forTabID: target.tabID)
         try await runtimeHost.w25_mcpReconcileExplicitTabSpawnWorktreeBindings(
             sourceTabID: sourceTabID,
             expectedSourceSessionID: expectedSourceSessionID,
             expectedBindings: expectedBindings,
             targetTabID: target.tabID,
             targetSessionID: target.sessionID,
-            commitBindings: { [self] tabID, bindings in
-                if let targetSession = self.sessions[tabID] {
-                    _ = await self.commitWorktreeBindings(bindings, to: targetSession)
-                }
+            didCommit: { [self] session, change in
+                presentInheritedBindings(change, on: session, from: previousLocation)
             }
         )
     }

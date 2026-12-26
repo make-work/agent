@@ -3495,6 +3495,56 @@ import XCTest
             XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.workspaceA.activeComposeTabID)
         }
 
+        func testSpawnInheritanceCommitsBeforeYieldingToThePresenter() async throws {
+            let agent = AgentModeViewModel(codexControllerFactory: { _, _, _, _, _, _ in AgentAdmissionNoopCodexController() })
+            await agent.test_ensureRuntimeBootstrapped()
+            addTeardownBlock { await agent.test_retireAndCancelFixture() }
+            let host = agent.runtimeHost
+            let workspaceID = UUID()
+            let sourceID = UUID()
+            let inherited = [AgentSessionWorktreeBinding(
+                id: "primary", repositoryID: "repository", repoKey: "repo", logicalRootPath: "/repo",
+                worktreeID: "linked", worktreeRootPath: "/linked", source: "test"
+            )]
+            let source = await AgentSessionActor.run {
+                let session = AgentTabSession(tabID: UUID())
+                session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sourceID, workspaceID: workspaceID))
+                session.hasLoadedPersistedState = true
+                session.worktreeBindings = inherited
+                return session
+            }
+            await agent.test_installLiveSession(source)
+            for routed in [true, false] {
+                let targetID = UUID()
+                let target = await AgentSessionActor.run {
+                    let session = AgentTabSession(tabID: UUID())
+                    session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: targetID, workspaceID: workspaceID))
+                    session.parentSessionID = routed ? sourceID : nil
+                    return session
+                }
+                await agent.test_installLiveSession(target)
+                var presentedBindings: [AgentSessionWorktreeBinding]?
+                if routed {
+                    _ = try await host.w25_mcpReconcileRoutedSpawnWorktreeBindings(
+                        sourceTabID: source.tabID, expectedParentSessionID: sourceID,
+                        targetTabID: target.tabID, targetSessionID: targetID
+                    ) { _, _ in
+                        presentedBindings = target.liveProjectionMirror()?.worktreeBindings
+                    }
+                } else {
+                    try await host.w25_mcpReconcileExplicitTabSpawnWorktreeBindings(
+                        sourceTabID: source.tabID, expectedSourceSessionID: sourceID, expectedBindings: inherited,
+                        targetTabID: target.tabID, targetSessionID: targetID
+                    ) { _, _ in
+                        presentedBindings = target.liveProjectionMirror()?.worktreeBindings
+                    }
+                }
+                XCTAssertEqual(presentedBindings, inherited, "Presentation must observe the committed bindings")
+                let committed = await AgentSessionActor.run { target.worktreeBindings }
+                XCTAssertEqual(committed, inherited)
+            }
+        }
+
         func testDiscardedExplicitTabBindingRestoresDefaultName() async throws {
             try await checkDiscardedExplicitTabName(manualName: nil)
         }
