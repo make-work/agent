@@ -748,10 +748,17 @@ struct AgentSessionLinkMCPToolService {
             case .shuttingDown:
                 throw MCPError.internalError("RepoPrompt is shutting down.")
             default:
+                let detail = switch failure {
+                case .targetBusy: "The target is busy. Poll it, then retry Stop if the same run still needs stopping."
+                case .targetCreationIncomplete: "The target is still being created. Wait for it to finish, then poll."
+                case .targetRestoreUnavailable: "The target could not be restored. Ask the user to reopen it."
+                default: failure.message
+                }
                 return .object([
                     "result": .string("target_busy"),
                     "session_id": .string(targetSessionID.uuidString),
-                    "reason": .string(failure.wireResult)
+                    "reason": .string(failure.wireResult),
+                    "detail": .string(detail)
                 ])
             }
         case .indeterminate:
@@ -769,7 +776,8 @@ struct AgentSessionLinkMCPToolService {
                  .deliveryLedgerExhausted:
                 return .object([
                     "result": .string(rejection.rawValue),
-                    "session_id": .string(targetSessionID.uuidString)
+                    "session_id": .string(targetSessionID.uuidString),
+                    "detail": .string(AgentSessionLinkResponseRenderer.sendRejectionDetail(rejection))
                 ])
             }
         }

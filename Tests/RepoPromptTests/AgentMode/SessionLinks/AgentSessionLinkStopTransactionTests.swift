@@ -1158,6 +1158,11 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
             .blocked(.targetBusy), targetSessionID: UUID()
         )
         XCTAssertEqual(busy.objectValue?["result"]?.stringValue, "target_busy")
+        XCTAssertEqual(busy.objectValue?["detail"]?.stringValue, "The target is busy. Poll it, then retry Stop if the same run still needs stopping.")
+        let pending = try AgentSessionLinkMCPToolService.stopOutcomeValue(
+            .rejected(.sendAlreadyInProgress), targetSessionID: UUID()
+        )
+        XCTAssertEqual(pending.objectValue?["detail"]?.stringValue, "A request with that idempotency_key is still settling. Poll the target before retrying.")
     }
 
     func testIndeterminateStopRendersNonRetryableFailure() async throws {
