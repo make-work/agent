@@ -1624,10 +1624,10 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         let route = server.routeResources
         let runID = fixture.runID
         let connectionID = UUID()
-        route.contextBuilderRuns[runID] = WindowContextBuilderDiscoveryRegistration(
+        route.contextBuilderRuns[runID] = try WindowContextBuilderDiscoveryRegistration(
             runID: runID, tabID: fixture.tabID, policyID: nil, allowQuestions: false,
             questionTimeoutSeconds: 1, viewModel: fixture.window.contextBuilderAgentViewModel,
-            route: route, resources: try XCTUnwrap(server.tabClientResources)
+            route: route, resources: XCTUnwrap(server.tabClientResources)
         )
         defer { route.contextBuilderRuns.removeValue(forKey: runID) }
         let close = MCPConnectionCloseContext.cleanupUnspecified
