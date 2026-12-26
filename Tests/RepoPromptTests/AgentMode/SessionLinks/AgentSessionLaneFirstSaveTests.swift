@@ -126,6 +126,9 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 XCTFail(switched.message ?? "The authority-backed fixture workspace did not activate")
                 throw CancellationError()
             }
+            if beforeAdoption == nil {
+                _ = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            }
             let selection = try await AgentSessionLanePolicy.resolveRole(
                 "pair", availability: .current, workspaceID: workspace.id
             )

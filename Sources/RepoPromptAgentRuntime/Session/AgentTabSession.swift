@@ -254,6 +254,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let hasBindingBlockingInteraction: Bool
         package let isComposerStartPending: Bool
         package let permitsBoundOperationAndSave: Bool
+        package let restorationAdmissionFailureMessage: String?
         package let operationAdmissionFailureMessage: String?
         package let selectedAgent: AgentProviderKind
         package let selectedModelRaw: String
@@ -342,6 +343,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hasBindingBlockingInteraction: hasBindingBlockingInteraction,
             isComposerStartPending: isComposerStartPending,
             permitsBoundOperationAndSave: permitsBoundOperationAndSave,
+            restorationAdmissionFailureMessage: restorationAdmissionFailureMessage,
             operationAdmissionFailureMessage: operationAdmissionFailureMessage,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,

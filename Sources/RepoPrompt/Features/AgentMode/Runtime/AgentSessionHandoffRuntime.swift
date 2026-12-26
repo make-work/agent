@@ -33,8 +33,8 @@ final class AgentSessionHandoffRuntime {
         fileprivate let transcriptXML: String
     }
 
-    struct ProviderSwitchMutation {
-        enum Phase { case preparing, detached, staged }
+    struct ProviderSwitchMutation: Sendable {
+        enum Phase: Sendable { case preparing, detached, staged }
         let id: UUID
         let tabID: UUID
         let sessionObjectID: ObjectIdentifier
@@ -49,7 +49,10 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    private(set) var providerSwitchMutation: ProviderSwitchMutation?
+    private(set) var providerSwitchMutation: ProviderSwitchMutation? {
+        didSet { onProviderSwitchMutationChanged?(providerSwitchMutation) }
+    }
+    var onProviderSwitchMutationChanged: (@AgentSessionActor (ProviderSwitchMutation?) -> Void)?
 
     func beginProviderSwitchMutation(
         command: AgentSessionRuntimeStore.Command, previewID: UUID

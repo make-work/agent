@@ -2491,7 +2491,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             },
             availabilityFailure: { _ in nil },
             bindSession: { exact in
-                let admission = bind(exact)
+                let admission = await bind(exact)
                 created = admission?.creation
                 return admission
             },

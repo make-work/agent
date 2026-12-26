@@ -308,7 +308,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
-        w25_cachedProviderSwitchMutation
+        runtimeHost.w25_cachedProviderSwitchMutation()
     }
 
     @Published var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
@@ -1877,7 +1877,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var w25_hasCanonicalWorkspaceActivation = false
     var w25_isHostPreservable = false
     var w25_hostIsRetiring = false
-    var w25_cachedProviderSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
     var w25_saveInFlightSessionIDs: Set<UUID> = []
     var w25_activeUISyncSuppressionDepth: Int = 0
     var w25_tabSessionSnapshotsByTabID: [UUID: W25TabSessionSnapshot] = [:]

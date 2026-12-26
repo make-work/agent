@@ -1565,7 +1565,6 @@ extension AgentModeViewModel {
         w25_hasCanonicalWorkspaceActivation = snapshot.hasWorkspaceActivation
         w25_isHostPreservable = snapshot.isPreservable
         w25_hostIsRetiring = snapshot.isRetiring
-        w25_cachedProviderSwitchMutation = snapshot.providerSwitchMutation
         w25_saveInFlightSessionIDs = snapshot.saveInFlightSessionIDs
         w25_applyAllTabSessionSnapshots(snapshot.tabSnapshots)
     }
@@ -1625,6 +1624,9 @@ extension AgentModeViewModel {
             bypassesSuppressionForTesting: bypassesAgentSessionPersistenceSuppressionForTesting,
             isRestoringState: isRestoringState,
             currentTabID: currentTabID,
+            currentTabProvider: { [state = w25_presentationWindowState, hostID = ObjectIdentifier(runtimeHost)] in
+                state.withLock { $0.runtimeHostObjectID == hostID ? $0.currentTabID : nil }
+            },
             provisionalClaims: [],
             attachmentWorkspaceDirectory: attachmentWorkspaceDirectoryProvider(),
             attachmentRootOverride: sessionAttachmentsRootOverride?(),
@@ -1805,6 +1807,22 @@ extension AgentModeViewModel {
         box.value?.captureVisualWorkspaceSnapshot(workspaceID: workspaceID)
     }
 
+    private static func w25_ensureSessionBoundToTab(
+        _ box: W25WeakViewModelBox,
+        session: AgentTabSession,
+        membership: AgentSessionRuntimeStore.Membership,
+        workspaceID: UUID
+    ) async -> AgentSessionPersistenceRuntime.Admission? {
+        guard let viewModel = box.value, viewModel.workspaceManager?.activeWorkspaceID == workspaceID else { return nil }
+        let result = await viewModel.w25_installPersistentSessionBinding(
+            sessionID: nil, tabID: session.tabID, explicitSession: session, expectedMembership: membership,
+            mutationTarget: .compareAndSet(workspaceID: workspaceID), invalidateAsyncWork: true,
+            freshCreationWorkspaceID: workspaceID
+        )
+        guard let binding = result.binding, let creation = result.creationHandle else { return nil }
+        return .init(sessionID: binding.sessionID, creation: creation)
+    }
+
     func w25_makeHostPresentationCallbacks() -> W25HostPresentationCallbacks {
         let box = W25WeakViewModelBox(self)
         return W25HostPresentationCallbacks(
@@ -1861,6 +1879,9 @@ extension AgentModeViewModel {
             },
             onCaptureVisualWorkspace: { workspaceID in
                 await Self.w25_captureVisualWorkspace(box, workspaceID: workspaceID)
+            },
+            onEnsureSessionBoundToTab: { session, membership, workspaceID in
+                await Self.w25_ensureSessionBoundToTab(box, session: session, membership: membership, workspaceID: workspaceID)
             }
         )
     }

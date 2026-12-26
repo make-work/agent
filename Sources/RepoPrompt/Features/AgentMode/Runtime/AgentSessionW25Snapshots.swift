@@ -44,6 +44,11 @@ struct W25HostWorkspaceInputs {
     var bypassesSuppressionForTesting: Bool = false
     var isRestoringState: Bool = false
     var currentTabID: UUID?
+    var currentTabProvider: (@Sendable () -> UUID?)?
+    var presentedTabID: UUID? {
+        if let currentTabProvider { return currentTabProvider() }
+        return currentTabID
+    }
     var provisionalClaims: Set<AgentSessionMCPRuntime.ProvisionalClaimKey> = []
     var attachmentWorkspaceDirectory: URL?
     var attachmentRootOverride: URL?
@@ -141,6 +146,7 @@ struct W25TabSessionSnapshot: Equatable {
     var allowsRememberedApprovalDecision: Bool = false
     var isPreparingInitialWorktree: Bool = false
     var isChangingExecutionLocation: Bool = false
+    var restorationAdmissionFailureMessage: String?
 }
 
 struct W25ProviderSwitchTabCache {
@@ -198,6 +204,7 @@ struct W25HostSnapshotCache {
     var bypassesSuppressionOverride: Bool?
     var providerSwitchExactOwnerProbe: (@AgentSessionActor @Sendable (AgentTabSession) -> Bool)?
     var openProviderSwitchPreviewTarget: (tabID: UUID, destination: AgentProviderKind)?
+    var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
     #if DEBUG
         var testAfterConfiguredCreationAcknowledgement: (@Sendable (AgentSessionCreationHandle) async -> Void)?
         var testAfterMCPControlRegistration: (@Sendable (UUID) async -> Void)?
@@ -222,7 +229,6 @@ struct W25HostBootstrapSnapshot {
     let hasWorkspaceActivation: Bool
     let isRetiring: Bool
     let isPreservable: Bool
-    let providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
     let saveInFlightSessionIDs: Set<UUID>
     let tabSnapshots: [UUID: W25TabSessionSnapshot]
 }
@@ -394,6 +400,7 @@ struct W25HostPresentationCallbacks {
         _ isStillAuthorized: @escaping @Sendable () async -> Bool
     ) async throws -> AgentSessionAdministrationRuntime.ForkReceipt)?
     let onCaptureVisualWorkspace: (@Sendable (UUID) async -> AgentSessionRuntimeHost.W25VisualWorkspaceSnapshot?)?
+    let onEnsureSessionBoundToTab: (@Sendable (AgentTabSession, AgentSessionRuntimeStore.Membership, UUID) async -> AgentSessionPersistenceRuntime.Admission?)?
 }
 
 // MARK: - Live Snapshot & Draft Mirror Queries
@@ -702,6 +709,7 @@ extension AgentSessionRuntimeHost {
         updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
         updated.isComposerSubmissionInFlight = mirror.isComposerSubmissionInFlight
         updated.composerSubmissionToken = mirror.composerSubmissionToken
+        updated.restorationAdmissionFailureMessage = mirror.restorationAdmissionFailureMessage
         updated.writerIdentity = base?.writerIdentity
         if mirror.permitsBoundOperationAndSave,
            mirror.operationAdmissionFailureMessage == nil,

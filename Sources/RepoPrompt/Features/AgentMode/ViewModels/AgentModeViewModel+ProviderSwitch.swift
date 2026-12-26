@@ -914,6 +914,16 @@ extension AgentModeViewModel {
         guard let preview = providerSwitchPreview, preview.id == id, !preview.isReview,
               let words = preview.wordLimit,
               providerSwitchPreviewBlocker(preview) == nil, let claim = await providerSwitchClaim(preview) else { return }
+        await performGenerateProviderSwitchHandover(id: id, preview: preview, words: words, claim: claim)
+        await releaseComposerSubmitClaim(claim)
+    }
+
+    private func performGenerateProviderSwitchHandover(
+        id: UUID,
+        preview: ProviderSwitchPreview,
+        words: Int,
+        claim: AgentComposerSubmitClaim
+    ) async {
         let host = runtimeHost
         let rowID = UUID()
         let request = AgentSessionHandoffRuntime.ProviderSwitchSummaryRequest(
@@ -926,7 +936,7 @@ extension AgentModeViewModel {
             let testGenerate = test_providerSwitchGeneration
             let testStart = test_providerSwitchGenerationStart
         #endif
-        let result = await host.w25_generateProviderSwitchHandover(
+        guard let result = await host.w25_generateProviderSwitchHandover(
             tabID: preview.tabID,
             expectedSessionObjectID: preview.sessionObjectID,
             request: request,
@@ -974,9 +984,7 @@ extension AgentModeViewModel {
                 self?.providerSwitchPreview?.generationItemID = rowID
                 self?.providerSwitchPreview?.selected = .summary
             }
-        )
-        await releaseComposerSubmitClaim(claim)
-        guard let result else { return }
+        ) else { return }
         guard providerSwitchPreview?.id == id, providerSwitchPreview?.generationItemID == rowID else { return }
         switch result {
         case .started:

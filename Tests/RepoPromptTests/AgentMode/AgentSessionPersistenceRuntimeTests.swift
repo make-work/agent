@@ -1411,6 +1411,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         await MainActor.run {
             window.renameSession(tabID: session.tabID, to: "Renamed while loading")
         }
+        await window.test_waitForPendingRenames()
         await session.saveDebounceTask?.value
         XCTAssertFalse(session.isDirty, "Unsaved changes would stop the chat from loading")
         let availability = await MainActor.run { AgentModelCatalog.AvailabilityContext.current }

@@ -724,6 +724,7 @@ extension AgentModeViewModel {
         sessionID: UUID?,
         tabID: UUID,
         explicitSession: TabSession? = nil,
+        expectedMembership: AgentSessionRuntimeStore.Membership? = nil,
         mutationTarget: PersistentSessionBindingMutationTarget,
         invalidateAsyncWork: Bool,
         freshCreationWorkspaceID: UUID? = nil,
@@ -745,6 +746,7 @@ extension AgentModeViewModel {
         let result = await runtimeHost.w25_installPersistentSessionBinding(
             tabID: tabID,
             explicitSession: explicitSession,
+            expectedMembership: expectedMembership,
             sessionID: sessionID,
             compareAndSetWorkspaceID: compareAndSetWorkspaceID,
             invalidateAsyncWork: invalidateAsyncWork,
@@ -779,7 +781,7 @@ extension AgentModeViewModel {
         if let snapshot = result.snapshot {
             w25_applyTabSessionSnapshot(snapshot)
         }
-        if result.binding != nil || sessionID == nil {
+        if result.binding != nil || (sessionID == nil && freshCreationWorkspaceID == nil && freshCreation == nil) {
             if sessions[tabID] != nil || w25_tabSessionSnapshotsByTabID[tabID] != nil {
                 transcriptRestoration.invalidateBinding(for: tabID)
                 if !isActiveUISyncSuppressed {

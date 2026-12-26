@@ -545,7 +545,6 @@ extension AgentSessionRuntimeHost {
             hasWorkspaceActivation: workspaceActivation != nil,
             isRetiring: scope.isRetiring,
             isPreservable: isPreservable,
-            providerSwitchMutation: scope.handoff.providerSwitchMutation,
             saveInFlightSessionIDs: scope.saveQueue.inFlightSessionIDs,
             tabSnapshots: w25_makeAllTabSessionSnapshots()
         )
@@ -712,7 +711,8 @@ extension AgentSessionRuntimeHost {
                 )
             }(),
             isPreparingInitialWorktree: session.isPreparingInitialWorktree,
-            isChangingExecutionLocation: session.isChangingExecutionLocation
+            isChangingExecutionLocation: session.isChangingExecutionLocation,
+            restorationAdmissionFailureMessage: session.restorationAdmissionFailureMessage
         )
     }
 
@@ -1428,6 +1428,10 @@ extension AgentSessionRuntimeHost {
                         return .init(sessionID: existing, creation: nil)
                     }
                     guard let workspaceID = aux?.workspaceInputs.activeWorkspaceID else { return nil }
+                    if let onEnsureBound = aux?.presentationCallbacks?.onEnsureSessionBoundToTab {
+                        guard let membership = scope.membership(of: session), membership.permitsBindingPreparation else { return nil }
+                        return await onEnsureBound(session, membership, workspaceID)
+                    }
                     let claim = AgentSessionCreationClaim(workspaceID: workspaceID)
                     _ = session.beginPersistentBindingTransition()
                     session.installPersistentSessionBinding(.init(
@@ -1441,9 +1445,9 @@ extension AgentSessionRuntimeHost {
                 isRestoringConfiguration: { [weak aux] in aux?.workspaceInputs.isRestoringState ?? false }
             )
             persistence.presentation = .init(
-                currentTabID: { [weak aux] in aux?.workspaceInputs.currentTabID },
+                currentTabID: { [weak aux] in aux?.workspaceInputs.presentedTabID },
                 isActivelyPresenting: { [weak aux] session in
-                    aux?.workspaceInputs.currentTabID == session.tabID
+                    aux?.workspaceInputs.presentedTabID == session.tabID
                 },
                 didRefreshDerivedState: { [weak aux] session in
                     let tabID = session.tabID
