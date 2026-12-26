@@ -73,18 +73,16 @@ extension AgentModeViewModel {
     }
 
     /// Composition installs concrete execution services independently of the optional UI attachment.
-    func configureCodexRuntime(_ coordinator: CodexAgentModeCoordinator) {
+    func configureCodexRuntime(_ coordinator: CodexAgentModeCoordinator) async {
         let routeID = windowID
         let approvalStore = applyEditsApprovalStore
         let enabler = mcpServerEnabler
-        Task { [runtimeHost] in
-            await runtimeHost.w25_configureCodexRuntime(
-                coordinator,
-                routeID: routeID,
-                approvalStore: approvalStore,
-                mcpServerEnabler: enabler
-            )
-        }
+        await runtimeHost.w25_configureCodexRuntime(
+            coordinator,
+            routeID: routeID,
+            approvalStore: approvalStore,
+            mcpServerEnabler: enabler
+        )
     }
 
     func makeRunServiceAsync(

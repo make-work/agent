@@ -306,6 +306,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private var suppressMembershipNotification = false
     private var isApplyingSessionIndexDelta = false
     private var sessionIDsByTabID: [UUID: Set<UUID>] = [:]
+    private var sessionEntriesByTabID: [UUID: [AgentSessionIndexEntry]] = [:]
     #if DEBUG
         var test_metadataRowsVisited = 0
     #endif
@@ -317,8 +318,10 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             DelegationDisplayNames.recordSessionTitles(sessionIndex)
             if !isApplyingSessionIndexDelta {
                 sessionIDsByTabID.removeAll(keepingCapacity: true)
+                sessionEntriesByTabID.removeAll(keepingCapacity: true)
                 for entry in sessionIndex.values {
                     sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
+                    sessionEntriesByTabID[entry.tabID, default: []].append(entry)
                 }
                 if !suppressMembershipNotification {
                     onSessionIndexMembershipChange?(.replaced)
@@ -358,7 +361,28 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         var sessionListCacheReady: Bool = false
         var ownerValidatedSessionListCacheReady: Bool = false
         var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] = [:]
+        let entriesByTabID: [UUID: [AgentSessionIndexEntry]]
         var isOwnerCurrent: Bool = false
+
+        nonisolated init(
+            latestOwner: SessionIndexOwner? = nil,
+            owner: SessionIndexOwner? = nil,
+            readyOwner: SessionIndexOwner? = nil,
+            sessionListCacheReady: Bool = false,
+            ownerValidatedSessionListCacheReady: Bool = false,
+            ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] = [:],
+            entriesByTabID: [UUID: [AgentSessionIndexEntry]]? = nil,
+            isOwnerCurrent: Bool = false
+        ) {
+            self.latestOwner = latestOwner
+            self.owner = owner
+            self.readyOwner = readyOwner
+            self.sessionListCacheReady = sessionListCacheReady
+            self.ownerValidatedSessionListCacheReady = ownerValidatedSessionListCacheReady
+            self.ownerValidatedSessionIndex = ownerValidatedSessionIndex
+            self.entriesByTabID = entriesByTabID ?? Dictionary(grouping: ownerValidatedSessionIndex.values, by: \.tabID)
+            self.isOwnerCurrent = isOwnerCurrent
+        }
     }
 
     private nonisolated let ownerSnapshotLock = OSAllocatedUnfairLock<W25SessionIndexSnapshot>(initialState: W25SessionIndexSnapshot())
@@ -385,6 +409,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             sessionListCacheReady: sessionListCacheReady,
             ownerValidatedSessionListCacheReady: ownerValidatedSessionListCacheReady,
             ownerValidatedSessionIndex: isCurrent ? sessionIndex : [:],
+            entriesByTabID: isCurrent ? sessionEntriesByTabID : [:],
             isOwnerCurrent: isCurrent
         )
         ownerSnapshotLock.withLock { $0 = snapshot }
@@ -799,8 +824,13 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         if let previous {
             sessionIDsByTabID[previous.tabID]?.remove(entry.id)
             if sessionIDsByTabID[previous.tabID]?.isEmpty == true { sessionIDsByTabID.removeValue(forKey: previous.tabID) }
+            if var list = sessionEntriesByTabID[previous.tabID] {
+                list.removeAll { $0.id == entry.id }
+                sessionEntriesByTabID[previous.tabID] = list.isEmpty ? nil : list
+            }
         }
         sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
+        sessionEntriesByTabID[entry.tabID, default: []].append(entry)
         sessionIndex[entry.id] = entry
         isApplyingSessionIndexDelta = false
         sessionListSortDatesOwner = sessionIndexOwner
@@ -833,14 +863,20 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         }
         sessionIndexLocalUpserts.removeValue(forKey: sessionID)
         sessionIndexLocalRemovals.insert(sessionID)
+        if let existing = sessionIndex[sessionID] {
+            sessionIDsByTabID[existing.tabID]?.remove(sessionID)
+            if sessionIDsByTabID[existing.tabID]?.isEmpty == true {
+                sessionIDsByTabID.removeValue(forKey: existing.tabID)
+            }
+            if var list = sessionEntriesByTabID[existing.tabID] {
+                list.removeAll { $0.id == sessionID }
+                sessionEntriesByTabID[existing.tabID] = list.isEmpty ? nil : list
+            }
+        }
         isApplyingSessionIndexDelta = true
         let removed = sessionIndex.removeValue(forKey: sessionID)
         isApplyingSessionIndexDelta = false
-        if let removed {
-            sessionIDsByTabID[removed.tabID]?.remove(sessionID)
-            if sessionIDsByTabID[removed.tabID]?.isEmpty == true {
-                sessionIDsByTabID.removeValue(forKey: removed.tabID)
-            }
+        if removed != nil {
             if !suppressMembershipNotification {
                 onSessionIndexMembershipChange?(.removed([sessionID]))
             }

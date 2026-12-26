@@ -299,6 +299,7 @@ extension AgentModeViewModel {
         }
         // Clear the departing presenter's projection, not the retained execution state.
         transcriptRestoration.removeAll()
+        ui.statusPills.clearTabCaches()
         activeTranscriptPresentationScope = nil
         if workspace == nil {
             workspaceSwitchInFlight = false

@@ -2413,7 +2413,16 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         monitorObservationSignal.send(())
     }
 
-    package var persistedLoadTask: Task<Void, Never>?
+    private nonisolated let persistedLoadTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    package var persistedLoadTask: Task<Void, Never>? {
+        didSet {
+            let task = persistedLoadTask
+            persistedLoadTaskLock.withLock { $0 = task }
+        }
+    }
+    nonisolated package func cancelPersistedLoadTask() {
+        persistedLoadTaskLock.withLock { $0 }?.cancel()
+    }
     package var activePersistedLoadID: UUID?
     package var lastActivityAt: Date = .init()
     package var lastUserMessageAt: Date?

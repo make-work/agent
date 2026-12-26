@@ -69,7 +69,23 @@ extension AgentModeViewModel {
 
     func publishAttentionNotificationStates(from snapshots: [AgentAttentionSessionSnapshot]) {
         notificationAttention.publishScheduled = false
-        let states = snapshots.compactMap { attentionNotificationState(for: $0) }
+        let states: [AgentAttentionState]
+        if !snapshots.isEmpty, let workspace = workspaceManager?.activeWorkspace {
+            var validTabIDs = Set<UUID>()
+            validTabIDs.reserveCapacity(workspace.composeTabs.count + workspace.stashedTabs.count)
+            for tab in workspace.composeTabs {
+                validTabIDs.insert(tab.id)
+            }
+            for stashed in workspace.stashedTabs {
+                validTabIDs.insert(stashed.tab.id)
+            }
+            states = snapshots.compactMap { snapshot in
+                guard validTabIDs.contains(snapshot.tabID) else { return nil }
+                return makeAttentionNotificationState(for: snapshot, workspaceID: workspace.id)
+            }
+        } else {
+            states = []
+        }
         NotificationService.shared.agentNotifications.update(windowID: windowID, states: states)
     }
 
@@ -87,9 +103,17 @@ extension AgentModeViewModel {
         let tabIsInWorkspace = workspace.composeTabs.contains(where: { $0.id == tabID })
             || workspace.stashedTabs.contains(where: { $0.tab.id == tabID })
         guard tabIsInWorkspace else { return nil }
+        return makeAttentionNotificationState(for: snapshot, workspaceID: workspace.id)
+    }
+
+    private func makeAttentionNotificationState(
+        for snapshot: AgentAttentionSessionSnapshot,
+        workspaceID: UUID
+    ) -> AgentAttentionState {
+        let tabID = snapshot.tabID
         return AgentAttentionState(
             windowID: windowID,
-            workspaceID: workspace.id,
+            workspaceID: workspaceID,
             tabID: tabID,
             sessionID: snapshot.activeAgentSessionID,
             sessionName: resolvedSessionDisplayName(for: tabID),

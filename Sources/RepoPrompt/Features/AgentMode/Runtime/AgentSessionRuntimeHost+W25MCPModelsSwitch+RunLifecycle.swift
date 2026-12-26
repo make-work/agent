@@ -116,6 +116,7 @@ extension AgentSessionRuntimeHost {
                 currentWorkspaceID: { [weak aux] in aux?.workspaceInputs.activeWorkspaceID },
                 prepareSession: { _ in },
                 availabilityFailure: { [weak aux] agent in
+                    if let message = agent.switchedOffMessage { return message }
                     guard let availability = aux?.workspaceInputs.agentAvailability else { return nil }
                     return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
                         ? nil : "\(agent.displayName) is unavailable."

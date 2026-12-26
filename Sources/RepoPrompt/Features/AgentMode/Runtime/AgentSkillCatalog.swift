@@ -282,9 +282,19 @@ final class AgentSkillCatalog {
     }
 
     /// Perform a full skill rescan. This catalog switches to the result only if `shouldPublish()` allows it.
-    func refresh(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @AgentSessionActor () -> Bool = { true }) async {
+    func refresh(
+        workspacePaths: [String],
+        agentKind: AgentProviderKind,
+        shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = nil,
+        shouldPublish: @AgentSessionActor () -> Bool = { true }
+    ) async {
         let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
-        await load(key, joiningRunningScan: false, shouldPublish: shouldPublish)
+        await load(
+            key,
+            joiningRunningScan: false,
+            shouldPublishAsync: shouldPublishAsync,
+            shouldPublish: shouldPublish
+        )
     }
 
     /// Mark skills dirty so the next `refreshIfNeeded` call triggers a re-scan.
@@ -307,18 +317,29 @@ final class AgentSkillCatalog {
     /// Loads skills unless this catalog already holds a current entry for them. A finished scan
     /// is not enough on a first lookup: global folders and projects without a window are not
     /// watched, so another holder's result may be outdated.
-    func refreshIfNeeded(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @AgentSessionActor () -> Bool = { true }) async {
+    func refreshIfNeeded(
+        workspacePaths: [String],
+        agentKind: AgentProviderKind,
+        shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = nil,
+        shouldPublish: @AgentSessionActor () -> Bool = { true }
+    ) async {
         let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
         if let current, current.key == key, current.isCurrent {
             return
         }
-        await load(key, joiningRunningScan: true, shouldPublish: shouldPublish)
+        await load(
+            key,
+            joiningRunningScan: true,
+            shouldPublishAsync: shouldPublishAsync,
+            shouldPublish: shouldPublish
+        )
     }
 
     private func load(
         _ key: EntryKey,
         joiningRunningScan: Bool,
         isScheduled: Bool = false,
+        shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = nil,
         shouldPublish: @AgentSessionActor () -> Bool
     ) async {
         let entry = entries.entry(for: key)
@@ -334,6 +355,9 @@ final class AgentSkillCatalog {
         #if DEBUG
             await test_beforePublish?()
         #endif
+        if let shouldPublishAsync, !(await shouldPublishAsync()) {
+            return
+        }
         // Check after the last suspension.
         guard shouldPublish() else { return }
         current = entry

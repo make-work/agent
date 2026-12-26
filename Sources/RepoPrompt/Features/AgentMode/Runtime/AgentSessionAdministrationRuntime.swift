@@ -561,7 +561,7 @@ final class AgentSessionAdministrationRuntime {
 
     // MARK: - Reconnect
 
-    struct ReconnectCandidate {
+    struct ReconnectCandidate: Sendable, Equatable {
         let target: AgentModeRunService.ReconnectTarget
         let isEnabled: Bool
     }

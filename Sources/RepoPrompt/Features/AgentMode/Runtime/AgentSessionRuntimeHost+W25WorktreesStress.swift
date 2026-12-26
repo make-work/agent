@@ -459,10 +459,28 @@ extension AgentSessionRuntimeHost {
             ?? fallbackAgent
         if let shouldPublishOnMain, !(await shouldPublishOnMain()) { return }
         let catalog = w25_resolvedSkillCatalog()
+        let scope = self.scope
+        let shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = shouldPublishOnMain.map { check in
+            { await check() }
+        }
+        let shouldPublish: @AgentSessionActor () -> Bool = {
+            shouldPublishOnMain == nil
+                || (currentTabID.flatMap { scope.sessions[$0]?.selectedAgent } ?? fallbackAgent) == resolvedAgent
+        }
         if force {
-            await catalog.refresh(workspacePaths: workspacePaths, agentKind: resolvedAgent)
+            await catalog.refresh(
+                workspacePaths: workspacePaths,
+                agentKind: resolvedAgent,
+                shouldPublishAsync: shouldPublishAsync,
+                shouldPublish: shouldPublish
+            )
         } else {
-            await catalog.refreshIfNeeded(workspacePaths: workspacePaths, agentKind: resolvedAgent)
+            await catalog.refreshIfNeeded(
+                workspacePaths: workspacePaths,
+                agentKind: resolvedAgent,
+                shouldPublishAsync: shouldPublishAsync,
+                shouldPublish: shouldPublish
+            )
         }
     }
 

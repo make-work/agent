@@ -21,9 +21,10 @@ extension AgentModeViewModel {
         admitSidebarRestoreCoverageForOwnerWorkspace()
         // The first sight of a chat's owner only sets a baseline, so waiting for the comparison would
         // lose the unseen badge of a run that ends before it.
+        _ = sessionDirectory.flushPendingBatch()
         reconcileSidebarWriters(sidebarContentFingerprintTabs.compactMap { tab in
             tab.activeAgentSessionID
-                .flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0) }
+                .flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0, flushDirectory: false) }
                 .map { (tab.id, $0) }
         })
         ui.screenUpdates.request(.sidebarRows) { [weak self] in
@@ -585,10 +586,11 @@ extension AgentModeViewModel {
     //    so we don't keep stale entries for tabs that no longer exist.
 
     func observeSidebarRunStateTransition(for session: TabSession) {
-        if let tabID = sessions.first(where: { $0.value === session })?.key {
-            _ = sessionDirectory.flushPendingBatch()
-            if let entry = w25DirectoryEntriesByTabIDForCurrentScope()[tabID] {
-                observeSidebarRunStateTransition(tabID: tabID, runState: entry.runState)
+        if let tabID = w25_tabID(for: session) {
+            if let runState = session.liveProjectionMirror()?.runState
+                ?? w25DirectoryEntry(forTabID: tabID)?.runState
+            {
+                observeSidebarRunStateTransition(tabID: tabID, runState: runState)
                 return
             }
             if let cached = ui.statusPills.cachedSessionSnapshot(for: tabID) {
@@ -629,11 +631,17 @@ extension AgentModeViewModel {
         }
     }
 
-    func sidebarForeignWriter(tabID: UUID, sessionID: UUID) -> AgentSessionRuntimeStore.WriterRunState? {
+    func sidebarForeignWriter(
+        tabID: UUID,
+        sessionID: UUID,
+        flushDirectory: Bool = true
+    ) -> AgentSessionRuntimeStore.WriterRunState? {
         guard sessions[tabID] == nil, let workspaceID = sidebarRuntimeWorkspaceID, let workspaceManager,
               workspaceManager.activeWorkspaceID == workspaceID,
               !isSidebarOwnerPending else { return nil }
-        _ = sessionDirectory.flushPendingBatch()
+        if flushDirectory {
+            _ = sessionDirectory.flushPendingBatch()
+        }
         guard let writer = sessionDirectory.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID) else {
             return nil
         }
@@ -721,18 +729,23 @@ extension AgentModeViewModel {
     /// This is the shared authority for refresh fingerprints and projection caches.
     func makeSessionSidebarTabMetadataSignature(
         for tab: ComposeTabState,
-        order: Int
+        order: Int,
+        flushDirectory: Bool = true
     ) -> AgentSessionSidebarTabMetadataSignature {
         AgentSessionSidebarTabMetadataSignature(
             tabID: tab.id,
-            foreignWriter: tab.activeAgentSessionID.flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0) },
+            foreignWriter: tab.activeAgentSessionID.flatMap {
+                sidebarForeignWriter(tabID: tab.id, sessionID: $0, flushDirectory: flushDirectory)
+            },
             order: order,
             normalizedName: AgentSessionRestoreSupport.normalizedSessionTitle(tab.name),
             activeAgentSessionID: tab.activeAgentSessionID,
             foreignParentSessionID: tab.activeAgentSessionID.flatMap { sessionID -> UUID? in
                 guard sessions[tab.id] == nil, let owner = sessionIndexOwner, let workspaceID = owner.workspaceID,
                       sessionIndexStore.isOwnerCurrent(owner) else { return nil }
-                _ = sessionDirectory.flushPendingBatch()
+                if flushDirectory {
+                    _ = sessionDirectory.flushPendingBatch()
+                }
                 if let localScopeID = w25EnsureScopeIDCached() {
                     return sessionDirectory.foreignParent(
                         workspaceID: workspaceID,
@@ -763,8 +776,9 @@ extension AgentModeViewModel {
     func makeSessionSidebarTabMetadataSignatures(
         for tabs: [ComposeTabState]
     ) -> [AgentSessionSidebarTabMetadataSignature] {
-        tabs.enumerated().map { index, tab in
-            makeSessionSidebarTabMetadataSignature(for: tab, order: index)
+        _ = sessionDirectory.flushPendingBatch()
+        return tabs.enumerated().map { index, tab in
+            makeSessionSidebarTabMetadataSignature(for: tab, order: index, flushDirectory: false)
         }
     }
 

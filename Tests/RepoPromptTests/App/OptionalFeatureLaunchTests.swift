@@ -103,6 +103,7 @@ final class OptionalFeatureLaunchTests: XCTestCase {
         XCTAssertEqual(starts.count, 3)
         XCTAssertEqual(stops.count, 3)
         XCTAssertEqual(Set(stops), appWide)
+        await reconciler.test_awaitPendingSwitchReconcile()
         // The runtime store is process-wide, so count only the chats made here.
         XCTAssertEqual(retired.filter(cursorChats.contains).count, 50, "Each chat of a switched-off provider is reached once")
         assertRunning(false)

@@ -22,7 +22,11 @@ import SwiftUI
 @MainActor
 extension AgentModeViewModel {
     func w25TabID(for session: TabSession) -> UUID? {
-        sessions.first(where: { $0.value === session })?.key
+        if let tabID = w25_tabID(for: session) {
+            if sessions[tabID] === session { return tabID }
+            return sessions.first(where: { $0.value === session })?.key
+        }
+        return nil
     }
 
     func loadingTranscriptPresentationSnapshot(tabID: UUID?, revision: Int) -> AgentTranscriptPresentationSnapshot {
@@ -1430,18 +1434,7 @@ extension AgentModeViewModel {
         }
     }
 
-    /// Code outside the views also reads these copies, for example a new chat takes its model from
-    /// them. `rebuildsTranscript: false` updates them at once while the costly transcript waits.
-    func updateBindingsFromSession(_ session: TabSession, rebuildsTranscript: Bool = true) {
-        let screenUpdates = ui.screenUpdates
-        screenUpdates.beginAsyncRefresh()
-        Task { [weak self] in
-            defer { screenUpdates.endAsyncRefresh() }
-            await self?.updateBindingsFromSessionAsync(session, rebuildsTranscript: rebuildsTranscript)
-        }
-    }
-
-    func updateBindingsFromSessionAsync(_ session: TabSession, rebuildsTranscript: Bool = true) async {
+    private func prepareUpdateBindingsForActiveTab(_ session: TabSession) -> UUID? {
         providerSwitchPreviewDidChange(session)
         let resolvedTabID = w25TabID(for: session)
         #if DEBUG
@@ -1468,8 +1461,42 @@ extension AgentModeViewModel {
                     )
                 }
             #endif
-            return
+            return nil
         }
+        return tabID
+    }
+
+    /// Code outside the views also reads these copies, for example a new chat takes its model from
+    /// them. `rebuildsTranscript: false` updates them at once while the costly transcript waits.
+    func updateBindingsFromSession(_ session: TabSession, rebuildsTranscript: Bool = true) {
+        guard let tabID = prepareUpdateBindingsForActiveTab(session) else { return }
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
+        Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
+            await self?.applyAsyncUpdateBindingsFromSession(
+                session,
+                tabID: tabID,
+                rebuildsTranscript: rebuildsTranscript
+            )
+        }
+    }
+
+    func updateBindingsFromSessionAsync(_ session: TabSession, rebuildsTranscript: Bool = true) async {
+        guard let tabID = prepareUpdateBindingsForActiveTab(session) else { return }
+        await applyAsyncUpdateBindingsFromSession(
+            session,
+            tabID: tabID,
+            rebuildsTranscript: rebuildsTranscript
+        )
+    }
+
+    private func applyAsyncUpdateBindingsFromSession(
+        _ session: TabSession,
+        tabID: UUID,
+        rebuildsTranscript: Bool
+    ) async {
+        guard tabID == currentTabID else { return }
         let host = runtimeHost
         let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
         let presentationTabID = activeTranscriptPresentation.tabID

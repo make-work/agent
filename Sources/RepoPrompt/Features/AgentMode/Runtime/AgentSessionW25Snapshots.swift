@@ -106,7 +106,7 @@ struct W25TabSessionSnapshot: Equatable {
     var activeRunID: UUID?
     var activeRunAttemptID: UUID?
     var latestUserSequenceIndex: Int?
-    var reconnectCandidateEnabled: Bool?
+    var reconnectCandidate: AgentSessionAdministrationRuntime.ReconnectCandidate?
     var isComposerSubmissionInFlight: Bool = false
     var composerSubmissionToken: UUID = UUID()
     var admittedRestoredWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
@@ -665,7 +665,7 @@ extension AgentSessionRuntimeHost {
             updated.activeRunID = base.activeRunID
             updated.activeRunAttemptID = base.activeRunAttemptID
             updated.latestUserSequenceIndex = base.latestUserSequenceIndex
-            updated.reconnectCandidateEnabled = base.reconnectCandidateEnabled
+            updated.reconnectCandidate = base.reconnectCandidate
             updated.isComposerSubmissionInFlight = base.isComposerSubmissionInFlight
             updated.composerSubmissionToken = base.composerSubmissionToken
             updated.admittedRestoredWriterIdentity = base.admittedRestoredWriterIdentity

@@ -11,18 +11,29 @@ extension AgentModeViewModel {
         if let cached = ui.statusPills.cachedScopeID(forHost: hostID) {
             return cached
         }
-        Task { [weak self] in
-            let scopeID = await host.w25ScopeID()
-            let activation = await host.w25WorkspaceActivationInfo()
-            guard let self else { return }
-            ui.statusPills.cacheScopeID(scopeID, forHost: hostID)
-            ui.statusPills.cacheWorkspaceActivation(
-                hasActivation: activation.hasActivation,
-                workspaceID: activation.workspaceID,
-                forHost: hostID
-            )
+        let scopeID = host.scope.id
+        ui.statusPills.cacheScopeID(scopeID, forHost: hostID)
+        if ui.statusPills.cachedWorkspaceActivation(forHost: hostID) == nil {
+            Task { [weak self] in
+                let activation = await host.w25WorkspaceActivationInfo()
+                guard let self else { return }
+                ui.statusPills.cacheWorkspaceActivation(
+                    hasActivation: activation.hasActivation,
+                    workspaceID: activation.workspaceID,
+                    forHost: hostID
+                )
+            }
         }
-        return nil
+        return scopeID
+    }
+
+    func w25DirectoryEntry(
+        forTabID tabID: UUID,
+        flush: Bool = false
+    ) -> AgentSessionDirectory.Entry? {
+        if flush { _ = sessionDirectory.flushPendingBatch() }
+        let scopeID = w25EnsureScopeIDCached() ?? runtimeHost.scope.id
+        return sessionDirectory.entry(scopeID: scopeID, tabID: tabID)
     }
 
     func w25DirectoryEntriesByTabIDForCurrentScope() -> [UUID: AgentSessionDirectory.Entry] {
@@ -97,7 +108,7 @@ extension AgentModeViewModel {
         guard let session = sessions[tabID] ?? runtimeHost.w25_liveSession(for: tabID) else { return nil }
         return sidebarLiveSessionSnapshot(
             for: tabID,
-            entry: w25DirectoryEntriesByTabIDForCurrentScope()[tabID],
+            entry: w25DirectoryEntry(forTabID: tabID),
             session: session
         )
     }
@@ -490,14 +501,16 @@ extension AgentModeViewModel {
     private func makeSessionSidebarStashedTabSignatures(
         for stashedTabs: [StashedTab]
     ) -> [AgentSessionSidebarStashedTabSignature] {
-        stashedTabs.enumerated().map { index, stashedTab in
+        _ = sessionDirectory.flushPendingBatch()
+        return stashedTabs.enumerated().map { index, stashedTab in
             AgentSessionSidebarStashedTabSignature(
                 stashedTabID: stashedTab.id,
                 stashedAt: stashedTab.stashedAt,
                 rawTabName: stashedTab.tab.name,
                 tabMetadata: makeSessionSidebarTabMetadataSignature(
                     for: stashedTab.tab,
-                    order: index
+                    order: index,
+                    flushDirectory: false
                 )
             )
         }

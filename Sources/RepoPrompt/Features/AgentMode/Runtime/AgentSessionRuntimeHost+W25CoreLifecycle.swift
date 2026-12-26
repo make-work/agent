@@ -648,7 +648,7 @@ extension AgentSessionRuntimeHost {
             activeRunID: session.runID,
             activeRunAttemptID: session.activeRunAttemptID,
             latestUserSequenceIndex: session.items.last(where: { $0.kind == .user })?.sequenceIndex,
-            reconnectCandidateEnabled: {
+            reconnectCandidate: {
                 guard let workspaceID = workspaceActivation?.key.owner.workspaceID
                     ?? session.persistentSessionBindingIdentity?.workspaceID
                     ?? w25Aux.workspaceInputs.activeWorkspaceID,
@@ -658,7 +658,7 @@ extension AgentSessionRuntimeHost {
                     tabID: session.tabID,
                     sessionID: sessionID,
                     workspaceID: workspaceID
-                )?.isEnabled
+                )
             }(),
             isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
             composerSubmissionToken: session.composerSubmissionToken,

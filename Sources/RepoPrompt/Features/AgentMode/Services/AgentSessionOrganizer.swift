@@ -384,16 +384,12 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                       runtimeScope.sessions[location.tabID]?.activeAgentSessionID.map({ $0 == entry.sessionID }) ?? true
                 else { continue }
                 let name = AgentSession.validatedName(raw)
-                let didRename: Bool = await MainActor.run {
-                    let manager = window.workspaceManager
-                    guard manager.activeWorkspaceID == location.workspaceID,
-                          let before = manager.modelRoutingTab(workspaceID: location.workspaceID, tabID: location.tabID),
-                          before.activeAgentSessionID == location.tab.activeAgentSessionID,
-                          before.name != name
-                    else { return false }
-                    window.agentModeViewModel.renameSession(tabID: location.tabID, to: name)
-                    return true
-                }
+                let didRename = await window.agentModeViewModel.renameSessionIfMatchingAsync(
+                    workspaceID: location.workspaceID,
+                    tabID: location.tabID,
+                    expectedActiveSessionID: location.tab.activeAgentSessionID,
+                    to: name
+                )
                 if didRename {
                     attempted[entry.sessionID] = (location, name)
                 }

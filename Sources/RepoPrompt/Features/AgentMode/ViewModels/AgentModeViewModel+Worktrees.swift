@@ -24,15 +24,21 @@ extension AgentModeViewModel {
     ) -> AgentSessionWorktreeBindingState {
         switch persistentBindingResolution(for: sessionID, using: resolutionSnapshot) {
         case let .unique(authoritativeTabID):
-            if let live = w25_tabSessionSnapshotsByTabID[authoritativeTabID],
-               live.activeAgentSessionID == sessionID
-            {
+            if let live = runtimeHost.w25_liveTabSnapshot(
+                for: authoritativeTabID,
+                fallback: w25_tabSessionSnapshotsByTabID[authoritativeTabID],
+                explicitSession: sessions[authoritativeTabID]
+            ), live.activeAgentSessionID == sessionID {
                 return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
             }
             // Retain the scalar API's explicit-tab compatibility for a unique
             // persisted claim whose live session has not yet joined the map.
-            if let tabID, let live = w25_tabSessionSnapshotsByTabID[tabID],
-               live.activeAgentSessionID == sessionID
+            if let tabID,
+               let live = runtimeHost.w25_liveTabSnapshot(
+                   for: tabID,
+                   fallback: w25_tabSessionSnapshotsByTabID[tabID],
+                   explicitSession: sessions[tabID]
+               ), live.activeAgentSessionID == sessionID
             {
                 return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
             }

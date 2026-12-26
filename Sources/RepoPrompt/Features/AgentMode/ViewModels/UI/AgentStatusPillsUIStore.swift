@@ -392,6 +392,8 @@ final class AgentStatusPillsUIStore: ObservableObject {
         cachedWakePressureByTabID[tabID] = snapshot.claudeWakePressure
         if let record = snapshot.restorationRecord {
             cachedRestorationRecordsByTabID[tabID] = record
+        } else {
+            cachedRestorationRecordsByTabID.removeValue(forKey: tabID)
         }
     }
 
@@ -512,6 +514,19 @@ final class AgentStatusPillsUIStore: ObservableObject {
         } else {
             cachedUnwindingAttemptTabIDs.remove(tabID)
         }
+    }
+
+    func clearTabCaches() {
+        cachedSessionSnapshotsByTabID.removeAll()
+        cachedBindingsSnapshotsByTabID.removeAll()
+        cachedTranscriptFactsByTabID.removeAll()
+        cachedQuietDisplayByTabID.removeAll()
+        cachedQuietArchiveDisplayByTabID.removeAll()
+        cachedRestorationRecordsByTabID.removeAll()
+        cachedWakePressureByTabID.removeAll()
+        cachedDraftReplacementSequenceByTabID.removeAll()
+        cachedActivePersistedLoadTabIDs.removeAll()
+        cachedUnwindingAttemptTabIDs.removeAll()
     }
 
     func clearTabCaches(for tabID: UUID) {

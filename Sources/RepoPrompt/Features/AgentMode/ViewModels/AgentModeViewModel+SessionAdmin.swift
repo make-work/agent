@@ -86,32 +86,89 @@ extension AgentModeViewModel {
         return true
     }
 
-    func renameSession(tabID: UUID, to newName: String) {
-        guard runtimeHost.w25_cachedTabSnapshot(for: tabID)?.blocksProviderOperations != true else { return }
+    private func prepareRenameSession(
+        tabID: UUID,
+        to newName: String
+    ) -> (sessionID: UUID, validatedName: String, host: AgentSessionRuntimeHost)? {
+        guard runtimeHost.w25_cachedTabSnapshot(for: tabID)?.blocksProviderOperations != true else { return nil }
         let validatedName = AgentSession.validatedName(newName)
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
         // A tab that refuses the new name must not leave its chat's file with a different one.
-        guard promptManager?.renameComposeTab(tabID, to: validatedName) != false else { return }
+        guard promptManager?.renameComposeTab(tabID, to: validatedName) != false else { return nil }
 
-        guard let sessionID = boundSessionID(for: tabID) else { return }
+        guard let sessionID = boundSessionID(for: tabID) else { return nil }
         if var entry = ownerValidatedSessionIndex[sessionID] {
             entry.name = validatedName
             applyLocalSessionIndexUpsert(entry)
         }
-        let host = runtimeHost
-        Task { @MainActor [weak self, weak host] in
-            guard let self, let host, runtimeHost === host else { return }
-            if await host.w25IsSessionBlockingProviderOperationsSync(tabID: tabID) { return }
-            if let session = await host.w25UnboundLiveSessionSync(tabID: tabID) {
-                _ = await installPersistentSessionBindingUpdatingInferredWorkspace(
-                    sessionID: sessionID,
-                    on: session,
-                    invalidateAsyncWork: true
-                )
-            }
-            await saveRenamedSessionAsync(sessionID, tabID: tabID, name: validatedName, source: "renameSession", host: host)
+        return (sessionID: sessionID, validatedName: validatedName, host: runtimeHost)
+    }
+
+    private func finishRenameSessionAsync(
+        sessionID: UUID,
+        tabID: UUID,
+        validatedName: String,
+        host: AgentSessionRuntimeHost
+    ) async {
+        guard runtimeHost === host else { return }
+        if await host.w25IsSessionBlockingProviderOperationsSync(tabID: tabID) { return }
+        if let session = await host.w25UnboundLiveSessionSync(tabID: tabID) {
+            _ = await installPersistentSessionBindingUpdatingInferredWorkspace(
+                sessionID: sessionID,
+                on: session,
+                invalidateAsyncWork: true
+            )
         }
+        await saveRenamedSessionAsync(
+            sessionID,
+            tabID: tabID,
+            name: validatedName,
+            source: "renameSession",
+            host: host
+        )
+    }
+
+    func renameSession(tabID: UUID, to newName: String) {
+        guard let prepared = prepareRenameSession(tabID: tabID, to: newName) else { return }
+        let host = prepared.host
+        let sessionID = prepared.sessionID
+        let validatedName = prepared.validatedName
+        Task { @MainActor [weak self, weak host] in
+            guard let self, let host else { return }
+            await finishRenameSessionAsync(
+                sessionID: sessionID,
+                tabID: tabID,
+                validatedName: validatedName,
+                host: host
+            )
+        }
+    }
+
+    func renameSessionAsync(tabID: UUID, to newName: String) async {
+        guard let prepared = prepareRenameSession(tabID: tabID, to: newName) else { return }
+        await finishRenameSessionAsync(
+            sessionID: prepared.sessionID,
+            tabID: tabID,
+            validatedName: prepared.validatedName,
+            host: prepared.host
+        )
+    }
+
+    func renameSessionIfMatchingAsync(
+        workspaceID: UUID,
+        tabID: UUID,
+        expectedActiveSessionID: UUID?,
+        to newName: String
+    ) async -> Bool {
+        guard let manager = workspaceManager,
+              manager.activeWorkspaceID == workspaceID,
+              let before = manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+              before.activeAgentSessionID == expectedActiveSessionID,
+              before.name != newName
+        else { return false }
+        await renameSessionAsync(tabID: tabID, to: newName)
+        return true
     }
 
     /// Every chat rename ends here, after its tab has the new name. While a chat is open anywhere,

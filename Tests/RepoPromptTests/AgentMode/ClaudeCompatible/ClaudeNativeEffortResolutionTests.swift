@@ -640,6 +640,9 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
         }.value
         let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: savedFile))
         XCTAssertEqual(saved.agentReasoningEffort, "low")
+        try await AsyncTestWait.waitUntil("session index reflects saved Claude effort") {
+            viewModel.ownerValidatedSessionIndex[sessionID]?.agentReasoningEffortRaw == "low"
+        }
         XCTAssertEqual(viewModel.ownerValidatedSessionIndex[sessionID]?.agentReasoningEffortRaw, "low")
 
         viewModel.test_removeSession(tabID: tabID)
