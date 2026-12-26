@@ -121,8 +121,9 @@ final class ACPIntegratedAgentModeRunner {
         defer {
             // Without a task or resource handoff nobody can finish this observation. Don't
             // let the service infer acceptance from a successor's active run after validation.
-            if !candidateTransferred, let startOutcome, startOutcome.dispatchObservation != nil, !startOutcome.hasRecordedOutcome {
-                startOutcome.recordStartFailure(message: nil)
+            if !candidateTransferred, let startOutcome, let observation = startOutcome.dispatchObservation {
+                if providerControlCommand == nil { observation.confirmNotAttempted() }
+                if !startOutcome.hasRecordedOutcome { startOutcome.recordStartFailure(message: nil) }
             }
             if !candidateTransferred, startOutcome?.returnsUnsentMessage != true,
                origin.writer.session === session, origin.writer.ownsPersistentClaim
@@ -344,6 +345,7 @@ final class ACPIntegratedAgentModeRunner {
         // Construction owns this not-yet-acquired lease and any uninstalled controller. Losing
         // the writer does not authorize terminal publication or attachment mutation on a new claim.
         let abandon: (String?) async -> Void = { [self] errorText in
+            startOutcome?.dispatchObservation?.confirmNotAttempted()
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 let returned = await settleBeforeProviderSend(

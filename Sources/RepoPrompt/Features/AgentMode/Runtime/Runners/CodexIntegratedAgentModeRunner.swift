@@ -202,6 +202,9 @@ final class CodexIntegratedAgentModeRunner {
         }
         session.agentTask = wrapper
         let outcome = await sendTask.value
+        if createdOwnership, !attemptedPhysicalSend, !outcome.didSend {
+            startOutcome?.dispatchObservation?.confirmNotAttempted()
+        }
         // Clear only the slot installed by this invocation. A successor may have replaced it while
         // MCP preparation or the coordinator was suspended; the task retains only a weak receipt.
         if session.agentTask == wrapper, receipt.disposition(for: session) != .claimLost {
