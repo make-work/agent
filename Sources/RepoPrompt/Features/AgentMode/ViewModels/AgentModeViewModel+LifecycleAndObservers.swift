@@ -653,6 +653,8 @@ extension AgentModeViewModel {
         in workspaces: [WorkspaceModel]
     ) -> [AgentSessionLifecycleAuthority.ProtectionClaim] {
         let ownedWorkspaceID = workspaceManager?.activeWorkspaceID
+        // A host queues its chat's entry before it can write the tab, so read queued entries first.
+        _ = sessionDirectory.flushPendingBatch()
         let directorySnapshot = sessionDirectory.snapshot
         return workspaces.flatMap { workspace in
             workspace.composeTabs.compactMap { tab in
