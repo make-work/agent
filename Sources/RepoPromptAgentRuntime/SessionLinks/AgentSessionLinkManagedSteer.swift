@@ -53,7 +53,9 @@ package final class AgentSessionLinkManagedSteerSink {
         outcome = value
         let pending = observers
         observers.removeAll()
-        for observer in pending { observer.resume(returning: value) }
+        for observer in pending {
+            observer.resume(returning: value)
+        }
     }
 
     package func awaitOutcome(timeoutSeconds: TimeInterval?) async -> AgentSessionLinkManagedSteerOutcome {

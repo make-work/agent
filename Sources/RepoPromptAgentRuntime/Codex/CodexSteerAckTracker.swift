@@ -177,7 +177,9 @@ package final class CodexSteerAckTracker {
         terminalAttemptOrder.append(attemptID)
         pruneTerminalTombstonesIfNeeded()
         dispatchContinuation?.resume(returning: false)
-        for observer in observers { observer.resume(returning: resolvedState) }
+        for observer in observers {
+            observer.resume(returning: resolvedState)
+        }
     }
 
     package func cancel(attemptID: UUID) {

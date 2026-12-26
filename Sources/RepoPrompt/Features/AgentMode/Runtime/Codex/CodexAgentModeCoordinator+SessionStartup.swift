@@ -979,7 +979,7 @@ extension CodexAgentModeCoordinator {
             let refreshedFeatures = featurePreferences()
             if refreshedWantsComputerUse,
                !refreshedFeatures.computerUseEnabled || session.pendingCodexComputerUseActivation?.stayedOn != true
-                || session.pendingCodexComputerUseActivation?.id != computerUseActivationID
+               || session.pendingCodexComputerUseActivation?.id != computerUseActivationID
             {
                 await refuseComputerUseStart(CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.ineligibleMessage))
                 return nil
@@ -1767,8 +1767,8 @@ extension CodexAgentModeCoordinator {
                 }
                 threadTimeoutMessage = "Codex native start failed: \(String(detail.prefix(120))). The fresh-thread start outcome is unconfirmed; a new thread may have been created. The original conversation was retained and no user turn was sent."
             } else if existingRef == nil, isControlPlaneTimeout,
-               case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError,
-               failure.method == "thread/start"
+                      case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError,
+                      failure.method == "thread/start"
             {
                 threadTimeoutMessage = "Codex native start failed: \(failure.message). No message was sent."
             }
@@ -1794,13 +1794,12 @@ extension CodexAgentModeCoordinator {
                 if attemptedResume, isControlPlaneTimeout {
                     session.codexNativeStartupDisposition = .resumeTimedOut
                 }
-                let failureMessage: String
-                if let threadTimeoutMessage {
-                    failureMessage = threadTimeoutMessage
+                let failureMessage: String = if let threadTimeoutMessage {
+                    threadTimeoutMessage
                 } else if attemptedResume, isControlPlaneTimeout {
-                    failureMessage = Self.resumeTimeoutFailureMessage(error: effectiveError, consecutiveTimeouts: resumeTimeoutCount ?? 1)
+                    Self.resumeTimeoutFailureMessage(error: effectiveError, consecutiveTimeouts: resumeTimeoutCount ?? 1)
                 } else {
-                    failureMessage = "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
+                    "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
                 }
                 // Only turn/start carries the handover. A definite fresh thread/start refusal
                 // can return it to the composer before the error row changes the source revision.

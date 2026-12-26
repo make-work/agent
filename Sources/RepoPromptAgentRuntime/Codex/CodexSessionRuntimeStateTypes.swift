@@ -3,7 +3,9 @@ import os
 
 package struct CodexComputerUseActivation: Equatable {
     private static let switchOffCounter = OSAllocatedUnfairLock(initialState: 0)
-    package static var switchOffCount: Int { switchOffCounter.withLock { $0 } }
+    package static var switchOffCount: Int {
+        switchOffCounter.withLock { $0 }
+    }
 
     package static func recordSwitchOff() {
         switchOffCounter.withLock { $0 += 1 }
@@ -11,7 +13,9 @@ package struct CodexComputerUseActivation: Equatable {
 
     // An activation can predate the controller that will serve the next message.
     private let armedAt = Self.switchOffCount
-    package var stayedOn: Bool { armedAt == Self.switchOffCount }
+    package var stayedOn: Bool {
+        armedAt == Self.switchOffCount
+    }
 
     package let id: UUID
     package let createdAt: Date
