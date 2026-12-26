@@ -478,7 +478,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+RunLifecycleAndMCPTools.swift": {
-      "main_actor": 5
+      "main_actor": 7
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+RuntimeMetricsUI.swift": {
       "main_actor": 1
