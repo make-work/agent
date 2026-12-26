@@ -2936,7 +2936,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             ))
         }
 
-        private func linkedSend(_ fixture: Fixture, message: String) async throws -> AgentSessionLinkSendTransactionOutcome {
+        private func linkedSend(
+            _ fixture: Fixture, message: String, observerLive: @escaping @AgentSessionActor () -> Bool = { true }
+        ) async throws -> AgentSessionLinkSendTransactionOutcome {
             let observer = DomainAgentSessionLinkEndpointIdentity(
                 windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
                 persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
@@ -2949,7 +2951,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         linkID: UUID(), linkGeneration: 1, observerEndpoint: observer,
                         observerDisplayName: "Planning", message: message, workflow: nil
                     ),
-                    liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                    liveness: { .init(observerEndpointIsLive: observerLive(), targetEndpointIsLive: true, targetWindowIsClosing: false) },
                     commitAuthorization: { .committed }
                 )
             }
@@ -5028,30 +5030,169 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testReadyHandoverObserverLostDuringDeliveryFlushLeavesLocalSendUsable() async throws {
+            try await verifyHandoverUndo(.observerLost)
+        }
+
+        func testReadyHandoverSenderCancelledDuringSaveLeavesLocalSendUsable() async throws {
+            try await verifyHandoverUndo(.cancelled)
+        }
+
+        func testReadyHandoverStartupRefusedAfterStagingLeavesLocalSendUsable() async throws {
+            try await verifyHandoverUndo(.startupRefused)
+        }
+
+        func testHandoverStopAfterStagingBeforeRunAssociationLeavesLocalSendUsable() async throws {
+            try await verifyHandoverUndo(.afterStaging)
+        }
+
+        func testReadyHandoverQueuedTextReturnsToComposerAfterUndo() async throws {
+            try await verifyHandoverUndo(.queued)
+        }
+
+        func testReadyHandoverUnconfirmedRemovalReportsIndeterminate() async throws {
+            try await verifyHandoverUndo(.confirmationFailed)
+        }
+
+        func testUncertainHandoverWriteKeepsRequestForReview() async throws {
+            try await verifyHandoverUndo(.sendingUnknown)
+        }
+
+        private enum WithheldInput { case observerLost, cancelled, startupRefused, afterStaging, queued, confirmationFailed, sendingUnknown }
+
+        private func verifyHandoverUndo(_ cause: WithheldInput) async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                try await installLinkedSwitch(fixture)
+                let original = await AgentSessionActor.run { session.pendingHandoff }
+                let text = "withdraw this request"
+                var starts: [String] = []
+                var sawRequest = false
+                var sawStaging = false
+                var confirmed = false
+                var cancel: (() -> Void)?
+                vm.test_providerSwitchStart = { target, user, _ in
+                    if cause == .afterStaging, user.contains(text) {
+                        target.stopState.invalidateScheduledStarts()
+                        target.stopState.invalidateQueuedDeliveries()
+                        return
+                    }
+                    await MainActor.run { starts.append(user) }
+                }
+                vm.test_setAgentSessionSaver { saved, _, _ in
+                    if saved.transcript?.turns.last?.request?.text == text {
+                        if !sawRequest, cause == .cancelled { cancel?() }
+                        sawRequest = true
+                        if saved.pendingHandoffProviderSwitchDelivery == .sending {
+                            sawStaging = true
+                            if cause == .sendingUnknown { throw CocoaError(.fileWriteUnknown) }
+                            if cause == .startupRefused {
+                                await AgentSessionActor.run { session.stopState.invalidateScheduledStarts() }
+                            }
+                        }
+                    } else if sawRequest, saved.pendingHandoffProviderSwitchDelivery == .ready {
+                        XCTAssertFalse(Task.isCancelled)
+                        if cause == .confirmationFailed { throw CocoaError(.fileWriteUnknown) }
+                        if cause == .queued, !confirmed {
+                            XCTAssertEqual(saved.pendingComposerQueueRecovery?.map(\.text), [text])
+                        }
+                        confirmed = true
+                    }
+                    return fixture.rootURL.appendingPathComponent("delivery.json")
+                }
+                if cause == .queued {
+                    try await queueInputForWithdrawal(fixture, text: text)
+                    try await AsyncTestWait.waitUntil("queued input returned") {
+                        await AgentSessionActor.run { !session.hasDirectFollowUps && session.draftText == text }
+                    }
+                } else {
+                    let sender = Task {
+                        try await self.linkedSend(fixture, message: text) {
+                            (cause != .observerLost && cause != .confirmationFailed) || !session.items.contains { $0.text == text }
+                        }
+                    }
+                    cancel = { sender.cancel() }
+                    let result = try await sender.value
+                    cancel = nil
+                    if cause == .confirmationFailed || cause == .sendingUnknown {
+                        XCTAssertEqual(result, .blocked(.persistenceIndeterminate))
+                    } else if cause == .afterStaging {
+                        XCTAssertEqual(result, .blocked(.targetStopped))
+                    } else {
+                        XCTAssertEqual(result, .blocked(.targetBusy))
+                    }
+                }
+                XCTAssertTrue(sawRequest)
+                XCTAssertEqual(sawStaging, [.startupRefused, .afterStaging, .sendingUnknown].contains(cause))
+                XCTAssertEqual(starts, [])
+                if cause == .sendingUnknown {
+                    await AgentSessionActor.run {
+                        XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
+                        XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
+                        XCTAssertNil(session.activeComposerSubmitAttempt)
+                        let retained = session.items.last { $0.kind == .user }
+                        XCTAssertEqual(retained?.text, text)
+                        XCTAssertNil(retained?.dispatchedProviderText)
+                    }
+                    return
+                }
+                XCTAssertEqual(confirmed, cause != .confirmationFailed)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.pendingHandoff, original)
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                    XCTAssertFalse(session.items.contains { $0.text == text })
+                    XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
+                    XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session))
+                }
+                if cause == .confirmationFailed { return }
+                let local = cause == .queued ? text : "continue locally"
+                vm.storeDraftText(for: session.tabID, local)
+                let claim = try await composerClaim(fixture, text: local)
+                let result = await vm.executeComposerSubmitAttempt(text: local, claim: claim)
+                XCTAssertEqual(result, .submitted)
+                try await AsyncTestWait.waitUntil("local handover dispatch") { !starts.isEmpty }
+                let payload = try XCTUnwrap(original.payload)
+                XCTAssertEqual(starts, [payload + "\n\n" + local])
+            }
+        }
+
+        private func queueInputForWithdrawal(_ fixture: Fixture, text: String) async throws {
+            try await onSessionActor {
+                let session = fixture.sourceSession
+                let runtime = fixture.viewModel.test_linkExecution
+                let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                let command = try XCTUnwrap(runtime.admit(endpoint: endpoint))
+                session.runState = .running
+                let result = await AgentSessionResidentInput(runtime: runtime).submit(
+                    session: session, endpoint: endpoint, displayText: text, frame: text, workflow: nil, attachments: [],
+                    externalInputMetadata: .init(origin: .agentsMap), originatingCommand: command,
+                    context: .init(environment: { runtime.commands.managedInputEnvironment(session) }, claimIdleTurn: {
+                        runtime.claimEmptyComposer(sessionID: endpoint.sessionID, tabID: session.tabID, session: session)
+                    }, revalidate: { !session.items.contains { $0.text == text } }),
+                    when: .afterTurn, targetIsCurrent: { true }
+                )
+                session.runState = .completed
+                session.noteMonitorObservationInputsChanged()
+                guard case .active(_, .delivered(.queuedFollowUp), _) = result else { return XCTFail("Expected a queued turn") }
+            }
+        }
+
+        private func installLinkedSwitch(_ fixture: Fixture) async throws {
+            await AgentSessionActor.run {
+                fixture.sourceSession.selectedAgent = .openCode
+                fixture.sourceSession.selectedModelRaw = "unknown-window"
+            }
+            try await installSwitch(fixture)
+        }
+
         func testSessionLinkSendThroughReadySwitchDeliversHandover() async throws {
             // The send's own accepted row owns the attempt and must not make the send reject itself
             // as stale or busy: the handover-carrying input delivers and the marker reaches .sending.
             try await withFixture { fixture in
                 let vm = fixture.viewModel
                 let session = fixture.sourceSession
-                let sessionID = try await AgentSessionActor.run {
-                    session.selectedAgent = .openCode
-                    session.selectedModelRaw = "unknown-window"
-                    return try XCTUnwrap(session.activeAgentSessionID)
-                }
-                try await installSwitch(fixture)
-                let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
-                    tabID: session.tabID, sessionID: sessionID,
-                    tabName: "Target", isWindowClosing: false
-                ))
-                let observer = DomainAgentSessionLinkEndpointIdentity(
-                    windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
-                    persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
-                )
-                let request = AgentSessionLinkSendRequest(
-                    linkID: UUID(), linkGeneration: 1, observerEndpoint: observer,
-                    observerDisplayName: "Planning", message: "carry me", workflow: nil
-                )
+                try await installLinkedSwitch(fixture)
                 var starts = 0
                 var firstInput: String?
                 vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("link-send.json") }
@@ -5061,14 +5202,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         firstInput = user
                     }
                 }
-                let outcome = await onSessionActor {
-                    await vm.test_linkExecution.agentSessionLinkPerformSend(
-                        to: candidate, request: request,
-                        liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
-                        commitAuthorization: { .committed }
-                    )
-                }
-                guard case .delivered = outcome else {
+                let outcome = try await linkedSend(fixture, message: "carry me")
+                guard case let .delivered(delivery) = outcome, delivery.deliveryState == .runStarted else {
                     return XCTFail("A send through a ready switch must deliver, got \(outcome)")
                 }
                 XCTAssertEqual(starts, 1, "The provider switch must drive exactly one start")
