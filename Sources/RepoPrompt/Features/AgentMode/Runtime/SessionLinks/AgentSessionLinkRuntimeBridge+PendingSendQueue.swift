@@ -217,7 +217,7 @@ extension AgentSessionLinkRuntimeBridge {
         return .result(.cancelled)
     }
 
-    /// A committed inbound drain cannot be withdrawn and must win before Stop admission.
+    /// A committed drain owns delivery even if Stop can still withdraw its start.
     func hasCommittedInboundPendingSend(to targetEndpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         pendingSendState.entries.values.contains {
             $0.addresses(targetEndpoint) && !$0.phase.isCancellable
@@ -225,7 +225,6 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     /// Synchronous post-fence arbitration for one exact target incarnation.
-    /// A committed drain is past the withdrawal cutoff, so the caller must refuse Stop instead.
     @discardableResult
     func withdrawCancellableInboundPendingSends(
         to targetEndpoint: DomainAgentSessionLinkEndpointIdentity,

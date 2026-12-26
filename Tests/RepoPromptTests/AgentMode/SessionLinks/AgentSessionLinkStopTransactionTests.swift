@@ -98,6 +98,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
 
     private func stop(
         _ fixture: Fixture,
+        committedDrain: Bool = false,
         teardownDeadlineSeconds: TimeInterval = 1,
         auditDeadlineSeconds: TimeInterval = 1,
         deadlineSleep: (@AgentSessionActor (TimeInterval) async -> Void)? = nil,
@@ -118,7 +119,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 observerEndpointIsLive: true, targetEndpointIsLive: true,
                 targetWindowIsClosing: false
             ) },
-            queueHasCommittedDrain: { false },
+            queueHasCommittedDrain: { committedDrain },
             withdrawInbound: { true },
             commitAuthorization: commitAuthorization,
             teardownDeadlineSeconds: teardownDeadlineSeconds,
@@ -361,6 +362,24 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(fixture.session.draftText, "unsent steer\nnew typing")
         XCTAssertTrue(fixture.session.items.isEmpty)
         fixture.session.runState = .cancelled
+    }
+
+    func testManagedStopWithdrawsStartAfterQueuedSendCrossesCommitCutoff() async throws {
+        let fixture = try await makeFixture()
+        let execution = fixture.viewModel.test_linkExecution
+        let fence = AgentRunStartStopFence(session: fixture.session)
+        let claim = try XCTUnwrap(execution.claimEmptyComposer(
+            sessionID: fixture.candidate.sessionID, tabID: fixture.tabID, session: fixture.session
+        ))
+        let stopping = Task { await stop(fixture, committedDrain: true, teardownDeadlineSeconds: 60) }
+        try await AsyncTestWait.waitUntil("queued start withdrawn") { claim.cancellation.isWithdrawn }
+        XCTAssertFalse(fence.permitsStart(of: fixture.session))
+        XCTAssertFalse(execution.composerSubmitClaimIsCurrent(claim))
+        execution.releaseComposerSubmitClaim(claim)
+        guard case let .settled(receipt) = await stopping.value else { return XCTFail("Expected Stop receipt") }
+        XCTAssertEqual(receipt.result, .stopped)
+        XCTAssertEqual(receipt.resultingRunState, "pending_start_withdrawn")
+        XCTAssertNil(fixture.session.activeRunOwnership)
     }
 
     func testManagedStopWithdrawsPresentedComposerButWaitsForItsProducer() async throws {
