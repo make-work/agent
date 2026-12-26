@@ -292,14 +292,6 @@ final class AgentModeProviderBindingService {
         }
     }
 
-    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
-        await preferences.applyCodexToolSettingMutation(mutation)
-    }
-
-    func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        preferences.applyClaudeToolSettingMutation(mutation)
-    }
-
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
         preferences.setClaudeEffortLevel(level)
     }

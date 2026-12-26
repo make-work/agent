@@ -152,6 +152,25 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
+        func testToolSwitchesAreStoredInTheClick() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            let claude = ClaudeAgentToolPreferences.bashToolEnabled()
+            let codex = CodexAgentToolPreferences.bashToolEnabled()
+            defer {
+                ClaudeAgentToolPreferences.setBashToolEnabled(claude)
+                CodexAgentToolPreferences.setBashToolEnabled(codex)
+            }
+            await MainActor.run {
+                vm.applyClaudeToolSettingMutation(.bashTool(enabled: !claude))
+                XCTAssertEqual(ClaudeAgentToolPreferences.bashToolEnabled(), !claude)
+                vm.applyCodexToolSettingMutation(.bashTool(enabled: !codex))
+                XCTAssertEqual(CodexAgentToolPreferences.bashToolEnabled(), !codex)
+            }
+        }
+
+        @AgentSessionActor
         func testComposerPickerPersistsOneProviderAndModelSelection() async throws {
             let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }

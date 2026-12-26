@@ -100,23 +100,6 @@ struct AgentProviderControlsProjection {
         return nil
     }
 
-    static func writeClaudeToolSettingMutation(
-        _ mutation: ClaudeToolSettingMutation,
-        defaults: UserDefaults,
-        securePermissions: AgentPermissionSecureStore?
-    ) {
-        switch mutation {
-        case let .bashTool(enabled):
-            ClaudeAgentToolPreferences.setBashToolEnabled(enabled, defaults: defaults, secureStore: securePermissions)
-        case let .mcpStrictMode(enabled):
-            ClaudeAgentToolPreferences.setMCPStrictModeEnabled(enabled, defaults: defaults, secureStore: securePermissions)
-        case let .toolSearch(enabled):
-            ClaudeAgentToolPreferences.setToolSearchEnabled(enabled, defaults: defaults)
-        case let .agentModePromptDelivery(delivery):
-            ClaudeAgentToolPreferences.setAgentModePromptDelivery(delivery, defaults: defaults)
-        }
-    }
-
     private func runtimePermission(
         for agent: AgentProviderKind,
         profile: AgentProviderPermissionProfile,
@@ -665,13 +648,9 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     }
 
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        if defaults === UserDefaults.standard, let change = mutation.booleanPreference {
-            change.preference.setEnabledInGlobalSettingsStore(change.enabled)
-        } else {
-            AgentProviderPreferenceSnapshotStore.writeLocalCodexToolSettingMutation(
-                mutation, defaults: defaults, securePermissions: securePermissions
-            )
-        }
+        AgentProviderPreferenceSnapshotStore.writeCodexToolSettingMutation(
+            mutation, defaults: defaults, securePermissions: securePermissions
+        )
         if let bindingService {
             Task { await bindingService.w25BumpRevision(for: .codex) }
         }
@@ -679,7 +658,7 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     }
 
     func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        AgentProviderControlsProjection.writeClaudeToolSettingMutation(
+        AgentProviderPreferenceSnapshotStore.writeClaudeToolSettingMutation(
             mutation,
             defaults: defaults,
             securePermissions: securePermissions
