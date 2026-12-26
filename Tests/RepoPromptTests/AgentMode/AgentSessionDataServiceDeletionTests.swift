@@ -1811,6 +1811,9 @@ final class MinibrainImportedConversationAuthorityTests: XCTestCase {
                 XCTAssertEqual(rights, [])
             }
             XCTAssertEqual(records.first { $0.id == child }?.isMCPOriginated, true, "A former subagent is not taken for the user's own chat")
+            // A saved index is rebuilt in the background. It must not write while tearDown removes the folder.
+            let folder = try await service.existingAgentSessionsFolder(for: copy)
+            try await service.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: XCTUnwrap(folder))
         }
     }
 
