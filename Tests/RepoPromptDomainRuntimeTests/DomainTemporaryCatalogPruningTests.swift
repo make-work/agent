@@ -174,6 +174,29 @@ final class DomainTemporaryCatalogPruningTests: XCTestCase {
         }
     }
 
+    func testOracleChatsKeepTheWorkspaceButAnEmptyChatsFolderDoesNot() async throws {
+        let fixture = Fixture()
+        defer { fixture.remove() }
+        let files = FileManager.default
+        let documents = try (0 ..< 4).map { _ in try fixture.workspace([fixture.missingRoot]) }
+        let chats = documents.map { $0.fileURL.deletingLastPathComponent().appendingPathComponent("Chats", isDirectory: true) }
+        for folder in chats.dropLast() {
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        let missing = fixture.root.appendingPathComponent("unavailable")
+        try Data("{}".utf8).write(to: chats[1].appendingPathComponent("ChatSession-\(UUID().uuidString).json"))
+        try files.createSymbolicLink(at: chats[2].appendingPathComponent("linked"), withDestinationURL: missing)
+        try files.createSymbolicLink(at: chats[3], withDestinationURL: missing)
+        try fixture.seedCatalog(documents)
+
+        let kept = Set(documents.dropFirst().map(\.workspaceID))
+        for launch in 1 ... 2 {
+            let result = await fixture.coordinator().bootstrap()
+            XCTAssertEqual(Set(result.workspaces.map(\.document.workspaceID)), kept, "launch \(launch)")
+            XCTAssertEqual(result.deletedWorkspaceIDs, [documents[0].workspaceID], "launch \(launch)")
+        }
+    }
+
     private func assertCatalogUnchanged(
         _ fixture: Fixture,
         documents: [DomainWorkspaceDocument],

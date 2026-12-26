@@ -1513,7 +1513,7 @@ package struct DomainPersistenceCoordinator {
         // document wins over custom storage). Also protect an older unregistered placement
         // when the persisted custom directory differs from the registered document's parent.
         let workspaceDirectory = documentURL.deletingLastPathComponent()
-        guard DomainTemporaryWorkspaceProbe.hasNoSavedSessionsOrUnsentText(in: workspaceDirectory) else { return nil }
+        guard DomainTemporaryWorkspaceProbe.hasNoUserContent(in: workspaceDirectory) else { return nil }
         if let raw = placement.customStoragePath {
             let customDirectory: URL
             if raw.hasPrefix("/") {
@@ -1529,7 +1529,7 @@ package struct DomainPersistenceCoordinator {
                 try validateMetadata(customDirectory)
                 switch DomainTemporaryWorkspaceProbe.pathKind(at: customDirectory) {
                 case .directory:
-                    guard DomainTemporaryWorkspaceProbe.hasNoSavedSessionsOrUnsentText(in: customDirectory) else { return nil }
+                    guard DomainTemporaryWorkspaceProbe.hasNoUserContent(in: customDirectory) else { return nil }
                 case .absent:
                     guard let temporary = DomainTemporaryWorkspaceProbe.temporaryPath(customPath),
                           DomainTemporaryWorkspaceProbe.pathKind(at: temporary.root) == .directory else { return nil }

@@ -84,23 +84,26 @@ enum DomainTemporaryWorkspaceProbe {
         }
     }
 
-    static func hasNoSavedSessionsOrUnsentText(in workspaceDirectory: URL) -> Bool {
+    /// No unsent text, no agent sessions and no Oracle chats. Grouped Oracle lanes are chat files too.
+    static func hasNoUserContent(in workspaceDirectory: URL) -> Bool {
         guard pathKind(at: workspaceDirectory.appendingPathComponent(DomainWorkspaceStoragePath.unsentTextFilename)) == .absent else { return false }
-        let folder = workspaceDirectory.appendingPathComponent("AgentSessions", isDirectory: true)
-        switch pathKind(at: folder) {
-        case .absent:
-            return true
-        case .directory:
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return false }
-            // Treat malformed session filenames as evidence too. Do not follow symlinks, even
-            // in entries that are not session JSON (the directory may be mid-migration).
-            return names.allSatisfy { name in
-                guard !name.hasPrefix("AgentSession-") else { return false }
-                let kind = pathKind(at: folder.appendingPathComponent(name))
-                return kind == .regularFile || kind == .directory
+        return [("AgentSessions", "AgentSession-"), ("Chats", "ChatSession-")].allSatisfy { folderName, prefix in
+            let folder = workspaceDirectory.appendingPathComponent(folderName, isDirectory: true)
+            switch pathKind(at: folder) {
+            case .absent:
+                return true
+            case .directory:
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return false }
+                // Treat malformed session filenames as evidence too. Do not follow symlinks, even
+                // in entries that are not session JSON (the directory may be mid-migration).
+                return names.allSatisfy { name in
+                    guard !name.hasPrefix(prefix) else { return false }
+                    let kind = pathKind(at: folder.appendingPathComponent(name))
+                    return kind == .regularFile || kind == .directory
+                }
+            case .regularFile, .unknown:
+                return false
             }
-        case .regularFile, .unknown:
-            return false
         }
     }
 }
