@@ -292,11 +292,6 @@ final class AgentModeProviderBindingService {
         }
     }
 
-    @discardableResult
-    func setPermissionLevel(_ id: AgentProviderPermissionLevelID) -> AgentProviderBindingID {
-        preferences.setPermissionLevel(id)
-    }
-
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
         await preferences.applyCodexToolSettingMutation(mutation)
     }

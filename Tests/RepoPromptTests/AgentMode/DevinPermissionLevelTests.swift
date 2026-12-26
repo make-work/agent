@@ -118,7 +118,7 @@ final class DevinPermissionLevelTests: XCTestCase {
 
         XCTAssertNil(store.runtimePermission(for: .devin, profile: .userConfigured).acpLaunchPermissionMode)
 
-        store.setPermissionLevel(.devin(.acceptEdits))
+        DevinAgentToolPreferences.setPermissionLevel(.acceptEdits, defaults: store.defaults, secureStore: store.securePermissions)
         let configured = store.runtimePermission(for: .devin, profile: .userConfigured)
         XCTAssertEqual(configured.acpLaunchPermissionMode, "accept-edits")
 
@@ -155,7 +155,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         )
         let (store, defaults) = try makeStore(securePermissions: secureStore)
 
-        store.setPermissionLevel(.devin(.smart))
+        DevinAgentToolPreferences.setPermissionLevel(.smart, defaults: store.defaults, secureStore: store.securePermissions)
         defaults.set(Level.fullApproval.rawValue, forKey: "devinPermissionLevel")
 
         XCTAssertEqual(
@@ -184,7 +184,7 @@ final class DevinPermissionLevelTests: XCTestCase {
     @AgentSessionActor
     func testChromeBindingRendersFiveEnabledRowsWithTheStoredSelection() async throws {
         let (store, _) = try makeStore()
-        store.setPermissionLevel(.devin(.smart))
+        DevinAgentToolPreferences.setPermissionLevel(.smart, defaults: store.defaults, secureStore: store.securePermissions)
 
         let binding = store.topLevelSettingsControlsBinding(providerID: .devin)
         XCTAssertEqual(binding.permission.options.count, 5)
@@ -200,7 +200,7 @@ final class DevinPermissionLevelTests: XCTestCase {
     @AgentSessionActor
     func testChromeBindingUnderSafeManagedShowsThePinnedFloor() async throws {
         let (store, _) = try makeStore()
-        store.setPermissionLevel(.devin(.fullApproval))
+        DevinAgentToolPreferences.setPermissionLevel(.fullApproval, defaults: store.defaults, secureStore: store.securePermissions)
 
         let binding = store.controlsBinding(
             selectedAgent: .devin,

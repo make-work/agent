@@ -21,30 +21,34 @@ extension AgentModeViewModel {
         let mayCreateSession = tabID == currentTabID
         let approvalStore = applyEditsApprovalStore
         enqueueSettingChange { [weak self] host in
-            guard let self, runtimeHost === host else { return }
             var owner = clickedOwner
-            if owner == nil, mayCreateSession {
+            if owner == nil, mayCreateSession, let self, runtimeHost === host {
                 _ = await session(for: tabID)
                 owner = modelSelectionOwner(for: tabID)
             }
+            // A chat known at the click gets the change even if the window shows another workspace by now.
             var applied = false
             if let owner {
                 applied = await host.w25_setAutoEditEnabled(enabled, owner: owner, approvalStore: approvalStore)
             }
-            guard runtimeHost === host else { return }
-            if !applied {
-                syncAllActiveUIState()
-            }
+            guard !applied, let self, runtimeHost === host else { return }
+            syncAllActiveUIState()
         }
     }
 
     /// The level belongs to the provider, so it applies to every chat that uses that provider.
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
+        let providerID = id.providerID
+        let preferences = providerBindingService.preferences
+        // Stored in the click, so a request that arrives next is judged by the new level.
+        AgentProviderPreferenceSnapshotStore.writePermissionLevel(
+            id, defaults: preferences.defaults, securePermissions: preferences.securePermissions
+        )
+        // Secure Antigravity writes refresh every window through the store notification.
+        guard providerID != .antigravity || preferences.securePermissions == nil else { return }
         enqueueSettingChange { [weak self] host in
-            let update = await host.w25_setProviderPermissionLevel(id)
-            // Secure Antigravity writes refresh every window through the store notification.
-            guard let self, runtimeHost === host, update.shouldNotifyChange else { return }
-            await providerPreferenceDidChangeAsync(update.providerID, bumpProviderBindingRevision: false)
+            // The chats behind the click need the new level even if the window shows another workspace by now.
+            await self?.providerPreferenceDidChangeAsync(providerID, on: host)
         }
     }
 
@@ -108,9 +112,10 @@ extension AgentModeViewModel {
 
     func providerPreferenceDidChangeAsync(
         _ providerID: AgentProviderBindingID,
-        bumpProviderBindingRevision: Bool = true
+        bumpProviderBindingRevision: Bool = true,
+        on host: AgentSessionRuntimeHost? = nil
     ) async {
-        let host = runtimeHost
+        let host = host ?? runtimeHost
         let tabID = currentTabID
         let updatedActiveTabID = await host.w25_providerPreferenceDidChange(
             providerID,
