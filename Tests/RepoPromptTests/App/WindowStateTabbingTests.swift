@@ -2238,10 +2238,10 @@ private enum SpotlightTestHelpers {
             session.hasLoadedPersistedState = true
         }
         let runtimeHost = vm.runtimeHost
-        let refreshedSnapshots = await AgentSessionActor.run {
+        _ = await AgentSessionActor.run {
             runtimeHost.w25_refreshAllSnapshotCaches()
         }
-        vm.w25_applyAllTabSessionSnapshots(refreshedSnapshots)
+        vm.w25_applyAllTabSessionSnapshots()
         if installMetadata {
             let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
             let entry = AgentSessionIndexEntry(

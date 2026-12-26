@@ -115,6 +115,84 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         }
     }
 
+    func testRemovingTabReleasesPendingTurnAttachmentStorage() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let tabID = UUID()
+        /// Isolate the presentation copy from runtime ownership and persistence.
+        func projectPendingTurn() async {
+            let snapshot = await AgentSessionActor.run {
+                let session = AgentTabSession(tabID: tabID)
+                session.pendingTaggedFileAttachments = [
+                    .init(relativePath: "file", displayName: String(repeating: "attachment", count: 512))
+                ]
+                return host.w25_makeTabSessionSnapshot(session)
+            }
+            vm.w25_applyTabSessionSnapshot(snapshot)
+        }
+        await projectPendingTurn()
+        // A long native Swift string bridges to its heap storage on macOS.
+        weak var payload: NSString?
+        autoreleasepool {
+            payload = vm.w25_tabSessionSnapshotsByTabID[tabID]?.pendingUserTurnState.taggedFileAttachments.first?.displayName as NSString?
+        }
+        autoreleasepool { XCTAssertEqual(payload?.length, 5120) }
+        vm.w25_removeSessionMirrorOnly(tabID: tabID)
+        XCTAssertNil(payload)
+    }
+
+    func testLateFullSnapshotCannotHideNewSessionOrReplaceItsHost() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let host = vm.runtimeHost
+        let earlier = await host.w25_bootstrapSnapshot()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let session = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: tabID)
+            session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            session.hasLoadedPersistedState = true
+            return session
+        }
+        await vm.installRuntimeSessionAsync(session)
+        defer { vm.removeRuntimeSession(tabID: tabID) }
+        vm.w25_applyBootstrapSnapshot(earlier)
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertEqual(AgentModeViewModel.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID, host.scope.id)
+
+        let other = try await makeFixture()
+        let foreign = await other.viewModel.runtimeHost.w25_bootstrapSnapshot()
+        vm.w25_applyBootstrapSnapshot(foreign)
+        XCTAssertEqual(vm.w25_runtimeScopeID, host.scope.id)
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertNil(vm.sessions[other.tabID])
+    }
+
+    func testClosedTabRejectsLateTranscriptEvenAfterTabIDIsReused() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let tabID = fixture.tabID
+        let cache = fixture.ui.statusPills
+        let late = try XCTUnwrap(cache.cachedBindingsSnapshot(for: tabID))
+        XCTAssertEqual(late.transcriptPresentation.visibleRows.last?.text, "Start")
+        vm.removeRuntimeSession(tabID: tabID)
+        XCTAssertNil(cache.cachedBindingsSnapshot(for: tabID))
+        XCTAssertNil(cache.cachedTranscriptFacts(for: tabID))
+        vm.w25ApplyBindingsSnapshot(late)
+        XCTAssertNil(cache.cachedBindingsSnapshot(for: tabID))
+
+        let replacement = await AgentSessionActor.run { AgentTabSession(tabID: tabID) }
+        await vm.installRuntimeSessionAsync(replacement)
+        let current = await vm.runtimeHost.w25BuildBindingsSnapshot(
+            for: replacement, revision: vm.activeTranscriptPresentation.revision, restorationStore: vm.transcriptRestoration
+        )
+        vm.w25ApplyUpdateBindingsSnapshot(current)
+        vm.w25ApplyUpdateBindingsSnapshot(late)
+        XCTAssertEqual(cache.cachedBindingsSnapshot(for: tabID)?.sessionIdentity, ObjectIdentifier(replacement))
+        XCTAssertEqual(cache.cachedTranscriptFacts(for: tabID)?.sessionIdentity, ObjectIdentifier(replacement))
+    }
+
     private func makeWindow() -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
