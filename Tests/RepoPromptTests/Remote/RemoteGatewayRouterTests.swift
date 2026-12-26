@@ -1220,6 +1220,51 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertTrue(sessionNames(in: live).contains("Renamed online"))
     }
 
+    func testVoiceListsCurrentChatsAfterPhoneControlTrafficStops() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 1, chatCount: 2)
+        let gateway = fixture.gateway
+        let window = fixture.windows[0]
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let access = try gateway.test_workspaceVoiceAccess(workspaceID: workspaceID)
+        var leaseIsValid = true
+        let tools = RemoteWorkspaceVoiceChatTools(
+            workspace: .init(
+                workspaceID: workspaceID, name: access.name, isAuthorized: access.isAuthorized,
+                liveSessions: access.liveSessions,
+                history: { _ in .init(entries: [], workspaceID: workspaceID) },
+                transcript: access.transcript, dispatch: access.dispatch
+            ),
+            leaseIsValid: { leaseIsValid }
+        )
+
+        // No phone counts as connected, but the call is still valid. One chat ends and another starts.
+        let next = try XCTUnwrap(window.agentModeViewModel.sessionIndex.values.first { $0.id != fixture.entry.id })
+        await AgentSessionActor.run { fixture.session.runState = .completed }
+        _ = await runChat(next, in: window)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        let builds = gateway.test_snapshotBuildCount
+        XCTAssertEqual(builds, 1)
+
+        let listing = try await tools.execute("list_chats", arguments: [:])
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(listing.utf8)) as? [String: Any])
+        let active = try XCTUnwrap(reply["active_chats"] as? [[String: String]])
+        XCTAssertEqual(active.map { $0["chat_id"] }, [next.id.uuidString])
+        XCTAssertEqual(reply["active_count"] as? Int, 1)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, builds + 1)
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, builds + 1)
+
+        // The call ends while the refresh is running.
+        gateway.test_beforeLiveSnapshot = { leaseIsValid = false }
+        do {
+            _ = try await tools.execute("list_chats", arguments: [:])
+            XCTFail("An ended call must not receive the chat list.")
+        } catch RemoteWorkspaceVoiceError.unavailable {}
+    }
+
     private func sessionNames(in events: [RemoteEvent]) -> [String] {
         events.compactMap { event in
             guard case let .session(summary) = event.payload else { return nil }
@@ -1264,6 +1309,9 @@ final class RemoteIrohSecurityTests: XCTestCase {
             )
         }
         let running = try XCTUnwrap(entries.first)
+        let shares = (0 ..< windowCount).map { window in
+            entries.enumerated().filter { $0.offset % windowCount == window }.map(\.element)
+        }
         let manager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("remote-active-run-\(UUID().uuidString).json")
@@ -1271,8 +1319,8 @@ final class RemoteIrohSecurityTests: XCTestCase {
         let windows = (0 ..< windowCount).map { index in
             let window = WindowState(windowStatesManager: manager)
             var workspace = WorkspaceModel(name: "Remote \(index)", repoPaths: [])
-            if index == 0 {
-                workspace.composeTabs = [ComposeTabState(id: running.tabID, name: running.name, activeAgentSessionID: running.id)]
+            workspace.composeTabs = shares[index].map {
+                ComposeTabState(id: $0.tabID, name: $0.name, activeAgentSessionID: $0.id)
             }
             window.workspaceManager.workspaces = [workspace]
             window.workspaceManager.setActiveWorkspaceID(workspace.id)
@@ -1281,13 +1329,6 @@ final class RemoteIrohSecurityTests: XCTestCase {
             return window
         }
 
-        let agent = windows[0].agentModeViewModel
-        await agent.test_ensureRuntimeBootstrapped()
-        let session = await AgentSessionActor.run { AgentTabSession(tabID: running.tabID) }
-        await agent.test_installLiveSession(session)
-        _ = await agent.test_installPersistentSessionBinding(sessionID: running.id, on: session)
-        await AgentSessionActor.run { session.runState = .running }
-
         let suiteName = "RemoteIrohSecurityTests.activeRun.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         let gateway = RemoteGatewayController(pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults)
@@ -1295,7 +1336,6 @@ final class RemoteIrohSecurityTests: XCTestCase {
         addTeardownBlock { @MainActor in
             gateway.stop()
             defaults.removePersistentDomain(forName: suiteName)
-            await AgentSessionActor.run { session.runState = .idle }
             manager.setTerminatingForTesting(true)
             for window in windows {
                 manager.unregisterWindowState(window)
@@ -1303,12 +1343,23 @@ final class RemoteIrohSecurityTests: XCTestCase {
             }
         }
 
+        let session = await runChat(running, in: windows[0])
         let fixture = ActiveRunFixture(gateway: gateway, windows: windows, session: session, entry: running)
-        for (index, window) in windows.enumerated() {
-            let share = entries.enumerated().filter { $0.offset % windowCount == index }.map(\.element)
+        for (share, window) in zip(shares, windows) {
             fixture.install(Dictionary(uniqueKeysWithValues: share.map { ($0.id, $0) }), in: window)
         }
         return fixture
+    }
+
+    private func runChat(_ entry: AgentSessionIndexEntry, in window: WindowState) async -> AgentTabSession {
+        let agent = window.agentModeViewModel
+        await agent.test_ensureRuntimeBootstrapped()
+        let session = await AgentSessionActor.run { AgentTabSession(tabID: entry.tabID) }
+        await agent.test_installLiveSession(session)
+        _ = await agent.test_installPersistentSessionBinding(sessionID: entry.id, on: session)
+        await AgentSessionActor.run { session.runState = .running }
+        addTeardownBlock { await AgentSessionActor.run { session.runState = .idle } }
+        return session
     }
 
     func testVersionOneStoragePreservesPairingWhenAnotherAttemptIsCancelled() throws {

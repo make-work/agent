@@ -562,6 +562,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private func makeWorkspaceVoiceAccess(
         workspaceID: UUID,
         deviceID: String,
+        bypassRunningCheck: Bool = false,
         isCallAuthorized: @escaping @MainActor () -> Bool
     ) throws -> RemoteWorkspaceVoiceAccess {
         guard let workspace = voiceWindows(workspaceID).first?.workspaceManager.activeWorkspace else {
@@ -578,10 +579,14 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 workspaceScope: workspaceID
             )
         }
-        let liveSessions = { [weak self] in
-            self?.lastPublishedSnapshot?.sessions.filter {
+        // A call can outlast the phone's control connection, when the poll defers snapshots.
+        let liveSessions = { [weak self] () async throws -> [RemoteSessionSummary] in
+            guard let self, await refreshBeforeRemoteRead(bypassRunningCheck: bypassRunningCheck), let lastPublishedSnapshot else {
+                throw RemoteWorkspaceVoiceError.unavailable
+            }
+            return lastPublishedSnapshot.sessions.filter {
                 $0.isLive && UUID(uuidString: $0.workspaceID) == workspaceID
-            } ?? []
+            }
         }
         return RemoteWorkspaceVoiceAccess(
             workspaceID: workspaceID,
@@ -589,9 +594,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             isAuthorized: isAuthorized,
             liveSessions: liveSessions,
             history: { request in
-                try await readService().history(
+                let live = try await liveSessions()
+                return try await readService().history(
                     request,
-                    including: liveSessions().map(RemoteWorkspaceVoiceChatTools.historyEntry(for:))
+                    including: live.map(RemoteWorkspaceVoiceChatTools.historyEntry(for:))
                 )
             },
             transcript: { sessionID, before in
@@ -1055,6 +1061,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         @discardableResult
         func test_refreshBeforeRemoteRead() async -> Bool {
             await refreshBeforeRemoteRead(bypassRunningCheck: true)
+        }
+
+        func test_workspaceVoiceAccess(workspaceID: UUID) throws -> RemoteWorkspaceVoiceAccess {
+            try makeWorkspaceVoiceAccess(workspaceID: workspaceID, deviceID: "test", bypassRunningCheck: true) { true }
         }
 
         func test_replayEvents(after cursor: UInt64) async -> [RemoteEvent] {
