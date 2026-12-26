@@ -186,11 +186,15 @@ final class AgentSessionSidebarUIStore: ObservableObject {
     }
 
     func dismissBulkActionNotice() {
-        guard selectionState.notice != nil else { return }
+        setActionNotice(nil)
+    }
+
+    func setActionNotice(_ notice: AgentSidebarBulkActionNotice?) {
+        guard selectionState.notice != notice else { return }
         var next = selectionState
-        next.notice = nil
+        next.notice = notice
         next.revision &+= 1
-        publishSelection(next, eventName: "sessionSidebar.selection.noticeDismiss")
+        publishSelection(next, eventName: notice == nil ? "sessionSidebar.selection.noticeDismiss" : "sessionSidebar.selection.notice")
     }
 
     func isThreadCollapsed(_ key: AgentSidebarThreadKey) -> Bool {

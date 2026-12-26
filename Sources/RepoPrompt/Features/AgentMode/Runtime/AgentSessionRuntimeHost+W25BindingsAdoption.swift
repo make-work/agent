@@ -629,18 +629,21 @@ extension AgentSessionRuntimeHost {
         owners.hasPreparedRuntime(sessionID)
     }
 
-    func w25_claimPreparedRuntimeVisit(
-        _ owners: any PreparedAgentSessionRuntimeRegistry,
-        sessionID: UUID
+    func w25_prepareStashedRuntimeVisit(
+        _ owners: any PreparedAgentSessionRuntimeRegistry, sessionID: UUID, tabID: UUID, workspaceID: UUID
     ) async -> Bool {
-        owners.claimPreparedRuntimeVisit(sessionID)
-    }
-
-    func w25_finishPreparedRuntimeVisit(
-        _ owners: any PreparedAgentSessionRuntimeRegistry,
-        sessionID: UUID
-    ) async {
-        owners.finishPreparedRuntimeVisit(sessionID)
+        guard !Task.isCancelled else { return false }
+        if owners.hasPreparedRuntime(sessionID) {
+            guard owners.claimPreparedRuntimeVisit(sessionID) else { return false }
+            defer { owners.finishPreparedRuntimeVisit(sessionID) }
+            return await owners.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: false)
+        }
+        switch scope.resolveWriter(sessionID: sessionID) {
+        case .unavailable(.absent): return true
+        case let .unique(writer):
+            return writer.scope === scope && writer.identity.workspaceID == workspaceID && writer.binding.tabID == tabID
+        default: return false
+        }
     }
 
     func w25_isRuntimeVisitIntentCurrent(
