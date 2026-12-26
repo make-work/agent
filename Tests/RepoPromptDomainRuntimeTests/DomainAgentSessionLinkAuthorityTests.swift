@@ -4138,7 +4138,8 @@ extension DomainAgentSessionLinkAuthorityTests {
         XCTAssertEqual(afterZero - beforeZero, 0, "limit == 0 with no tracked peers must not walk hub neighbors")
 
         // 2. communicationProof must do ZERO peer scans!
-        let targetPeer = hubPeers[50]
+        let sortedHubPeers = hubPeers.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        let targetPeer = sortedHubPeers[50]
         let beforeProof = await authority.test_communicationPeerScanVisits
         let proof = await authority.communicationProof(sender: targetPeer, destinationSessionID: hub.sessionID)
         let afterProof = await authority.test_communicationPeerScanVisits
@@ -4156,7 +4157,6 @@ extension DomainAgentSessionLinkAuthorityTests {
         // 3b. Non-empty `excludingReferences` (one off-page excluded grant on the 73-neighbor hub!)
         //     must STILL keep zero-limit snapshots & proofs at 0 hub scans and 12-row discovery
         //     strictly bounded to <= offset + limit + |excluded| (NEVER scanning all 73 peers!).
-        let sortedHubPeers = hubPeers.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
         let offPagePeer = try XCTUnwrap(sortedHubPeers.last)
         let onPagePeer = try XCTUnwrap(sortedHubPeers.first)
         let rawOffPageProof = await authority.communicationProof(sender: hub, destinationSessionID: offPagePeer.sessionID)
