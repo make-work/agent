@@ -24,6 +24,8 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "frozen stdlib Duration",
         "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift#freshnessWaitTimeoutOverrideForTesting":
             "frozen stdlib Duration",
+        "Sources/RepoPromptVCS/GitService.swift#authorityCommandTimeoutForTesting":
+            "frozen stdlib Duration",
         "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift#freshnessWaitOperationOverrideForTesting":
             "closure",
         "Sources/RepoPrompt/Features/Diagnostics/App/WorktreeStartupInstrumentation.swift#currentRecorder": "final class",
