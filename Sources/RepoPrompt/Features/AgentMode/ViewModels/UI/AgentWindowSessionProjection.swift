@@ -363,65 +363,60 @@ final class AgentWindowSessionProjection: Identifiable {
         }
     }
 
-    private let askUserWrites = AgentAskUserDraftWrites()
+    private func shownQuestion(_ interactionID: UUID) -> AgentAskUserPendingState? {
+        guard case let .askUser(pending)? = transcript.snapshot?.pendingInteraction,
+              pending.id == interactionID else { return nil }
+        return pending
+    }
 
     func latestAnswer(interactionID: UUID, questionID: String) -> AgentAskUserDraft? {
-        guard isCurrent(),
-              case let .askUser(pending) = transcript.snapshot?.pendingInteraction,
-              pending.interaction.id == interactionID,
+        guard isCurrent(), let pending = shownQuestion(interactionID),
               pending.interaction.questions.contains(where: { $0.id == questionID })
         else { return nil }
-        return askUserWrites.draft(interactionID, questionID) ?? pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
+        return pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
-        guard canInvokeInteraction(checksRouting: false),
-              case var .askUser(pending) = transcript.snapshot?.pendingInteraction,
-              pending.interaction.id == interactionID,
-              pending.interaction.questions.contains(where: { $0.id == questionID }) else { return }
+        guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        pending.draftsByQuestionID[questionID] = draft
         let identity = self.identity
         let tabID = self.tabID
-        askUserWrites.write(interactionID, questionID, draft) { [weak self] in
-            if let updated = await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
+        transcript.answerEdits.edit(pending) {
+            await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
                 questionID: questionID,
                 draft: draft
-            ), self?.askUserWrites.draft(interactionID, questionID) == draft {
-                self?.transcript.publishAnswers(updated)
-            }
+            )
         }
-        pending.draftsByQuestionID[questionID] = draft
-        transcript.publishAnswers(pending)
     }
 
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
-        guard canInvokeInteraction(checksRouting: false) else { return }
+        guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        pending.currentQuestionIndex = index
         let identity = self.identity
         let tabID = self.tabID
-        Task { [weak self] in
-            if let updated = await AgentSessionRuntimeStore.w25UpdateAskUserQuestionIndex(
+        transcript.answerEdits.edit(pending) {
+            await AgentSessionRuntimeStore.w25UpdateAskUserQuestionIndex(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
                 index: index
-            ) {
-                self?.transcript.publishAnswers(updated)
-            }
+            )
         }
     }
 
     func resolveAskUserResponse(interactionID: UUID, skipAll: Bool) {
-        guard canInvokeInteraction() else { return }
+        guard canInvokeInteraction(), let pending = shownQuestion(interactionID) else { return }
         let identity = self.identity
         let tabID = self.tabID
-        askUserWrites.resolve(interactionID) {
+        transcript.answerEdits.submit {
             await AgentSessionRuntimeStore.w25ResolveAskUserResponse(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
-                skipAll: skipAll
+                shown: skipAll ? nil : pending.draftsByQuestionID
             )
         }
     }

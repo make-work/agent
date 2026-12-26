@@ -929,36 +929,40 @@ extension AgentSessionRuntimeHost {
 
     func w25_updateAskUserDraft(
         sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, questionID: String, draft: AgentAskUserDraft
-    ) async {
-        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+    ) async -> AgentAskUserPendingState? {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return nil }
         if w25_interactions(approvalStore: approvalStore).updateAskUserDraft(
             command: command, interactionID: interactionID, questionID: questionID, draft: draft
         ) {
             w25_refreshSnapshotCache(for: command.writer.session)
         }
+        return command.writer.session.uiPendingAskUser
     }
 
     func w25_updateAskUserQuestionIndex(
         sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, index: Int
-    ) async {
-        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+    ) async -> AgentAskUserPendingState? {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return nil }
         if w25_interactions(approvalStore: approvalStore).updateAskUserQuestionIndex(
             command: command, interactionID: interactionID, index: index
         ) {
             w25_refreshSnapshotCache(for: command.writer.session)
         }
+        return command.writer.session.uiPendingAskUser
     }
 
+    /// `shown` is nil for Skip All. Returns the question if it is still open.
     func w25_resolveAskUserResponse(
-        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, skipAll: Bool
-    ) async {
-        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, shown: [String: AgentAskUserDraft]?
+    ) async -> AgentAskUserPendingState? {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return nil }
         let runtime = w25_interactions(approvalStore: approvalStore)
-        if skipAll {
-            runtime.skipAskUser(command: command, interactionID: interactionID)
+        if let shown {
+            runtime.submitShownAnswers(shown, command: command, interactionID: interactionID)
         } else {
-            _ = try? runtime.resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: false)
+            runtime.skipAskUser(command: command, interactionID: interactionID)
         }
+        return command.writer.session.uiPendingAskUser
     }
 
     func w25_noteAskUserCardActivity(
