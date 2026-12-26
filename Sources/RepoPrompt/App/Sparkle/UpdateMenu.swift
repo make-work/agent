@@ -20,7 +20,9 @@ struct UpdateMenu: Commands {
         CommandGroup(replacing: .appInfo) {
             Button("About \(WindowTitleFormatter.defaultTitle)") {
                 NSApp.orderFrontStandardAboutPanel(options: [
-                    .applicationVersion: SparkleVersionDisplay.installedBuildLabel,
+                    // AppKit can add "Version" to its version fields, so show the build with the name.
+                    .applicationName: "\(WindowTitleFormatter.defaultTitle) \(SparkleVersionDisplay.installedBuildLabel)",
+                    .applicationVersion: "",
                     .version: ""
                 ])
             }
