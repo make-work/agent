@@ -164,6 +164,7 @@ actor AgentsMapLiveStateProjection {
 
     private struct GateState {
         var isStarted = false
+        var needsInitialWrite = false
         var isFrozen = false
         var hasScheduledFlush = false
         var dirtyDuringFlush = false
@@ -220,6 +221,7 @@ actor AgentsMapLiveStateProjection {
         let shouldStart = gate.withLock { state -> Bool in
             guard !state.isStarted, !state.isFrozen else { return false }
             state.isStarted = true
+            state.needsInitialWrite = true
             state.hasScheduledFlush = false
             state.dirtyDuringFlush = false
             state.generation &+= 1
@@ -310,10 +312,6 @@ actor AgentsMapLiveStateProjection {
         }
         guard isCurrent else { return }
         debounceTask?.cancel()
-        // Each start writes a fresh document, even if nothing changed since the last one.
-        if debounceGeneration != generation {
-            lastWrittenContent = nil
-        }
         debounceGeneration = generation
         let delay = debounceNanoseconds
         debounceTask = Task { [weak self] in
@@ -382,8 +380,9 @@ actor AgentsMapLiveStateProjection {
 
     @discardableResult
     func writeIfChanged(_ content: Content) -> Bool {
-        guard gate.withLock({ !$0.isFrozen }) else { return false }
-        guard content != lastWrittenContent else { return false }
+        // Recreate the file after a restart without forgetting when quiet chats settled.
+        let state = gate.withLock { $0 }
+        guard !state.isFrozen, state.needsInitialWrite || content != lastWrittenContent else { return false }
         // Timestamp the observed transition, including a helper finishing after the parent turn.
         let updatedAt = Self.formatISO8601UTC(now())
         var timestamps: [String: String] = [:]
@@ -415,6 +414,9 @@ actor AgentsMapLiveStateProjection {
             )
             let data = try encoder.encode(document)
             try data.write(to: fileURL, options: .atomic)
+            gate.withLock { current in
+                if current.generation == state.generation { current.needsInitialWrite = false }
+            }
             lastWrittenContent = content
             settledSince = timestamps
             writeCount += 1

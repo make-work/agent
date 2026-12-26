@@ -903,6 +903,51 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         stoppedDuringWrite.withLock { $0 = nil }
     }
 
+    @AgentSessionActor
+    func testRestartPreservesSettlementUntilAnotherTurnEnds() async throws {
+        let url = try makeTempDirectory().appendingPathComponent("live-state.json")
+        let workspace = UUID(), id = UUID()
+        let session = AgentTabSession(tabID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: id, workspaceID: workspace))
+        session.runState = .completed
+        @AgentSessionActor func completeTurn() {
+            session.runLifecycle.stageTerminalRevision(.init(
+                commitID: UUID(), ownership: .init(binding: .init(tabID: session.tabID, persistentSessionID: id)),
+                terminalState: .completed, failureReason: nil, expectedRunID: nil,
+                sourceItemsRevision: 0, assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            ))
+        }
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1))
+        let writer = AgentsMapLiveStateProjection(
+            fileURL: url, debounceNanoseconds: 0, now: { clock.withLock { $0 } }, registerAsActive: false
+        ) {
+            let row = await AgentsMapDirectSendRouting.makeLiveStateSessionEntry(session: session, workspaceID: workspace, name: "Chat")
+            return .init(windows: [], sessions: [id.uuidString: row])
+        }
+        defer { writer.stop() }
+        func stamp() throws -> String {
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let rows = try XCTUnwrap(document["sessions"] as? [String: [String: Any]])
+            return try XCTUnwrap(rows[id.uuidString]?["settled_at"] as? String)
+        }
+        completeTurn()
+        writer.start()
+        try await AsyncTestWait.waitUntil("first completion") { await writer.recordedWriteCount() == 1 }
+        let original = try stamp()
+        writer.stop()
+        try await AsyncTestWait.waitUntil("file removed") { !FileManager.default.fileExists(atPath: url.path) }
+        clock.withLock { $0.addTimeInterval(1) }
+        writer.start()
+        try await AsyncTestWait.waitUntil("file recreated") { await writer.recordedWriteCount() == 2 }
+        XCTAssertEqual(try stamp(), original)
+        clock.withLock { $0.addTimeInterval(1) }
+        completeTurn()
+        writer.markDirty()
+        try await AsyncTestWait.waitUntil("next completion") { await writer.recordedWriteCount() == 3 }
+        XCTAssertEqual(try stamp(), AgentsMapLiveStateProjection.formatISO8601UTC(clock.withLock { $0 }))
+    }
+
     func testSwitchingOffNeverRemovesADirectoryAtTheFilePath() async throws {
         let fileURL = try makeTempDirectory().appendingPathComponent("AgentsMap/live-state.json")
         let kept = fileURL.appendingPathComponent("kept.txt")
