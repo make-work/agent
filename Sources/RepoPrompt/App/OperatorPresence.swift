@@ -268,7 +268,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             let stream = await store.w25ObserveWriterRunStateChanges()
             for await ids in stream {
                 guard let self, isActive else { break }
-                ids.forEach { refresh($0) }
+                refresh(ids)
             }
         }
         AnyCancellable { runStatesTask.cancel() }.store(in: &observations)
@@ -320,14 +320,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func refreshRetainedWriters() {
         guard let store = manager?.agentRuntimeStore else { return }
         let directoryIDs = Set(store.directory.snapshot.entriesByKey.values.compactMap(\.sessionID))
-        directoryIDs.forEach(refresh)
-        Task { [weak self, store] in
-            let ids = await store.w25RetainedSessionIDs()
-            guard let self, isActive else { return }
-            for id in ids {
-                await refreshLiveResolution(id)
-            }
-        }
+        refresh(directoryIDs, includingRetained: true)
     }
 
     /// Every chat reads as not sharing at once. Its saved mode and the other choices stay.
@@ -497,7 +490,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             if identity != records[sessionID]?.carrier.writer {
                 published.withLock { $0.entries[sessionID] = nil }
             }
-            await refreshLiveResolution(sessionID)
+            await refreshLiveResolutions([sessionID])
         }
     }
 
@@ -518,15 +511,25 @@ final class OperatorPresenceCoordinator: ObservableObject {
         return cachedLiveResolutions[sessionID] ?? .suspended
     }
 
-    private func refreshLiveResolution(_ sessionID: UUID) async {
+    private func refreshLiveResolutions(_ ids: Set<UUID>, includingRetained: Bool = false) async {
         guard isActive else { return }
         guard customResolve == nil, let manager, !manager.isTerminating else {
-            cachedLiveResolutions.removeValue(forKey: sessionID)
-            applyResolvedRefresh(sessionID)
+            for id in ids {
+                cachedLiveResolutions.removeValue(forKey: id)
+                applyResolvedRefresh(id)
+            }
             return
         }
-        let resolved = await manager.agentRuntimeStore.w25ResolveOperatorPresenceCarrier(sessionID: sessionID)
-        guard isActive else { return }
+        let resolutions = await manager.agentRuntimeStore.w25ResolveOperatorPresenceCarriers(
+            for: ids, includingRetained: includingRetained
+        )
+        guard isActive, !manager.isTerminating else { return }
+        for (id, resolution) in resolutions {
+            applyLiveResolution(resolution, for: id)
+        }
+    }
+
+    private func applyLiveResolution(_ resolved: AgentSessionRuntimeStore.W25OperatorPresenceResolution, for sessionID: UUID) {
         switch resolved {
         case .gone:
             cachedLiveResolutions[sessionID] = .gone
@@ -554,17 +557,24 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     /// One changed writer. A replacement always starts Away.
     func refresh(_ sessionID: UUID) {
+        refresh([sessionID])
+    }
+
+    private func refresh(_ ids: Set<UUID>, includingRetained: Bool = false) {
         guard isActive else { return }
-        if customResolve == nil, manager?.isTerminating == false {
+        let live = customResolve == nil && manager?.isTerminating == false
+        if live {
             Task { [weak self] in
-                await self?.refreshLiveResolution(sessionID)
-            }
-            if cachedLiveResolutions[sessionID] == nil {
-                publish(sessionID)
-                return
+                await self?.refreshLiveResolutions(ids, includingRetained: includingRetained)
             }
         }
-        applyResolvedRefresh(sessionID)
+        for id in ids {
+            if live, cachedLiveResolutions[id] == nil {
+                publish(id)
+            } else {
+                applyResolvedRefresh(id)
+            }
+        }
     }
 
     private func applyResolvedRefresh(_ sessionID: UUID) {
@@ -1136,7 +1146,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     ) -> Task<Outcome, Never> {
         preferencesChanged()
         guard isActive, manager?.isTerminating != true else { return Task { Outcome() } }
-        if let exact { exact.forEach(refresh) } else { refreshRetainedWriters() }
+        if let exact { refresh(exact) } else { refreshRetainedWriters() }
         var outcome = Outcome()
         var shown: [Shown] = [], unproven: [(record: Record, generation: UInt64)] = []
         var immediateAnnounceRecords: [Record] = []

@@ -1695,6 +1695,20 @@ import XCTest
                         defer { withExtendedLifetime(native) { window.nsWindow = nil } }
 
                         XCTAssertTrue(manager.hasPreparedRuntime(sessionID), label)
+                        // One refresh must distinguish the retained chat from an unrelated directory entry.
+                        let absent = UUID()
+                        let store = manager.agentRuntimeStore
+                        let presence = await store.w25ResolveOperatorPresenceCarriers(for: [absent], includingRetained: true)
+                        XCTAssertNotNil(presence[sessionID], label)
+                        guard case .gone? = presence[absent] else { return XCTFail("Unexpected writer for absent chat") }
+                        let scope = vm.runtimeSessionStore
+                        let deletion = await AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
+                        let facts = await store.w25CaptureSpotlightRuntimeFacts(requests: [
+                            .init(sessionID: sessionID, agreedTabID: tab.id, candidates: [window.windowID: (scope, linksHost)]),
+                            .init(sessionID: absent, agreedTabID: selected.id, candidates: [window.windowID: (scope, linksHost)])
+                        ], deletionRegistry: deletion)
+                        XCTAssertEqual(facts[sessionID]?.preparedWindowIDs, [window.windowID], label)
+                        XCTAssertEqual(facts[absent]?.preparedWindowIDs, [], label)
                         let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
                         let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
                         let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"))

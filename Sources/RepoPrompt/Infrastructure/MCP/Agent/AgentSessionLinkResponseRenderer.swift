@@ -593,8 +593,8 @@ enum AgentSessionLinkResponseRenderer {
         let detail = switch failure {
         case .targetBusy where !isSteer:
             "The session could not start. The message was not delivered. You can send it again with the same idempotency_key."
-        case .targetBusy:
-            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
+        case .targetNotIdle where isSteer, .targetBusy:
+            "The target was busy or changed. Poll first. Retry with the same idempotency_key only if you still want to steer or start a turn."
         case .steerNotAccepted:
             failure.message + " You can retry with the same idempotency_key."
         case .persistenceIndeterminate:
@@ -650,22 +650,18 @@ enum AgentSessionLinkResponseRenderer {
         }
     }
 
-    private static func sendRejectionDetail(
+    static func sendRejectionDetail(
         _ rejection: AgentSessionLinkRuntimeBridge.SendRejection
     ) -> String {
         switch rejection {
         case .idempotencyConflict:
-            "That idempotency_key was already used for a different message. Nothing was delivered. "
-                + "Use a new key for a new message."
+            "That idempotency_key belongs to a different request. Use a new key for a new request."
         case .sendAlreadyInProgress:
-            "A send with that idempotency_key is still settling. Poll the target before retrying."
+            "A request with that idempotency_key is still settling. Poll the target before retrying."
         case .deliveryLedgerFull:
             "Too many cross-session deliveries are in flight. Try again shortly."
         case .deliveryLedgerExhausted:
-            "The cross-session delivery ledger is holding the maximum number of settled send "
-                + "outcomes. Retrying will not clear it: retained outcomes are only released when an "
-                + "oversight link is stopped or RepoPrompt restarts. Tell your user instead of "
-                + "retrying."
+            "The link delivery ledger is full. Retrying cannot clear it. Tell the user."
         case .shuttingDown:
             "RepoPrompt is shutting down."
         case .denied:

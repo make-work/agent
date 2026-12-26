@@ -1115,7 +1115,7 @@ extension ContextBuilderAgentViewModel {
 
 /// Bridges a UI-launched Context Builder discovery child onto the independent host route.
 @MainActor
-private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegistration {
+final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegistration {
     private final class WeakViewModelBox: @unchecked Sendable {
         weak var value: ContextBuilderAgentViewModel?
 
@@ -1249,39 +1249,25 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
         policyID = receipt.policyID
     }
 
-    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool {
-        guard let viewModel = viewModelBox.value else { return false }
-        let route = route
-        let runID = runID
-        let performDetach: @Sendable () -> Bool = {
-            MainActor.assumeIsolated {
-                let didDetach = viewModel.mcpServer.detachContextBuilderTabContextForDiscoveryTeardown(
-                    route: route, connectionID: connectionID, runID: runID
-                )
-                let isOrderlyPeerEOF = close.reason == MCPTransportTerminalCause.peerEOF.rawValue && close.initiator == .peer
-                let outcome: ContextBuilderTeardownPublicationOutcome = if didDetach {
-                    if isOrderlyPeerEOF {
-                        .peerEOFDetached
-                    } else if delivery?.acceptedRequestsFullyResponded == true {
-                        .detachedAfterResponseDeliveryDrained(reason: close.reason)
-                    } else {
-                        .detachedWithoutOrderlyPeerEOF(reason: close.reason)
-                    }
-                } else {
-                    .resolvedWithoutPeerEOFDetachment(reason: close.reason)
-                }
-                viewModel.mcpServer.contextBuilderTeardownPublicationCoordinator.publish(
-                    outcome, runID: runID, connectionID: connectionID
-                )
-                return didDetach
+    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) async -> Bool {
+        await MainActor.run {
+            guard let viewModel = viewModelBox.value else { return false }
+            let didDetach = viewModel.mcpServer.detachContextBuilderTabContextForDiscoveryTeardown(
+                route: route, connectionID: connectionID, runID: runID
+            )
+            let outcome: ContextBuilderTeardownPublicationOutcome = if !didDetach {
+                .resolvedWithoutPeerEOFDetachment(reason: close.reason)
+            } else if close.reason == MCPTransportTerminalCause.peerEOF.rawValue, close.initiator == .peer {
+                .peerEOFDetached
+            } else if delivery?.acceptedRequestsFullyResponded == true {
+                .detachedAfterResponseDeliveryDrained(reason: close.reason)
+            } else {
+                .detachedWithoutOrderlyPeerEOF(reason: close.reason)
             }
+            viewModel.mcpServer.contextBuilderTeardownPublicationCoordinator.publish(
+                outcome, runID: runID, connectionID: connectionID
+            )
+            return didDetach
         }
-        if Thread.isMainThread {
-            return performDetach()
-        }
-        Task {
-            await MainActor.run { _ = performDetach() }
-        }
-        return true
     }
 }

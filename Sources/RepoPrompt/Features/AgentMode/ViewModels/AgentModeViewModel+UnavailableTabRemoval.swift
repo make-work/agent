@@ -329,24 +329,23 @@ extension AgentModeViewModel {
                   workspace.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab) == (target.archiving ? [target.carrier] : [])
             else { return false }
         }
+        guard await runtimeHost.w25_detachUnavailableSession(
+            tabID: tabID,
+            membership: membership,
+            expectedRestoration: target.origin.writer.restoration,
+            archiving: target.archiving,
+            workspaceID: workspaceID
+        ) else { return false }
+        // The host's notification can clear the mirror before this resumes. Finish cleanup
+        // for the original tab, but leave any replacement session or restoration alone.
+        if let current = sessions[tabID], current !== session { return true }
+        if let attempt = transcriptRestoration.record(for: tabID)?.attempt, attempt != target.attempt { return false }
         transcriptRestoration.removeTab(tabID)
-        detachUnavailableRuntimeSession(tabID: tabID)
-        guard sessions[tabID] !== session else { return false }
+        detachUnavailableRuntimeSession(tabID: tabID, original: session)
         if sessions[tabID] == nil {
             removePendingUIRefresh(for: tabID)
             tabDraftText.removeValue(forKey: tabID)
-            if !target.archiving { AgentUnsentTextStore.shared.discard(tabID, in: workspaceID) }
         }
-        let host = runtimeHost
-        let expectedRestoration = target.origin.writer.restoration
-        let archiving = target.archiving
-        let detached = await host.w25_detachUnavailableSession(
-            tabID: tabID,
-            membership: membership,
-            expectedRestoration: expectedRestoration,
-            archiving: archiving,
-            workspaceID: workspaceID
-        )
-        return detached && sessions[tabID] !== session
+        return sessions[tabID] !== session
     }
 }

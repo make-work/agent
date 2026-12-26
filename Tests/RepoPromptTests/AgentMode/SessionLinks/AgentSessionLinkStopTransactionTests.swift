@@ -98,6 +98,8 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
 
     private func stop(
         _ fixture: Fixture,
+        committedDrain: Bool = false,
+        withdrawInbound: @escaping @AgentSessionActor () -> Bool = { true },
         teardownDeadlineSeconds: TimeInterval = 1,
         auditDeadlineSeconds: TimeInterval = 1,
         deadlineSleep: (@AgentSessionActor (TimeInterval) async -> Void)? = nil,
@@ -118,8 +120,8 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 observerEndpointIsLive: true, targetEndpointIsLive: true,
                 targetWindowIsClosing: false
             ) },
-            queueHasCommittedDrain: { false },
-            withdrawInbound: { true },
+            queueHasCommittedDrain: { committedDrain },
+            withdrawInbound: withdrawInbound,
             commitAuthorization: commitAuthorization,
             teardownDeadlineSeconds: teardownDeadlineSeconds,
             auditDeadlineSeconds: auditDeadlineSeconds,
@@ -361,6 +363,54 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(fixture.session.draftText, "unsent steer\nnew typing")
         XCTAssertTrue(fixture.session.items.isEmpty)
         fixture.session.runState = .cancelled
+    }
+
+    func testManagedStopWithdrawsStartAfterQueuedSendCrossesCommitCutoff() async throws {
+        let fixture = try await makeFixture()
+        let execution = fixture.viewModel.test_linkExecution
+        let fence = AgentRunStartStopFence(session: fixture.session)
+        let claim = try XCTUnwrap(execution.claimEmptyComposer(
+            sessionID: fixture.candidate.sessionID, tabID: fixture.tabID, session: fixture.session
+        ))
+        let stopping = Task { await stop(fixture, committedDrain: true, teardownDeadlineSeconds: 60) }
+        try await AsyncTestWait.waitUntil("queued start withdrawn") { claim.cancellation.isWithdrawn }
+        XCTAssertFalse(fence.permitsStart(of: fixture.session))
+        XCTAssertFalse(execution.composerSubmitClaimIsCurrent(claim))
+        execution.releaseComposerSubmitClaim(claim)
+        guard case let .settled(receipt) = await stopping.value else { return XCTFail("Expected Stop receipt") }
+        XCTAssertEqual(receipt.result, .stopped)
+        XCTAssertEqual(receipt.resultingRunState, "pending_start_withdrawn")
+        XCTAssertNil(fixture.session.activeRunOwnership)
+    }
+
+    func testManagedStopDoesNotWithdrawReplacementWhileAuthorizingQueuedStart() async throws {
+        let fixture = try await makeFixture()
+        let execution = fixture.viewModel.test_linkExecution
+        let session = fixture.session
+        let original = try XCTUnwrap(execution.claimEmptyComposer(
+            sessionID: fixture.candidate.sessionID, tabID: fixture.tabID, session: session
+        ))
+        var replacement: AgentSessionComposerSubmitClaim?
+        let generation = session.stopState.cancellationGeneration
+        let outcome = await stop(fixture, committedDrain: true, withdrawInbound: {
+            XCTFail("Stop must recheck the attempt before touching the queue")
+            return false
+        }, commitAuthorization: {
+            execution.releaseComposerSubmitClaim(original)
+            if let target = execution.makeComposerSubmitTarget(tabID: fixture.tabID, session: session) {
+                replacement = execution.claimComposerSubmitAttempt(.init(
+                    id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "local start"
+                ))
+            }
+            return .committed
+        })
+        let local = try XCTUnwrap(replacement)
+        defer { execution.releaseComposerSubmitClaim(local) }
+        guard case .blocked(.targetBusy) = outcome else { return XCTFail("Expected busy") }
+        XCTAssertTrue(execution.composerSubmitClaimIsCurrent(local))
+        XCTAssertFalse(local.cancellation.isWithdrawn)
+        XCTAssertEqual(session.stopState.cancellationGeneration, generation)
+        XCTAssertTrue(session.items.isEmpty)
     }
 
     func testManagedStopWithdrawsPresentedComposerButWaitsForItsProducer() async throws {
@@ -1139,6 +1189,11 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
             .blocked(.targetBusy), targetSessionID: UUID()
         )
         XCTAssertEqual(busy.objectValue?["result"]?.stringValue, "target_busy")
+        XCTAssertEqual(busy.objectValue?["detail"]?.stringValue, "The target is busy. Poll it, then retry Stop if the same run still needs stopping.")
+        let pending = try AgentSessionLinkMCPToolService.stopOutcomeValue(
+            .rejected(.sendAlreadyInProgress), targetSessionID: UUID()
+        )
+        XCTAssertEqual(pending.objectValue?["detail"]?.stringValue, "A request with that idempotency_key is still settling. Poll the target before retrying.")
     }
 
     func testIndeterminateStopRendersNonRetryableFailure() async throws {
