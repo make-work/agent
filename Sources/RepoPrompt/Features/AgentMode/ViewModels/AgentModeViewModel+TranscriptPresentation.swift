@@ -374,38 +374,50 @@ extension AgentModeViewModel {
             }
         }
         let host = runtimeHost
-        Task { [weak self] in
-            guard let result = await host.w25MarkCurrentBindingHydrated(tabID: tabID),
-                  let self,
-                  ObjectIdentifier(runtimeHost) == ObjectIdentifier(host)
-            else { return }
-            let current = activeTranscriptPresentation
-            guard current.tabID == result.tabID else { return }
-            guard !current.bindingsHydrated
-                || current.hydratedPersistentBinding != result.hydratedPersistentBinding
-                || current.hydratedBindingTransitionGeneration != result.hydratedBindingTransitionGeneration
-            else { return }
-            activeTranscriptPresentation = .init(
-                tabID: current.tabID,
-                revision: current.revision,
-                visibleBlocks: current.visibleBlocks,
-                workingBlocks: current.workingBlocks,
-                visibleRows: current.visibleRows,
-                workingRows: current.workingRows,
-                rowAnchorIndex: current.rowAnchorIndex,
-                anchorBlockIndex: current.anchorBlockIndex,
-                archivedHistoryState: current.archivedHistoryState,
-                isCompressedHistoryRevealed: current.isCompressedHistoryRevealed,
-                isTranscriptWindowExpanded: current.isTranscriptWindowExpanded,
-                isWindowCappedWhileActive: current.isWindowCappedWhileActive,
-                bindingsHydrated: true,
+        Task { @AgentSessionActor [weak self] in
+            guard let result = await host.w25MarkCurrentBindingHydrated(tabID: tabID) else { return }
+            await self?.applyHydratedTranscriptBinding(
+                host: host,
+                tabID: result.tabID,
                 hydratedPersistentBinding: result.hydratedPersistentBinding,
-                hydratedBindingTransitionGeneration: result.hydratedBindingTransitionGeneration,
-                performanceSnapshot: current.performanceSnapshot,
-                metadata: current.metadata,
-                rawToolResultPayloadRenderRevisionByItemID: current.rawToolResultPayloadRenderRevisionByItemID
+                hydratedBindingTransitionGeneration: result.hydratedBindingTransitionGeneration
             )
         }
+    }
+
+    private func applyHydratedTranscriptBinding(
+        host: AgentSessionRuntimeHost,
+        tabID: UUID,
+        hydratedPersistentBinding: AgentPersistentSessionBindingIdentity?,
+        hydratedBindingTransitionGeneration: UInt64?
+    ) {
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        let current = activeTranscriptPresentation
+        guard current.tabID == tabID else { return }
+        guard !current.bindingsHydrated
+            || current.hydratedPersistentBinding != hydratedPersistentBinding
+            || current.hydratedBindingTransitionGeneration != hydratedBindingTransitionGeneration
+        else { return }
+        activeTranscriptPresentation = .init(
+            tabID: current.tabID,
+            revision: current.revision,
+            visibleBlocks: current.visibleBlocks,
+            workingBlocks: current.workingBlocks,
+            visibleRows: current.visibleRows,
+            workingRows: current.workingRows,
+            rowAnchorIndex: current.rowAnchorIndex,
+            anchorBlockIndex: current.anchorBlockIndex,
+            archivedHistoryState: current.archivedHistoryState,
+            isCompressedHistoryRevealed: current.isCompressedHistoryRevealed,
+            isTranscriptWindowExpanded: current.isTranscriptWindowExpanded,
+            isWindowCappedWhileActive: current.isWindowCappedWhileActive,
+            bindingsHydrated: true,
+            hydratedPersistentBinding: hydratedPersistentBinding,
+            hydratedBindingTransitionGeneration: hydratedBindingTransitionGeneration,
+            performanceSnapshot: current.performanceSnapshot,
+            metadata: current.metadata,
+            rawToolResultPayloadRenderRevisionByItemID: current.rawToolResultPayloadRenderRevisionByItemID
+        )
     }
 
     func setCompressedHistoryVisibility(tabID: UUID, isRevealed: Bool) {
@@ -994,6 +1006,7 @@ extension AgentModeViewModel {
     }
 
     func flushPendingUIRefresh() {
+        runtimeHost.w25_drainPendingPresentationCallbacks()
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
         #endif

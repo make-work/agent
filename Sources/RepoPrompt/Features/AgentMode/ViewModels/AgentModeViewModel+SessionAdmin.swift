@@ -514,6 +514,7 @@ extension AgentModeViewModel {
         if await host.w25SessionMatches(tabID: tabID, session: liveSession) {
             if tabDraftText[tabID] == nil { draftRestorationLedger.remove(tabID: tabID) }
             removeRuntimeSession(tabID: tabID)
+            await host.w25_removeSession(tabID: tabID)
             tabsWithActiveAgentRun.remove(tabID)
             mcpControlledTabIDs.remove(tabID)
             sessionIndexStore.removeSortDate(forTabID: tabID)

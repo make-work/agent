@@ -84,16 +84,20 @@ extension AgentComposerActions {
         return AgentComposerActions(
             queueMessage: { target, rawDraftSnapshot, delivery in
                 let tabID = target.tabID
+                await agentModeVM.w25_drainPendingDraftWrites()
+                _ = await agentModeVM.runtimeHost.w25RefreshTabSnapshot(for: tabID)
+                let liveDraftText = agentModeVM.runtimeHost.w25CachedDraftText(for: tabID)
                 guard isCurrent(),
                       let liveSnapshot = agentModeVM.composerSessionSnapshot(for: tabID),
                       !composerUI.hasPendingSubmission(tabID: tabID),
-                      let liveTarget = agentModeVM.makeComposerSubmitTarget(tabID: tabID, session: nil),
+                      let liveTarget = await agentModeVM.makeComposerSubmitTargetAsync(tabID: tabID, session: nil),
                       liveTarget == target,
                       initialSubmitTarget.map({
                           $0.expectedSourceTabSessionIdentity == liveTarget.expectedSourceTabSessionIdentity
                               && $0.expectedPersistentBindingIdentity == liveTarget.expectedPersistentBindingIdentity
                       }) ?? true,
-                      (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
+                      liveDraftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
+                          || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
                 else {
                     if delivery == .steerWhenReady,
                        agentModeVM.composerSessionSnapshot(for: tabID)?.runState.isActive != true

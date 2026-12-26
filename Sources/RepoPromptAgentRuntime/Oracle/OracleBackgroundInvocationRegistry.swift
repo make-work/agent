@@ -859,6 +859,7 @@ package final class OracleBackgroundInvocationRegistry {
 
     private func changed(_ owner: Owner) {
         owners[owner]?.generation &+= 1
+        syncOwnerReadStateSnapshot()
     }
 
     private func entry(for job: Job) -> Entry? {
@@ -890,6 +891,7 @@ package final class OracleBackgroundInvocationRegistry {
     private func offerReceipt(_ entry: Entry, reference: Reference) {
         entry.reference = reference
         entry.phase = entry.job.isCancellationRequested ? .cancelling : .awaitingHandoff
+        syncOwnerReadStateSnapshot()
         entry.ready?.resume(returning: reference)
         entry.ready = nil
     }

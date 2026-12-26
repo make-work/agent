@@ -176,14 +176,15 @@ extension AgentModeViewModel {
             tabID: tabID,
             instruction: instruction,
             workspacePaths: workspacePaths,
-            startLegacyLaunch: { [weak self] targetTabID, text, attachments, tags, options in
+            startLegacyLaunch: { [weak self] targetTabID, text, attachments, tags, options, startOutcome in
                 guard let self else { return }
                 _ = await self.startAgentRun(
                     tabID: targetTabID,
                     initialMessage: text,
                     attachments: attachments,
                     taggedFileAttachments: tags,
-                    directStartOptions: options
+                    directStartOptions: options,
+                    startOutcome: startOutcome
                 )
             }
         )
@@ -741,6 +742,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> AgentSessionLifecycleAuthority.Identity? {
+        guard !runtimeHost.scope.isPendingRemoval(tabID: tabID) else { return nil }
         if let snapshot = w25_liveTabSnapshot(for: tabID),
            snapshot.activeAgentSessionID == expectedSessionID,
            let workspaceID = workspaceManager?.agentSessionLifecycleWorkspaceID(
@@ -1466,14 +1468,16 @@ extension AgentModeViewModel {
         w25_hostIsRetiring = true
         ui.sharedSession.closeForWindow()
         workspaceAdoption?.refuse()
-        closeOracleBackgroundWindowAdmission()
+        let closeAdmissionTask = closeOracleBackgroundWindowAdmission()
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
+            await closeAdmissionTask.value
             await performWindowClosePreparation()
         }
         windowCloseState.preparationTask = task
         await task.value
-        detachRunPresentation()
+        windowCloseState.preparationTask = nil
+        await detachRunPresentationAsync()
     }
 
     private func cleanUpClosingPresentation() {
@@ -1498,6 +1502,7 @@ extension AgentModeViewModel {
     private func performWindowClosePreparation() async {
         cleanUpClosingPresentation()
         await runtimeHost.w25_cancelAllWorkspaceSwitchBackgroundCleanup()
+        await w25_drainPendingDraftWrites()
         await runtimeHost.w25_beginAndDrainWindowCloseRetirement(
             windowID: windowID,
             approvalStore: applyEditsApprovalStore,

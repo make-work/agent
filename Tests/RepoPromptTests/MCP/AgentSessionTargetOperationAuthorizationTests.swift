@@ -3355,8 +3355,11 @@ final class DelegationMembershipCensusTests: XCTestCase {
         func stripEphemeralChatSessionIDs(_ workspaces: [WorkspaceModel]) -> [WorkspaceModel] {
             workspaces.map { ws in
                 var copy = ws
+                copy.dateModified = .distantPast
+                copy.lastUsed = .distantPast
                 for idx in copy.composeTabs.indices {
                     copy.composeTabs[idx].activeChatSessionID = nil
+                    copy.composeTabs[idx].lastModified = .distantPast
                 }
                 return copy
             }

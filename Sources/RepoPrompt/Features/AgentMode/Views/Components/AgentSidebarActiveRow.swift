@@ -137,17 +137,19 @@ final class AgentSidebarActiveRowActions {
     ) -> AgentSidebarOversightPreparationKey? {
         guard agentModeVM.agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: sessionID) == nil
         else { return nil }
+        let live = agentModeVM.w25_liveTabSnapshot(for: tabID)
         let entry = AgentSessionRuntimeStore.shared.directory.entry(
             scopeID: agentModeVM.runtimeSessionStore.id,
             tabID: tabID
         )
         return AgentSidebarOversightPreparationKey(
             sessionID: sessionID,
-            hasLiveSession: entry != nil,
-            hasLoadedPersistedState: entry?.hasLoadedPersistedState ?? false,
-            isLoading: entry?.isAwaitingWorkspaceAdoption ?? false,
-            bindingTransitionInProgress: (entry?.bindingTransitionGeneration ?? 0) != 0 && entry?.bindingGeneration == nil,
-            isDirty: entry?.isUnsentForegroundDraft ?? false
+            hasLiveSession: live != nil || entry != nil,
+            hasLoadedPersistedState: live?.hasLoadedPersistedState ?? entry?.hasLoadedPersistedState ?? false,
+            isLoading: live?.hasPersistedLoadTask ?? entry?.isAwaitingWorkspaceAdoption ?? false,
+            bindingTransitionInProgress: live?.bindingTransitionInProgress
+                ?? ((entry?.bindingTransitionGeneration ?? 0) != 0 && entry?.bindingGeneration == nil),
+            isDirty: live?.isDirty ?? entry?.isUnsentForegroundDraft ?? false
         )
     }
 

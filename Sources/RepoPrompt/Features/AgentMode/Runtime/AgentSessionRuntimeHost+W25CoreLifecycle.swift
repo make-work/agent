@@ -71,30 +71,61 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    /// Per-host auxiliary state owned exclusively on the runtime actor (avoids adding stored
-    /// properties to `AgentSessionRuntimeHost.swift`).
+    /// Lock-backed FIFO main-actor presentation dispatcher with zero immortal background task
+    /// and synchronous main-actor drain support for refresh flushes.
     final class W25MainPresentationDispatcher: Sendable {
-        private let continuation: AsyncStream<@MainActor @Sendable () -> Void>.Continuation
-        private let task: Task<Void, Never>
+        typealias Action = @MainActor @Sendable () -> Void
 
-        nonisolated init() {
-            let (stream, continuation) = AsyncStream<@MainActor @Sendable () -> Void>.makeStream(bufferingPolicy: .unbounded)
-            self.continuation = continuation
-            task = Task { @MainActor in
-                for await action in stream {
-                    action()
+        private struct State {
+            var queue: [Action] = []
+            var isDrainScheduled = false
+        }
+
+        private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+        nonisolated init() {}
+
+        nonisolated func enqueue(_ action: @escaping Action) {
+            let shouldSchedule = state.withLock { state -> Bool in
+                state.queue.append(action)
+                guard !state.isDrainScheduled else { return false }
+                state.isDrainScheduled = true
+                return true
+            }
+            if shouldSchedule {
+                Task { [self] in
+                    await drain()
                 }
             }
         }
 
-        nonisolated func enqueue(_ action: @escaping @MainActor @Sendable () -> Void) {
-            continuation.yield(action)
+        @MainActor
+        func drain() {
+            while true {
+                let batch = state.withLock { state -> [Action] in
+                    if state.queue.isEmpty {
+                        state.isDrainScheduled = false
+                        return []
+                    }
+                    let items = state.queue
+                    state.queue.removeAll(keepingCapacity: true)
+                    return items
+                }
+                guard !batch.isEmpty else { return }
+                for action in batch {
+                    action()
+                }
+            }
         }
+    }
 
-        deinit {
-            continuation.finish()
-            task.cancel()
-        }
+    nonisolated var w25PresentationDispatcher: W25MainPresentationDispatcher {
+        w25SnapshotCache.withLock(\.presentationDispatcher)
+    }
+
+    @MainActor
+    func w25_drainPendingPresentationCallbacks() {
+        w25PresentationDispatcher.drain()
     }
 
     @AgentSessionActor
@@ -105,7 +136,6 @@ extension AgentSessionRuntimeHost {
         var skillCatalog: AgentSkillCatalog?
         var lifecycleAuthority = AgentSessionLifecycleAuthority()
         var presentationCallbacks: W25HostPresentationCallbacks?
-        let presentationDispatcher = W25MainPresentationDispatcher()
         var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
         var workspaceSwitchDelegate: W25WorkspaceSwitchCleanupDelegate?
         var writerRunStateCancellable: AnyCancellable?
@@ -118,31 +148,21 @@ extension AgentSessionRuntimeHost {
 
     @AgentSessionActor
     private enum W25RuntimeHostAuxRegistry {
-        private final class WeakBox {
-            weak var host: AgentSessionRuntimeHost?
-            let state: W25RuntimeHostAuxState
-
-            init(host: AgentSessionRuntimeHost, state: W25RuntimeHostAuxState) {
-                self.host = host
-                self.state = state
-            }
-        }
-
-        private static var boxes: [ObjectIdentifier: WeakBox] = [:]
+        /// Accessed exclusively on `@AgentSessionActor`; weak keys release auxiliary state
+        /// (including `W25MainPresentationDispatcher`) automatically when a host deallocates.
+        private nonisolated(unsafe) static let boxes = NSMapTable<AgentSessionRuntimeHost, W25RuntimeHostAuxState>.weakToStrongObjects()
 
         static func state(for host: AgentSessionRuntimeHost) -> W25RuntimeHostAuxState {
-            let key = ObjectIdentifier(host)
-            if let existing = boxes[key], existing.host === host {
-                return existing.state
+            if let existing = boxes.object(forKey: host) {
+                return existing
             }
-            boxes = boxes.filter { $0.value.host != nil }
             let state = W25RuntimeHostAuxState()
-            boxes[key] = WeakBox(host: host, state: state)
+            boxes.setObject(state, forKey: host)
             return state
         }
 
         static func remove(for host: AgentSessionRuntimeHost) {
-            boxes.removeValue(forKey: ObjectIdentifier(host))
+            boxes.removeObject(forKey: host)
         }
     }
 
@@ -273,16 +293,19 @@ extension AgentSessionRuntimeHost {
         tabID: UUID,
         instruction: AgentTabSession.PendingInstruction,
         workspacePaths: [String],
-        startLegacyLaunch: @escaping @Sendable (UUID, String, [AgentFileAttachment], [AgentTaggedFileAttachment], AgentDirectRunStartOptions) async -> Void
+        startLegacyLaunch: @escaping @Sendable (
+            UUID, String, [AgentFileAttachment], [AgentTaggedFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder
+        ) async -> Void
     ) async {
         guard let session = scope.sessions[tabID] else { return }
-        let launch = AgentSessionRunContinuationRuntime.Launch { targetSession, pendingInstruction, _ in
+        let launch = AgentSessionRunContinuationRuntime.Launch { targetSession, pendingInstruction, startOutcome in
             await startLegacyLaunch(
                 targetSession.tabID,
                 pendingInstruction.providerText,
                 pendingInstruction.followUpAttachments,
                 pendingInstruction.followUpTags,
-                pendingInstruction.followUpOptions
+                pendingInstruction.followUpOptions,
+                startOutcome
             )
         }
         await scope.continuation.startFollowUp(session: session, instruction: instruction, launch: launch)
@@ -1849,6 +1872,9 @@ extension AgentSessionRuntimeHost {
         scope.removeDetachedNotificationSink()
         w25Aux.writerRunStateCancellable = nil
         w25Aux.oracleAvailabilityCancellable = nil
+        w25Aux.presentationCallbacks = nil
+        w25Aux.childRunSubscriptions.removeAll()
+        w25Aux.draftAttachmentIntakeHolds.removeAll()
     }
 
     func w25_prepareSessionForWindowClose(

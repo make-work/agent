@@ -512,10 +512,13 @@ package final class AgentSessionRuntimeStore {
         writerObservers[id] = nil
     }
 
+    package var onIndependentHostCandidatesMayHaveChanged: (@AgentSessionActor () -> Void)?
+
     private func noteWriterBindingsChanged() {
         for observer in writerObservers.values {
             observer.yield(())
         }
+        onIndependentHostCandidatesMayHaveChanged?()
     }
 
     /// Batch projection only. Conflicting claims cannot supply live state.
@@ -526,6 +529,7 @@ package final class AgentSessionRuntimeStore {
         var result: [UUID: AgentTabSession] = [:]
         for scope in scopes.values.compactMap(\.value) {
             for session in scope.sessions.values {
+                guard !scope.isPendingRemoval(session) else { continue }
                 guard let id = session.activeAgentSessionID else { continue }
                 guard seen.insert(id).inserted else {
                     result[id] = nil
@@ -585,6 +589,7 @@ package final class AgentSessionRuntimeStore {
         drainingHosts[scope.id] = nil
         refreshBackgroundProjectHostSnapshot(for: scope)
         refreshUnsettledExecutionSnapshot()
+        onIndependentHostCandidatesMayHaveChanged?()
     }
 
     package func retainExecutableHostStorage(_ host: AnyObject, for scope: Scope) {
@@ -593,6 +598,7 @@ package final class AgentSessionRuntimeStore {
         scopes[scope.id]?.retainedHostStorage = host
         refreshBackgroundProjectHostSnapshot(for: scope)
         refreshUnsettledExecutionSnapshot()
+        onIndependentHostCandidatesMayHaveChanged?()
     }
 
     /// Shutdown/lifetime composition snapshots the same executable owners that ordinary
@@ -1276,6 +1282,11 @@ package final class AgentSessionRuntimeStore {
 
         package nonisolated func isPendingRemoval(_ session: AgentTabSession) -> Bool {
             pendingRemovedSessionIDsLock.withLock { $0.contains(ObjectIdentifier(session)) }
+        }
+
+        package nonisolated func isPendingRemoval(tabID: UUID) -> Bool {
+            guard let session = w25SessionsByTabIDLock.withLock({ $0[tabID] }) else { return false }
+            return isPendingRemoval(session)
         }
 
         package private(set) var sessions: [UUID: AgentTabSession] = [:]

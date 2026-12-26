@@ -132,9 +132,11 @@ extension AgentModeViewModel {
         guard isAgentModeActive || loadsOpenChatBeforeFirstShow,
               let continuation = liveActivationContinuation,
               continuation.tabID == tabID,
-              continuation.generation == sessionActivationGeneration,
-              let session = sessions[tabID]
+              continuation.generation == sessionActivationGeneration
         else { return false }
+        guard let session = sessions[tabID] else {
+            return true
+        }
         let facts = w25TranscriptFacts(for: tabID, session: session)
         let record = ui.statusPills.cachedRestorationRecord(for: tabID)
         let loadActive = ui.statusPills.isPersistedLoadActive(for: tabID)

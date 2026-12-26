@@ -71,9 +71,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // Hydration/performance can change without a revision, including during batched sync.
             if let tabID = activeTranscriptPresentation.tabID {
                 ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
-                Task { [runtimeHost] in
-                    await runtimeHost.w25_clearQuietTranscriptDisplayCache(tabID: tabID)
-                }
             }
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
@@ -596,7 +593,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         w25_cachedSessionsByTabID
     }
 
-    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
+    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true, _ mutate: () -> Void) {
         let previous = sessions
         // Preserve @Published's will-change ordering without a second stored dictionary.
         if publishWillChange {
@@ -618,7 +615,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for (tabID, newSession) in sessions where previous[tabID] !== newSession {
             installRestorationRecoveryObserver(on: newSession)
         }
-        synchronizeRunPresentationAttachments(previous: previous)
+        if syncAttachments {
+            synchronizeRunPresentationAttachments(previous: previous)
+        }
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
         syncSidebarUIState(refresh: true, reason: .sessionList)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
@@ -639,7 +638,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let previous = w25_cachedSessionsByTabID
         let snapshot = await host.w25_installSessionSync(session)
         guard runtimeHost === host else { return }
-        applyRuntimeSessionMutation {
+        applyRuntimeSessionMutation(syncAttachments: false) {
             w25_cachedSessionsByTabID[snapshot.tabID] = session
             w25_tabIDBySessionObjectID[ObjectIdentifier(session)] = snapshot.tabID
             w25_applyTabSessionSnapshot(snapshot)
@@ -650,6 +649,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func removeRuntimeSession(tabID: UUID) {
         let host = runtimeHost
         let scopeID = w25_runtimeScopeID ?? host.scope.id
+        if let removed = w25_cachedSessionsByTabID[tabID] {
+            host.scope.markPendingRemoval(removed)
+        }
+        host.w25_removeCachedTabSync(tabID: tabID)
+        ui.transcript.clearObservedRestorationRecoveryNotice(for: tabID)
+        Task { [weak host] in
+            await host?.w25_removeSession(tabID: tabID)
+        }
         applyRuntimeSessionMutation(removing: { $0 == tabID }) {
             if let prev = w25_tabSessionSnapshotsByTabID[tabID], let sessionID = prev.activeAgentSessionID {
                 if Self.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID == scopeID {
@@ -657,7 +664,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
             if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
-                host.scope.markPendingRemoval(removed)
                 w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
             }
             w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
@@ -665,14 +671,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_activeWorktreeMergeConflictByTabID.removeValue(forKey: tabID)
             w25_pendingUserTurnStateByTabID.removeValue(forKey: tabID)
         }
-        Task { [weak host] in
-            await host?.w25_removeSession(tabID: tabID)
-        }
     }
 
     func clearRuntimeSessions() {
         let host = runtimeHost
         let scopeID = w25_runtimeScopeID ?? host.scope.id
+        for removed in w25_cachedSessionsByTabID.values {
+            host.scope.markPendingRemoval(removed)
+        }
+        host.w25_clearCachedTabsSync()
+        ui.transcript.clearAllObservedRestorationRecoveryNotices()
+        Task { [weak host] in
+            await host?.w25_clearAllSessions()
+        }
         applyRuntimeSessionMutation(removing: { _ in true }) {
             Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)
             w25_cachedSessionsByTabID.removeAll()
@@ -681,9 +692,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_pendingWorktreeMergeReviewByTabID.removeAll()
             w25_activeWorktreeMergeConflictByTabID.removeAll()
             w25_pendingUserTurnStateByTabID.removeAll()
-        }
-        Task { [weak host] in
-            await host?.w25_clearAllSessions()
         }
     }
 
@@ -1178,7 +1186,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
     var isActiveUISyncSuppressed: Bool {
-        w25_activeUISyncSuppressionDepth > 0
+        w25_activeUISyncSuppressionDepth > 0 || AgentSessionPresentationRuntime.isMainActorUISyncSuppressed
     }
 
     func w25_withActiveUISyncSuppressed<T>(_ body: () throws -> T) rethrows -> T {
@@ -1409,6 +1417,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func w25_drainPendingDraftWrites() async {
         await w25_draftWriteTailTask?.value
+        await runtimeHost.w25DrainPendingDraftOps()
     }
 
     var isAgentModeActive = false

@@ -275,6 +275,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let archivedTranscriptSnapshotRevision: UInt64
         package let quietDisplayCacheInvalidationRevision: UInt64
         package let occupancyRevision: UInt64
+        package let hasPendingQuestionForFocus: Bool
 
         package func isLaneEffectivelySelected(targetSessionID: UUID) -> Bool {
             autoWakeOnUpdates || autoWakeTargetSessionIDs.contains(targetSessionID)
@@ -345,7 +346,8 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             snoozeClock: oversight.snoozeClock,
             archivedTranscriptSnapshotRevision: uiState.archivedTranscriptSnapshotRevision,
             quietDisplayCacheInvalidationRevision: uiState.quietDisplayCacheInvalidationRevision,
-            occupancyRevision: occupancyRevision
+            occupancyRevision: occupancyRevision,
+            hasPendingQuestionForFocus: pendingAskUser != nil || pendingUserInputRequest != nil || pendingMCPElicitationRequest != nil
         )
         liveProjectionMirrorLock.withLock { $0 = mirror }
     }
@@ -764,6 +766,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package var pendingAskUser: AgentAskUserPendingState? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -773,6 +776,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package var pendingUserInputRequest: AgentRequestUserInputRequest? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -909,6 +913,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? = nil {
         didSet {
+            syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
@@ -2348,6 +2353,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package func installOracleBackgroundOwnerIfDrained(_ owner: OracleBackgroundInvocationRegistry.Owner) -> Bool {
         if let previous = oracleBackgroundOwner, previous != owner,
            !OracleBackgroundInvocationRegistry.shared.isDrained(previous) { return false }
+        if !OracleBackgroundInvocationRegistry.shared.admissionIsClosed(for: owner) {
+            oracleBackgroundDrain = nil
+        }
         oracleBackgroundOwner = owner
         return true
     }
