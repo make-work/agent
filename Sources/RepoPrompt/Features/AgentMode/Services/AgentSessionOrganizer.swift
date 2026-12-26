@@ -216,6 +216,13 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         /// Present when the session is archived.
         let stashedTabID: UUID?
         let tab: ComposeTabState
+
+        nonisolated func matchesUnarchiveTarget(_ current: ComposeTabState) -> Bool {
+            // Unarchive assigns a fresh timestamp. Every other field must still match.
+            var expected = tab
+            expected.lastModified = current.lastModified
+            return current == expected
+        }
     }
 
     private let runtimeStore: AgentSessionRuntimeStore
@@ -987,7 +994,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 }
                 guard let location = current[sessionID]?.location,
                       location.window === window, location.workspaceID == workspaceID,
-                      location.stashedTabID == original.stashedTabID, location.tab == original.tab
+                      location.stashedTabID == original.stashedTabID, original.matchesUnarchiveTarget(location.tab)
                 else {
                     outcome.failures[sessionID] = .init(reason: "target_changed")
                     return false
@@ -1018,7 +1025,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                         continue
                     }
                     guard let stashID = original.stashedTabID, let indices = byID[stashID], indices.count == 1,
-                          let index = indices.first, !removed.contains(index), stashes[index].tab == original.tab
+                          let index = indices.first, !removed.contains(index), original.matchesUnarchiveTarget(stashes[index].tab)
                     else {
                         local.failures[id] = .init(reason: "target_changed")
                         continue
