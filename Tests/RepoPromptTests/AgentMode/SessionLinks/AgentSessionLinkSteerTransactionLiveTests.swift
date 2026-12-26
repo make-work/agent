@@ -149,21 +149,35 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         )
     }
 
+    @AgentSessionActor
+    private static func performSteer(
+        viewModel: AgentModeViewModel,
+        candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkSendRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        commit: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkSendTransactionOutcome {
+        await viewModel.test_linkExecution.agentSessionLinkPerformSteer(
+            to: candidate,
+            request: request,
+            liveness: liveness,
+            commitAuthorization: commit
+        )
+    }
+
     private func steer(
         _ fixture: Fixture,
         request: AgentSessionLinkSendRequest? = nil,
         liveness: @escaping AgentSessionLinkSendLivenessProbe = { liveLiveness },
         commit: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        let resolvedRequest = request ?? makeRequest()
-        return await Task { @AgentSessionActor in
-            await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSteer(
-                to: fixture.candidate,
-                request: resolvedRequest,
-                liveness: liveness,
-                commitAuthorization: commit
-            )
-        }.value
+        await Self.performSteer(
+            viewModel: fixture.viewModel,
+            candidate: fixture.candidate,
+            request: request ?? makeRequest(),
+            liveness: liveness,
+            commit: commit
+        )
     }
 
     /// Puts the target mid-turn on the Claude-native steering route.
@@ -605,7 +619,7 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
             sessionID: endpoint.sessionID, endpoint: endpoint,
             outbound: rows, inbound: [], recentNotices: [], canAddReason: nil
         ), to: endpoint)
-        fixture.viewModel.agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = .init(
+        let publishedInventory = AgentSessionLinkPublishedPromptInventory(
             endpoint: endpoint,
             inventory: .init(observerSessionID: endpoint.sessionID, linkSetRevision: 1, items: rows.map {
                 .init(
@@ -616,8 +630,10 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 )
             })
         )
+        fixture.viewModel.agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = publishedInventory
         let storedProps = fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
         let hold = try await AgentSessionActor.run {
+            fixture.viewModel.test_linkExecution.agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = publishedInventory
             let counts = try fixture.viewModel.test_linkExecution.mcpResidentLaneStateCounts(
                 for: endpoint, hasOutboundLinks: true, props: storedProps
             )

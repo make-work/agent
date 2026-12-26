@@ -38,8 +38,8 @@ extension AgentModeViewModel {
             && selectedAgent == agentKind
     }
 
-    private func w25_matchesSkillCatalogContext(paths: [String], agent: AgentProviderKind) -> Bool {
-        currentWorkspacePaths() == paths && activeSelectedAgentSnapshot() == agent
+    private func w25_matchesSkillCatalogContext(paths: [String], tabID: UUID?, agent: AgentProviderKind) -> Bool {
+        currentWorkspacePaths() == paths && currentTabID == tabID && activeSelectedAgentSnapshot() == agent
     }
 
     func slashSkillSuggestions(for query: String, tabID explicitTabID: UUID? = nil) async -> [MentionSuggestion] {
@@ -228,7 +228,10 @@ extension AgentModeViewModel {
     }
 
     private func activeSelectedAgentSnapshot() -> AgentProviderKind {
-        currentTabID.flatMap { w25_tabSessionSnapshotsByTabID[$0]?.selectedAgent } ?? selectedAgent
+        currentTabID.flatMap {
+            runtimeHost.scope.liveSessionMirror(forTabID: $0)?.selectedAgent
+                ?? w25_tabSessionSnapshotsByTabID[$0]?.selectedAgent
+        } ?? selectedAgent
     }
 
     private func refreshSkillCatalog(
@@ -252,15 +255,16 @@ extension AgentModeViewModel {
     /// has moved to another project or provider, and must not bring the previous skills back.
     func refreshSkillCatalogAfterFileChange() async {
         let paths = currentWorkspacePaths()
+        let tabID = currentTabID
         let agent = activeSelectedAgentSnapshot()
         await runtimeHost.w25_refreshSkillCatalog(
             workspacePaths: paths,
             agentKind: agent,
             fallbackAgent: agent,
-            currentTabID: currentTabID,
+            currentTabID: tabID,
             force: false,
             shouldPublishOnMain: { [weak self] in
-                await self?.w25_matchesSkillCatalogContext(paths: paths, agent: agent) ?? false
+                await self?.w25_matchesSkillCatalogContext(paths: paths, tabID: tabID, agent: agent) ?? false
             }
         )
     }

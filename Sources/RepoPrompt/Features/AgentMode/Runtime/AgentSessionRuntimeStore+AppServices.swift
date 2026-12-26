@@ -42,6 +42,12 @@ extension AgentSessionRuntimeStore {
         Task { @AgentSessionActor in
             AgentSessionDataServiceAppIntegration.installHooks()
             store.registerAsSharedInstance()
+            store.onIndependentHostCandidatesMayHaveChanged = {
+                AgentSessionLinksHostCoordinator.refreshSharedIndependentCandidateCache(store: AgentSessionRuntimeStore.shared)
+            }
+            AgentSessionLinkCandidateReadinessSignal.onIndependentCandidateCacheInvalidation = {
+                AgentSessionLinksHostCoordinator.refreshSharedIndependentCandidateCache(store: AgentSessionRuntimeStore.shared)
+            }
         }
         return store
     }()

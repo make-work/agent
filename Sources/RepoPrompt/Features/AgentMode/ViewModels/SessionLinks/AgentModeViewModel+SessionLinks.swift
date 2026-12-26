@@ -199,7 +199,7 @@ extension AgentModeViewModel {
             nil
         }
         return AgentSessionLinkEndpointCandidate(
-            windowID: snapshot.observerEndpoint?.windowID ?? runtimeHost.route.identity.routeID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
+            windowID: windowID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
             persistentBindingGeneration: identity.persistentBindingGeneration,
             bindingTransitionGeneration: identity.bindingTransitionGeneration,
             isTopLevel: snapshot.parentSessionID == nil, hasLoadedPersistedState: snapshot.hasLoadedPersistedState,
@@ -969,12 +969,13 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> DomainAgentSessionLinkEndpointIdentity? {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
-              snapshot.activeAgentSessionID == expectedSessionID
+        guard let snapshot = w25_liveTabSnapshot(for: tabID),
+              snapshot.activeAgentSessionID == expectedSessionID,
+              !snapshot.bindingTransitionInProgress
         else { return nil }
         return snapshot.observerEndpoint
             ?? agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: expectedSessionID)?
-            .monitorEndpoint(windowID: windowID)
+            .monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
     }
 
     /// Adds one exact current overseer to one exact target through the shared establishment core.
@@ -1074,7 +1075,7 @@ extension AgentModeViewModel {
             if let endpoint = snapshot.observerEndpoint { return endpoint }
             guard let sessionID = snapshot.activeAgentSessionID else { return nil }
             return agentSessionLifecycleIdentity(tabID: snapshot.tabID, expectedSessionID: sessionID)?
-                .monitorEndpoint(windowID: windowID)
+                .monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
         })
     }
 
@@ -1141,10 +1142,11 @@ extension AgentModeViewModel {
             )
         }
         let identity = agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID)
-        let endpoint = identity?.monitorEndpoint(windowID: windowID)
+        let endpoint = snapshot.observerEndpoint ?? identity?.monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
         let published = endpoint.flatMap { monitorPillPropsByEndpoint[$0] }
         let eligibility = AgentSessionLinkEndpointEligibility.Input(
-            hasDurableBinding: identity?.persistentBindingGeneration != nil,
+            hasDurableBinding: identity?.persistentBindingGeneration != nil
+                || snapshot.observerEndpoint?.persistentBindingGeneration != nil,
             hasLoadedPersistedState: snapshot.hasLoadedPersistedState && !snapshot.bindingTransitionInProgress
                 && snapshot.restorationReadiness.permitsBoundOperationAndSave,
             isChildSession: snapshot.parentSessionID != nil,

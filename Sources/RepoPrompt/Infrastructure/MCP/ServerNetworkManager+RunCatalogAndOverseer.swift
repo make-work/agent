@@ -772,7 +772,11 @@ extension ServerNetworkManager {
         #if DEBUG
             await debugSuspendRunCatalogPublicationBeforeMainActorIfRequested()
         #endif
-        await WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
+        if let coordinator = AgentSessionLinksHostCoordinator.currentShared {
+            await coordinator.publishRunCatalogProjection(projection)
+        } else {
+            await AgentSessionLinksHostCoordinator.resolveSharedCoordinator().publishRunCatalogProjection(projection)
+        }
         guard runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision else {
             return
         }
@@ -1555,7 +1559,7 @@ extension ServerNetworkManager {
         )
     }
 
-    private struct RunCatalogEndpointProjection: Equatable {
+    private struct RunCatalogEndpointProjection: Equatable, Sendable {
         let connectionID: UUID
         let endpoint: DomainAgentSessionLinkEndpointIdentity
     }
@@ -1565,15 +1569,23 @@ extension ServerNetworkManager {
         registration: MCPRunRoutingCleanupReceipt?
     ) async -> RunCatalogEndpointProjection? {
         if let registration, let owner = registration.routeOwner {
-            guard let workspaceID,
-                  let connectionID = await owner.runRouteBindings.connectionID(forRunID: runID),
-                  let endpoint = await owner.registeredModelObserverEndpoint(
-                      registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
-                  )
-            else { return nil }
-            return .init(connectionID: connectionID, endpoint: endpoint)
+            guard let workspaceID else { return nil }
+            return await AgentSessionActor.run {
+                guard let connectionID = owner.runRouteBindings.connectionID(forRunID: runID),
+                      let endpoint = owner.registeredModelObserverEndpoint(
+                          registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                      )
+                else { return nil }
+                return RunCatalogEndpointProjection(connectionID: connectionID, endpoint: endpoint)
+            }
         }
-        guard let fallback = await WindowStatesManager.shared.agentSessionLinkLegacyRunCatalogEndpoint(
+        let coordinator: AgentSessionLinksHostCoordinator
+        if let existing = AgentSessionLinksHostCoordinator.currentShared {
+            coordinator = existing
+        } else {
+            coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+        }
+        guard let fallback = await coordinator.legacyRunCatalogEndpoint(
             runID: runID, windowID: windowID, tabID: tabID
         ) else { return nil }
         return .init(connectionID: fallback.connectionID, endpoint: fallback.endpoint)
@@ -1602,7 +1614,37 @@ extension ServerNetworkManager {
             }
             return registration.runID == runID && registration.routeID == windowID && ownsRunRegistration(registration)
         }
-        guard originalPolicyIsCurrent(), let candidate = await runCatalogEndpointProjection(
+        guard originalPolicyIsCurrent() else { return nil }
+        if let registration, let owner = registration.routeOwner {
+            guard let workspaceID,
+                  let connectionID = owner.runRouteBindings.connectionID(forRunID: runID),
+                  let actorSnapshot = authoritativeRunRouteActorSnapshot(
+                      runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
+                  ),
+                  let routingAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
+                  let connectionLifecycleGeneration = actorSnapshot.connectionLifecycleGeneration
+            else { return nil }
+            guard let endpoint = await AgentSessionActor.run(body: { () -> DomainAgentSessionLinkEndpointIdentity? in
+                guard owner.runRouteBindings.connectionID(forRunID: runID) == connectionID else { return nil }
+                return owner.registeredModelObserverEndpoint(
+                    registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                )
+            }) else { return nil }
+            guard originalPolicyIsCurrent(),
+                  let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
+                      runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
+                  ),
+                  revalidatedActorSnapshot == actorSnapshot,
+                  runRoutingAuthorityGenerationByRunID[runID] == routingAuthorityGeneration,
+                  revalidatedActorSnapshot.connectionLifecycleGeneration == connectionLifecycleGeneration
+            else { return nil }
+            return AgentSessionLinkRunCatalogRouteToken(
+                runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                routingAuthorityGeneration: routingAuthorityGeneration,
+                connectionLifecycleGeneration: connectionLifecycleGeneration
+            )
+        }
+        guard let candidate = await runCatalogEndpointProjection(
             runID: runID, windowID: windowID, tabID: tabID, workspaceID: workspaceID, registration: registration
         ), originalPolicyIsCurrent() else { return nil }
         let connectionID = candidate.connectionID

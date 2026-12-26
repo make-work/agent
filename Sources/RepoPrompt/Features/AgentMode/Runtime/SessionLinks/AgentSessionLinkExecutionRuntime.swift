@@ -85,28 +85,16 @@ final class AgentSessionLinkExecutionRuntime {
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
-        Task { [weak self] in
-            let (pauseID, limitID) = await MainActor.run { () -> (UUID, UUID) in
-                let pauseSub = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-                    Task { @AgentSessionActor [weak self] in
-                        self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
-                    }
-                }
-                let limitSub = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
-                    Task { @AgentSessionActor [weak self] in
-                        guard let self else { return }
-                        AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
-                    }
-                }
-                return (W25MainActorCancellables.retain(pauseSub), W25MainActorCancellables.retain(limitSub))
+        automaticWakePauseObservation = GlobalSettingsStore.addSharedAutomaticWakePauseObserver { [weak self] paused in
+            Task { @AgentSessionActor [weak self] in
+                self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
             }
-            guard let self else {
-                W25MainActorCancellables.cancel(pauseID)
-                W25MainActorCancellables.cancel(limitID)
-                return
+        }
+        automaticLinkTurnLimitObservation = GlobalSettingsStore.addSharedAutomaticLinkTurnLimitObserver { [weak self] limit in
+            Task { @AgentSessionActor [weak self] in
+                guard let self else { return }
+                AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
             }
-            self.automaticWakePauseObservation = AnyCancellable { W25MainActorCancellables.cancel(pauseID) }
-            self.automaticLinkTurnLimitObservation = AnyCancellable { W25MainActorCancellables.cancel(limitID) }
         }
     }
 

@@ -73,8 +73,10 @@ extension IgnoreRulePolicy {
                       let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: candidate),
                       validatedContainingGitLayout(layout)
                 else { throw IgnoreRulePolicyResolutionError.ambiguousGitTopology }
-                let repositoryRoot = layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL
-                guard repositoryRoot == candidate,
+                let repositoryRoot = layout.workTreeRoot.path == candidate.path
+                    ? candidate
+                    : layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL
+                guard repositoryRoot.path == candidate.path,
                       loadedRoot.path == repositoryRoot.path
                       || loadedRoot.path.hasPrefix(repositoryRoot.path + "/")
                 else { throw IgnoreRulePolicyResolutionError.ambiguousGitTopology }

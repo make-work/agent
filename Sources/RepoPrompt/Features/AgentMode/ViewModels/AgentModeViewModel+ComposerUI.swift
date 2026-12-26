@@ -14,6 +14,10 @@ extension AgentModeViewModel {
         guard oracleBackgroundLiveEpochs[owner] != epoch else { return }
         // Publish the registry epoch immediately; the actor hop only gates the UI refresh.
         oracleBackgroundLiveEpochs[owner] = epoch
+        if epoch == nil {
+            if owner.binding.tabID == currentTabID { syncComposerUIState(tabID: owner.binding.tabID) }
+            return
+        }
         Task { [weak self] in
             let sessionOwnsWork = await host.w25SessionOwnsOracleBackground(
                 tabID: owner.binding.tabID, sessionID: owner.binding.sessionID, bindingGeneration: owner.binding.generation,
@@ -47,6 +51,7 @@ extension AgentModeViewModel {
 
     private func isOracleBackgroundEpochCurrent(owner: OracleBackgroundInvocationRegistry.Owner, epoch: UUID) -> Bool {
         !oracleBackgroundRegistry.admissionIsClosedSnapshot(for: owner)
+            && oracleBackgroundRegistry.hasLiveOwnerSnapshot(owner)
             && oracleBackgroundRegistry.awarenessVersionSnapshot(for: owner).epoch == epoch
     }
 
@@ -54,12 +59,19 @@ extension AgentModeViewModel {
     func cancelOracleBackground(target: OracleBackgroundCancelTarget) async -> Bool {
         guard let session = target.session else { return false }
         let host = runtimeHost
-        return await host.w25CancelOracleBackground(
+        let cancelled = await host.w25CancelOracleBackground(
             .init(owner: target.owner, epoch: target.epoch, sessionIdentity: ObjectIdentifier(session),
                   parentTerminalCommitID: target.parentTerminalCommitID)
         ) { [weak self] target in
             await self?.w25IsOracleBackgroundTargetCurrent(target, host: host) == true
         }
+        if cancelled {
+            refreshOracleBackgroundCancelTarget(owner: target.owner)
+            if target.owner.binding.tabID == currentTabID {
+                syncComposerUIState(tabID: target.owner.binding.tabID)
+            }
+        }
+        return cancelled
     }
 
     private func w25IsOracleBackgroundTargetCurrent(
@@ -116,13 +128,15 @@ extension AgentModeViewModel {
             && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption)
         guard let tabID, activationAllowsSubmission else { return nil }
         let carrierSessionID = explicitActiveSessionID(for: tabID)
-        if runtimeHost.w25_cachedTabSnapshot(for: session?.tabID ?? tabID) == nil,
+        let targetTabID = session?.tabID ?? tabID
+        if runtimeHost.w25_cachedTabSnapshot(for: targetTabID) == nil,
            session == nil,
            isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
            carrierSessionID == nil
         {
             _ = await self.session(for: tabID)
         }
+        _ = await runtimeHost.w25RefreshTabSnapshot(for: targetTabID, session: session)
         return makeComposerSubmitTarget(tabID: tabID, session: session)
     }
 
@@ -133,8 +147,8 @@ extension AgentModeViewModel {
         let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
         guard !workspaceSwitchInFlight || (expectedInitialStartLocation ?? .local) != .local else { return nil }
         let carrierSessionID = explicitActiveSessionID(for: tabID)
-        let snapshot = w25_liveTabSnapshot(for: session?.tabID ?? tabID, session: session)
-        if snapshot == nil, session == nil,
+        let resolvedSession = session ?? sessions[tabID]
+        if resolvedSession == nil,
            isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
            carrierSessionID == nil
         {
@@ -144,7 +158,8 @@ extension AgentModeViewModel {
                 self.syncComposerUIState(tabID: tabID)
             }
         }
-        guard let snapshot,
+        guard let resolvedSession,
+              let snapshot = w25_liveTabSnapshot(for: resolvedSession.tabID, session: resolvedSession),
               snapshot.operationAdmissionFailureMessage == nil,
               !snapshot.isComposerSubmissionInFlight,
               !snapshot.isPreparingInitialWorktree,

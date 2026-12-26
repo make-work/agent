@@ -464,18 +464,15 @@ extension AgentSessionRuntimeHost {
         try await scope.handoff.withHandoffWorktreeInstallGate(on: destSession) {
             await beforeInstall?()
             try Task.checkCancellation()
-            let precomputedState: AgentSessionWorktreeBindingState? = if let sourceSessionID = snapshot.sourceSessionID {
-                await worktreeBindingState(sourceSessionID, sourceTabID)
-            } else {
-                nil
-            }
             try await self.scope.handoff.installHandoffDestinationWorktreeBindings(
                 snapshot,
                 sourceTabID: sourceTabID,
                 sourceSession: sourceSession,
                 destinationTabID: destinationTabID,
                 destinationSession: destSession,
-                worktreeBindingState: { _, _ in precomputedState ?? .unavailable },
+                worktreeBindingState: { sessionID, tabID in
+                    await worktreeBindingState(sessionID, tabID)
+                },
                 transitionBindings: { installBindings, destinationSessionID in
                     try await transitionBindings(installBindings, destinationSessionID)
                 },
@@ -709,7 +706,7 @@ extension AgentSessionRuntimeHost {
         attachments: inout [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment],
         callbacks: W25RunPresentationCallbacks
     ) {
-        let dispatcher = w25Aux.presentationDispatcher
+        let dispatcher = w25PresentationDispatcher
         for session in candidates {
             let tabID = session.tabID
             let identity = ObjectIdentifier(session)
@@ -1212,12 +1209,18 @@ extension AgentSessionRuntimeHost {
         tabID: UUID,
         destination: AgentProviderKind? = nil,
         modelDisplayName: @MainActor @Sendable (String, AgentProviderKind) async -> String,
-        requirePendingDelivery: Bool = false
+        requirePendingDelivery: Bool = false,
+        expectedBannerTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget? = nil
     ) async -> W25ProviderSwitchOpenSnapshot? {
         guard scope.handoff.providerSwitchMutation == nil,
               let session = scope.sessions[tabID],
               let links = scope.linkExecution
         else { return nil }
+        if let expectedBannerTarget,
+           !scope.handoff.matchesProviderSwitchBannerActionTarget(expectedBannerTarget)
+        {
+            return nil
+        }
         if requirePendingDelivery, session.pendingHandoff.providerSwitchDelivery == nil {
             return nil
         }
@@ -1226,7 +1229,8 @@ extension AgentSessionRuntimeHost {
         let hasDelivery = session.pendingHandoff.providerSwitchDelivery != nil
         let resolvedModelName = hasDelivery ? "" : await modelDisplayName(selectedModelRaw, selectedAgent)
         guard scope.handoff.providerSwitchMutation == nil,
-              scope.sessions[tabID] === session
+              scope.sessions[tabID] === session,
+              expectedBannerTarget.map({ scope.handoff.matchesProviderSwitchBannerActionTarget($0) }) ?? true
         else { return nil }
         let resolvedDestination = destination ?? session.selectedAgent
         let descriptor = session.pendingHandoff.providerSwitchDelivery != nil
@@ -1354,6 +1358,7 @@ extension AgentSessionRuntimeHost {
             && session.draftMutationGeneration == identity.draftRevision
         let snapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let instructionsMatch = links.providerSwitchInstructionStrings(session, destination: identity.destination) == identity.instructions
+        w25_refreshSnapshotCache(for: session)
         return (metadataMatches, revisionMatches, snapshot, instructionsMatch)
     }
 
@@ -1523,7 +1528,7 @@ extension AgentSessionRuntimeHost {
         let session = command.writer.session
         let handoff = claim.scope.handoff
         let identity = request.identity
-        let dispatcher = w25Aux.presentationDispatcher
+        let dispatcher = w25PresentationDispatcher
         var rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(session)
         guard let mutation = handoff.beginProviderSwitchMutation(command: command, previewID: identity.id) else {
             return false
@@ -1544,7 +1549,13 @@ extension AgentSessionRuntimeHost {
                 true
             }
             let admissionCurrent: Bool = if request.discard {
-                await callbacks.isDiscardAllowed(mutation.id)
+                identity.isReview
+                    && w25_providerSwitchMetadataMatchesSession(identity, session: session)
+                    && handoff.providerSwitchTransitionAdmission(
+                        session,
+                        ownsComposerClaim: true,
+                        resolvingHandoff: identity.originalHandoff
+                    ).isAdmissible(forcing: false)
             } else {
                 handoff.providerSwitchTransitionAdmission(
                     session,

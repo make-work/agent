@@ -114,6 +114,8 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             await manager.awaitInitialized()
             let workspace = manager.createWorkspace(name: "Badge routing", repoPaths: [], ephemeral: true)
             await manager.switchWorkspace(to: workspace, saveState: false, reason: "badgeRoutingTest")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
             let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspace.id })
             manager.workspaces[index].customStoragePath = root
             try window.promptManager.loadComposeTabsFromWorkspace(XCTUnwrap(manager.activeWorkspace), syncPromptText: true)

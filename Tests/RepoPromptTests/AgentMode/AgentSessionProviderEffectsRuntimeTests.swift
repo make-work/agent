@@ -2893,13 +2893,15 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let store = ApplyEditsApprovalStore()
         let runtime = scope.interactions(routeID: 42, approvalStore: store)
         let subscribed = expectation(description: "Initial approval projection")
-        var refreshes = 0
+        var projections = 0
         let attachment = scope.presentation.attach(session, sink: .init(
             activityChanged: { _, _ in },
-            refresh: { _, _, _ in refreshes += 1
-                if refreshes == 1 { subscribed.fulfill() }
-            },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
+            refresh: { _, _, _ in },
+            turnComplete: { _ in }, turnFailed: { _, _ in },
+            permissions: { _ in
+                projections += 1
+                if projections == 1 { subscribed.fulfill() }
+            }
         ))
         runtime.ensureApprovalSync(for: session)
         await fulfillment(of: [subscribed], timeout: 5)

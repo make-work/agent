@@ -413,10 +413,12 @@ extension AgentModeViewModel {
         workspaceAuthority: MCPWorkspaceTargetAuthority? = nil,
         creationHandle: AgentSessionCreationHandle? = nil
     ) async throws {
+        try Task.checkCancellation()
         if let expectedTarget, !persistentBindingTransitionIsCurrent(expectedTarget) {
             throw MCPError.invalidParams("The agent session binding changed before model configuration.")
         }
         let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: creationHandle == nil)
+        try Task.checkCancellation()
         let host = runtimeHost
         let sessionObjectID = ObjectIdentifier(session)
         let outcome = try await host.w25_mcpConfigureSession(

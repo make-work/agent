@@ -958,7 +958,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
         let stopFence = AgentRunStartStopFence(session: fixture.session)
         for instruction in batch {
-            await fixture.viewModel.test_settleRejectedACPSteeringSubmission(
+            fixture.viewModel.test_runtimeHost.w25_test_settleRejectedACPSteeringSubmission(
                 id: instruction.id, session: fixture.session, stopFence: stopFence
             )
         }
@@ -1016,7 +1016,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             fixture.viewModel.test_runtimeScope.continuation.test_didFinishScheduledACPFollowUpStart = nil
         }
         for instruction in batch {
-            await fixture.viewModel.test_settleRejectedACPSteeringSubmission(
+            fixture.viewModel.test_runtimeHost.w25_test_settleRejectedACPSteeringSubmission(
                 id: instruction.id, session: fixture.session, stopFence: originalFence
             )
         }
@@ -1095,7 +1095,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         let stopFence = AgentRunStartStopFence(session: fixture.session)
         for instruction in batch {
-            await fixture.viewModel.test_settleRejectedACPSteeringSubmission(
+            fixture.viewModel.test_runtimeHost.w25_test_settleRejectedACPSteeringSubmission(
                 id: instruction.id, session: fixture.session, stopFence: stopFence
             )
         }

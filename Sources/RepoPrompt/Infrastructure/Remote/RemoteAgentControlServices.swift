@@ -1017,6 +1017,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                     )
                 }
             }
+            _ = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
             return WindowContext(window: window)
         case .openNewWindow:
             do {

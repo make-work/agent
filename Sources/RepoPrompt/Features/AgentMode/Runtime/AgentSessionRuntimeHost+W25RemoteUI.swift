@@ -208,20 +208,14 @@ extension AgentSessionRuntimeHost {
     static func w25CurrentLiveTranscriptStateSync(
         for session: AgentTabSession
     ) -> (transcript: AgentTranscript, mutationRevision: UInt64) {
+        if session.derivedTranscriptSyncState?.sourceItemsRevision != session.sourceItemsRevision,
+           !session.items.isEmpty
+        {
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+        }
         let combinedRevision = session.remoteTranscriptMutationRevision
             &+ UInt64(bitPattern: Int64(session.sourceItemsRevision))
-        if session.derivedTranscriptSyncState?.sourceItemsRevision == session.sourceItemsRevision
-            || session.items.isEmpty
-        {
-            return (session.transcript, combinedRevision)
-        }
-        let derived = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-            existingTranscript: session.transcript,
-            workingItems: session.items,
-            terminalState: session.runState,
-            nextSequenceIndex: session.nextSequenceIndex
-        )
-        return (derived, combinedRevision)
+        return (session.transcript, combinedRevision)
     }
 
     static func w25CurrentLiveTranscriptState(

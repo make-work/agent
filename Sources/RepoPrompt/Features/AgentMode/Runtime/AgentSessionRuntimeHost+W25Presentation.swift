@@ -824,6 +824,7 @@ extension AgentSessionRuntimeHost {
                 publishPresentation: true, keepsAppliedWhileRebuilding: true
             )
         }
+        w25_refreshSnapshotCache(for: session)
         return w25BuildBindingsSnapshot(for: session, revision: revision, restorationStore: restorationStore, includeDebugSummary: includeDebugSummary)
     }
 
@@ -1019,6 +1020,7 @@ extension AgentSessionRuntimeHost {
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
         }
+        w25_refreshSnapshotCache(for: session)
         return (true, session, session.w25StatusPillsSessionSnapshot())
     }
 
@@ -1134,6 +1136,7 @@ extension AgentSessionRuntimeHost {
         _ readiness: AgentSessionRestorationReadiness, session: AgentTabSession,
         expectedTransition: AgentPersistentBindingTransitionToken
     ) async {
+        guard scope.sessions[session.tabID] === session else { return }
         session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
         if scope.sessions[session.tabID] === session,
            session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
@@ -1142,6 +1145,7 @@ extension AgentSessionRuntimeHost {
         {
             links.agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
+        w25_refreshSnapshotCache(for: session)
     }
 
     func w25AdmitSavedLoadAttempt(
@@ -1369,6 +1373,7 @@ extension AgentSessionRuntimeHost {
                 indexedPlacement: ownerValidatedSessionIndex[payload.sessionID],
                 codex: codexCoordinator, claude: claudeCoordinator, availableWorkflows: availableWorkflows
             ) else { return settleEarlyExit() }
+            await w25PresentationDispatcher.flush()
             return settled(.payloadApplied)
         }
     }
@@ -1495,10 +1500,13 @@ extension AgentSessionRuntimeHost {
             else { return .init(status: .flushSaveFailed) }
         }
         let previousReadiness = session.permitsBoundOperationAndSave ? session.qualifiedRestorationReadiness : nil
+        let membership = scope.membership(of: session)?.identity
         let generation = session.beginPersistentBindingTransition()
+        w25_refreshSnapshotCache(for: session)
         return .init(status: .started(
             previousReadiness: previousReadiness, transitionGeneration: generation,
             transitionToken: session.persistentBindingTransitionToken(),
+            membership: membership,
             hasPendingQuestionUI: session.hasPendingQuestionUI,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
@@ -1507,13 +1515,20 @@ extension AgentSessionRuntimeHost {
 
     func w25FinishRouteBindingTransition(
         session: AgentTabSession, generation: UInt64, previousReadiness: AgentSessionRestorationReadiness?,
-        transitionToken: AgentPersistentBindingTransitionToken, workspaceMatches: Bool, carrierSessionID: UUID?
+        transitionToken: AgentPersistentBindingTransitionToken,
+        membership: AgentSessionRuntimeStore.MembershipIdentity?,
+        workspaceMatches: Bool, carrierSessionID: UUID?
     ) async {
         session.finishPersistentBindingTransition(generation: generation)
-        if let previousReadiness, previousReadiness.isAuthoritative, transitionToken.matches(session),
+        let membershipMatches = membership.map { scope.holds($0, for: session) } ?? (scope.sessions[session.tabID] === session)
+        if membershipMatches,
+           let previousReadiness, previousReadiness.isAuthoritative, transitionToken.matches(session),
            session.restorationReadiness == .unbound, workspaceMatches, carrierSessionID == transitionToken.binding?.sessionID
         {
             await w25RestoreReadinessAfterRefusedTransition(previousReadiness, session: session, expectedTransition: transitionToken)
+        }
+        if scope.sessions[session.tabID] === session {
+            w25_refreshSnapshotCache(for: session)
         }
     }
 

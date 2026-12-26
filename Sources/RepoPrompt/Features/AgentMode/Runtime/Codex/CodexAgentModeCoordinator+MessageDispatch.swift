@@ -803,7 +803,7 @@ extension CodexAgentModeCoordinator {
                                   ownsPhysicalSendAfterProof(allowSelfNote: false) else { throw CancellationError() }
                         }
                         let proof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
-                        if announcing, await providerLaunchInput?.dispatchFence?.revalidate?() == false { throw CancellationError() }
+                        if await providerLaunchInput?.dispatchFence?.revalidate?() == false { throw CancellationError() }
                         guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote)
                         else { throw CancellationError() }
                         // Read proof can suspend after acquisition. Assert the same frozen switch

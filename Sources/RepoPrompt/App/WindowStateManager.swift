@@ -380,25 +380,6 @@ class WindowStatesManager: ObservableObject {
         return indexedRegisteredWindow(withID: id)
     }
 
-    /// Catalog visibility only. The tool revalidates the caller and route at mutation time.
-    static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) async -> Bool {
-        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
-              GlobalSettingsStore.shared.allowsSelfWakeConfiguration()
-        else { return false }
-        let fallbackScope: AgentSessionRuntimeStore.Scope?
-        #if DEBUG
-            fallbackScope = shared.modelRoutingWindow(withID: endpoint.windowID)
-                .flatMap { $0.isClosing ? nil : $0.agentModeViewModel.runtimeSessionStore }
-        #else
-            fallbackScope = nil
-        #endif
-        return await shared.agentRuntimeStore.w25CanListSelfConfigureWake(
-            endpoint: endpoint,
-            runID: runID,
-            fallbackScope: fallbackScope
-        )
-    }
-
     func indexedRegisteredWindow(withID id: Int) -> WindowState? {
         guard !isTerminating, let index = modelRoutingWindowIndexes[id],
               allWindows.indices.contains(index), allWindows[index].windowID == id,

@@ -459,10 +459,28 @@ extension AgentSessionRuntimeHost {
             ?? fallbackAgent
         if let shouldPublishOnMain, !(await shouldPublishOnMain()) { return }
         let catalog = w25_resolvedSkillCatalog()
+        let scope = self.scope
+        let shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = shouldPublishOnMain.map { check in
+            { await check() }
+        }
+        let shouldPublish: @AgentSessionActor () -> Bool = {
+            shouldPublishOnMain == nil
+                || (currentTabID.flatMap { scope.sessions[$0]?.selectedAgent } ?? fallbackAgent) == resolvedAgent
+        }
         if force {
-            await catalog.refresh(workspacePaths: workspacePaths, agentKind: resolvedAgent)
+            await catalog.refresh(
+                workspacePaths: workspacePaths,
+                agentKind: resolvedAgent,
+                shouldPublishAsync: shouldPublishAsync,
+                shouldPublish: shouldPublish
+            )
         } else {
-            await catalog.refreshIfNeeded(workspacePaths: workspacePaths, agentKind: resolvedAgent)
+            await catalog.refreshIfNeeded(
+                workspacePaths: workspacePaths,
+                agentKind: resolvedAgent,
+                shouldPublishAsync: shouldPublishAsync,
+                shouldPublish: shouldPublish
+            )
         }
     }
 
@@ -556,6 +574,12 @@ extension AgentSessionRuntimeHost {
 
         nonisolated func w25_testSetAfterProviderInputAugmentationSync(_ hook: (@Sendable () async -> Void)?) {
             w25SnapshotCache.withLock { $0.testAfterProviderInputAugmentation = hook }
+        }
+
+        nonisolated func w25_setProviderSwitchStartOverrideSync(
+            _ hook: (@AgentSessionActor (AgentTabSession, String, String) async -> Void)?
+        ) {
+            w25SnapshotCache.withLock { $0.testProviderSwitchStart = hook }
         }
 
         nonisolated func w25_testSetAfterMCPControlRegistrationSync(_ hook: (@Sendable (UUID) async -> Void)?) {
@@ -1038,4 +1062,16 @@ extension AgentSessionRuntimeHost {
             )
         }
     #endif
+
+    nonisolated func w25_setProviderSwitchExactOwnerProbeSync(
+        _ probe: (@AgentSessionActor @Sendable (AgentTabSession) -> Bool)?
+    ) {
+        w25SnapshotCache.withLock { $0.providerSwitchExactOwnerProbe = probe }
+    }
+
+    nonisolated func w25_setOpenProviderSwitchPreviewTargetSync(
+        _ target: (tabID: UUID, destination: AgentProviderKind)?
+    ) {
+        w25SnapshotCache.withLock { $0.openProviderSwitchPreviewTarget = target }
+    }
 }

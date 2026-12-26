@@ -36,23 +36,82 @@ extension AgentModeViewModel {
         session: TabSession?
     ) -> AgentW25TranscriptSessionFacts? {
         guard let tabID else { return nil }
+        let liveSession = session ?? w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID)
+        let mirror = liveSession?.liveProjectionMirror()
+        func overlayingMirror(_ base: AgentW25TranscriptSessionFacts) -> AgentW25TranscriptSessionFacts {
+            guard let mirror else { return base }
+            let resolvedIdentity = liveSession.map(ObjectIdentifier.init) ?? base.sessionIdentity
+            let token = mirror.restorationReadiness.bindingToken ?? mirror.persistentBinding.map {
+                AgentSessionRestorationBindingToken(
+                    bindingIdentity: $0,
+                    bindingTransitionGeneration: mirror.bindingTransitionGeneration
+                )
+            }
+            if base.sessionIdentity == resolvedIdentity,
+               base.activeAgentSessionID == mirror.activeAgentSessionID,
+               base.persistentSessionBindingIdentity == mirror.persistentBinding,
+               base.bindingTransitionGeneration == mirror.bindingTransitionGeneration,
+               base.restorationBindingToken == token,
+               base.bindingTransitionInProgress == mirror.bindingTransitionInProgress,
+               base.hasLoadedPersistedState == mirror.hasLoadedPersistedState,
+               base.qualifiedRestorationReadiness == mirror.restorationReadiness,
+               base.hasSentFirstMessage == mirror.hasSentFirstMessage,
+               base.runState == mirror.runState,
+               base.archivedTranscriptSnapshotRevision == mirror.archivedTranscriptSnapshotRevision,
+               base.quietDisplayCacheInvalidationRevision == mirror.quietDisplayCacheInvalidationRevision
+            {
+                return base
+            }
+            return AgentW25TranscriptSessionFacts(
+                tabID: base.tabID,
+                sessionIdentity: resolvedIdentity,
+                activeAgentSessionID: mirror.activeAgentSessionID,
+                persistentSessionBindingIdentity: mirror.persistentBinding,
+                bindingTransitionGeneration: mirror.bindingTransitionGeneration,
+                restorationBindingToken: token,
+                hasLoadedPersistedState: mirror.hasLoadedPersistedState,
+                bindingTransitionInProgress: mirror.bindingTransitionInProgress,
+                sourceItemsRevision: base.sourceItemsRevision,
+                archivedTranscriptSnapshot: base.archivedTranscriptSnapshot,
+                qualifiedRestorationReadiness: mirror.restorationReadiness,
+                localConversationOrigin: base.localConversationOrigin,
+                hasSentFirstMessage: mirror.hasSentFirstMessage,
+                isComposerStartPending: base.isComposerStartPending,
+                runState: mirror.runState,
+                hasBindingBlockingInteraction: base.hasBindingBlockingInteraction,
+                displayMaskRevision: base.displayMaskRevision,
+                hiddenSourceIDs: base.hiddenSourceIDs,
+                terminalCommitInProgress: base.terminalCommitInProgress,
+                shouldDeferQuietDisplayForTerminalCommit: base.shouldDeferQuietDisplayForTerminalCommit,
+                archivedTranscriptSnapshotRevision: mirror.archivedTranscriptSnapshotRevision,
+                quietDisplayCacheInvalidationRevision: mirror.quietDisplayCacheInvalidationRevision,
+                transcriptAutoFollowArmingState: base.transcriptAutoFollowArmingState,
+                restorationRecoveryNotice: base.restorationRecoveryNotice
+            )
+        }
         if let cached = ui.statusPills.cachedTranscriptFacts(for: tabID) {
             if let session {
                 if cached.sessionIdentity == ObjectIdentifier(session) {
-                    return cached
+                    return overlayingMirror(cached)
                 }
             } else {
-                return cached
+                return overlayingMirror(cached)
             }
         }
-        guard let session else { return nil }
-        let directoryEntry = w25DirectoryEntriesByTabIDForCurrentScope()[tabID]
-        let bindingIdentity = directoryEntry?.writerIdentity?.restoration.bindingIdentity
-        let transitionGeneration = directoryEntry?.bindingTransitionGeneration ?? 0
-        let restorationToken = directoryEntry?.writerIdentity?.restoration
-        let readiness: AgentSessionRestorationReadiness = if let restorationToken,
-                                                             directoryEntry?.hasLoadedPersistedState == true
-        {
+        guard let resolvedSession = liveSession else { return nil }
+        let directoryEntry = w25DirectoryEntry(forTabID: tabID)
+        let bindingIdentity = mirror?.persistentBinding ?? directoryEntry?.writerIdentity?.restoration.bindingIdentity
+        let transitionGeneration = mirror?.bindingTransitionGeneration ?? directoryEntry?.bindingTransitionGeneration ?? 0
+        let restorationToken = mirror?.restorationReadiness.bindingToken ?? bindingIdentity.map {
+            AgentSessionRestorationBindingToken(
+                bindingIdentity: $0,
+                bindingTransitionGeneration: transitionGeneration
+            )
+        } ?? directoryEntry?.writerIdentity?.restoration
+        let hasLoadedPersistedState = mirror?.hasLoadedPersistedState ?? directoryEntry?.hasLoadedPersistedState ?? false
+        let readiness: AgentSessionRestorationReadiness = if let mirror {
+            mirror.restorationReadiness
+        } else if let restorationToken, hasLoadedPersistedState {
             .authoritative(restorationToken, .persistedPayloadApplied)
         } else if let restorationToken {
             .pending(restorationToken)
@@ -61,27 +120,27 @@ extension AgentModeViewModel {
         }
         return AgentW25TranscriptSessionFacts(
             tabID: tabID,
-            sessionIdentity: ObjectIdentifier(session),
-            activeAgentSessionID: directoryEntry?.sessionID,
+            sessionIdentity: ObjectIdentifier(resolvedSession),
+            activeAgentSessionID: mirror?.activeAgentSessionID ?? directoryEntry?.sessionID,
             persistentSessionBindingIdentity: bindingIdentity,
             bindingTransitionGeneration: transitionGeneration,
             restorationBindingToken: restorationToken,
-            hasLoadedPersistedState: directoryEntry?.hasLoadedPersistedState ?? false,
-            bindingTransitionInProgress: false,
+            hasLoadedPersistedState: hasLoadedPersistedState,
+            bindingTransitionInProgress: mirror?.bindingTransitionInProgress ?? false,
             sourceItemsRevision: 0,
             archivedTranscriptSnapshot: .empty,
             qualifiedRestorationReadiness: readiness,
             localConversationOrigin: directoryEntry?.isUnsentForegroundDraft == true ? .foregroundDraft : nil,
-            hasSentFirstMessage: directoryEntry?.hasConversationContent ?? false,
+            hasSentFirstMessage: mirror?.hasSentFirstMessage ?? directoryEntry?.hasConversationContent ?? false,
             isComposerStartPending: false,
-            runState: directoryEntry?.runState ?? .idle,
+            runState: mirror?.runState ?? directoryEntry?.runState ?? .idle,
             hasBindingBlockingInteraction: directoryEntry?.hasPendingInteraction ?? false,
             displayMaskRevision: 0,
             hiddenSourceIDs: [],
             terminalCommitInProgress: false,
             shouldDeferQuietDisplayForTerminalCommit: false,
-            archivedTranscriptSnapshotRevision: session.liveProjectionMirror()?.archivedTranscriptSnapshotRevision ?? 0,
-            quietDisplayCacheInvalidationRevision: session.liveProjectionMirror()?.quietDisplayCacheInvalidationRevision ?? 0,
+            archivedTranscriptSnapshotRevision: mirror?.archivedTranscriptSnapshotRevision ?? 0,
+            quietDisplayCacheInvalidationRevision: mirror?.quietDisplayCacheInvalidationRevision ?? 0,
             transcriptAutoFollowArmingState: activeTranscriptFollowBindingState.tabID == tabID
                 ? activeTranscriptFollowBindingState.armingState
                 : .armed,
@@ -234,7 +293,7 @@ extension AgentModeViewModel {
             },
             liveRunScope: facts.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
             isDiscoveryPending: isDiscoveryPending,
-            record: scope.flatMap { ui.statusPills.cachedRestorationRecord(for: $0.tabID) },
+            record: scope.flatMap { transcriptRestoration.record(for: $0.tabID) },
             runtimeUnavailable: runtimeUnavailable
         )
     }
@@ -268,6 +327,13 @@ extension AgentModeViewModel {
         let presentation = contentScopeMismatches && !canPresentExistingTranscript
             ? AgentTranscriptPresentationSnapshot(revision: scopedPresentation.revision)
             : scopedPresentation
+        let resolvedRecoveryNotice: AgentSessionRestorationRecoveryNotice? = if let tabID,
+            let observed = ui.transcript.observedRestorationRecoveryNotice(for: tabID)
+        {
+            observed
+        } else {
+            facts?.restorationRecoveryNotice
+        }
         return AgentTranscriptUISnapshot(
             currentTabID: tabID,
             presentation: presentation,
@@ -283,7 +349,7 @@ extension AgentModeViewModel {
             archivedBlocks: canPresentExistingTranscript ? cached?.result.archivedBlocks ?? facts?.archivedTranscriptSnapshot.blocks ?? [] : [],
             panePresentation: AgentTranscriptPanePresentation.resolve(paneInput),
             paneTarget: paneInput.target,
-            restorationRecoveryNotice: facts?.restorationRecoveryNotice
+            restorationRecoveryNotice: resolvedRecoveryNotice
         )
     }
 }

@@ -3355,8 +3355,11 @@ final class DelegationMembershipCensusTests: XCTestCase {
         func stripEphemeralChatSessionIDs(_ workspaces: [WorkspaceModel]) -> [WorkspaceModel] {
             workspaces.map { ws in
                 var copy = ws
+                copy.dateModified = .distantPast
+                copy.lastUsed = .distantPast
                 for idx in copy.composeTabs.indices {
                     copy.composeTabs[idx].activeChatSessionID = nil
+                    copy.composeTabs[idx].lastModified = .distantPast
                 }
                 return copy
             }
@@ -3952,6 +3955,17 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
                 owner: owner, latestOwner: owner, activeWorkspace: workspace
             )
             let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
+            // Drain pending main-queue Combine deliveries from WindowState() observers before
+            // zeroing the lock-backed carrier-visit counter so they cannot interleave during
+            // the off-main point read.
+            for _ in 0 ..< 2 {
+                await Task.yield()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.main.async {
+                        continuation.resume()
+                    }
+                }
+            }
             manager.test_sessionCarrierRowsVisited = 0
             viewModel.test_persistentBindingClaimRowsVisited = 0
             viewModel.test_sidebarSessionRowsBuildCount = 0

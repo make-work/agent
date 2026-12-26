@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// Captured before a deferred producer creates a task; never refreshed by that producer.
-package struct AgentRunStartStopFence: Equatable {
+package struct AgentRunStartStopFence: Equatable, Sendable {
     package let binding: AgentPersistentSessionBindingIdentity?
     package let cancellationGeneration: UUID
     package let cancellationCount: UInt64

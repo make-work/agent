@@ -23,6 +23,7 @@ final class OptionalFeatureReconciler {
     private var running: Set<OptionalFeature> = []
     private var isFrozen = false
     private var observations: Set<AnyCancellable> = []
+    private var switchReconcileTask: Task<Void, Never>?
 
     init(
         settings: GlobalSettingsStore, manager: WindowStatesManager, workers: [OptionalFeature: Worker],
@@ -59,22 +60,32 @@ final class OptionalFeatureReconciler {
     /// Quit has begun. Whatever still runs is stopped by the quit sequence, and nothing starts again.
     func freeze() {
         isFrozen = true
+        switchReconcileTask?.cancel()
+        switchReconcileTask = nil
         observations.removeAll()
     }
 
+    #if DEBUG
+        func test_awaitPendingSwitchReconcile() async {
+            await switchReconcileTask?.value
+        }
+    #endif
+
     private func switchesChanged() {
+        switchReconcileTask?.cancel()
+        switchReconcileTask = nil
         reconcileWorkers()
         guard !isFrozen, let manager else { return }
         let disabledFeatures = Set(OptionalFeature.allCases.filter { !settings.optionalFeatures().isOn($0) })
         guard !disabledFeatures.isEmpty else { return }
         let store = manager.agentRuntimeStore
         let windowScopes = manager.allWindows.map(\.agentModeViewModel.runtimeSessionStore)
-        Task { [weak self, store] in
+        switchReconcileTask = Task { [weak self, store] in
             let targets = await store.w25SessionsUsingDisabledFeatures(
                 disabledFeatures,
                 windowScopes: windowScopes
             )
-            guard let self, !isFrozen else { return }
+            guard let self, !isFrozen, !Task.isCancelled else { return }
             for target in targets {
                 retireProvider(target.session, target.scope)
             }

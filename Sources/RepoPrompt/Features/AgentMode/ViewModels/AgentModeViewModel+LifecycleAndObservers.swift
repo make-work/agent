@@ -73,18 +73,16 @@ extension AgentModeViewModel {
     }
 
     /// Composition installs concrete execution services independently of the optional UI attachment.
-    func configureCodexRuntime(_ coordinator: CodexAgentModeCoordinator) {
+    func configureCodexRuntime(_ coordinator: CodexAgentModeCoordinator) async {
         let routeID = windowID
         let approvalStore = applyEditsApprovalStore
         let enabler = mcpServerEnabler
-        Task { [runtimeHost] in
-            await runtimeHost.w25_configureCodexRuntime(
-                coordinator,
-                routeID: routeID,
-                approvalStore: approvalStore,
-                mcpServerEnabler: enabler
-            )
-        }
+        await runtimeHost.w25_configureCodexRuntime(
+            coordinator,
+            routeID: routeID,
+            approvalStore: approvalStore,
+            mcpServerEnabler: enabler
+        )
     }
 
     func makeRunServiceAsync(
@@ -159,7 +157,7 @@ extension AgentModeViewModel {
                         windowState.withLock { $0.tabDisplayNamesByID[session.tabID] }
                     )
                 },
-                prepareLaunch: { nil },
+                prepareLaunch: { [weak host] in host?.w25_makeLegacyFollowUpLaunch() },
                 perfRecorder: perf
             )
         }
@@ -176,14 +174,15 @@ extension AgentModeViewModel {
             tabID: tabID,
             instruction: instruction,
             workspacePaths: workspacePaths,
-            startLegacyLaunch: { [weak self] targetTabID, text, attachments, tags, options in
+            startLegacyLaunch: { [weak self] targetTabID, text, attachments, tags, options, startOutcome in
                 guard let self else { return }
                 _ = await self.startAgentRun(
                     tabID: targetTabID,
                     initialMessage: text,
                     attachments: attachments,
                     taggedFileAttachments: tags,
-                    directStartOptions: options
+                    directStartOptions: options,
+                    startOutcome: startOutcome
                 )
             }
         )
@@ -741,6 +740,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> AgentSessionLifecycleAuthority.Identity? {
+        guard !runtimeHost.scope.isPendingRemoval(tabID: tabID) else { return nil }
         if let snapshot = w25_liveTabSnapshot(for: tabID),
            snapshot.activeAgentSessionID == expectedSessionID,
            let workspaceID = workspaceManager?.agentSessionLifecycleWorkspaceID(
@@ -956,7 +956,7 @@ extension AgentModeViewModel {
             intent: .providerStart
         )
         if let recoveryClaim = target.recoveryClaim {
-            let snapshot = w25_tabSessionSnapshotsByTabID[target.tabID]
+            let snapshot = w25_liveTabSnapshot(for: target.tabID)
             let snapshotIsAuthoritativeForHandle = target.creationHandle.map { handle in
                 snapshot?.persistentBinding == handle.bindingToken.bindingIdentity
                     && snapshot?.bindingTransitionGeneration == handle.bindingToken.bindingTransitionGeneration
@@ -964,9 +964,7 @@ extension AgentModeViewModel {
                     && snapshot?.isInterrupted == false
                     && snapshot?.terminalFailure == nil
             } ?? false
-            let claimState = runtimeHost.w25SnapshotCache.withLock {
-                $0.provisionalClaimStateByRecoveryID[recoveryClaim.identity.recoveryID]
-            } ?? .provisional
+            let claimState = recoveryClaim.liveState
             if claimState == .accepted, let handle = target.creationHandle,
                freshSessionCreationIsCurrent(handle),
                snapshotIsAuthoritativeForHandle
@@ -1466,14 +1464,16 @@ extension AgentModeViewModel {
         w25_hostIsRetiring = true
         ui.sharedSession.closeForWindow()
         workspaceAdoption?.refuse()
-        closeOracleBackgroundWindowAdmission()
+        let closeAdmissionTask = closeOracleBackgroundWindowAdmission()
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
+            await closeAdmissionTask.value
             await performWindowClosePreparation()
         }
         windowCloseState.preparationTask = task
         await task.value
-        detachRunPresentation()
+        windowCloseState.preparationTask = nil
+        await detachRunPresentationAsync()
     }
 
     private func cleanUpClosingPresentation() {
@@ -1498,6 +1498,7 @@ extension AgentModeViewModel {
     private func performWindowClosePreparation() async {
         cleanUpClosingPresentation()
         await runtimeHost.w25_cancelAllWorkspaceSwitchBackgroundCleanup()
+        await w25_drainPendingDraftWrites()
         await runtimeHost.w25_beginAndDrainWindowCloseRetirement(
             windowID: windowID,
             approvalStore: applyEditsApprovalStore,

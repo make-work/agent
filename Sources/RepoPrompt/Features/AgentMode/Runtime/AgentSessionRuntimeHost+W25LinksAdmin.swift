@@ -693,15 +693,19 @@ extension AgentSessionRuntimeHost {
 
     func w25BeginSessionRestorationRetry(
         tabID: UUID, expectedSession: AgentTabSession?, cancelPersistedLoad: AgentTabSession.SessionCallback? = nil
-    ) async -> (session: AgentTabSession, token: AgentSessionRestorationBindingToken?)? {
-        scope.administration.beginSessionRestorationRetry(
+    ) async -> (session: AgentTabSession, token: AgentSessionRestorationBindingToken?, snapshot: W25TabSessionSnapshot)? {
+        guard let result = scope.administration.beginSessionRestorationRetry(
             tabID: tabID,
             expectedSession: expectedSession,
             cancelPersistedLoad: cancelPersistedLoad ?? { session in
                 session.persistedLoadTask?.cancel()
                 session.persistedLoadTask = nil
             }
-        )
+        ) else { return nil }
+        scope.noteDirectoryStateChanged(for: result.session)
+        w25_refreshSnapshotCache(for: result.session)
+        let snapshot = w25_makeTabSessionSnapshot(result.session)
+        return (result.session, result.token, snapshot)
     }
 
     func w25FinishSessionRestorationRetry(
@@ -848,6 +852,7 @@ extension AgentSessionRuntimeHost {
         guard scope.sessions[session.tabID] === session,
               let handle = session.captureCreationRetryHandle()
         else { return nil }
+        w25_refreshSnapshotCache(for: session)
         guard await isCurrentCreation(handle),
               scope.sessions[session.tabID] === session,
               session.creationHandleIsCurrent(handle)
@@ -1070,6 +1075,9 @@ extension AgentSessionRuntimeHost {
         try Task.checkCancellation()
         guard let session = scope.sessions[tabID], session.activeAgentSessionID == endpoint.sessionID else {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
+        }
+        guard !session.isAwaitingWorkspaceAdoption else {
+            throw MCPError.invalidParams(AgentModeViewModel.mcpResidentBusyError)
         }
         if let revalidateTarget, await !revalidateTarget() {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)

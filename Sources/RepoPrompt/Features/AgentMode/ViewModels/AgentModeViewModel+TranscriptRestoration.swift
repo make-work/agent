@@ -38,7 +38,7 @@ extension AgentModeViewModel {
     @MainActor
     final class WorkspaceAdoptionState {
         /// Readiness stays withheld through teardown/discard after the queued owner is cleared.
-        fileprivate var destructiveOwner: SessionIndexOwner?
+        var destructiveOwner: SessionIndexOwner?
         fileprivate var fencedLegacyHost: AgentSessionRuntimeHost?
         fileprivate var current: WorkspaceAdoption?
     }
@@ -132,21 +132,32 @@ extension AgentModeViewModel {
         guard isAgentModeActive || loadsOpenChatBeforeFirstShow,
               let continuation = liveActivationContinuation,
               continuation.tabID == tabID,
-              continuation.generation == sessionActivationGeneration,
-              let session = sessions[tabID]
+              continuation.generation == sessionActivationGeneration
         else { return false }
-        let facts = w25TranscriptFacts(for: tabID, session: session)
-        let record = ui.statusPills.cachedRestorationRecord(for: tabID)
-        let loadActive = ui.statusPills.isPersistedLoadActive(for: tabID)
-        // The current continuation has not taken its first turn yet: it will start this target's load,
-        // so a resume queued ahead of it joins rather than abandoning it (§4.5).
-        guard loadActive || facts?.hasLoadedPersistedState == true || record?.attempt != nil else {
+        guard let session = sessions[tabID] else {
             return true
         }
-        guard loadActive,
-              !ui.statusPills.isAttemptProducerUnwinding(for: tabID),
+        let facts = w25TranscriptFacts(for: tabID, session: session)
+        let record = transcriptRestoration.record(for: tabID)
+        let producer = transcriptRestoration.producer(for: tabID)
+        let hasLoaded = session.liveProjectionMirror()?.hasLoadedPersistedState
+            ?? facts?.hasLoadedPersistedState
+            ?? false
+        // The current continuation has not taken its first turn yet: it will start this target's load,
+        // so a resume queued ahead of it joins rather than abandoning it (§4.5).
+        guard producer != nil || hasLoaded || record?.attempt != nil else {
+            return true
+        }
+        guard let scope = facts.flatMap({ transcriptPresentationScope(for: $0) }) else {
+            return false
+        }
+        guard let producer else {
+            guard hasLoaded else { return false }
+            return record.map { $0.scope == scope } ?? true
+        }
+        guard !producer.task.isCancelled,
               case let .loading(attempt) = record?.phase,
-              let scope = facts.flatMap({ transcriptPresentationScope(for: $0) })
+              attempt == producer.attempt
         else { return false }
         return attempt.scope == scope
     }
@@ -154,12 +165,13 @@ extension AgentModeViewModel {
     /// The current attempt's own producer was cancelled for this same live scope and has not
     /// finished unwinding.
     func isCurrentAttemptProducerUnwinding(_ session: TabSession) -> Bool {
-        guard let tabID = w25TabID(for: session),
-              ui.statusPills.isAttemptProducerUnwinding(for: tabID),
-              let record = ui.statusPills.cachedRestorationRecord(for: tabID),
-              case let .loading(attempt) = record.phase
+        let tabID = session.tabID
+        guard let producer = transcriptRestoration.producer(for: tabID),
+              producer.task.isCancelled,
+              sessions[tabID] === session,
+              transcriptRestoration.record(for: tabID)?.phase == .loading(producer.attempt)
         else { return false }
-        return attempt.scope == transcriptPresentationScope(for: session)
+        return producer.attempt.scope == transcriptPresentationScope(for: session)
     }
 
     /// Named async recovery command decoupled from a live session reference in window UI.
@@ -181,7 +193,7 @@ extension AgentModeViewModel {
               target.target == transcriptPaneInput(tabID: tabID, session: session).target,
               let facts = w25TranscriptFacts(for: tabID, session: session),
               let scope = transcriptPresentationScope(for: facts),
-              let record = ui.statusPills.cachedRestorationRecord(for: tabID),
+              let record = transcriptRestoration.record(for: tabID),
               record.scope == scope
         else { return .stale }
         // Safety is revalidated before any deduplication or admission.
@@ -234,16 +246,22 @@ extension AgentModeViewModel {
         sourceItemsRevision: Int,
         retriedAttemptID: UUID? = nil
     ) -> AgentPersistedLoadAttempt? {
-        guard let tabID = w25TabID(for: session),
-              let scope = transcriptPresentationScope(for: session)
-        else { return nil }
+        guard let owner = currentPaneOwner else { return nil }
+        let transition = commitToken.transition
+        let scope = AgentSessionPresentationScope(
+            owner: owner,
+            tabID: transition.tabID,
+            sessionIdentity: transition.sessionIdentity,
+            binding: transition.binding,
+            bindingTransitionGeneration: transition.transitionGeneration
+        )
         let attempt = transcriptRestoration.admit(
             in: scope,
             commitToken: commitToken,
             sourceItemsRevision: sourceItemsRevision,
             retriedAttemptID: retriedAttemptID
         )
-        ui.statusPills.cacheRestorationRecord(.init(scope: scope, phase: .loading(attempt)), for: tabID)
+        ui.statusPills.cacheRestorationRecord(.init(scope: scope, phase: .loading(attempt)), for: transition.tabID)
         syncTranscriptUIState()
         return attempt
     }
@@ -276,7 +294,7 @@ extension AgentModeViewModel {
         for facts: AgentW25TranscriptSessionFacts
     ) -> AgentPersistedLoadAttempt? {
         guard !facts.hasLoadedPersistedState,
-              let record = ui.statusPills.cachedRestorationRecord(for: facts.tabID),
+              let record = transcriptRestoration.record(for: facts.tabID),
               case let .settled(attempt, .cancelled) = record.phase,
               attempt.scope == transcriptPresentationScope(for: facts)
         else { return nil }
@@ -689,22 +707,23 @@ extension AgentModeViewModel {
         hydration: AgentSessionHydrationRuntime.Attempt?,
         startRevision: Int,
         attempt: AgentPersistedLoadAttempt?,
-        loadOperationID: UUID
+        loadOperationID: UUID,
+        host: AgentSessionRuntimeHost,
+        workspace: WorkspaceModel?,
+        resolvedDisplayName: String,
+        unavailableDocumentURL: URL?,
+        isOpeningFromLink: Bool
     ) async {
         let tabID = attempt?.scope.tabID ?? w25TabID(for: session)
-        if let tabID {
+        let tracksActiveLoad = ObjectIdentifier(runtimeHost) == ObjectIdentifier(host)
+        if tracksActiveLoad, let tabID {
             ui.statusPills.setPersistedLoadActive(true, for: tabID)
         }
         defer {
-            if let tabID {
+            if tracksActiveLoad, let tabID, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) {
                 ui.statusPills.setPersistedLoadActive(false, for: tabID)
             }
         }
-        let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
-        let resolvedDisplayName = tabID.map { resolvedSessionDisplayName(for: $0) } ?? normalizedSessionTitle(nil)
-        let unavailableDocumentURL = workspace.flatMap { workspaceManager?.qualifiedUnavailableTabDocument(for: $0) }
-        let isOpeningFromLink = tabID.map { tabIDsOpeningFromLink.contains($0) } ?? false
-        let host = runtimeHost
         let result = await host.w25PerformPersistedSessionLoad(
             session: session,
             hydrationToken: hydrationToken,
@@ -866,7 +885,7 @@ extension AgentModeViewModel {
         }
         // Apply to bindings if this is the active tab
         if tabID == currentTabID {
-            applySessionToBindings(session)
+            await applySessionToBindingsAsync(session)
         }
 
         let postLoadState = await host.w25EnsureSessionPostLoadState(
@@ -1113,6 +1132,7 @@ extension AgentModeViewModel {
             previousReadiness,
             transitionGeneration,
             transitionToken,
+            membership,
             hasPendingQuestionUI,
             isCompressedHistoryRevealed,
             initialPerformanceSnapshot
@@ -1193,7 +1213,7 @@ extension AgentModeViewModel {
             }
 
             guard routeActivationIsCurrent(), await visitIsCurrent(), payload.sessionID == sessionID,
-                  persistentBindingTransitionIsCurrent(transitionToken)
+                  await routeHost.w25_persistentBindingTransitionIsCurrent(transitionToken)
             else {
                 return .sessionNotFound
             }
@@ -1296,6 +1316,7 @@ extension AgentModeViewModel {
             generation: transitionGeneration,
             previousReadiness: previousReadiness,
             transitionToken: transitionToken,
+            membership: membership,
             workspaceMatches: workspaceManager?.activeWorkspaceID == workspace.id,
             carrierSessionID: workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
         )

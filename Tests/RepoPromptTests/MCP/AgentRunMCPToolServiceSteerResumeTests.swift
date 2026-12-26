@@ -1939,6 +1939,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             runtime.test_afterMCPControlDetached = { exact in
                 XCTAssertTrue(exact === session)
                 XCTAssertNil(session.mcpControlContext)
+                try? await AsyncTestWait.waitUntil("mcpControlledTabIDs reflects detach", timeout: 2) {
+                    await MainActor.run { !viewModel.mcpControlledTabIDs.contains(session.tabID) }
+                }
                 let isControlled = await MainActor.run { viewModel.mcpControlledTabIDs.contains(session.tabID) }
                 XCTAssertFalse(isControlled)
                 XCTAssertFalse(session.autoEditEnabled)
@@ -1960,6 +1963,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertNotEqual(replacement.registration, original.registration)
             XCTAssertEqual(session.mcpControlContext, replacement)
             XCTAssertTrue(session.mcpFollowUpRunPending)
+            try await AsyncTestWait.waitUntil("mcpControlledTabIDs reflects successor activation", timeout: 2) {
+                await MainActor.run { viewModel.mcpControlledTabIDs.contains(session.tabID) }
+            }
             let controlledAfterReplacement = await MainActor.run { viewModel.mcpControlledTabIDs.contains(session.tabID) }
             XCTAssertTrue(controlledAfterReplacement)
             let current = await AgentRunSessionStore.currentRegistration(for: sessionID)

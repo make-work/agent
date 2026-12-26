@@ -6290,8 +6290,8 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         defer {
             waitTask.cancel()
         }
-        for _ in 0 ..< 50 where session.instructionContinuation == nil {
-            await Task.yield()
+        try await AsyncTestWait.waitUntil("instruction continuation installed", timeout: 2) {
+            session.instructionContinuation != nil
         }
         XCTAssertEqual(viewModel.test_linkExecution.agentSessionLinkAutoWakeRoute(session), .waitingContinuation)
 

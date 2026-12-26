@@ -269,15 +269,20 @@ extension AgentSessionHandoffRuntime {
         _ snapshot: AgentModeHandoffSourceWorktreeSnapshot,
         sourceTabID: UUID,
         sourceSession: AgentTabSession,
-        worktreeBindingState: @AgentSessionActor (UUID, UUID) -> AgentSessionWorktreeBindingState
-    ) throws -> [AgentSessionWorktreeBinding] {
+        worktreeBindingState: @AgentSessionActor (UUID, UUID) async -> AgentSessionWorktreeBindingState
+    ) async throws -> [AgentSessionWorktreeBinding] {
         guard let sourceSessionID = snapshot.sourceSessionID,
               scope?.sessions[sourceTabID] === sourceSession,
               sourceSession.activeAgentSessionID == sourceSessionID,
               !sourceSession.worktreeBindingTransitionInProgress,
               !sourceSession.isChangingExecutionLocation,
               !sourceSession.isPreparingInitialWorktree,
-              case let .hydrated(currentBindings) = worktreeBindingState(sourceSessionID, sourceTabID),
+              case let .hydrated(currentBindings) = await worktreeBindingState(sourceSessionID, sourceTabID),
+              scope?.sessions[sourceTabID] === sourceSession,
+              sourceSession.activeAgentSessionID == sourceSessionID,
+              !sourceSession.worktreeBindingTransitionInProgress,
+              !sourceSession.isChangingExecutionLocation,
+              !sourceSession.isPreparingInitialWorktree,
               currentBindings.count == snapshot.bindings.count,
               AgentSessionWorktreeRuntime.executionRootMappings(currentBindings)
               == AgentSessionWorktreeRuntime.executionRootMappings(snapshot.bindings)
@@ -365,13 +370,13 @@ extension AgentSessionHandoffRuntime {
         sourceSession: AgentTabSession,
         destinationTabID: UUID,
         destinationSession: AgentTabSession,
-        worktreeBindingState: @AgentSessionActor (UUID, UUID) -> AgentSessionWorktreeBindingState,
+        worktreeBindingState: @AgentSessionActor (UUID, UUID) async -> AgentSessionWorktreeBindingState,
         transitionBindings: @AgentSessionActor ([AgentSessionWorktreeBinding], UUID) async throws -> Void,
         beforeInstall: BeforeInstallHook? = nil
     ) async throws {
         await beforeInstall?()
         try Task.checkCancellation()
-        let installBindings = try revalidateHandoffSourceWorktreeSnapshot(
+        let installBindings = try await revalidateHandoffSourceWorktreeSnapshot(
             snapshot,
             sourceTabID: sourceTabID,
             sourceSession: sourceSession,
@@ -407,7 +412,7 @@ extension AgentSessionHandoffRuntime {
             throw AgentSessionWorktreeRuntime.TransitionError.stale
         }
         // The transition awaited; the payload and mappings must still describe the same source.
-        _ = try revalidateHandoffSourceWorktreeSnapshot(
+        _ = try await revalidateHandoffSourceWorktreeSnapshot(
             snapshot,
             sourceTabID: sourceTabID,
             sourceSession: sourceSession,

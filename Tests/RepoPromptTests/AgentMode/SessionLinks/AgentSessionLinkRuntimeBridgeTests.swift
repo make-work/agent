@@ -3536,6 +3536,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         bridge.noteCandidateReadinessChanged()
         await bridge.test_settleProjections()
         await bridge.test_settleMonitorProjectionRefresh()
+        try await AsyncTestWait.waitUntil("initial creator name settles on main actor") {
+            await MainActor.run { viewModel.sidebarCreatorDisplayNames[sessionID] == "Original" }
+        }
         let notifications = OSAllocatedUnfairLock(initialState: 0)
         let token = NotificationCenter.default.addObserver(
             forName: .agentSessionLinkOverseerProjectionDidChange,

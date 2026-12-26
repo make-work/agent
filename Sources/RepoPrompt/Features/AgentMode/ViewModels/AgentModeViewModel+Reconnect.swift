@@ -24,11 +24,12 @@ extension AgentModeViewModel {
         guard !hasDetachedClosingPresentation, !hasPreparedForWindowClose, !workspaceSwitchInFlight,
               let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
               snapshot.activeAgentSessionID == sessionID,
-              let isEnabled = snapshot.reconnectCandidateEnabled
+              let candidate = snapshot.reconnectCandidate
         else { return nil }
-        return AgentReconnectAction(isEnabled: isEnabled) { [weak self, weak host] in
-            guard isEnabled, let self, let host, runtimeHost === host else { return false }
+        return AgentReconnectAction(isEnabled: candidate.isEnabled) { [weak self, weak host] in
+            guard candidate.isEnabled, let self, let host, runtimeHost === host else { return false }
             return await host.w25_executeReconnect(
+                candidate.target,
                 tabID: tabID,
                 sessionID: sessionID,
                 workspaceID: workspaceID,

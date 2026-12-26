@@ -23,9 +23,11 @@ package enum AgentRuntimeCatalogAdvertisementSignal {
 @AgentSessionActor
 package enum AgentSessionLinkCandidateReadinessSignal {
     package static var onChange: ((UUID?) -> Void)?
+    package static var onIndependentCandidateCacheInvalidation: (@AgentSessionActor () -> Void)?
 
     package static func didChange(sessionID: UUID? = nil) {
         AgentRuntimeCatalogAdvertisementSignal.didChange(sessionID: sessionID)
+        onIndependentCandidateCacheInvalidation?()
         onChange?(sessionID)
     }
 }
@@ -51,10 +53,12 @@ package enum AgentSessionLinkLocationInvalidationSink {
     package static func locationChanged(
         forExactTargetEndpoints endpoints: Set<DomainAgentSessionLinkEndpointIdentity>
     ) {
+        AgentSessionLinkCandidateReadinessSignal.onIndependentCandidateCacheInvalidation?()
         refreshExactTargets?(endpoints)
     }
 
     package static func locationLabelsChanged(inWorkspace workspaceID: UUID?) {
+        AgentSessionLinkCandidateReadinessSignal.onIndependentCandidateCacheInvalidation?()
         refreshObservedTargets?(workspaceID)
     }
 }

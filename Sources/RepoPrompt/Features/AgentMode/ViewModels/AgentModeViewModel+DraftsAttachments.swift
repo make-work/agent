@@ -13,15 +13,21 @@ extension AgentModeViewModel {
         strategy: AgentModeRunService.DraftRestorationStrategy,
         operation: AgentComposerDraftRestorationOperation? = nil
     ) {
-        let previous = w25_draftWriteTailTask
-        w25_draftWriteTailTask = Task { @MainActor [weak self] in
-            await previous?.value
-            await self?.restoreComposerDraftAsync(
+        let host = runtimeHost
+        let onPublish: @Sendable (UUID, String, AgentComposerDraftRestorationEvent) -> Void = { [weak self] tabID, previousText, event in
+            Task { @MainActor [weak self] in
+                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
+                self?.publishDraftRestoration(event)
+            }
+        }
+        host.w25EnqueueDraftOp { host in
+            host.w25RestoreComposerDraft(
                 tabID: tabID,
                 text: text,
                 message: message,
                 strategy: strategy,
-                operation: operation
+                operation: operation,
+                publish: onPublish
             )
         }
     }
@@ -34,6 +40,7 @@ extension AgentModeViewModel {
         operation: AgentComposerDraftRestorationOperation? = nil
     ) async {
         let host = runtimeHost
+        await host.w25DrainPendingDraftOps()
         await host.w25RestoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy, operation: operation) { tabID, previousText, event in
             Task { @MainActor [weak self] in
                 self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
@@ -82,15 +89,13 @@ extension AgentModeViewModel {
     func storeDraftText(for tabID: UUID, _ text: String, acknowledgingThrough sequence: UInt64 = 0) {
         let host = runtimeHost
         host.w25SetOptimisticDraftText(text, for: tabID)
-        let previous = w25_draftWriteTailTask
         let onDraftTextChange: @Sendable (UUID, String) -> Void = { [weak self] tabID, previousText in
             Task { @MainActor [weak self] in
                 self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
             }
         }
-        w25_draftWriteTailTask = Task { @MainActor in
-            await previous?.value
-            await host.w25StoreDraftText(
+        host.w25EnqueueDraftOp { host in
+            host.w25StoreDraftText(
                 tabID: tabID,
                 text: text,
                 acknowledgingThrough: sequence,
@@ -132,6 +137,9 @@ extension AgentModeViewModel {
         if tabID == currentTabID, previousStagedSlashCommand != nextStagedSlashCommand {
             syncComposerUIState(tabID: tabID)
             ui.statusPills.update(makeStatusPillsSnapshot())
+        }
+        if let resolved = session ?? sessions[tabID] {
+            providerSwitchPreviewDidChange(resolved)
         }
     }
 
@@ -216,14 +224,18 @@ extension AgentModeViewModel {
         }
         let failureMessages = failures.map(AgentSessionRuntimeHost.w25AttachmentFailureMessage)
         guard !urls.isEmpty else {
-            reportAttachmentFailures(tabID: tabID, messages: failureMessages)
-            completion?(false)
-            return Task {}
+            let reportTask = reportAttachmentFailures(tabID: tabID, messages: failureMessages)
+            return Task {
+                await reportTask.value
+                completion?(false)
+            }
         }
         guard let workspaceDirectory = attachmentWorkspaceDirectoryURL() else {
-            reportAttachmentFailures(tabID: tabID, messages: failureMessages + ["Attachments require an active workspace."])
-            completion?(false)
-            return Task {}
+            let reportTask = reportAttachmentFailures(tabID: tabID, messages: failureMessages + ["Attachments require an active workspace."])
+            return Task {
+                await reportTask.value
+                completion?(false)
+            }
         }
 
         let host = runtimeHost
@@ -273,18 +285,22 @@ extension AgentModeViewModel {
     }
 
     func reportAttachmentFailures(tabID: UUID, _ failures: [AgentAttachmentFailure]) {
-        reportAttachmentFailures(tabID: tabID, messages: failures.map(AgentSessionRuntimeHost.w25AttachmentFailureMessage))
+        _ = reportAttachmentFailures(tabID: tabID, messages: failures.map(AgentSessionRuntimeHost.w25AttachmentFailureMessage))
     }
 
-    private func reportAttachmentFailures(tabID: UUID, messages: [String]) {
+    @discardableResult
+    private func reportAttachmentFailures(tabID: UUID, messages: [String]) -> Task<Void, Never> {
         let host = runtimeHost
-        Task { [weak self] in
+        return Task { @MainActor [weak self] in
             guard let self, runtimeHost === host else { return }
             let liveSession = await session(for: tabID)
             await host.w25PublishAttachmentFailures(messages, session: liveSession) {
                 Task { @MainActor [weak self] in
                     self?.refreshAttachmentNotice(tabID: tabID)
                 }
+            }
+            if !messages.isEmpty {
+                refreshAttachmentNotice(tabID: tabID)
             }
         }
     }

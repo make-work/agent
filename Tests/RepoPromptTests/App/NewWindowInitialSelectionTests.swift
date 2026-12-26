@@ -1434,80 +1434,86 @@ import XCTest
                             writer.session.runState = .running
                         }
                     }
-                    addTeardownBlock {
+                    let clearSimulatedRun: () async -> Void = {
+                        guard isRunning else { return }
+                        await AgentSessionActor.run {
+                            _ = writer.session.clearRunID(ifCurrent: runID)
+                            writer.session.runState = .completed
+                        }
+                    }
+                    do {
+                        // Let the link take a settled session over, without the cleanup that would retire its host first.
+                        await manager.preparedOversightCleanupTask?.value
+                        manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
+
+                        let registry = WindowStatesManager.makeForTesting(
+                            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("independent-session-link-\(UUID()).json")
+                        )
+                        window.windowStatesManager = registry
+                        registry.registerWindowState(window)
+                        defer { registry.unregisterWindowState(window) }
+                        registry.loadWindowRestoreSessionIfNeeded()
+                        let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                        native.mini = isMinimized
+                        window.nsWindow = native
+                        defer { withExtendedLifetime(native) { window.nsWindow = nil } }
+
+                        XCTAssertTrue(manager.hasPreparedRuntime(sessionID), label)
+                        let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                        let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
+                        let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"))
+                        let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
+                        let resolver = vm.ui.sharedSession.resolveActions
+                        defer { vm.ui.sharedSession.resolveActions = resolver }
+                        let frontsBeforeLink = native.fronts
+                        var replaced = false
+                        if replacesSession {
+                            // The route's last check runs once the tab is selected. Swap the tab's chat there.
+                            vm.ui.sharedSession.resolveActions = { _, tabID in
+                                if !replaced, window.promptManager.activeComposeTabID == tabID {
+                                    replaced = true
+                                    window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = UUID()
+                                }
+                                return nil
+                            }
+                        }
+                        await router.route(url: url)
+
+                        let notice = window.workspaceManager.pendingWorkspaceSwitchBlockedNotice
+                        if replacesSession {
+                            window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = sessionID
+                            XCTAssertTrue(replaced)
+                            XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                            XCTAssertEqual(native.fronts, frontsBeforeLink + 1, "Only the click itself may raise the window")
+                            XCTAssertEqual(notice?.title, "Couldn\u{2019}t Open Chat")
+                            await clearSimulatedRun()
+                            return
+                        }
+                        XCTAssertNil(notice, label)
+                        XCTAssertGreaterThan(native.fronts, 0, label)
+                        XCTAssertFalse(native.isMiniaturized, label)
                         if isRunning {
-                            await AgentSessionActor.run {
-                                _ = writer.session.clearRunID(ifCurrent: runID)
-                                writer.session.runState = .completed
+                            let sheet = vm.ui.runningSessionTranscript.transcript
+                            XCTAssertEqual(sheet != nil, isStashed, label)
+                            let shown = isStashed ? sheet : vm.ui.sharedSession.current?.transcript
+                            XCTAssertEqual(shown?.snapshot?.workingRows.first?.text, "Saved message", label)
+                            XCTAssertEqual(window.promptManager.activeComposeTabID, isStashed ? selected.id : tab.id, label)
+                            XCTAssertNil(vm.sessions[tab.id], label)
+                            let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
+                            XCTAssertTrue(writerCurrent, label)
+                        } else {
+                            try await AsyncTestWait.waitUntil("the window takes the settled session over, \(label)", timeout: 15) {
+                                await AgentSessionActor.run { vm.test_sessions[tab.id]?.hasLoadedPersistedState == true }
                             }
+                            XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id, label)
+                            XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, 0, label)
+                            let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
+                            XCTAssertFalse(writerCurrent, label)
                         }
-                    }
-                    // Let the link take a settled session over, without the cleanup that would retire its host first.
-                    await manager.preparedOversightCleanupTask?.value
-                    manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
-
-                    let registry = WindowStatesManager.makeForTesting(
-                        windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("independent-session-link-\(UUID()).json")
-                    )
-                    window.windowStatesManager = registry
-                    registry.registerWindowState(window)
-                    defer { registry.unregisterWindowState(window) }
-                    registry.loadWindowRestoreSessionIfNeeded()
-                    let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
-                    native.mini = isMinimized
-                    window.nsWindow = native
-                    defer { withExtendedLifetime(native) { window.nsWindow = nil } }
-
-                    XCTAssertTrue(manager.hasPreparedRuntime(sessionID), label)
-                    let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
-                    let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
-                    let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"))
-                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
-                    let resolver = vm.ui.sharedSession.resolveActions
-                    defer { vm.ui.sharedSession.resolveActions = resolver }
-                    let frontsBeforeLink = native.fronts
-                    var replaced = false
-                    if replacesSession {
-                        // The route's last check runs once the tab is selected. Swap the tab's chat there.
-                        vm.ui.sharedSession.resolveActions = { _, tabID in
-                            if !replaced, window.promptManager.activeComposeTabID == tabID {
-                                replaced = true
-                                window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = UUID()
-                            }
-                            return nil
-                        }
-                    }
-                    await router.route(url: url)
-
-                    let notice = window.workspaceManager.pendingWorkspaceSwitchBlockedNotice
-                    if replacesSession {
-                        window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = sessionID
-                        XCTAssertTrue(replaced)
-                        XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
-                        XCTAssertEqual(native.fronts, frontsBeforeLink + 1, "Only the click itself may raise the window")
-                        XCTAssertEqual(notice?.title, "Couldn\u{2019}t Open Chat")
-                        return
-                    }
-                    XCTAssertNil(notice, label)
-                    XCTAssertGreaterThan(native.fronts, 0, label)
-                    XCTAssertFalse(native.isMiniaturized, label)
-                    if isRunning {
-                        let sheet = vm.ui.runningSessionTranscript.transcript
-                        XCTAssertEqual(sheet != nil, isStashed, label)
-                        let shown = isStashed ? sheet : vm.ui.sharedSession.current?.transcript
-                        XCTAssertEqual(shown?.snapshot?.workingRows.first?.text, "Saved message", label)
-                        XCTAssertEqual(window.promptManager.activeComposeTabID, isStashed ? selected.id : tab.id, label)
-                        XCTAssertNil(vm.sessions[tab.id], label)
-                        let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
-                        XCTAssertTrue(writerCurrent, label)
-                    } else {
-                        try await AsyncTestWait.waitUntil("the window takes the settled session over, \(label)", timeout: 15) {
-                            await AgentSessionActor.run { vm.test_sessions[tab.id]?.hasLoadedPersistedState == true }
-                        }
-                        XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id, label)
-                        XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, 0, label)
-                        let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
-                        XCTAssertFalse(writerCurrent, label)
+                        await clearSimulatedRun()
+                    } catch {
+                        await clearSimulatedRun()
+                        throw error
                     }
                 }
             }
@@ -1556,40 +1562,45 @@ import XCTest
                                 writer.session.runState = .running
                             }
                         }
-                        addTeardownBlock {
-                            if isRunning {
-                                await AgentSessionActor.run {
-                                    _ = writer.session.clearRunID(ifCurrent: runID)
-                                    writer.session.runState = .completed
-                                }
+                        let clearSimulatedRun: () async -> Void = {
+                            guard isRunning else { return }
+                            await AgentSessionActor.run {
+                                _ = writer.session.clearRunID(ifCurrent: runID)
+                                writer.session.runState = .completed
                             }
                         }
-                        await manager.preparedOversightCleanupTask?.value
-                        manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
+                        do {
+                            await manager.preparedOversightCleanupTask?.value
+                            manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
 
-                        let canUnstash = await vm.prepareStashedTabForRestore(
-                            tabID: tab.id,
-                            sessionID: sessionID,
-                            workspaceID: active.id
-                        )
-                        if isRunning {
-                            XCTAssertFalse(canUnstash)
-                            XCTAssertNotNil(vm.ui.runningSessionTranscript.transcript)
-                            let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
-                            XCTAssertTrue(writerCurrent)
-                            XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
-                        } else {
-                            XCTAssertTrue(canUnstash)
-                            let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
-                            XCTAssertFalse(writerCurrent)
-                            await window.promptManager.unstashTab(stash.id)
-                            try await AsyncTestWait.waitUntil("unstashed tab hydrates interactively", timeout: 10) {
-                                await AgentSessionActor.run { vm.test_sessions[tab.id]?.hasLoadedPersistedState == true }
+                            let canUnstash = await vm.prepareStashedTabForRestore(
+                                tabID: tab.id,
+                                sessionID: sessionID,
+                                workspaceID: active.id
+                            )
+                            if isRunning {
+                                XCTAssertFalse(canUnstash)
+                                XCTAssertNotNil(vm.ui.runningSessionTranscript.transcript)
+                                let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
+                                XCTAssertTrue(writerCurrent)
+                                XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
+                            } else {
+                                XCTAssertTrue(canUnstash)
+                                let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
+                                XCTAssertFalse(writerCurrent)
+                                await window.promptManager.unstashTab(stash.id)
+                                try await AsyncTestWait.waitUntil("unstashed tab hydrates interactively", timeout: 10) {
+                                    await AgentSessionActor.run { vm.test_sessions[tab.id]?.hasLoadedPersistedState == true }
+                                }
+                                XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                                XCTAssertNil(vm.ui.sharedSession.current)
+                                XCTAssertNil(vm.ui.sharedSession.unavailableTabID)
+                                XCTAssertNil(vm.ui.runningSessionTranscript.transcript)
                             }
-                            XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
-                            XCTAssertNil(vm.ui.sharedSession.current)
-                            XCTAssertNil(vm.ui.sharedSession.unavailableTabID)
-                            XCTAssertNil(vm.ui.runningSessionTranscript.transcript)
+                            await clearSimulatedRun()
+                        } catch {
+                            await clearSimulatedRun()
+                            throw error
                         }
                     }
                 }
@@ -2529,6 +2540,9 @@ import XCTest
                         let persistence = await AgentSessionActor.run { childHost.scope.persistence }
                         let childWriter = await AgentSessionActor.run { child.command.writer }
                         try await persistence.flushSaveRequired(writer: childWriter).get()
+                        try await AsyncTestWait.waitUntil("peer records pending binding for unprojected carrier") {
+                            peerVM.pendingPeerBindings[session.tabID] != nil
+                        }
                         XCTAssertNotNil(peerVM.pendingPeerBindings[session.tabID])
                         XCTAssertNotEqual(peerVM.ownerValidatedSessionIndex[id]?.lastRunStateRaw, AgentSessionRunState.completed.rawValue)
                         bridge.start()
@@ -6620,14 +6634,14 @@ import XCTest
                 let entered = XCTestExpectation(description: "the stalled read started")
                 let release = DispatchSemaphore(value: 0)
                 WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock {
-                    $0 = { path in
+                    $0.handler = { path in
                         guard path == stalledPath else { return }
                         entered.fulfill()
                         release.wait()
                     }
                 }
                 defer {
-                    WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock { $0 = nil }
+                    WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock { $0.handler = nil }
                     release.signal()
                 }
                 let everything = f.catalog(dirty, sequence: dirty.publicationSequence + 1, catalogRevision: dirty.catalogRevision)

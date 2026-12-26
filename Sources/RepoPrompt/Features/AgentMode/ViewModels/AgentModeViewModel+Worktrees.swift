@@ -24,14 +24,14 @@ extension AgentModeViewModel {
     ) -> AgentSessionWorktreeBindingState {
         switch persistentBindingResolution(for: sessionID, using: resolutionSnapshot) {
         case let .unique(authoritativeTabID):
-            if let live = w25_tabSessionSnapshotsByTabID[authoritativeTabID],
+            if let live = w25_liveTabSnapshot(for: authoritativeTabID),
                live.activeAgentSessionID == sessionID
             {
                 return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
             }
             // Retain the scalar API's explicit-tab compatibility for a unique
             // persisted claim whose live session has not yet joined the map.
-            if let tabID, let live = w25_tabSessionSnapshotsByTabID[tabID],
+            if let tabID, let live = w25_liveTabSnapshot(for: tabID),
                live.activeAgentSessionID == sessionID
             {
                 return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
@@ -298,7 +298,7 @@ extension AgentModeViewModel {
               executionLocationProps(tabID: tabID)?.isEnabled == true
         else { return false }
         if let presentingSessionObjectID,
-           let currentSnap = w25_tabSessionSnapshotsByTabID[tabID]
+           let currentSnap = w25_liveTabSnapshot(for: tabID)
         {
             return currentSnap.sessionObjectID == presentingSessionObjectID
                 && currentSnap.activeAgentSessionID == sessionID
@@ -311,8 +311,10 @@ extension AgentModeViewModel {
         for tabID: UUID,
         confirmedChange: ExecutionLocationChangeConfirmation? = nil
     ) async -> ExecutionLocationChangeResult {
+        await w25_awaitPendingInitialStartLocation(for: tabID)
         if isEligibleForInitialStartLocation(tabID: tabID, snapshot: statusPillsSessionSnapshot(for: tabID)) {
             selectInitialStartLocation(choice, for: tabID)
+            await w25_awaitPendingInitialStartLocation(for: tabID)
             return .applied
         }
         guard tabID == currentTabID,
@@ -321,7 +323,7 @@ extension AgentModeViewModel {
         else {
             return .blocked("This thread cannot change execution location right now.")
         }
-        let sessionID: UUID? = if let cached = w25_tabSessionSnapshotsByTabID[tabID]?.activeAgentSessionID {
+        let sessionID: UUID? = if let cached = w25_liveTabSnapshot(for: tabID)?.activeAgentSessionID {
             cached
         } else {
             await runtimeHost.w25_activeSessionID(forTabID: tabID)
@@ -329,7 +331,7 @@ extension AgentModeViewModel {
         guard let sessionID else {
             return .blocked("This thread cannot change execution location right now.")
         }
-        let presentingSessionObjectID = w25_tabSessionSnapshotsByTabID[tabID]?.sessionObjectID
+        let presentingSessionObjectID = w25_liveTabSnapshot(for: tabID)?.sessionObjectID
         let sessionName = resolvedSessionDisplayName(for: tabID)
         await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
         return await runtimeHost.w25_selectStartedExecutionLocation(

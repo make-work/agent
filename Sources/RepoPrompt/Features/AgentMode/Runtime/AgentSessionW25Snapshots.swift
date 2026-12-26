@@ -34,7 +34,13 @@ struct W25HostWorkspaceInputs {
     var sessionNamesBySessionID: [UUID: String] = [:]
     var workspaceFileContextStore: WorkspaceFileContextStore?
     var agentAvailability: AgentModelCatalog.AvailabilityContext?
+    var agentAvailabilityProvider: (@Sendable () -> AgentModelCatalog.AvailabilityContext?)?
+    var liveCarrierSnapshotProvider: (@Sendable () -> WorkspaceManagerViewModel.W25CarrierWorkspaceSnapshot?)?
     var suppressesAgentSessionPersistence: Bool = false
+
+    var liveAgentAvailability: AgentModelCatalog.AvailabilityContext? {
+        agentAvailabilityProvider?() ?? agentAvailability
+    }
     var bypassesSuppressionForTesting: Bool = false
     var isRestoringState: Bool = false
     var currentTabID: UUID?
@@ -106,9 +112,10 @@ struct W25TabSessionSnapshot: Equatable {
     var activeRunID: UUID?
     var activeRunAttemptID: UUID?
     var latestUserSequenceIndex: Int?
-    var reconnectCandidateEnabled: Bool?
+    var reconnectCandidate: AgentSessionAdministrationRuntime.ReconnectCandidate?
     var isComposerSubmissionInFlight: Bool = false
     var composerSubmissionToken: UUID = UUID()
+    var writerIdentity: AgentSessionRuntimeStore.WriterIdentity?
     var admittedRestoredWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     var composerSessionSnapshot: AgentComposerSessionSnapshot?
     var runCancelTarget: AgentRunCancelTarget?
@@ -147,9 +154,14 @@ struct W25ProviderSwitchTabCache {
     let bannerActionTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget?
     let defaultTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
     let resolvingTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let defaultTransitionAdmissionOwningClaim: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let resolvingTransitionAdmissionOwningClaim: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let isExactProviderSwitchOwner: Bool
     let sessionSnapshot: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot
     let instructionsForCurrentAgent: [String]
     let provenanceForCurrentAgent: [String]
+    let instructionsForPreviewDestination: [String]?
+    let previewDestinationForInstructions: AgentProviderKind?
     let stopFence: AgentRunStartStopFence
     let sourceItemsRevision: Int
     let draftMutationGeneration: UInt64
@@ -166,6 +178,7 @@ struct W25TabInteractionSnapshot {
 }
 
 struct W25HostSnapshotCache {
+    let presentationDispatcher = AgentSessionRuntimeHost.W25MainPresentationDispatcher()
     var tabSnapshots: [UUID: W25TabSessionSnapshot] = [:]
     var sessionsByTabID: [UUID: AgentTabSession] = [:]
     var tabInteractions: [UUID: W25TabInteractionSnapshot] = [:]
@@ -178,13 +191,18 @@ struct W25HostSnapshotCache {
     var passiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     var pendingUpdatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPendingUpdates] = [:]
     var optimisticDraftTextByTabID: [UUID: String] = [:]
+    var pendingDraftOps: [@AgentSessionActor @Sendable (AgentSessionRuntimeHost) -> Void] = []
+    var isDraftDrainScheduled = false
     var drafts: AgentSessionDraftRuntime?
     var persistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     var bypassesSuppressionOverride: Bool?
+    var providerSwitchExactOwnerProbe: (@AgentSessionActor @Sendable (AgentTabSession) -> Bool)?
+    var openProviderSwitchPreviewTarget: (tabID: UUID, destination: AgentProviderKind)?
     #if DEBUG
         var testAfterConfiguredCreationAcknowledgement: (@Sendable (AgentSessionCreationHandle) async -> Void)?
         var testAfterMCPControlRegistration: (@Sendable (UUID) async -> Void)?
         var testAfterProviderInputAugmentation: (@Sendable () async -> Void)?
+        var testProviderSwitchStart: (@AgentSessionActor (AgentTabSession, String, String) async -> Void)?
     #endif
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport = {
         #if DEBUG
@@ -537,6 +555,26 @@ extension AgentSessionRuntimeHost {
         w25SnapshotCache.withLock { $0.pendingUpdatesByEndpoint[endpoint] }
     }
 
+    nonisolated func w25_removeCachedTabSync(tabID: UUID) {
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots.removeValue(forKey: tabID)
+            cache.sessionsByTabID.removeValue(forKey: tabID)
+            cache.tabInteractions.removeValue(forKey: tabID)
+            cache.rawToolResultPayloads.removeValue(forKey: tabID)
+            cache.providerSwitchByTabID.removeValue(forKey: tabID)
+        }
+    }
+
+    nonisolated func w25_clearCachedTabsSync() {
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots.removeAll()
+            cache.sessionsByTabID.removeAll()
+            cache.tabInteractions.removeAll()
+            cache.rawToolResultPayloads.removeAll()
+            cache.providerSwitchByTabID.removeAll()
+        }
+    }
+
     nonisolated func w25_liveTabSnapshot(
         for tabID: UUID,
         fallback: W25TabSessionSnapshot? = nil,
@@ -581,7 +619,8 @@ extension AgentSessionRuntimeHost {
             )
         }
         let matchingCachedEndpoint: DomainAgentSessionLinkEndpointIdentity? = {
-            guard let cachedEndpoint = base?.observerEndpoint,
+            guard !mirror.bindingTransitionInProgress,
+                  let cachedEndpoint = base?.observerEndpoint,
                   cachedEndpoint.tabID == tabID,
                   cachedEndpoint.sessionID == mirror.activeAgentSessionID,
                   cachedEndpoint.persistentBindingGeneration == mirror.persistentBinding?.generation,
@@ -649,7 +688,7 @@ extension AgentSessionRuntimeHost {
             ),
             restorationReadiness: mirror.restorationReadiness,
             createdByOverseerSessionID: mirror.createdByOverseerSessionID,
-            isLaneQuiescent: base?.isLaneQuiescent ?? !mirror.runState.isActive,
+            isLaneQuiescent: mirror.isLaneQuiescent,
             oversightLocationLabel: base?.oversightLocationLabel,
             observerEndpoint: matchingCachedEndpoint,
             autoWakeOnUpdates: mirror.autoWakeOnUpdates,
@@ -660,15 +699,40 @@ extension AgentSessionRuntimeHost {
             periodicIdleWakeIntervalSeconds: mirror.periodicIdleWakeIntervalSeconds,
             overseerBootstrapState: bootstrapOverlay
         )
+        updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
+        updated.isComposerSubmissionInFlight = mirror.isComposerSubmissionInFlight
+        updated.composerSubmissionToken = mirror.composerSubmissionToken
+        updated.writerIdentity = base?.writerIdentity
+        if mirror.permitsBoundOperationAndSave,
+           mirror.operationAdmissionFailureMessage == nil,
+           let binding = mirror.persistentBinding,
+           let writerIdentity = base?.writerIdentity,
+           writerIdentity.workspaceID == binding.workspaceID,
+           writerIdentity.restoration.bindingIdentity == binding,
+           writerIdentity.restoration.bindingTransitionGeneration == mirror.bindingTransitionGeneration
+        {
+            updated.admittedRestoredWriterIdentity = writerIdentity
+        } else if mirror.permitsBoundOperationAndSave,
+                  mirror.operationAdmissionFailureMessage == nil,
+                  let admitted = base?.admittedRestoredWriterIdentity,
+                  admitted.restoration.bindingIdentity == mirror.persistentBinding,
+                  admitted.restoration.bindingTransitionGeneration == mirror.bindingTransitionGeneration
+        {
+            updated.admittedRestoredWriterIdentity = admitted
+        } else {
+            updated.admittedRestoredWriterIdentity = nil
+        }
+        updated.currentRestorationBindingToken = mirror.persistentBinding.map {
+            AgentSessionRestorationBindingToken(
+                bindingIdentity: $0,
+                bindingTransitionGeneration: mirror.bindingTransitionGeneration
+            )
+        }
         if let base {
-            updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
             updated.activeRunID = base.activeRunID
             updated.activeRunAttemptID = base.activeRunAttemptID
             updated.latestUserSequenceIndex = base.latestUserSequenceIndex
-            updated.reconnectCandidateEnabled = base.reconnectCandidateEnabled
-            updated.isComposerSubmissionInFlight = base.isComposerSubmissionInFlight
-            updated.composerSubmissionToken = base.composerSubmissionToken
-            updated.admittedRestoredWriterIdentity = base.admittedRestoredWriterIdentity
+            updated.reconnectCandidate = base.reconnectCandidate
             updated.composerSessionSnapshot = composerOverlay
             updated.runCancelTarget = base.runCancelTarget
             updated.activeAgentRunStartedAt = base.activeAgentRunStartedAt
@@ -679,14 +743,8 @@ extension AgentSessionRuntimeHost {
             updated.oracleBackgroundOwner = base.oracleBackgroundOwner
             updated.lastTerminalCommitID = base.lastTerminalCommitID
             updated.acpModelParameterSelections = base.acpModelParameterSelections
-            updated.currentRestorationBindingToken = mirror.persistentBinding.map {
-                AgentSessionRestorationBindingToken(
-                    bindingIdentity: $0,
-                    bindingTransitionGeneration: mirror.bindingTransitionGeneration
-                )
-            }
             updated.activeComposerSubmitAttemptID = base.activeComposerSubmitAttemptID
-            updated.blocksProviderOperations = base.blocksProviderOperations
+            updated.blocksProviderOperations = mirror.blocksProviderOperations
             updated.hasDraftIntake = base.hasDraftIntake
             updated.isUntouchedForNewSessionSwallow = base.isUntouchedForNewSessionSwallow
             updated.workflowSessionPolicy = base.workflowSessionPolicy
@@ -706,6 +764,7 @@ extension AgentSessionRuntimeHost {
                     bindingTransitionGeneration: mirror.bindingTransitionGeneration
                 )
             }
+            updated.blocksProviderOperations = mirror.blocksProviderOperations
             updated.isPreparingInitialWorktree = mirror.isPreparingInitialWorktree
             updated.isChangingExecutionLocation = mirror.isChangingExecutionLocation
         }

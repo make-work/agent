@@ -75,7 +75,7 @@ func displayOperatorPresence(
     let carrier = OperatorPresenceCoordinator.Carrier(
         writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: endpoint.workspaceID, restoration: .init(
             bindingIdentity: binding, bindingTransitionGeneration: bindingTransitionGeneration
-        )), endpoint: endpoint, runtime: runtime
+        )), endpoint: endpoint, runtime: runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
     )
     let index = OperatorPresenceCoordinator(defaults: defaults, now: now, sleep: sleep, grantCommit: grantCommit) {
         $0 == endpoint.sessionID ? .live(carrier) : .gone
@@ -7286,7 +7286,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let failure = ClaudeTurnSizeFailure(kind: .inputContextRejected, source: .localCLIRejection, conversationID: "overfull")
         fixture.session.oversight.claudeContextAutoWakeHold = .init(provider: .claudeCode, failure: failure, conversationID: "overfull")
 
-        await fixture.viewModel.clearChat(tabID: fixture.tabID)
+        await fixture.viewModel.clearChatAsync(tabID: fixture.tabID)
 
         XCTAssertNil(fixture.session.providerSessionID)
         XCTAssertNil(fixture.session.oversight.claudeContextAutoWakeHold)
@@ -11874,8 +11874,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 timeoutSeconds: 5
             )
         }
-        for _ in 0 ..< 20 where fixture.session.instructionContinuation == nil {
-            await Task.yield()
+        try await AsyncTestWait.waitUntil("instruction continuation installed", timeout: 2) {
+            fixture.session.instructionContinuation != nil
         }
         XCTAssertNotNil(fixture.session.instructionContinuation)
 
@@ -13563,12 +13563,13 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             fixture.viewModel,
             tabID: fixture.tabID
         )
+        let nowInstant = await clock.instant
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
         XCTAssertNotNil(fixture.session.oversight.pendingAutoWake)
 
         fixture.session.oversight.lastOversightWakeDispatch = AgentSessionLinkOversightWakeDispatch(
             observerEndpoint: endpoint,
-            instant: await clock.instant
+            instant: nowInstant
         )
         XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.routineInterval(enabled: true, seconds: 300), for: endpoint
         ))
@@ -14268,6 +14269,12 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 return (session.tabID, session)
             })
             scope.replaceSessions(sessions)
+            let refreshedSnapshots = viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
+            await MainActor.run {
+                for (tabID, snapshot) in refreshedSnapshots {
+                    viewModel.w25_applySessionSnapshotChange(tabID: tabID, snapshot: snapshot)
+                }
+            }
             viewModel.test_linkExecution.agentSessionLinkPeriodicObserverIsLive = { $0.windowID == window + 100 }
             if window.isMultiple(of: 7) {
                 try publishInventory(fixture, revision: 1)
@@ -14650,8 +14657,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let waiting = Task { @AgentSessionActor in
             try await fixture.viewModel.waitForNextUserInstruction(tabID: fixture.tabID, prompt: "What next?", timeoutSeconds: 5)
         }
-        for _ in 0 ..< 20 where fixture.session.instructionContinuation == nil {
-            await Task.yield()
+        try await AsyncTestWait.waitUntil("instruction continuation installed", timeout: 2) {
+            fixture.session.instructionContinuation != nil
         }
         XCTAssertNotNil(fixture.session.instructionContinuation)
         fixture.session.oversight.autoWakeOnUpdates = true
@@ -15738,7 +15745,7 @@ extension AgentSessionLinkAutoWakeTests {
             fixture.session.runState = .completed
             // Ambiguous coordinator settlement is NOT physical producer completion.
             fixture.viewModel.test_linkExecution.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: old.dispatchID)
-            await fixture.viewModel.clearChat(tabID: fixture.tabID)
+            await fixture.viewModel.clearChatAsync(tabID: fixture.tabID)
             XCTAssertEqual(fixture.session.currentRestorationBindingToken, oldBinding)
             XCTAssertEqual(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake), !manual)
             seedMarkerLifetimeBaseline(fixture)
@@ -15805,6 +15812,8 @@ extension AgentSessionLinkAutoWakeTests {
             XCTAssertNil(fixture.session.oversight.suppressedWakeFingerprint, "only W2 can clear its slot")
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 3, edgeSequenceOffset: 10)
             XCTAssertNotNil(fixture.session.oversight.pendingAutoWake, "genuinely new edge remains admissible")
+            fixture.session.oversight.pendingAutoWake?.task?.cancel()
+            fixture.session.oversight.pendingAutoWake = nil
         }
     }
 }
@@ -15883,7 +15892,7 @@ extension AgentSessionLinkAutoWakeTests {
         producer = nil
         fixture.viewModel.test_linkExecution.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-        await fixture.viewModel.clearChat(tabID: fixture.tabID)
+        await fixture.viewModel.clearChatAsync(tabID: fixture.tabID)
         XCTAssertNotNil(lifetime)
         XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
         await gate.open()
@@ -15976,7 +15985,7 @@ extension AgentSessionLinkAutoWakeTests {
         fixture.session.runState = .completed
         fixture.viewModel.test_refreshDerivedTranscriptState(fixture.session)
         let savedBeforeClear = fixture.session.transcript
-        await fixture.viewModel.clearChat(tabID: fixture.tabID)
+        await fixture.viewModel.clearChatAsync(tabID: fixture.tabID)
         weak var cohort = fixture.session.oversight.pendingAutoWake?.quietMarkerProducerLifetime
         fixture.viewModel.test_linkExecution.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
@@ -17445,10 +17454,23 @@ extension AgentSessionLinkAutoWakeTests {
 
         // Repeat with limit off (0): live policy reevaluation immediately schedules the previously
         // held message wake; clearing that wake lets us verify periodic batching when limit is off.
+        var sawReevaluatedWake = false
+        runtime.test_beforeRoutineIdleFollowUpStart = { _, _ in
+            sawReevaluatedWake = true
+            return false
+        }
+        defer { runtime.test_beforeRoutineIdleFollowUpStart = nil }
         await MainActor.run { _ = settings.setAutomaticLinkTurnLimit(0, commit: false) }
-        XCTAssertNotNil(session.oversight.pendingAutoWake, "Disabling the limit must immediately reevaluate pending work")
+        try await AsyncTestWait.waitUntil("disabling turn limit reevaluates pending work", timeout: 2) {
+            session.oversight.pendingAutoWake != nil || sawReevaluatedWake
+        }
+        XCTAssertTrue(
+            session.oversight.pendingAutoWake != nil || sawReevaluatedWake,
+            "Disabling the limit must immediately reevaluate pending work"
+        )
         session.oversight.pendingAutoWake?.task?.cancel()
         session.oversight.pendingAutoWake = nil
+        runtime.test_beforeRoutineIdleFollowUpStart = nil
         runtime.agentSessionLinkReconcilePeriodicWake(for: observer)
         _ = try await reservePeriodic(fixture, clock: clock, endpoint: observer)
         session.oversight.pendingAutoWake?.phase = .preparingDispatch

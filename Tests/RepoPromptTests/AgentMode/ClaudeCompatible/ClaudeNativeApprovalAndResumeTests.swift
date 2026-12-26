@@ -3944,6 +3944,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 XCTAssertFalse(live.mcpFollowUpRunPending)
                 try await AsyncTestWait.waitUntil("Stop retires the process route", timeout: 3) {
                     await manager.debugCachedRunID(for: connection.connectionID) == nil
+                        && host.route.runRouteBindings.connectionID(forRunID: runID) == nil
                 }
                 XCTAssertNil(host.route.runRouteBindings.connectionID(forRunID: runID))
                 XCTAssertTrue(originalPolicy.isConsumed)

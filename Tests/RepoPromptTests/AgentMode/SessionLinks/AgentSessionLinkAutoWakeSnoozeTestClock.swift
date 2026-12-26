@@ -129,14 +129,23 @@ final class AgentSessionLinkAutoWakeSnoozeTestClock {
                 }
             }
         } onCancel: {
-            let cancelled: Sleeper? = state.withLock { state in
-                guard let index = state.sleepers.firstIndex(where: { $0.id == id }) else {
-                    state.cancelledBeforeInstall.insert(id)
-                    return nil
-                }
-                return state.sleepers.remove(at: index)
+            Task { @MainActor in
+                Self.cancelSleeper(id, state: state)
             }
-            cancelled?.continuation.resume(throwing: CancellationError())
         }
+    }
+
+    private nonisolated static func cancelSleeper(
+        _ id: UUID,
+        state: OSAllocatedUnfairLock<State>
+    ) {
+        let cancelled: Sleeper? = state.withLock { state in
+            guard let index = state.sleepers.firstIndex(where: { $0.id == id }) else {
+                state.cancelledBeforeInstall.insert(id)
+                return nil
+            }
+            return state.sleepers.remove(at: index)
+        }
+        cancelled?.continuation.resume(throwing: CancellationError())
     }
 }

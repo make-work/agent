@@ -78,6 +78,7 @@ extension AgentSessionRuntimeHost {
         coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil,
         singleClaimWorkspaceID: UUID?
     ) -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
+        w25DrainPendingDraftOps()
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         if let existing = scope.sessions[tabID] {
             interactions.ensureApprovalSync(for: existing)
@@ -98,6 +99,10 @@ extension AgentSessionRuntimeHost {
                 return nil
             }
         }
+        let pendingStoredDraft = scope.drafts.pendingTabDrafts.removeValue(forKey: tabID).map {
+            ($0.text, $0.attachments, $0.tags)
+        }
+        let adoptedDraft = pendingStoredDraft ?? pendingDraft
         let newSession = w25_makeSession(
             tabID: tabID,
             selectedAgent: selectedAgent,
@@ -105,7 +110,7 @@ extension AgentSessionRuntimeHost {
             selectedReasoningEffortRaw: selectedReasoningEffortRaw,
             explicitSessionID: explicitSessionID,
             indexEntry: indexEntry,
-            draft: pendingDraft,
+            draft: adoptedDraft,
             perfRecorder: perfRecorder,
             coalescesDerivedRefresh: coalescesDerivedRefresh
         )
@@ -148,6 +153,7 @@ extension AgentSessionRuntimeHost {
         perfRecorder: any AgentModePerfRecording,
         singleClaimWorkspaceID: UUID?
     ) -> W25TabActivationResult {
+        w25DrainPendingDraftOps()
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         let session: AgentTabSession
         if let existing = scope.sessions[tabID] {
@@ -625,9 +631,15 @@ extension AgentSessionRuntimeHost {
         workspaceActivation != nil
     }
 
-    func w25_persistentBindingTransitionIsCurrent(_ token: AgentPersistentBindingTransitionToken) async -> Bool {
-        guard let session = scope.sessions[token.tabID] else { return false }
-        return token.matches(session)
+    func w25_persistentBindingTransitionIsCurrent(
+        _ token: AgentPersistentBindingTransitionToken,
+        expectedMembership: AgentSessionRuntimeStore.MembershipIdentity? = nil
+    ) async -> Bool {
+        guard let session = scope.sessions[token.tabID], token.matches(session) else { return false }
+        if let expectedMembership {
+            guard !scope.isRetiring, scope.holds(expectedMembership, for: session) else { return false }
+        }
+        return true
     }
 
     // MARK: - Workspace Adoption & Compose Tab Removal
@@ -946,11 +958,24 @@ extension AgentSessionRuntimeHost {
             let admissionIsCurrent: (() -> Bool)? = expectedClaims?[tabID].map { expected in
                 { claim(for: tabID) == expected }
             }
+            let syncOperationIsCurrent: (@AgentSessionActor () -> Bool)?
+            if hasExactProof {
+                let expectedClaim = expectedClaims?[tabID]
+                syncOperationIsCurrent = { [weak self] in
+                    guard let self, !self.scope.isRetiring else { return false }
+                    if let expectedClaim {
+                        return claim(for: tabID) == expectedClaim
+                    }
+                    return true
+                }
+            } else {
+                syncOperationIsCurrent = nil
+            }
             switch await scope.persistence.flushSaveRequired(
                 for: tabID,
                 workspaceID: workspaceID,
                 admissionIsCurrent: admissionIsCurrent,
-                operationIsCurrent: nil
+                operationIsCurrent: syncOperationIsCurrent
             ) {
             case .success:
                 if let operationIsCurrent, !(await operationIsCurrent()) {
@@ -1450,5 +1475,53 @@ extension AgentSessionRuntimeHost {
         else { return }
         session.codexComputerUseArmingRequestID = nil
         w25_refreshSnapshotCache(for: session)
+    }
+
+    /// Runtime-actor delegate for `AgentModeWorkspaceSwitchCleanupProvider`, keeping discarded-session
+    /// MCP teardown off the main actor.
+    final class W25WorkspaceSwitchCleanupDelegate: WorkspaceSwitchSessionProviderDelegate {
+        private weak var host: AgentSessionRuntimeHost?
+        private let approvalStore: ApplyEditsApprovalStore
+
+        init(host: AgentSessionRuntimeHost, approvalStore: ApplyEditsApprovalStore) {
+            self.host = host
+            self.approvalStore = approvalStore
+        }
+
+        func teardownMCPControlForDiscardedSession(
+            _ session: AgentTabSession,
+            cleanupSessionStore: Bool,
+            publishChanges _: Bool,
+            deactivateLiveControlContext: Bool
+        ) async {
+            guard let host else { return }
+            host.codexCoordinator.handleMCPControlReset(
+                for: session,
+                reason: "Codex queued follow-up was cancelled because MCP control was torn down."
+            )
+            let context = AgentSessionComposerSubmitRuntime.detachMCPControlState(for: session) {}
+            if let context {
+                if deactivateLiveControlContext {
+                    await host.scope.mcp.deactivateControlContext(
+                        session: session,
+                        expectedContext: context,
+                        approvalStore: approvalStore,
+                        cleanupRegistration: cleanupSessionStore,
+                        publishChanges: true
+                    )
+                } else if cleanupSessionStore {
+                    await AgentRunSessionStore.cleanup(registration: context.registration)
+                }
+            }
+        }
+
+        func cleanupMCPRunRoutingForDiscardedSession(
+            boundSessionID _: UUID?,
+            liveSession _: AgentTabSession,
+            explicitRunID _: UUID?,
+            reason _: String
+        ) async {
+            // All routes are independent; originating controllers and bootstrap rollback own cleanup receipts.
+        }
     }
 }

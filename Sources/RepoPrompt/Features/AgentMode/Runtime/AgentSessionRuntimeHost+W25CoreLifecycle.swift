@@ -23,78 +23,65 @@ import RepoPromptWorkspaceCore
 extension AgentSessionRuntimeHost {
     // MARK: - Runtime-Actor State Storage Box
 
-    /// Runtime-actor delegate for `AgentModeWorkspaceSwitchCleanupProvider`, keeping discarded-session
-    /// MCP teardown off the main actor.
-    final class W25WorkspaceSwitchCleanupDelegate: WorkspaceSwitchSessionProviderDelegate {
-        private weak var host: AgentSessionRuntimeHost?
-        private let approvalStore: ApplyEditsApprovalStore
+    /// Lock-backed FIFO main-actor presentation dispatcher with zero immortal background task
+    /// and synchronous main-actor drain support for refresh flushes.
+    final class W25MainPresentationDispatcher: Sendable {
+        typealias Action = @MainActor @Sendable () -> Void
 
-        init(host: AgentSessionRuntimeHost, approvalStore: ApplyEditsApprovalStore) {
-            self.host = host
-            self.approvalStore = approvalStore
+        private struct State {
+            var queue: [Action] = []
+            var isDrainScheduled = false
         }
 
-        func teardownMCPControlForDiscardedSession(
-            _ session: AgentTabSession,
-            cleanupSessionStore: Bool,
-            publishChanges _: Bool,
-            deactivateLiveControlContext: Bool
-        ) async {
-            guard let host else { return }
-            host.codexCoordinator.handleMCPControlReset(
-                for: session,
-                reason: "Codex queued follow-up was cancelled because MCP control was torn down."
-            )
-            let context = AgentSessionComposerSubmitRuntime.detachMCPControlState(for: session) {}
-            if let context {
-                if deactivateLiveControlContext {
-                    await host.scope.mcp.deactivateControlContext(
-                        session: session,
-                        expectedContext: context,
-                        approvalStore: approvalStore,
-                        cleanupRegistration: cleanupSessionStore,
-                        publishChanges: true
-                    )
-                } else if cleanupSessionStore {
-                    await AgentRunSessionStore.cleanup(registration: context.registration)
+        private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+        nonisolated init() {}
+
+        nonisolated func enqueue(_ action: @escaping Action) {
+            let shouldSchedule = state.withLock { state -> Bool in
+                state.queue.append(action)
+                guard !state.isDrainScheduled else { return false }
+                state.isDrainScheduled = true
+                return true
+            }
+            if shouldSchedule {
+                Task { [self] in
+                    await drain()
                 }
             }
         }
 
-        func cleanupMCPRunRoutingForDiscardedSession(
-            boundSessionID _: UUID?,
-            liveSession _: AgentTabSession,
-            explicitRunID _: UUID?,
-            reason _: String
-        ) async {
-            // All routes are independent; originating controllers and bootstrap rollback own cleanup receipts.
-        }
-    }
-
-    /// Per-host auxiliary state owned exclusively on the runtime actor (avoids adding stored
-    /// properties to `AgentSessionRuntimeHost.swift`).
-    final class W25MainPresentationDispatcher: Sendable {
-        private let continuation: AsyncStream<@MainActor @Sendable () -> Void>.Continuation
-        private let task: Task<Void, Never>
-
-        nonisolated init() {
-            let (stream, continuation) = AsyncStream<@MainActor @Sendable () -> Void>.makeStream(bufferingPolicy: .unbounded)
-            self.continuation = continuation
-            task = Task { @MainActor in
-                for await action in stream {
+        @MainActor
+        func drain() {
+            while true {
+                let batch = state.withLock { state -> [Action] in
+                    if state.queue.isEmpty {
+                        state.isDrainScheduled = false
+                        return []
+                    }
+                    let items = state.queue
+                    state.queue.removeAll(keepingCapacity: true)
+                    return items
+                }
+                guard !batch.isEmpty else { return }
+                for action in batch {
                     action()
                 }
             }
         }
 
-        nonisolated func enqueue(_ action: @escaping @MainActor @Sendable () -> Void) {
-            continuation.yield(action)
+        func flush() async {
+            await drain()
         }
+    }
 
-        deinit {
-            continuation.finish()
-            task.cancel()
-        }
+    nonisolated var w25PresentationDispatcher: W25MainPresentationDispatcher {
+        w25SnapshotCache.withLock(\.presentationDispatcher)
+    }
+
+    @MainActor
+    func w25_drainPendingPresentationCallbacks() {
+        w25PresentationDispatcher.drain()
     }
 
     @AgentSessionActor
@@ -105,7 +92,6 @@ extension AgentSessionRuntimeHost {
         var skillCatalog: AgentSkillCatalog?
         var lifecycleAuthority = AgentSessionLifecycleAuthority()
         var presentationCallbacks: W25HostPresentationCallbacks?
-        let presentationDispatcher = W25MainPresentationDispatcher()
         var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
         var workspaceSwitchDelegate: W25WorkspaceSwitchCleanupDelegate?
         var writerRunStateCancellable: AnyCancellable?
@@ -118,31 +104,21 @@ extension AgentSessionRuntimeHost {
 
     @AgentSessionActor
     private enum W25RuntimeHostAuxRegistry {
-        private final class WeakBox {
-            weak var host: AgentSessionRuntimeHost?
-            let state: W25RuntimeHostAuxState
-
-            init(host: AgentSessionRuntimeHost, state: W25RuntimeHostAuxState) {
-                self.host = host
-                self.state = state
-            }
-        }
-
-        private static var boxes: [ObjectIdentifier: WeakBox] = [:]
+        /// Accessed exclusively on `@AgentSessionActor`; weak keys release auxiliary state
+        /// (including `W25MainPresentationDispatcher`) automatically when a host deallocates.
+        private nonisolated(unsafe) static let boxes = NSMapTable<AgentSessionRuntimeHost, W25RuntimeHostAuxState>.weakToStrongObjects()
 
         static func state(for host: AgentSessionRuntimeHost) -> W25RuntimeHostAuxState {
-            let key = ObjectIdentifier(host)
-            if let existing = boxes[key], existing.host === host {
-                return existing.state
+            if let existing = boxes.object(forKey: host) {
+                return existing
             }
-            boxes = boxes.filter { $0.value.host != nil }
             let state = W25RuntimeHostAuxState()
-            boxes[key] = WeakBox(host: host, state: state)
+            boxes.setObject(state, forKey: host)
             return state
         }
 
         static func remove(for host: AgentSessionRuntimeHost) {
-            boxes.removeValue(forKey: ObjectIdentifier(host))
+            boxes.removeObject(forKey: host)
         }
     }
 
@@ -273,16 +249,19 @@ extension AgentSessionRuntimeHost {
         tabID: UUID,
         instruction: AgentTabSession.PendingInstruction,
         workspacePaths: [String],
-        startLegacyLaunch: @escaping @Sendable (UUID, String, [AgentFileAttachment], [AgentTaggedFileAttachment], AgentDirectRunStartOptions) async -> Void
+        startLegacyLaunch: @escaping @Sendable (
+            UUID, String, [AgentFileAttachment], [AgentTaggedFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder
+        ) async -> Void
     ) async {
         guard let session = scope.sessions[tabID] else { return }
-        let launch = AgentSessionRunContinuationRuntime.Launch { targetSession, pendingInstruction, _ in
+        let launch = AgentSessionRunContinuationRuntime.Launch { targetSession, pendingInstruction, startOutcome in
             await startLegacyLaunch(
                 targetSession.tabID,
                 pendingInstruction.providerText,
                 pendingInstruction.followUpAttachments,
                 pendingInstruction.followUpTags,
-                pendingInstruction.followUpOptions
+                pendingInstruction.followUpOptions,
+                startOutcome
             )
         }
         await scope.continuation.startFollowUp(session: session, instruction: instruction, launch: launch)
@@ -316,7 +295,9 @@ extension AgentSessionRuntimeHost {
         alreadyBound: AgentPersistentSessionBindingIdentity?,
         targetCurrentSessionID: UUID?,
         targetToken: AgentPersistentBindingTransitionToken,
+        targetMembership: AgentSessionRuntimeStore.MembershipIdentity,
         sourceToken: AgentPersistentBindingTransitionToken?,
+        sourceMembership: AgentSessionRuntimeStore.MembershipIdentity?,
         sourceReadiness: AgentSessionRestorationReadiness?
     ) {
         guard let targetSession = scope.sessions[targetTabID],
@@ -332,6 +313,8 @@ extension AgentSessionRuntimeHost {
                 binding,
                 targetSession.activeAgentSessionID,
                 targetSession.persistentBindingTransitionToken(),
+                targetMembership.identity,
+                nil,
                 nil,
                 nil
             )
@@ -385,7 +368,15 @@ extension AgentSessionRuntimeHost {
             _ = sourceSession.beginPersistentBindingTransition()
             sourceToken = sourceSession.persistentBindingTransitionToken()
         }
-        return (nil, targetCurrentSessionID, targetToken, sourceToken, sourceReadiness)
+        return (
+            nil,
+            targetCurrentSessionID,
+            targetToken,
+            targetMembership.identity,
+            sourceToken,
+            sourceMembership?.identity,
+            sourceReadiness
+        )
     }
 
     func w25_hasSynchronousOwnership(tabID: UUID) async -> Bool {
@@ -401,20 +392,25 @@ extension AgentSessionRuntimeHost {
         targetTransitionGeneration: UInt64,
         sourceTabID: UUID?,
         sourceToken: AgentPersistentBindingTransitionToken?,
+        sourceMembership: AgentSessionRuntimeStore.MembershipIdentity?,
         sourceReadiness: AgentSessionRestorationReadiness?,
         sourceWorkspaceBindingMatches: Bool
     ) async {
         scope.sessions[targetTabID]?.finishPersistentBindingTransition(generation: targetTransitionGeneration)
         if let sourceTabID, let sourceToken, let sourceSession = scope.sessions[sourceTabID] {
             sourceSession.finishPersistentBindingTransition(generation: sourceToken.transitionGeneration)
-            if let sourceReadiness, sourceReadiness.isAuthoritative,
+            let membershipCurrent = sourceMembership.map { scope.holds($0, for: sourceSession) } ?? true
+            if membershipCurrent,
+               let sourceReadiness, sourceReadiness.isAuthoritative,
                sourceToken.matches(sourceSession),
                sourceSession.restorationReadiness == .unbound,
                sourceWorkspaceBindingMatches
             {
-                if case let .authoritative(_, reason) = sourceReadiness {
-                    sourceSession.recordRestorationAuthoritative(reason)
-                }
+                await w25RestoreReadinessAfterRefusedTransition(
+                    sourceReadiness,
+                    session: sourceSession,
+                    expectedTransition: sourceToken
+                )
             }
         }
     }
@@ -648,7 +644,7 @@ extension AgentSessionRuntimeHost {
             activeRunID: session.runID,
             activeRunAttemptID: session.activeRunAttemptID,
             latestUserSequenceIndex: session.items.last(where: { $0.kind == .user })?.sequenceIndex,
-            reconnectCandidateEnabled: {
+            reconnectCandidate: {
                 guard let workspaceID = workspaceActivation?.key.owner.workspaceID
                     ?? session.persistentSessionBindingIdentity?.workspaceID
                     ?? w25Aux.workspaceInputs.activeWorkspaceID,
@@ -658,10 +654,18 @@ extension AgentSessionRuntimeHost {
                     tabID: session.tabID,
                     sessionID: sessionID,
                     workspaceID: workspaceID
-                )?.isEnabled
+                )
             }(),
             isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
             composerSubmissionToken: session.composerSubmissionToken,
+            writerIdentity: {
+                guard let sessionID = session.activeAgentSessionID,
+                      case let .unique(writer) = scope.store.resolveWriter(sessionID: sessionID),
+                      writer.scope === scope,
+                      writer.session === session
+                else { return nil }
+                return writer.identity
+            }(),
             admittedRestoredWriterIdentity: {
                 guard let sessionID = session.activeAgentSessionID,
                       case let .unique(writer) = scope.store.resolveWriter(sessionID: sessionID),
@@ -717,6 +721,14 @@ extension AgentSessionRuntimeHost {
         let sessionSnapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let instructions = scope.linkExecution?.providerSwitchInstructionStrings(session, destination: session.selectedAgent) ?? []
         let provenance = scope.linkExecution?.providerSwitchInstructionStrings(session, destination: session.selectedAgent, includeOwedContent: false) ?? []
+        let (ownerProbe, previewTarget) = w25SnapshotCache.withLock {
+            ($0.providerSwitchExactOwnerProbe, $0.openProviderSwitchPreviewTarget)
+        }
+        let isExactOwner = hasPendingDelivery && (ownerProbe?(session) == true)
+        let previewDestination = previewTarget?.tabID == session.tabID ? previewTarget?.destination : nil
+        let instructionsForPreview = previewDestination.flatMap { dest in
+            scope.linkExecution?.providerSwitchInstructionStrings(session, destination: dest)
+        }
         return W25ProviderSwitchTabCache(
             tabID: session.tabID,
             sessionObjectID: ObjectIdentifier(session),
@@ -728,9 +740,14 @@ extension AgentSessionRuntimeHost {
             bannerActionTarget: scope.handoff.captureProviderSwitchBannerActionTarget(forTabID: session.tabID, expectedSession: session),
             defaultTransitionAdmission: scope.handoff.providerSwitchTransitionAdmission(session, ownsComposerClaim: false, resolvingHandoff: nil),
             resolvingTransitionAdmission: scope.handoff.providerSwitchTransitionAdmission(session, ownsComposerClaim: false, resolvingHandoff: session.pendingHandoff),
+            defaultTransitionAdmissionOwningClaim: scope.handoff.providerSwitchTransitionAdmission(session, ownsComposerClaim: true, resolvingHandoff: nil),
+            resolvingTransitionAdmissionOwningClaim: scope.handoff.providerSwitchTransitionAdmission(session, ownsComposerClaim: true, resolvingHandoff: session.pendingHandoff),
+            isExactProviderSwitchOwner: isExactOwner,
             sessionSnapshot: sessionSnapshot,
             instructionsForCurrentAgent: instructions,
             provenanceForCurrentAgent: provenance,
+            instructionsForPreviewDestination: instructionsForPreview,
+            previewDestinationForInstructions: previewDestination,
             stopFence: AgentRunStartStopFence(session: session),
             sourceItemsRevision: session.sourceItemsRevision,
             draftMutationGeneration: session.draftMutationGeneration
@@ -999,6 +1016,7 @@ extension AgentSessionRuntimeHost {
             scope.noteDirectoryStateChanged(for: session)
         }
         scope.drafts.takeUnsentText(for: session)
+        scope.installedInteractions?.ensureApprovalSync(for: session)
         w25_refreshSnapshotCache(for: session)
         return w25_makeTabSessionSnapshot(session)
     }
@@ -1136,7 +1154,7 @@ extension AgentSessionRuntimeHost {
             if useBootstrapPlaceholderLinks {
                 let runtime = scope.makeLinkExecution(routeID: windowID, commands: .init(
                     isAvailable: { false },
-                    modelAvailability: { [weak aux] in aux?.workspaceInputs.agentAvailability },
+                    modelAvailability: { [weak aux] in aux?.workspaceInputs.liveAgentAvailability },
                     workspaceID: { _ in nil },
                     input: providerInput,
                     workspacePaths: { [] },
@@ -1159,7 +1177,7 @@ extension AgentSessionRuntimeHost {
             } else {
                 let runtime = scope.makeLinkExecution(routeID: windowID, commands: .init(
                     isAvailable: { [weak self] in self != nil },
-                    modelAvailability: { [weak aux] in aux?.workspaceInputs.agentAvailability },
+                    modelAvailability: { [weak aux] in aux?.workspaceInputs.liveAgentAvailability },
                     workspaceID: { [weak self, weak aux] session in
                         guard let self, scope.sessions[session.tabID] === session else { return nil }
                         return aux?.workspaceInputs.activeWorkspaceID
@@ -1291,12 +1309,14 @@ extension AgentSessionRuntimeHost {
         let aux = w25Aux
         let runtime = scope.worktrees
         runtime.captureResources = { [weak aux] command in
-            guard let aux,
-                  aux.workspaceInputs.activeWorkspaceID == command.identity.workspaceID
-            else { return nil }
+            guard let aux else { return nil }
+            let liveCarrier = aux.workspaceInputs.liveCarrierSnapshotProvider?()
+            let activeWorkspaceID = liveCarrier?.activeWorkspaceID ?? aux.workspaceInputs.activeWorkspaceID
+            guard activeWorkspaceID == command.identity.workspaceID else { return nil }
+            let liveActiveWorkspace = liveCarrier?.workspaces.first { $0.id == activeWorkspaceID }
             let store = aux.workspaceInputs.workspaceFileContextStore
-            let paths = aux.workspaceInputs.declaredRepoPaths
-            let storageDirectory = aux.workspaceInputs.storageDirectory
+            let paths = liveActiveWorkspace?.repoPaths ?? aux.workspaceInputs.declaredRepoPaths
+            let storageDirectory = liveActiveWorkspace?.customStoragePath ?? aux.workspaceInputs.storageDirectory
             let fallback = aux.workspaceInputs.fallbackWorkspacePath
             return .init(
                 store: store,
@@ -1304,15 +1324,22 @@ extension AgentSessionRuntimeHost {
                 declaredRepoPaths: paths,
                 storageDirectory: storageDirectory,
                 awaitRootReadiness: { [weak aux] in
-                    guard aux?.workspaceInputs.activeWorkspaceID == command.identity.workspaceID else {
+                    let currentID = aux?.workspaceInputs.liveCarrierSnapshotProvider?()?.activeWorkspaceID
+                        ?? aux?.workspaceInputs.activeWorkspaceID
+                    guard currentID == command.identity.workspaceID else {
                         throw AgentSessionWorktreeRuntime.TransitionError.stale
                     }
                 },
                 isCurrent: { [weak aux] in
                     guard let aux else { return false }
-                    return aux.workspaceInputs.activeWorkspaceID == command.identity.workspaceID
-                        && aux.workspaceInputs.declaredRepoPaths == paths
-                        && aux.workspaceInputs.storageDirectory == storageDirectory
+                    let currentCarrier = aux.workspaceInputs.liveCarrierSnapshotProvider?()
+                    let currentID = currentCarrier?.activeWorkspaceID ?? aux.workspaceInputs.activeWorkspaceID
+                    let currentWorkspace = currentCarrier?.workspaces.first { $0.id == currentID }
+                    let currentPaths = currentWorkspace?.repoPaths ?? aux.workspaceInputs.declaredRepoPaths
+                    let currentStorage = currentWorkspace?.customStoragePath ?? aux.workspaceInputs.storageDirectory
+                    return currentID == command.identity.workspaceID
+                        && currentPaths == paths
+                        && currentStorage == storageDirectory
                         && aux.workspaceInputs.workspaceFileContextStore === store
                         && aux.workspaceInputs.fallbackWorkspacePath == fallback
                 }
@@ -1561,7 +1588,7 @@ extension AgentSessionRuntimeHost {
             sessionTitle: { [weak aux] session in
                 AgentSessionRestoreSupport.normalizedSessionTitle(aux?.workspaceInputs.tabNamesByID[session.tabID])
             },
-            prepareLaunch: { nil },
+            prepareLaunch: { [weak self] in self?.w25_makeLegacyFollowUpLaunch() },
             perfRecorder: perfRecorder
         )
         #if DEBUG
@@ -1849,6 +1876,9 @@ extension AgentSessionRuntimeHost {
         scope.removeDetachedNotificationSink()
         w25Aux.writerRunStateCancellable = nil
         w25Aux.oracleAvailabilityCancellable = nil
+        w25Aux.presentationCallbacks = nil
+        w25Aux.childRunSubscriptions.removeAll()
+        w25Aux.draftAttachmentIntakeHolds.removeAll()
     }
 
     func w25_prepareSessionForWindowClose(

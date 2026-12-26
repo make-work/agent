@@ -976,8 +976,8 @@
                 return session.appendAssistantText(" BASH_AND_ERROR_TAIL", at: tailIndex)
             }
             XCTAssertTrue(appended)
-            vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
-            vm.updateBindingsFromSession(session)
+            await vm.refreshDerivedTranscriptStateAsync(for: session, reason: .liveMutation, publishActivePresentation: false)
+            await vm.updateBindingsFromSessionAsync(session)
             try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
                 let current = fixture.store.snapshot
                 let live = current.activeBashLiveExecutionByItemID[bashID]?.executionKey
@@ -1052,8 +1052,8 @@
                 return true
             }
             guard mutated else { return }
-            vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
-            vm.updateBindingsFromSession(session)
+            await vm.refreshDerivedTranscriptStateAsync(for: session, reason: .liveMutation, publishActivePresentation: false)
+            await vm.updateBindingsFromSessionAsync(session)
         }
 
         /// Derive coherent variants from one production-built presentation, preserving every block identity.

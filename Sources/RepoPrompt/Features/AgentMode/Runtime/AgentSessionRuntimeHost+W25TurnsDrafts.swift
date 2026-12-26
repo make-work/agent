@@ -385,6 +385,47 @@ extension AgentSessionRuntimeHost {
         return true
     }
 
+    nonisolated func w25EnqueueDraftOp(
+        _ op: @escaping @AgentSessionActor @Sendable (AgentSessionRuntimeHost) -> Void
+    ) {
+        let shouldSchedule = w25SnapshotCache.withLockUnchecked { cache -> Bool in
+            cache.pendingDraftOps.append(op)
+            guard !cache.isDraftDrainScheduled else { return false }
+            cache.isDraftDrainScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            Task { @AgentSessionActor [weak self] in
+                self?.w25DrainPendingDraftOps()
+            }
+        }
+    }
+
+    func w25DrainPendingDraftOps() {
+        while true {
+            let batch = w25SnapshotCache.withLockUnchecked { cache -> [@AgentSessionActor @Sendable (AgentSessionRuntimeHost) -> Void] in
+                if cache.pendingDraftOps.isEmpty {
+                    cache.isDraftDrainScheduled = false
+                    return []
+                }
+                let ops = cache.pendingDraftOps
+                cache.pendingDraftOps.removeAll(keepingCapacity: true)
+                return ops
+            }
+            guard !batch.isEmpty else { return }
+            for op in batch {
+                op(self)
+            }
+        }
+    }
+
+    func w25RefreshTabSnapshot(for tabID: UUID, session: AgentTabSession? = nil) -> W25TabSessionSnapshot? {
+        w25DrainPendingDraftOps()
+        guard let liveSession = session ?? scope.sessions[tabID] else { return nil }
+        w25_refreshSnapshotCache(for: liveSession)
+        return w25_cachedTabSnapshot(for: liveSession.tabID)
+    }
+
     func w25StoreDraftText(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64, publish: @Sendable (UUID, String) -> Void) {
         let outcome = scope.drafts.performStoreDraft(tabID: tabID, text: text, acknowledgingThrough: sequence)
         w25ClearOptimisticDraftText(ifMatching: text, for: tabID)

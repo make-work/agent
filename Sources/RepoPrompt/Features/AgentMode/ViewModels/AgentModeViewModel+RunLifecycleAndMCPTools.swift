@@ -158,7 +158,8 @@ extension AgentModeViewModel {
                 await self?.prepareSessionForRunStart(tabID: tabID, session: session)
             },
             availabilityFailure: { agent in
-                AgentModelCatalog.isAgentAvailable(agent, availability: availability)
+                if let message = agent.switchedOffMessage { return message }
+                return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
                     ? nil : (unavailableMessages[agent] ?? "\(agent.displayName) is unavailable.")
             },
             bindSession: { [weak self] session in
@@ -462,7 +463,7 @@ extension AgentModeViewModel {
         if hasDetachedClosingPresentation { return "presentation_closed" }
         let liveHasLinkedSession = hasLinkedAgentSession(for: target.tabID)
         let liveSourceAgentSessionID = composerSourceAgentSessionID(tabID: target.tabID, session: session)
-        let snapshot = runtimeHost.w25_cachedTabSnapshot(for: session?.tabID ?? target.tabID)
+        let snapshot = w25_liveTabSnapshot(for: session?.tabID ?? target.tabID, session: session)
         let liveRunState = snapshot?.runState ?? .idle
         let liveRunID = snapshot?.activeRunID
         let liveRunAttemptID = snapshot?.activeRunAttemptID
@@ -1054,11 +1055,12 @@ extension AgentModeViewModel {
 }
 
 extension AgentModeViewModel {
-    func closeOracleBackgroundWindowAdmission() {
+    @discardableResult
+    func closeOracleBackgroundWindowAdmission() -> Task<Void, Never> {
         let host = runtimeHost
         let approvalStore = applyEditsApprovalStore
-        Task {
-            await host.w25_closeOracleBackgroundWindowAdmission(approvalStore: approvalStore)
+        return Task { @AgentSessionActor in
+            host.w25_closeOracleBackgroundWindowAdmission(approvalStore: approvalStore)
         }
     }
 

@@ -30,8 +30,14 @@ extension WindowStatesManager {
     }
 
     private func agentSessionLinkMainActorLiveChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
+        let liveWindows = allWindows.filter { !$0.isClosing }
+        let liveWindowScopeIDs = Set(liveWindows.map {
+            $0.agentModeViewModel.w25_runtimeScopeID ?? $0.agentModeViewModel.runtimeHost.scope.id
+        })
         let directoryRecords = agentRuntimeStore.directory.snapshot.entriesByKey.values.compactMap { entry -> AgentSessionLaneChildRetirementRecord? in
-            guard let sessionID = entry.sessionID else { return nil }
+            guard !liveWindowScopeIDs.contains(entry.scopeID),
+                  let sessionID = entry.sessionID
+            else { return nil }
             let blocks = entry.runState.isActive || entry.isRetiring || entry.hasPendingInteraction
             return AgentSessionLaneChildRetirementRecord(
                 sessionID: sessionID,
@@ -40,7 +46,7 @@ extension WindowStatesManager {
                 source: entry.hasLoadedPersistedState ? .hydratedSession : .unhydratedSession
             )
         }
-        let localRecords = allWindows.filter { !$0.isClosing }.flatMap {
+        let localRecords = liveWindows.flatMap {
             $0.agentModeViewModel.agentSessionLinkChildRetirementRecords()
         }
         return directoryRecords + localRecords
