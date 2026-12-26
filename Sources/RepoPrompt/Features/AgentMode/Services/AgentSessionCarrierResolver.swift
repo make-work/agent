@@ -683,9 +683,10 @@ enum AgentSessionCarrierResolver {
     /// hops, and evidence judged after that looks outdated although nothing about the chat changed.
     static func judge(
         windows: [WindowState], sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil, includeRuntimeOwners: Bool = true
-    ) -> (agrees: Bool, presenter: RuntimeOwner?) {
+    ) -> (census: Snapshot, agrees: Bool, presenter: RuntimeOwner?) {
         let census = capture(windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: includeRuntimeOwners)
         return (
+            census,
             census.agrees(sessionID: sessionID, workspaceID: workspaceID),
             census.presenter(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID)
         )

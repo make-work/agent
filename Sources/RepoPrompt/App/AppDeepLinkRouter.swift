@@ -526,7 +526,7 @@ final class AppDeepLinkRouter {
         }
         func carriers(
             tabID: UUID? = nil, includeWriters: Bool = true
-        ) async -> (agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
+        ) async -> (census: AgentSessionCarrierResolver.Snapshot, agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
             await AgentSessionCarrierResolver.judge(
                 windows: windowStatesManager.allWindows.filter { !$0.isClosing },
                 sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters
@@ -1559,13 +1559,11 @@ final class AppDeepLinkRouter {
         }
 
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let census = await AgentSessionCarrierResolver.capture(
-            windows: liveWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: true
+        let evidence = await AgentSessionCarrierResolver.judge(
+            windows: liveWindows, sessionID: sessionID, workspaceID: workspaceID
         )
 
-        if let presenter = await census.presenter(sessionID: sessionID, workspaceID: workspaceID) {
+        if let presenter = evidence.presenter {
             // Writer lives in a different scene or tab: this hit is stale and must not reveal anything.
             guard presenter.location.window === targetWindow,
                   presenter.location.window.sceneID == sceneID,
@@ -1587,17 +1585,15 @@ final class AppDeepLinkRouter {
         }
 
         // Empty live presenter: verify uncontested open binding + writer absence or own unhydrated runtime.
-        let physical = await AgentSessionCarrierResolver.capture(
-            windows: liveWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: false
+        let physical = await AgentSessionCarrierResolver.judge(
+            windows: liveWindows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
         )
-        guard await physical.agrees(sessionID: sessionID, workspaceID: workspaceID),
-              !physical.replicatedSessionIDs.contains(sessionID),
-              physical.rows.count == 1,
-              physical.rows[0].window === targetWindow,
-              physical.rows[0].tab.id == tabID,
-              physical.rows[0].stashedTabID == nil
+        guard physical.agrees,
+              !physical.census.replicatedSessionIDs.contains(sessionID),
+              physical.census.rows.count == 1,
+              physical.census.rows[0].window === targetWindow,
+              physical.census.rows[0].tab.id == tabID,
+              physical.census.rows[0].stashedTabID == nil
         else {
             return .ambiguous
         }
@@ -1678,10 +1674,10 @@ final class AppDeepLinkRouter {
         }
 
         let finalWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let finalCensus = await AgentSessionCarrierResolver.capture(
-            windows: finalWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+        let finalEvidence = await AgentSessionCarrierResolver.judge(
+            windows: finalWindows, sessionID: sessionID, workspaceID: workspaceID, tabID: tabID
         )
-        guard let finalPresenter = await finalCensus.presenter(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID),
+        guard let finalPresenter = finalEvidence.presenter,
               finalPresenter.location.window === targetWindow,
               finalPresenter.location.window.sceneID == sceneID
         else { return .unavailable }
@@ -1727,14 +1723,12 @@ final class AppDeepLinkRouter {
         func resolvePresenterCandidates(_ targetSessionID: UUID) async -> [AgentSessionLinkEndpointCandidate] {
             guard await isBindingCurrent(targetSessionID) else { return [] }
             let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-            let snapshot = await AgentSessionCarrierResolver.capture(
-                windows: liveWindows, sessionIDs: [targetSessionID], includeRuntimeOwners: true
+            let evidence = await AgentSessionCarrierResolver.judge(
+                windows: liveWindows, sessionID: targetSessionID, workspaceID: workspaceID, tabID: tabID
             )
-            guard let presenter = await snapshot.presenter(
-                sessionID: targetSessionID, workspaceID: workspaceID, tabID: tabID
-            ),
-                presenter.location.window === targetWindow,
-                presenter.location.window.sceneID == sceneID
+            guard let presenter = evidence.presenter,
+                  presenter.location.window === targetWindow,
+                  presenter.location.window.sceneID == sceneID
             else { return [] }
             if let liveSnapshot = await targetWindow.agentModeViewModel.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
                 targetWindow.agentModeViewModel.w25_applyTabSessionSnapshot(liveSnapshot)
@@ -1914,17 +1908,15 @@ final class AppDeepLinkRouter {
 
         // Check physical placement separately from writer readiness during hydration.
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let physical = await AgentSessionCarrierResolver.capture(
-            windows: liveWindows,
-            sessionIDs: [sessionID],
-            includeRuntimeOwners: false
+        let physical = await AgentSessionCarrierResolver.judge(
+            windows: liveWindows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
         )
-        guard await physical.agrees(sessionID: sessionID, workspaceID: workspaceID),
-              !physical.replicatedSessionIDs.contains(sessionID),
-              physical.rows.count == 1,
-              physical.rows[0].window === targetWindow,
-              physical.rows[0].tab.id == tabID,
-              physical.rows[0].stashedTabID == nil
+        guard physical.agrees,
+              !physical.census.replicatedSessionIDs.contains(sessionID),
+              physical.census.rows.count == 1,
+              physical.census.rows[0].window === targetWindow,
+              physical.census.rows[0].tab.id == tabID,
+              physical.census.rows[0].stashedTabID == nil
         else { return false }
 
         return await windowStatesManager.agentRuntimeStore.w25EvaluateSpotlightHydrationCurrent(
