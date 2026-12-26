@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import MCP
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -1125,7 +1126,13 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
 
     let runID: UUID
     let tabID: UUID
-    private(set) var policyID: UUID?
+    private nonisolated let policyIDLock: OSAllocatedUnfairLock<UUID?>
+    /// The session actor reads this while it looks up the run.
+    private(set) nonisolated var policyID: UUID? {
+        get { policyIDLock.withLock { $0 } }
+        set { policyIDLock.withLock { $0 = newValue } }
+    }
+
     let allowQuestions: Bool
     let questionTimeoutSeconds: TimeInterval
     private let viewModelBox: WeakViewModelBox
@@ -1144,7 +1151,7 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
     ) {
         self.runID = runID
         self.tabID = tabID
-        self.policyID = policyID
+        policyIDLock = OSAllocatedUnfairLock(initialState: policyID)
         self.allowQuestions = allowQuestions
         self.questionTimeoutSeconds = questionTimeoutSeconds
         viewModelBox = WeakViewModelBox(viewModel)
