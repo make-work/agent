@@ -5,24 +5,27 @@ import RepoPromptAgentRuntime
 /// the session in the order they were made.
 @MainActor
 final class AgentAskUserEdits {
-    private let show: @MainActor (AgentAskUserPendingState) -> Void
+    typealias Show = @MainActor (AgentAskUserPendingState) -> Void
+    typealias Send = @MainActor () async -> AgentAskUserPendingState?
+
+    private let show: Show
     private var untaken: AgentAskUserPendingState?
     private var lastSend: Task<Void, Never>?
     private var sendCount = 0
 
-    init(show: @escaping @MainActor (AgentAskUserPendingState) -> Void) {
+    init(show: @escaping Show) {
         self.show = show
     }
 
     /// `send` returns the session's own answers, which replace the edit if the session refused it.
-    func edit(_ edited: AgentAskUserPendingState, send: @escaping @MainActor () async -> AgentAskUserPendingState?) {
+    func edit(_ edited: AgentAskUserPendingState, send: @escaping Send) {
         untaken = edited
         show(edited)
         enqueue(send)
     }
 
     /// `send` returns the session's own answers if the question is still open.
-    func submit(_ send: @escaping @MainActor () async -> AgentAskUserPendingState?) {
+    func submit(_ send: @escaping Send) {
         enqueue(send)
     }
 
@@ -33,7 +36,7 @@ final class AgentAskUserEdits {
         return edited
     }
 
-    private func enqueue(_ send: @escaping @MainActor () async -> AgentAskUserPendingState?) {
+    private func enqueue(_ send: @escaping Send) {
         sendCount += 1
         let number = sendCount
         let previous = lastSend
