@@ -252,7 +252,8 @@ extension AgentModeViewModel {
                 removePendingUIRefresh(for: tabID)
             }
             guard let teardown = await outgoing.w25_teardownLegacyScopeForWorkspaceSwitch(
-                preservesDrafts: preservesDrafts,
+                // A new window is typed into before its first host is there. That text moves with the switch.
+                preservesDrafts: preservesDrafts || destination != nil,
                 currentWorkspaceTabIDs: currentWorkspaceTabIDs,
                 boundSessionIDsByTabID: boundSessionIDsByTabID,
                 approvalStore: applyEditsApprovalStore,
@@ -269,7 +270,7 @@ extension AgentModeViewModel {
                 return
             }
             boundSessionIDsToRelease = teardown.boundSessionIDsToRelease
-            tabDraftText = teardown.retryDraftsByTabID
+            tabDraftText = preservesDrafts ? teardown.retryDraftsByTabID : [:]
             w25_clearSessionMirrorsOnly()
         }
         #if DEBUG

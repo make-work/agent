@@ -2256,11 +2256,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let tabID = try XCTUnwrap(first.activeComposeTabID)
         let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
         let agent = window.agentModeViewModel
+        agent.storeDraftText(for: tabID, "typed before the first host")
         try await activateVisibleLifetimeWorkspace(first, in: window)
         let navigation = AgentModeNavigationController()
         navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
         _ = await agent.ensureSessionReady(tabID: tabID, expectedWorkspaceID: first.id)
         let host = agent.runtimeHost
+        let firstText = await AgentSessionActor.run { host.scope.drafts.text(for: tabID) }
+        XCTAssertEqual(firstText, "typed before the first host")
         await addVisibleLifetimeHostCleanup(host)
         /// What the mounted editor calls.
         func editor() -> AgentComposerActions {
