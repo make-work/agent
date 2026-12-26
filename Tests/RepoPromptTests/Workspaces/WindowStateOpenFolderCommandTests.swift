@@ -2608,6 +2608,30 @@ import XCTest
             XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
         }
 
+        func testInteractiveFolderReuseRefusesOwnerMissingTheRequestedRoot() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let folder = try makeFolder(named: "MissingPresentation")
+            let other = try makeFolder(named: "StillLoaded")
+            let workspace = WorkspaceModel(name: "Shared", repoPaths: [folder.path, other.path])
+            owner.workspaceManager.workspaces.append(workspace)
+            receiver.workspaceManager.workspaces.append(workspace)
+            let opened = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+            XCTAssertTrue(opened.didSwitch)
+            await owner.workspaceFilesViewModel.unloadRootFolderPath(folder.path)
+            let ownerState = owner.workspaceManager.captureFolderOpenActivationState()
+            XCTAssertTrue(ownerState.contains(WorkspaceRootSetKey(paths: [other.path])))
+            XCTAssertFalse(ownerState.contains(WorkspaceRootSetKey(paths: [folder.path])))
+            owner.promptManager.promptText = "unsent draft"
+            let result = await receiver.workspaceManager.activateFolderOpenWorkspace(
+                workspace, expectedRoot: WorkspaceRootSetKey(paths: [folder.path]),
+                activationState: receiver.workspaceManager.captureFolderOpenActivationState(), policy: .interactiveReuse
+            )
+            XCTAssertEqual(result, .blocked("The requested folder is not loaded in the window showing \"Shared\"."))
+            XCTAssertEqual(owner.promptManager.promptText, "unsent draft")
+            XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
+        }
+
         func testLibraryDoesNotReportSuccessForAWindowDepartingWorkspace() async throws {
             let owner = await makeWindow()
             let receiver = await makeWindow()

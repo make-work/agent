@@ -559,12 +559,11 @@ extension WorkspaceManagerViewModel {
         return WorkspaceMenuPolicy.items(in: catalog.selectableWorkspaces, query: query)
     }
 
-    private func revealOtherWindow(showing workspace: WorkspaceModel) -> WindowState? {
+    private func otherWindow(showing workspace: WorkspaceModel) -> WindowState? {
         guard !workspace.isSystemWorkspace,
               let window = windowOpenCoordinator?.findWindowState(showing: workspace.id),
               window.workspaceManager !== self, window.isSettledShowingWorkspace(workspace.id)
         else { return nil }
-        window.focusWindowIfPossible()
         return window
     }
 
@@ -574,7 +573,8 @@ extension WorkspaceManagerViewModel {
         let windows = windowOpenCoordinator
         guard await windows?.beginWorkspaceOpen(workspace.id) != false else { return .cancelled("Workspace opening was cancelled.") }
         defer { windows?.workspaceNavigation.end(workspace.id) }
-        if let owner = revealOtherWindow(showing: workspace) {
+        if let owner = otherWindow(showing: workspace) {
+            owner.focusWindowIfPossible()
             await owner.workspaceManager.recordLibraryOpen(workspaceID: workspace.id)
             return .switched
         }
@@ -828,7 +828,13 @@ extension WorkspaceManagerViewModel {
         let windows = policy == .appCommand ? nil : windowOpenCoordinator
         guard await windows?.beginWorkspaceOpen(workspace.id) != false else { return .cancelled("Folder workspace activation was cancelled.") }
         defer { windows?.workspaceNavigation.end(workspace.id) }
-        if policy != .appCommand, revealOtherWindow(showing: workspace) != nil { return .switched }
+        if policy != .appCommand, let owner = otherWindow(showing: workspace) {
+            guard owner.workspaceManager.captureFolderOpenActivationState().contains(expectedRoot) else {
+                return .blocked("The requested folder is not loaded in the window showing \"\(workspace.name)\".")
+            }
+            owner.focusWindowIfPossible()
+            return .switched
+        }
         let currentState = captureFolderOpenActivationState()
         if currentState.workspaceID == workspace.id {
             // Canonical publication must not erase evidence of stale active roots.
