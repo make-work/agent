@@ -77,6 +77,8 @@ final class CodexNativeSessionController {
     // Controller-scoped: never follows a live settings toggle while requests are outstanding.
     var computerUseRequiresUserReview = false
     var computerUseAutoApprovalRevoked = false
+    /// Taken when the controller is made, because that also settles whether it has Computer Use.
+    let computerUseSwitchOffCount = CodexComputerUseWorkflow.switchOffCount
     var computerUseScopePrepared = false
     var computerUseAcceptedClientPath: String?
     var effectiveComputerUseServerNames: [String] = []
