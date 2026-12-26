@@ -9,8 +9,9 @@ final class AgentQueuedDraftTests: XCTestCase {
     func testRefusedResidentPhotoReturnsOnlyItsCaptionAboveTheMacDraft() async throws {
         let photo = AgentFileAttachment(source: .url("https://example.invalid/photo.jpg"), kind: .image)
         for caption in ["Look at <this> & keep &lt;", "", AgentMCPResidentTaskEnvelope.frame("literal")] {
-            let scope = AgentSessionRuntimeStore().makeScope()
-            let session = AgentTabSession(tabID: UUID())
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+            let scope = store.makeScope()
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             scope.replaceSessions([session.tabID: session])
             let frame = AgentMCPResidentTaskEnvelope.frame(caption)
             let row = AgentChatItem.user(frame, attachments: [photo])
