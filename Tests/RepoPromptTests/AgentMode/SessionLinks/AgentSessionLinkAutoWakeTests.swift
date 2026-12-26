@@ -2269,6 +2269,27 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         func editor() -> AgentComposerActions {
             .make(vm: agent, subject: .currentTab, composerUI: agent.ui.composer, windowID: window.windowID)
         }
+        // A file chosen before the new host arrives must follow the session resolved after adoption.
+        let preparing = TestReleaseFence(name: "pick a tag while preparing the second workspace")
+        agent.test_afterPreparingWorkspaceHost = { _ in await preparing.enterAndWait() }
+        defer { preparing.release() }
+        let switching = Task { @MainActor in try await self.activateVisibleLifetimeWorkspace(second, in: window) }
+        guard await preparing.waitUntilEntered() else { return XCTFail("Second workspace did not prepare") }
+        let taggedTab = try XCTUnwrap(second.activeComposeTabID)
+        XCTAssertNil(agent.sessions[taggedTab])
+        agent.addPendingTaggedFile(tabID: taggedTab, relativePath: "note.txt")
+        agent.test_afterPreparingWorkspaceHost = nil
+        preparing.release()
+        try await switching.value
+        let taggedHost = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(taggedHost)
+        try await AsyncTestWait.waitUntil("tag reached the second workspace") {
+            await AgentSessionActor.run {
+                taggedHost.scope.sessions[taggedTab]?.pendingTaggedFileAttachments.map(\.relativePath) == ["note.txt"]
+            }
+        }
+        await AgentSessionActor.run { XCTAssertNil(host.scope.drafts.pendingTabDrafts[taggedTab]) }
+        try await activateVisibleLifetimeWorkspace(first, in: window)
         editor().storeDraft(tabID, "saved", editor().loadDraft(tabID).restorationSequence)
 
         for typed in ["", "typed"] {
