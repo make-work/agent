@@ -3249,6 +3249,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             return predecessor.tabID
         }
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-one"), session: predecessor)
+        viewModel.test_drainPendingPresentationCallbacks()
         XCTAssertTrue(viewModel.tabsWithActiveAgentRun.contains(predecessorTabID))
         viewModel.test_flushPendingUIRefresh()
         await coordinator.test_handleCodexNativeEvent(.tokenUsage(.init(modelContextWindow: 200_000, lastTotalTokens: 1200, totalTotalTokens: 1200)), session: predecessor)
@@ -3262,6 +3263,7 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         await viewModel.test_installLiveSession(replacement)
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-one"), session: predecessor)
         await coordinator.test_handleCodexNativeEvent(.tokenUsage(.init(modelContextWindow: 200_000, lastTotalTokens: 7200, totalTotalTokens: 7200)), session: predecessor)
+        viewModel.test_drainPendingPresentationCallbacks()
         let (finalUsed, predecessorStartedAt, replacementUsed, replacementStartedAt) = await AgentSessionActor.run {
             (predecessor.contextUsageSnapshot?.used, predecessor.activeAgentRunStartedAt, replacement.contextUsageSnapshot?.used, replacement.activeAgentRunStartedAt)
         }
