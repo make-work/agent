@@ -244,8 +244,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
     case providerHandoverNeedsReview = "provider_handover_needs_review"
     case linkRevoked = "link_revoked"
     case persistenceFailed = "persistence_failed"
-    /// The durable write failed *and* its compensating removal could not be durably confirmed, so the
-    /// row may or may not be on disk. The idempotency key is permanently spent.
+    /// Removal could not be confirmed. The row may still be on disk and the key is spent.
     case persistenceIndeterminate = "persistence_indeterminate"
     case shuttingDown = "shutting_down"
     /// Compaction only: no supported native command for this provider.
@@ -387,9 +386,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
         case .persistenceFailed:
             "The message could not be durably saved to the overseen session, so no turn was started."
         case .persistenceIndeterminate:
-            "The overseen session could not be saved and the rollback could not be confirmed, so it is "
-                + "unknown whether the message was recorded. No turn was started and this "
-                + "idempotency_key is spent. Read the session before sending anything again."
+            "The message may still be recorded. This idempotency_key is spent. Check the session before sending again."
         case .shuttingDown:
             "RepoPrompt is shutting down."
         case .workflowUnavailable:
@@ -407,8 +404,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
                 + "it with respond, or leave it for the session's user if it is manual-only. Nothing "
                 + "was delivered."
         case .targetBusy:
-            "The overseen session is between states and cannot take a steer this instant. Nothing "
-                + "was delivered. Wait for a change and try again with the same idempotency_key."
+            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
         case .targetStopped:
             "The queued message was withdrawn because the target was stopped and was not delivered."
         case .steerUnavailable:

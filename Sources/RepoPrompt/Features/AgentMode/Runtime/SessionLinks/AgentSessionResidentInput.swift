@@ -375,16 +375,14 @@ struct AgentSessionResidentInput {
                         case let .idle(.delivered(delivery), _):
                             guard delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted else { return }
                             session.withdrawUnsentRows([delivery.targetItemID], recoveringWith: recovery, checkoutChanged: checkoutChanged)
+                        case .idle(.blocked, .some):
+                            // After append the transaction either restored the draft or retained the uncertain row.
+                            return
                         case .refused, .idle(.blocked, nil):
                             // Stop or retirement may already have taken the head during revalidation.
                             guard session.takeDirectFollowUp(message.id) else { return }
-                            fallthrough
-                        case .idle(.blocked, _):
-                            // Even an unconfirmed save ends before dispatch. It keeps the row if its writer changed meanwhile.
-                            let hadRow = session.withdrawUnsentRows([message.id], recoveringWith: recovery, checkoutChanged: checkoutChanged)
-                            // A new checkout refuses every waiting message. Returning them together keeps their order.
                             let waiting = checkoutChanged ? session.takeDirectFollowUps() : []
-                            session.recoverUndeliveredMessages((hadRow ? [] : [message]) + waiting, with: recovery, checkoutChanged: checkoutChanged)
+                            session.recoverUndeliveredMessages([message] + waiting, with: recovery, checkoutChanged: checkoutChanged)
                         }
                         runtime.scheduleSave(for: session)
                         runtime.requestUIRefresh(tabID: session.tabID, urgent: true)

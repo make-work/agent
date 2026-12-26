@@ -1115,6 +1115,8 @@ extension AgentSessionRuntimeHost {
             switch outcome {
             case let .delivered(delivery) where delivery.deliveryState == .runStarted:
                 return .startedRun
+            case .blocked(.targetBusy):
+                throw MCPError.invalidParams(AgentModeViewModel.mcpResidentBusyError)
             case .blocked(.persistenceFailed):
                 throw MCPError.invalidParams("Client task input was not dispatched because its transcript could not be saved. Check the session in the app before retrying.")
             case let .blocked(failure) where failure == .providerSwitchUnconfirmed

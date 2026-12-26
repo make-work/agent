@@ -451,7 +451,8 @@ extension AgentSessionLinkRuntimeBridge {
                 park(.turnBudgetHold, failure: failure)
             case .turnBudgetUnavailable:
                 clear(.failed(failure))
-            case .workflowUnavailable, .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
+            case .targetBusy, .targetStopped, .workflowUnavailable, .persistenceFailed, .persistenceIndeterminate,
+                 .targetRestoreUnavailable, .targetCreationIncomplete,
                  .providerHandoverDoesNotFit, .providerHandoverNeedsReview, .targetSubscriptionReadOnly:
                 // Terminal for this entry. `persistence_failed` is retryable by the caller, but only
                 // by explicitly queuing again — never by a background loop over failing storage.
@@ -459,8 +460,7 @@ extension AgentSessionLinkRuntimeBridge {
             case .notSupported, .noProviderSession:
                 assertionFailure("A queued send cannot produce a compaction-only outcome.")
                 clear(.failed(failure))
-            case .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
-                 .steerUnavailable, .steerNotAccepted, .steerUnconfirmed:
+            case .managementRevoked, .targetAwaitingInteraction, .steerUnavailable, .steerNotAccepted, .steerUnconfirmed:
                 // Steer-only outcomes: a queued `send` never produces them. Settle rather than loop.
                 clear(.failed(failure))
             case .endpointClaim:
