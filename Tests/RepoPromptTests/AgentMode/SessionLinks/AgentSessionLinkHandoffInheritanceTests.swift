@@ -3533,9 +3533,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
                     let id = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                    var generationRebuildFinished = false
+                    vm.test_providerSwitchGenerationRebuildDidFinish = { generationRebuildFinished = true }
+                    defer { vm.test_providerSwitchGenerationRebuildDidFinish = nil }
                     await vm.generateProviderSwitchHandover(id)
                     try await AsyncTestWait.waitUntil("source generation has a measured preview") {
-                        vm.providerSwitchPreview?.id != id && vm.providerSwitchPreview?.building == false
+                        generationRebuildFinished && vm.providerSwitchPreview?.id != id && vm.providerSwitchPreview?.building == false
                     }
                     let summary = try XCTUnwrap(vm.providerSwitchPreview?.choices.first { $0.mode == .summary })
                     if tools {
