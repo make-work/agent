@@ -1244,6 +1244,44 @@ final class RemoteIrohSecurityTests: XCTestCase {
         await AgentSessionActor.run { session.pendingAskUser = nil }
     }
 
+    func testPollRetriesMissingFinalTranscriptAfterUnloadWithoutAnIndexChange() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 1, chatCount: 1)
+        let gateway = fixture.gateway
+        let window = fixture.windows[0]
+        let agent = window.agentModeViewModel
+        let entry = fixture.entry
+        var workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        workspace.customStoragePath = directory
+        window.workspaceManager.workspaces = [workspace]
+        let saved = AgentSession(
+            id: entry.id, workspaceID: workspace.id, composeTabID: entry.tabID,
+            items: [AgentChatItemPersist(from: .user("Final message"))]
+        )
+        let file = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+        let waiting = directory.appendingPathComponent("waiting")
+        try FileManager.default.moveItem(at: file, to: waiting)
+        await gateway.test_publishLiveStateChanges()
+        let session = fixture.session
+        await AgentSessionActor.run { session.runState = .idle }
+        agent.test_removeSession(tabID: entry.tabID)
+        await agent.w25_sessionMutationTailTask?.value
+        await gateway.test_publishLiveStateChanges()
+        let first = await gateway.test_replayEvents(after: 0)
+        XCTAssertTrue(first.contains { event in
+            guard case let .session(row) = event.payload else { return false }
+            return row.sessionID == entry.id && row.isLive == false && row.transcriptRevision == nil
+        })
+
+        let revision = agent.sessionIndexStore.sessionIndexRevision
+        try FileManager.default.moveItem(at: waiting, to: file)
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(agent.sessionIndexStore.sessionIndexRevision, revision)
+        let retry = await gateway.test_replayEvents(after: first.last?.sequence ?? 0)
+        XCTAssertEqual(retry.filter { $0.type == .transcriptItemsAppended && $0.sessionID == entry.id }.count, 1)
+    }
+
     func testChangeDuringActiveRunIsPublished() async throws {
         let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 4)
         let gateway = fixture.gateway
