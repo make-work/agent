@@ -1,8 +1,8 @@
-name: Compare session creation and discard on Builds 82 and 81
+name: Compare deferred hydration submission on Builds 82 and 81
 
 on:
   push:
-    branches: ['ci/build17-b82-repeat-two']
+    branches: ['ci/build17-b82-repeat-4']
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ env:
 
 jobs:
   repeat:
-    name: Build ${{ matrix.build }} session creation and discard
+    name: Build ${{ matrix.build }} deferred hydration submission
     runs-on: macos-26
     timeout-minutes: 180
     strategy:
@@ -23,8 +23,8 @@ jobs:
       matrix:
         include:
           - build: 82
-            run: 51985126286
-            revision: be4fbe963ef5a489cb9031ed15bdc1ed930a09b5
+            run: 51995229044
+            revision: 0bfedfe6bd240a4bbf9122697d3c8f69ffe339ba
           - build: 81
             run: 51941160398
             revision: 26d606feb9a713a203e3164d40d8fe19c5b5e593
@@ -38,7 +38,7 @@ jobs:
           name: build-minibrain
           run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
-      - name: Run 40 isolated repetitions idle and 40 under CPU load
+      - name: Run 80 isolated repetitions idle and 80 under CPU load
         env:
           BUILD: ${{ matrix.build }}
         run: |
@@ -58,9 +58,7 @@ jobs:
           build = os.environ['BUILD']
           handoff = 'RepoPromptTests.AgentSessionLinkHandoffInheritanceTests/'
           requested = [
-              'RepoPromptTests.SessionAdminInventoryReadTests/testHumanSessionCreationAndExistingSendLeaveRegularPresentationUnchanged',
-              handoff + 'testMalformedSwitchCarrierStillPermitsDirectClaimedDiscardWithoutSourceOrReset',
-              handoff + 'testDirectBannerDiscardPresentsOwnedSaveFailuresWithoutChangingRecoveryPolicy',
+              handoff + 'testDeferredHydrationSubmissionCannotAdoptAReacquiredSameObjectWriter',
           ]
           listing = set(Path('.build/modularization/ci-test-list.txt').read_text().splitlines())
           absent = [test for test in requested if test not in listing]
@@ -126,7 +124,7 @@ jobs:
           summary = [f'Build {build}, {cores} cores'] + [f'Absent from saved build: {test}' for test in absent]
           modes = {}
           for mode in ('idle', 'loaded'):
-              results = [attempt(mode, n) for n in range(1, 41)]
+              results = [attempt(mode, n) for n in range(1, 81)]
               stats = counts([r['seconds'] for r in results], sum(r['passed'] for r in results),
                              sum(bool(r['missing']) for r in results))
               summary.append(f'\n{mode}: {describe(stats)}')
