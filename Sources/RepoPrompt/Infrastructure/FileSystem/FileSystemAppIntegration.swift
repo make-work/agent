@@ -38,11 +38,13 @@ enum FileSystemAppIntegration {
             ignorePolicyResolver: { try IgnoreRulePolicy.resolvingLoadedRoot($0) },
             repositoryRootValidator: { root in
                 guard let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: root) else { return false }
-                return layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL == root
+                return layout.workTreeRoot.path == root.path
+                    || layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL.path == root.path
             },
             repositoryExcludeURL: { root in
                 guard let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: root),
-                      layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL == root
+                      layout.workTreeRoot.path == root.path
+                      || layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL.path == root.path
                 else { throw IgnoreRulePolicyResolutionError.ambiguousGitTopology }
                 return layout.commonDir.appendingPathComponent("info/exclude")
             },

@@ -84,6 +84,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             invalidateLocalInputStructure()
             itemsDidChangeSignal.send(())
             stateChangeSignal.send(())
+            if oldValue.isEmpty != items.isEmpty { syncLiveProjectionMirror() }
             onSourceItemsChanged?(self, .structural)
         }
     }
@@ -221,6 +222,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             // Reconcile stamped peer preview visibility against the current full-tier carriers
             // regardless of hydration order, retention updates, or certificate revocation.
             if !stampedPeerAssistantPositions.isEmpty { reconcileStampedPeerAssistantPositions() }
+            if oldValue.turns.isEmpty != transcript.turns.isEmpty { syncLiveProjectionMirror() }
             localInputCanonicalCommitPending = true
             remoteTranscriptMutationRevision &+= 1
         }
@@ -262,6 +264,14 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let isPreparingInitialWorktree: Bool
         package let isChangingExecutionLocation: Bool
         package let worktreeBindings: [AgentSessionWorktreeBinding]
+        package let isLaneQuiescent: Bool
+        package let blocksProviderOperations: Bool
+        package let hasEmptyIdleExecutionLocation: Bool
+        package let hasSentFirstMessage: Bool
+        package let hasPendingHandoffPayload: Bool
+        package let defersProviderLockUntilSend: Bool
+        package let executionLocationFailure: String?
+        package let pendingInitialStartLocation: AgentInitialStartLocation
         package let autoWakeOnUpdates: Bool
         package let autoWakeTargetSessionIDs: Set<UUID>
         package let routineWakeIntervalEnabled: Bool
@@ -333,6 +343,14 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             isPreparingInitialWorktree: isPreparingInitialWorktree,
             isChangingExecutionLocation: isChangingExecutionLocation,
             worktreeBindings: worktreeBindings,
+            isLaneQuiescent: isLaneQuiescentForRetirement,
+            blocksProviderOperations: subscriptionAccountBinding.blocksProviderOperations,
+            hasEmptyIdleExecutionLocation: hasEmptyIdleExecutionLocation,
+            hasSentFirstMessage: hasSentFirstMessage,
+            hasPendingHandoffPayload: pendingHandoff.payload != nil,
+            defersProviderLockUntilSend: pendingHandoff.defersProviderLockUntilSend,
+            executionLocationFailure: pendingHandoff.executionLocationFailure,
+            pendingInitialStartLocation: composerState.pendingInitialStartLocation,
             autoWakeOnUpdates: oversight.autoWakeOnUpdates,
             autoWakeTargetSessionIDs: oversight.autoWakeTargetSessionIDs,
             routineWakeIntervalEnabled: oversight.routineWakeIntervalEnabled,
@@ -559,6 +577,23 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             && transcript.turns.isEmpty
     }
 
+    package var isLaneQuiescentForRetirement: Bool {
+        let hasPendingInteraction = hasPendingQuestionUI
+            || pendingApproval != nil
+            || hasPendingCodexHookReviewWait
+            || pendingPermissionsRequest != nil
+            || pendingMCPElicitationRequest != nil
+            || pendingApplyEditsReview != nil
+            || pendingUserInputRequest != nil
+            || waitingPrompt != nil
+            || instructionContinuation != nil
+            || pendingWorktreeMergeReview != nil
+        return !runState.isActive && waitingPrompt == nil && !hasPendingInteraction
+            && !isComposerSubmissionInFlight && !mcpFollowUpRunPending && !terminalCommitInProgress
+            && pendingInstructions.isEmpty && pendingACPSteeringInstructions.isEmpty
+            && pendingClaudeSteeringInstructions.isEmpty && oversight.pendingAutoWake == nil
+    }
+
     package func updateRunningStatus(_ text: String?, source: RunningStatusSource?) -> Bool {
         let normalized = text?.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = (normalized?.isEmpty == false) ? normalized : nil
@@ -672,7 +707,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Tracks whether this session already contains a real user turn.
     /// Provider selection may still remain temporarily editable for a handoff destination
     /// until its first destination-side send succeeds.
-    package var hasSentFirstMessage: Bool = false
+    package var hasSentFirstMessage: Bool = false {
+        didSet {
+            if hasSentFirstMessage != oldValue { syncLiveProjectionMirror() }
+        }
+    }
 
     package var deservesProviderVisibleBranchSwitchNote: Bool {
         runState.isActive || providerSessionID != nil || !items.isEmpty || hasSentFirstMessage
@@ -986,6 +1025,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
+        syncLiveProjectionMirror()
         monitorObservationSignal.send(())
         notifyRestorationRecoveryNoticeIfChanged()
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
@@ -1823,6 +1863,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if providerSessionID != oldValue, selectedAgent == .claudeCode {
                 invalidateClaudeWakeUsage(includingWindow: true)
             }
+            if (providerSessionID == nil) != (oldValue == nil) {
+                syncLiveProjectionMirror()
+            }
         }
     }
 
@@ -1860,7 +1903,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     package var providerCleanupHandle: ProviderConversationCleanupHandle?
-    package var subscriptionAccountBinding: AgentSessionSubscriptionBinding = .legacy
+    package var subscriptionAccountBinding: AgentSessionSubscriptionBinding = .legacy {
+        didSet {
+            if subscriptionAccountBinding != oldValue { syncLiveProjectionMirror() }
+        }
+    }
     package var providerTokenUsageByTurn: [AgentTokenUsagePersist] = []
     package var automationTurnAudit: [AgentAutomationTurnAudit] = []
 
@@ -1888,7 +1935,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     // Codex native session identifiers and metadata
-    package var codexConversationID: String?
+    package var codexConversationID: String? {
+        didSet {
+            if (codexConversationID == nil) != (oldValue == nil) { syncLiveProjectionMirror() }
+        }
+    }
     package var codexRolloutPath: String?
     package var codexModel: String?
     package var codexReasoningEffort: String?
@@ -2270,7 +2321,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package private(set) var pendingHandoffRevision: UInt64 = 0
     package var pendingHandoff: AgentPendingHandoffState = .init() {
         didSet {
-            if oldValue != pendingHandoff { pendingHandoffRevision &+= 1 }
+            if oldValue != pendingHandoff {
+                pendingHandoffRevision &+= 1
+                syncLiveProjectionMirror()
+            }
             if oldValue.executionLocationFailure != pendingHandoff.executionLocationFailure
                 || oldValue.providerSwitchDelivery != pendingHandoff.providerSwitchDelivery
                 || oldValue.providerSwitchDispatch != pendingHandoff.providerSwitchDispatch

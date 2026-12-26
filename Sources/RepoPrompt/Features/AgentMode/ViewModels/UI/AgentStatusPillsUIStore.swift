@@ -157,6 +157,7 @@ struct AgentW25RouteTransitionBeginResult {
             previousReadiness: AgentSessionRestorationReadiness?,
             transitionGeneration: UInt64,
             transitionToken: AgentPersistentBindingTransitionToken,
+            membership: AgentSessionRuntimeStore.MembershipIdentity?,
             hasPendingQuestionUI: Bool,
             isCompressedHistoryRevealed: Bool,
             initialPerformanceSnapshot: AgentTranscriptPerformanceSnapshot

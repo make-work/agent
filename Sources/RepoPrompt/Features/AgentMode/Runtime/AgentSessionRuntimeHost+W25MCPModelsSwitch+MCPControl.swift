@@ -1532,6 +1532,8 @@ extension AgentSessionRuntimeHost {
         else { return false }
         AgentSessionComposerSubmitRuntime.retireUnpublishedCreation(creation.session)
         transcriptRestoration.removeTab(tabID)
+        scope.removeSession(tabID: tabID)
+        _ = w25_notifySessionChanged(tabID: tabID)
         return true
     }
 
@@ -1677,7 +1679,11 @@ extension AgentSessionRuntimeHost {
         _ target: AgentModeViewModel.MCPSessionTarget,
         recoveryID: UUID
     ) {
-        scope.mcp.outstandingProvisionalTargets[recoveryID] = target
+        if let state = target.recoveryClaim?.liveState, state == .accepted || state == .complete {
+            scope.mcp.outstandingProvisionalTargets.removeValue(forKey: recoveryID)
+        } else {
+            scope.mcp.outstandingProvisionalTargets[recoveryID] = target
+        }
         w25_syncProvisionalTargetsCache()
     }
 

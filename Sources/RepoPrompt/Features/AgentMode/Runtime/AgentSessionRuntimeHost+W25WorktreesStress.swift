@@ -558,6 +558,12 @@ extension AgentSessionRuntimeHost {
             w25SnapshotCache.withLock { $0.testAfterProviderInputAugmentation = hook }
         }
 
+        nonisolated func w25_setProviderSwitchStartOverrideSync(
+            _ hook: (@AgentSessionActor (AgentTabSession, String, String) async -> Void)?
+        ) {
+            w25SnapshotCache.withLock { $0.testProviderSwitchStart = hook }
+        }
+
         nonisolated func w25_testSetAfterMCPControlRegistrationSync(_ hook: (@Sendable (UUID) async -> Void)?) {
             w25SnapshotCache.withLock { $0.testAfterMCPControlRegistration = hook }
         }
@@ -1038,4 +1044,16 @@ extension AgentSessionRuntimeHost {
             )
         }
     #endif
+
+    nonisolated func w25_setProviderSwitchExactOwnerProbeSync(
+        _ probe: (@AgentSessionActor @Sendable (AgentTabSession) -> Bool)?
+    ) {
+        w25SnapshotCache.withLock { $0.providerSwitchExactOwnerProbe = probe }
+    }
+
+    nonisolated func w25_setOpenProviderSwitchPreviewTargetSync(
+        _ target: (tabID: UUID, destination: AgentProviderKind)?
+    ) {
+        w25SnapshotCache.withLock { $0.openProviderSwitchPreviewTarget = target }
+    }
 }

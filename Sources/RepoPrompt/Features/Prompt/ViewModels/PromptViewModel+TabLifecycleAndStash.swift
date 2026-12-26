@@ -18,10 +18,11 @@ extension PromptViewModel {
         expandCascade: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
+        postPreflightAsyncValidation: (@Sendable () async -> Bool)? = nil,
         validateBeforeRequiredSave: (@MainActor () async -> Bool)? = nil,
         validateOnly: Bool = false,
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
-        detachProjectionOnly: (() -> Bool)? = nil
+        detachProjectionOnly: (@Sendable () async -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
         guard !ids.isEmpty else {
             return ComposeTabMutationReport(noOpReasons: [reason])
@@ -172,6 +173,14 @@ extension PromptViewModel {
                 )
             }
         }
+        if let postPreflightAsyncValidation {
+            guard await postPreflightAsyncValidation() else {
+                return rejection(
+                    .mutationContextChanged,
+                    message: "Authority changed during required persistence."
+                )
+            }
+        }
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed after cascade verification.")
         }
@@ -242,7 +251,7 @@ extension PromptViewModel {
             return rejection(.mutationContextChanged, message: "The workspace changed before tab removal.")
         }
         report.removedComposeTabIDs.formUnion(tabsBeingClosed)
-        if let detachProjectionOnly, !detachProjectionOnly() {
+        if let detachProjectionOnly, await !detachProjectionOnly() {
             report.cleanupIssues.append(contentsOf: tabsBeingClosed.map {
                 ComposeTabPostRemovalIssue(tabID: $0, reason: reason, message: "The tab owner changed during removal.")
             })

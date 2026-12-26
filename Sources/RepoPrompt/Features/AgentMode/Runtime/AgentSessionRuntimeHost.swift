@@ -593,7 +593,7 @@ final class AgentSessionRuntimeHost {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let composition = AgentModeRunComposition(execution: execution, resources: providerResources, workspace: resources.workspace)
-        return .init(
+        var environment = AgentSessionRunStartRuntime.Environment(
             currentWorkspaceID: { resources.context.workspaceID },
             prepareSession: { _ in }, // Already-restored command required by resource construction and every admission.
             availabilityFailure: resources.availabilityFailure,
@@ -608,6 +608,16 @@ final class AgentSessionRuntimeHost {
             initialThreadInput: resources.initialThreadInput,
             composition: { composition }, hostResources: resources
         )
+        #if DEBUG
+            if w25SnapshotCache.withLock({ $0.testProviderSwitchStart }) != nil {
+                environment.test_startOverride = { [weak self] session, augmented, original in
+                    guard let override = self?.w25SnapshotCache.withLock({ $0.testProviderSwitchStart }) else { return false }
+                    await override(session, augmented, original)
+                    return true
+                }
+            }
+        #endif
+        return environment
     }
 
     func makeStartupLaunch(resources: AgentSessionHostStartupResources) throws -> AgentSessionRunContinuationRuntime.Launch {

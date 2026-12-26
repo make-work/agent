@@ -338,11 +338,12 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         try await withWindow { window in
             for isParent in [true, false] {
                 let fullAccess = OSAllocatedUnfairLock(initialState: true)
-                let authorizationEngine = await AgentSessionActor.run {
+                let (scopes, authorizationEngine) = await AgentSessionActor.run {
                     let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
                     scopes.isGlobalAutoApproveEnabled = { fullAccess.withLock { $0 } }
-                    return scopes.authorization
+                    return (scopes, scopes.authorization)
                 }
+                defer { _ = scopes }
                 let authority = try await AgentSessionTargetOperationGuard.requireWorktreeBindingAuthority(
                     targetSessionID: self.targetSessionID,
                     metadata: MCPRequestMetadata(connectionID: nil, clientName: nil, windowID: window.windowID, runPurpose: .agentModeRun),
@@ -382,11 +383,12 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             let fullAccess = OSAllocatedUnfairLock(initialState: true)
             let linkLive = OSAllocatedUnfairLock(initialState: true)
             var acquisitions = 0
-            let authorizationEngine = await AgentSessionActor.run {
+            let (scopes, authorizationEngine) = await AgentSessionActor.run {
                 let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
                 scopes.isGlobalAutoApproveEnabled = { fullAccess.withLock { $0 } }
-                return scopes.authorization
+                return (scopes, scopes.authorization)
             }
+            defer { _ = scopes }
             let authority = try await AgentSessionTargetOperationGuard.requireWorktreeBindingAuthority(
                 targetSessionID: self.targetSessionID,
                 metadata: MCPRequestMetadata(connectionID: nil, clientName: nil, windowID: window.windowID, runPurpose: .agentModeRun),

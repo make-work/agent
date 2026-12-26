@@ -19,9 +19,13 @@ extension AgentModeViewModel {
             return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message)
         }
         if let resolvingHandoff, cache.sessionSnapshot.originalHandoff == resolvingHandoff {
-            return cache.resolvingTransitionAdmission
+            return ownsComposerClaim
+                ? cache.resolvingTransitionAdmissionOwningClaim
+                : cache.resolvingTransitionAdmission
         }
-        return cache.defaultTransitionAdmission
+        return ownsComposerClaim
+            ? cache.defaultTransitionAdmissionOwningClaim
+            : cache.defaultTransitionAdmission
     }
 
     func providerSwitchTransitionBlocker(
@@ -391,24 +395,37 @@ extension AgentModeViewModel {
         let host = runtimeHost
         let workspaceID = workspaceManager?.activeWorkspaceID
         return Task { @MainActor [weak self, weak host] in
+            #if DEBUG
+                if let beforeAction = self?.test_beforeProviderSwitchBannerAction {
+                    await beforeAction()
+                }
+            #endif
             guard let self, let host, runtimeHost === host,
                   workspaceManager?.activeWorkspaceID == workspaceID,
                   await host.w25_matchesProviderSwitchBannerActionTarget(target)
             else { return false }
-            if discard { return await discardProviderSwitchHandover(tabID: target.tabID) }
-            return await openProviderSwitchPreview(agent: target.agent, model: target.model, tabID: target.tabID) != nil
+            if discard {
+                return await discardProviderSwitchHandover(tabID: target.tabID, expectedBannerTarget: target)
+            }
+            return await openProviderSwitchPreview(
+                agent: target.agent,
+                model: target.model,
+                tabID: target.tabID,
+                expectedBannerTarget: target
+            ) != nil
         }
     }
 
     @discardableResult
-    func openProviderSwitchPreview(agent: AgentProviderKind, model: String, tabID: UUID, updated: Bool = false, cursorParameterIntent: ProviderSwitchCursorParameterIntent? = nil, retainingSummary: ProviderSwitchGeneratedSummary? = nil, explicitSelection: AgentProviderHandover.Mode? = nil) async -> UUID? {
+    func openProviderSwitchPreview(agent: AgentProviderKind, model: String, tabID: UUID, updated: Bool = false, cursorParameterIntent: ProviderSwitchCursorParameterIntent? = nil, retainingSummary: ProviderSwitchGeneratedSummary? = nil, explicitSelection: AgentProviderHandover.Mode? = nil, expectedBannerTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget? = nil) async -> UUID? {
         let host = runtimeHost
         guard let opened = await host.w25_providerSwitchOpenSnapshot(
             tabID: tabID,
             destination: agent,
             modelDisplayName: { [weak self] rawModel, kind in
                 self?.inputBarModelDisplayName(rawModel: rawModel, agentKind: kind) ?? rawModel
-            }
+            },
+            expectedBannerTarget: expectedBannerTarget
         ), runtimeHost === host else { return nil }
         providerSwitchBackgroundOutcome = nil
         var preview = makeProviderSwitchPreview(
@@ -492,10 +509,20 @@ extension AgentModeViewModel {
         if !content {
             return metadataMatches
         }
+        let instructionsMatch: Bool = if cache.previewDestinationForInstructions == preview.destination,
+                                         let cachedInstructions = cache.instructionsForPreviewDestination
+        {
+            cachedInstructions == preview.instructions
+        } else if cache.sessionSnapshot.sourceAgent == preview.destination {
+            cache.instructionsForCurrentAgent == preview.instructions
+        } else {
+            true
+        }
         return metadataMatches
             && cache.sourceItemsRevision == preview.sourceRevision
             && cache.draftMutationGeneration == preview.draftRevision
             && providerSwitchComposition(snap, destination: preview.destination) == preview.composition
+            && instructionsMatch
     }
 
     private func providerSwitchPreviewIsCurrentAuthoritative(_ preview: ProviderSwitchPreview, content: Bool = true) async -> Bool {
@@ -550,7 +577,8 @@ extension AgentModeViewModel {
     func providerSwitchDiscardBlocker(_ preview: ProviderSwitchPreview, owningMutationID: UUID? = nil) -> String? {
         guard providerSwitchPreviewIsCurrent(preview, content: false),
               preview.isReview, let session = providerSwitchSession(for: preview),
-              providerSwitchExactOwnerProbe != nil
+              providerSwitchExactOwnerProbe != nil,
+              runtimeHost.w25_cachedProviderSwitchTab(for: preview.tabID)?.isExactProviderSwitchOwner == true
         else { return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message }
         if let mutation = providerSwitchMutation, mutation.id != owningMutationID {
             return AgentSessionLinkSendFailure.targetBusy.message
@@ -800,19 +828,35 @@ extension AgentModeViewModel {
     }
 
     func providerSwitchPreviewDidChange(_ session: TabSession) {
+        Task { [weak self] in
+            await self?.providerSwitchPreviewDidChangeAsync(session)
+        }
+    }
+
+    func providerSwitchPreviewDidChangeAsync(_ session: TabSession) async {
+        await w25_draftWriteTailTask?.value
         guard let preview = providerSwitchPreview,
               ObjectIdentifier(session) == preview.sessionObjectID,
-              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: preview.tabID),
-              snapshot.sessionObjectID == preview.sessionObjectID,
-              snapshot.currentRestorationBindingToken == preview.binding,
-              !preview.building, preview.generationItemID == nil, providerSwitchMutation == nil,
-              !providerSwitchPreviewIsCurrent(preview) else { return }
+              !preview.building, preview.generationItemID == nil, providerSwitchMutation == nil
+        else { return }
+        let host = runtimeHost
+        guard let check = await host.w25_providerSwitchContentSnapshot(preview.hostIdentity) else { return }
+        guard runtimeHost === host,
+              let latest = providerSwitchPreview, latest.id == preview.id,
+              !latest.building, latest.generationItemID == nil, providerSwitchMutation == nil
+        else { return }
+        let isCurrent = workspaceManager?.activeWorkspaceID == latest.workspaceID
+            && check.metadataMatches
+            && check.revisionMatches
+            && providerSwitchComposition(check.snapshot, destination: latest.destination) == latest.composition
+            && check.instructionsMatch
+        guard !isCurrent else { return }
         // Identity loss is not refreshable configuration drift. Keep the original intent blocked.
-        guard providerSwitchPreviewIdentityIsCurrent(preview) else {
+        guard providerSwitchPreviewIdentityIsCurrent(latest) else {
             providerSwitchPreview?.failure = AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
             return
         }
-        queueProviderSwitchPreviewRefresh(preview)
+        queueProviderSwitchPreviewRefresh(latest)
     }
 
     func cancelProviderSwitchPreview() {
@@ -1075,13 +1119,17 @@ extension AgentModeViewModel {
     }
 
     @discardableResult
-    func discardProviderSwitchHandover(tabID: UUID) async -> Bool {
+    func discardProviderSwitchHandover(
+        tabID: UUID,
+        expectedBannerTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget? = nil
+    ) async -> Bool {
         let host = runtimeHost
         guard let opened = await host.w25_providerSwitchOpenSnapshot(
             tabID: tabID,
             destination: nil,
             modelDisplayName: { _, _ in "" },
-            requirePendingDelivery: true
+            requirePendingDelivery: true,
+            expectedBannerTarget: expectedBannerTarget
         ), runtimeHost === host else { return false }
         // Discard needs exact local ownership, not a valid source descriptor or a rendered sheet.
         var preview = makeProviderSwitchPreview(

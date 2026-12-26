@@ -6,6 +6,7 @@ import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import XCTest
 
@@ -2245,7 +2246,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 try await authority.start()
                 runtime = authority
             } else { runtime = nil }
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let window = runtime.map { WindowState(domainRuntime: $0) } ?? WindowState()
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
             let (scopes, ownership) = await AgentSessionActor.run {
                 (DelegationScopeRuntime(persistenceMode: .ephemeral), WorktreeOwnershipStore())
             }
@@ -2414,7 +2418,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         }
 
         func addReplica() async throws -> WindowState {
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let replica = WindowState()
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
             await replica.workspaceManager.awaitInitialized()
             let workspace = try workspace()
             replica.workspaceManager.workspaces = [workspace]

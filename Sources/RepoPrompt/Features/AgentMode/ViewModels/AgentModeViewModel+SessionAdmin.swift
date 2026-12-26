@@ -87,7 +87,7 @@ extension AgentModeViewModel {
     }
 
     func renameSession(tabID: UUID, to newName: String) {
-        guard runtimeHost.w25_cachedTabSnapshot(for: tabID)?.blocksProviderOperations != true else { return }
+        guard w25_liveTabSnapshot(for: tabID)?.blocksProviderOperations != true else { return }
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
@@ -100,7 +100,9 @@ extension AgentModeViewModel {
             applyLocalSessionIndexUpsert(entry)
         }
         let host = runtimeHost
-        Task { @MainActor [weak self, weak host] in
+        let prior = w25_renamePersistenceTasksByTabID[tabID]
+        let task = Task { @MainActor [weak self, weak host] in
+            await prior?.value
             guard let self, let host, runtimeHost === host else { return }
             if await host.w25IsSessionBlockingProviderOperationsSync(tabID: tabID) { return }
             if let session = await host.w25UnboundLiveSessionSync(tabID: tabID) {
@@ -112,6 +114,7 @@ extension AgentModeViewModel {
             }
             await saveRenamedSessionAsync(sessionID, tabID: tabID, name: validatedName, source: "renameSession", host: host)
         }
+        w25_renamePersistenceTasksByTabID[tabID] = task
     }
 
     /// Every chat rename ends here, after its tab has the new name. While a chat is open anywhere,
@@ -122,11 +125,23 @@ extension AgentModeViewModel {
             applyLocalSessionIndexUpsert(entry)
         }
         let host = runtimeHost
-        Task { @MainActor [weak self, weak host] in
+        let prior = w25_renamePersistenceTasksByTabID[tabID]
+        let task = Task { @MainActor [weak self, weak host] in
+            await prior?.value
             guard let self, let host else { return }
             await saveRenamedSessionAsync(sessionID, tabID: tabID, name: name, source: source, host: host)
         }
+        w25_renamePersistenceTasksByTabID[tabID] = task
     }
+
+    #if DEBUG
+        func test_waitForPendingRenames() async {
+            let pending = Array(w25_renamePersistenceTasksByTabID.values)
+            for task in pending {
+                await task.value
+            }
+        }
+    #endif
 
     private func saveRenamedSessionAsync(
         _ sessionID: UUID,
@@ -761,6 +776,7 @@ extension AgentModeViewModel {
             tabID: tabID,
             expectedSession: expectedSession
         ) else { return false }
+        w25_applyTabSessionSnapshot(retry.snapshot)
         await loadSessionFromDisk(for: retry.session)
         let outcome = await runtimeHost.w25FinishSessionRestorationRetry(
             tabID: tabID,

@@ -133,8 +133,8 @@ extension AgentModeViewModel {
         let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
         guard !workspaceSwitchInFlight || (expectedInitialStartLocation ?? .local) != .local else { return nil }
         let carrierSessionID = explicitActiveSessionID(for: tabID)
-        let snapshot = w25_liveTabSnapshot(for: session?.tabID ?? tabID, session: session)
-        if snapshot == nil, session == nil,
+        let resolvedSession = session ?? sessions[tabID]
+        if resolvedSession == nil,
            isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
            carrierSessionID == nil
         {
@@ -144,7 +144,8 @@ extension AgentModeViewModel {
                 self.syncComposerUIState(tabID: tabID)
             }
         }
-        guard let snapshot,
+        guard let resolvedSession,
+              let snapshot = w25_liveTabSnapshot(for: resolvedSession.tabID, session: resolvedSession),
               snapshot.operationAdmissionFailureMessage == nil,
               !snapshot.isComposerSubmissionInFlight,
               !snapshot.isPreparingInitialWorktree,

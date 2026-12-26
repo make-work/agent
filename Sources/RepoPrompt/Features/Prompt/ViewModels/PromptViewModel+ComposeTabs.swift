@@ -1363,6 +1363,7 @@ extension PromptViewModel {
         withIDs ids: Set<UUID>,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
+        postPreflightAsyncValidation: (@Sendable () async -> Bool)? = nil,
         validateBeforeRequiredSave: (@MainActor () async -> Bool)? = nil,
         expandCascade: Bool = true,
         validateOnly: Bool = false,
@@ -1374,6 +1375,7 @@ extension PromptViewModel {
             expandCascade: expandCascade,
             isMutationContextCurrent: isMutationContextCurrent,
             postPreflightValidation: postPreflightValidation,
+            postPreflightAsyncValidation: postPreflightAsyncValidation,
             validateBeforeRequiredSave: validateBeforeRequiredSave,
             validateOnly: validateOnly,
             onProjectionRemovalCommitted: onProjectionRemovalCommitted
@@ -1426,7 +1428,7 @@ extension PromptViewModel {
         isMutationContextCurrent: @escaping @MainActor () -> Bool = { true },
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
         validate: @escaping () -> Bool,
-        detach: @escaping () -> Bool
+        detach: @escaping @Sendable () async -> Bool
     ) async -> UnavailableTabRemovalOutcome {
         guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
               isMutationContextCurrent(), !isSwitchingComposeTab,

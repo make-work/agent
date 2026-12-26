@@ -1123,8 +1123,22 @@ extension AgentModeViewModel {
     func mcpAcceptSessionTarget(_ target: MCPSessionTarget) {
         let host = runtimeHost
         let claim = target.recoveryClaim
+        _ = claim?.markAcceptedSync()
         if let recoveryID = claim?.identity.recoveryID {
-            host.w25SnapshotCache.withLock { _ = $0.provisionalTargetsByRecoveryID.removeValue(forKey: recoveryID) }
+            host.w25SnapshotCache.withLock { cache in
+                cache.provisionalClaimStateByRecoveryID[recoveryID] = claim?.liveState
+                if let sessionID = target.sessionID {
+                    let hasOtherUnsettled = cache.provisionalTargetsByRecoveryID.values.contains { entry in
+                        entry.sessionID == sessionID
+                            && entry.recoveryClaim?.identity.recoveryID != recoveryID
+                            && entry.recoveryClaim?.liveState != .accepted
+                            && entry.recoveryClaim?.liveState != .complete
+                    }
+                    if !hasOtherUnsettled {
+                        cache.unsettledProvisionalSessionIDs.remove(sessionID)
+                    }
+                }
+            }
         }
         Task {
             await host.w25_markProvisionalClaimAccepted(claim)

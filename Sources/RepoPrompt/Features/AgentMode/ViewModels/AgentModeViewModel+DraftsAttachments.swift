@@ -133,6 +133,9 @@ extension AgentModeViewModel {
             syncComposerUIState(tabID: tabID)
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
+        if let resolved = session ?? sessions[tabID] {
+            providerSwitchPreviewDidChange(resolved)
+        }
     }
 
     func stagedSlashCommandProps(

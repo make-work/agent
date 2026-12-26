@@ -877,6 +877,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                     )
                 }
             },
+            postPreflightAsyncValidation: { await isAuthorized() },
             validateBeforeRequiredSave: { await validateOwnedBeforeSave() },
             expandCascade: false
         )
