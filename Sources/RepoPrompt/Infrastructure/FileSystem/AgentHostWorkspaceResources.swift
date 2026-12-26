@@ -105,6 +105,7 @@ struct AgentHostWorkspaceResources {
 
     /// Visible chats need a canonical workspace document even when its project files
     /// are unavailable. Root loading grants a separate capability for this host.
+    /// The checks belong to the caller's actor, so they are awaited there.
     /// Agents get every folder or none. `keepsAvailableFolders` serves outside apps, whose tools
     /// go on with the folders that are there, as in a window; see `Lease.hasEveryFolder`.
     func prepareVisibleWorkspace(
@@ -112,7 +113,7 @@ struct AgentHostWorkspaceResources {
         fileSystemSettings: FileSystemSettingsSnapshot,
         keepsAvailableFolders: Bool = false,
         authority: SnapshotAuthority = .canonical,
-        isCurrent: () -> Bool
+        isCurrent: () async -> Bool
     ) async throws -> Lease {
         if authority == .canonical {
             try await WorkspaceOpeningAvailability.requireAvailable(original)
@@ -129,7 +130,7 @@ struct AgentHostWorkspaceResources {
                 if availability != .available { throw availability }
             }
         }
-        guard isCurrent() else { throw Failure.authorityUnavailable }
+        guard await isCurrent() else { throw Failure.authorityUnavailable }
         var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
         let result: Result<Lease, Error>
         do {
@@ -153,7 +154,7 @@ struct AgentHostWorkspaceResources {
         fileSystemSettings: FileSystemSettingsSnapshot,
         keepsAvailableFolders: Bool,
         authority: SnapshotAuthority,
-        isCurrent: () -> Bool,
+        isCurrent: () async -> Bool,
         pendingRetentions: inout [WorkspaceFileContextStore.RootRetention]
     ) async throws -> Lease {
         let paths = original.document.metadata.canonicalLoadableRepoPaths
@@ -169,7 +170,7 @@ struct AgentHostWorkspaceResources {
             }
             for path in paths {
                 try Task.checkCancellation()
-                guard isCurrent() else { throw CancellationError() }
+                guard await isCurrent() else { throw CancellationError() }
                 if keepsAvailableFolders, try await probe.run(paths: [path], attemptID: UUID(), checkpoint: nil) != nil { continue }
                 let retained = try await files.loadOrJoinAndRetainPrimaryRoot(
                     path: path, fileSystemSettings: fileSystemSettings
@@ -183,7 +184,7 @@ struct AgentHostWorkspaceResources {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            guard isCurrent() else { throw Failure.authorityUnavailable }
+            guard await isCurrent() else { throw Failure.authorityUnavailable }
             rootIDs = []
             access = try .conversationOnly(in: FileManager.default.temporaryDirectory)
         }
@@ -221,8 +222,8 @@ struct AgentHostWorkspaceResources {
         workspaceID: UUID,
         rootIDs: [UUID],
         authority: SnapshotAuthority = .canonical,
-        matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
-        admits: (DomainWorkspaceSnapshot) -> Bool
+        matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) async -> Bool)? = nil,
+        admits: (DomainWorkspaceSnapshot) async -> Bool
     ) async throws -> Lease {
         try await acquire(
             workspaceID: workspaceID, rootIDs: rootIDs, authority: authority,
@@ -233,14 +234,14 @@ struct AgentHostWorkspaceResources {
     private func acquire(
         workspaceID: UUID, rootIDs: [UUID], authority: SnapshotAuthority,
         fileAccess: AgentWorkspaceFileAccess, allowsMissingFolders: Bool = false,
-        matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
-        admits: (DomainWorkspaceSnapshot) -> Bool
+        matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) async -> Bool)? = nil,
+        admits: (DomainWorkspaceSnapshot) async -> Bool
     ) async throws -> Lease {
         let matchesSnapshot = authority == .canonical ? matchesSnapshot : nil
         try Task.checkCancellation()
         guard contexts != nil else { throw Failure.authorityUnavailable }
         guard let snapshot = await workspaceSnapshot(for: workspaceID, authority: authority),
-              snapshot.health != .removed, admits(snapshot)
+              snapshot.health != .removed, await admits(snapshot)
         else { throw Failure.contextUnavailable }
         let paths = snapshot.document.metadata.canonicalLoadableRepoPathSet
         let requestedRoots: [WorkspaceRootRef]
@@ -264,8 +265,8 @@ struct AgentHostWorkspaceResources {
             #endif
             try Task.checkCancellation()
             guard let after = await workspaceSnapshot(for: workspaceID, authority: authority),
-                  after.health != .removed, admits(after),
-                  matchesSnapshot?(snapshot, after) ?? after.isInSameExecutionLineage(as: snapshot)
+                  after.health != .removed, await admits(after),
+                  await matchesSnapshot?(snapshot, after) ?? after.isInSameExecutionLineage(as: snapshot)
             else { throw Failure.contextChanged }
             guard after.document.metadata.canonicalLoadableRepoPathSet == paths else { throw Failure.rootsChanged }
             if let retention, await !files.isRootRetentionCurrent(retention) { throw Failure.rootsChanged }
