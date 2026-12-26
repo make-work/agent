@@ -209,6 +209,13 @@ struct AgentModeGeneralSettingsView: View {
                 tab: .operatorPresence
             )
 
+            linkRow(
+                icon: SettingsTab.agentsMap.iconName,
+                title: SettingsTab.agentsMap.title,
+                detail: "Manage the connection that identifies messages from Agents Map.",
+                tab: .agentsMap
+            )
+
             agentChatsCard
         }
     }

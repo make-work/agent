@@ -19,6 +19,14 @@ enum AgentsMapConnectionClipboard {
 }
 
 struct AgentsMapConnectionSection: View {
+    /// Lets a hosting view count sections without inspecting the connection or the clipboard.
+    struct SectionCount: PreferenceKey {
+        static let defaultValue = 0
+        static func reduce(value: inout Int, nextValue: () -> Int) {
+            value += nextValue()
+        }
+    }
+
     let connection: AgentsMapConnection
     let copyToPasteboard: @MainActor @Sendable (Data) -> Bool
 
@@ -43,12 +51,9 @@ struct AgentsMapConnectionSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Agents Map")
-                .font(fontPreset.subHeadlineBoldFont)
-
             switch connectionState {
             case .notConnected:
-                Text("Connect Agents Map so agents no longer see its messages as unverified. Anything on this Mac that can read the saved connection can send as Agents Map.")
+                Text("Anything on this Mac that can read the saved connection can send as Agents Map.")
                     .font(fontPreset.captionFont)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -116,6 +121,7 @@ struct AgentsMapConnectionSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .preference(key: SectionCount.self, value: 1)
         .onAppear {
             justCopied = false
             errorMessage = nil
