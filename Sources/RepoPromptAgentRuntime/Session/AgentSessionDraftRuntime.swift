@@ -510,8 +510,9 @@ package final class AgentSessionDraftRuntime {
     }
 
     private func shows(_ tabID: UUID) -> Bool {
+        // A host that is ending shows no tab without a chat, so the next one can take that text.
         guard let scope else { return false }
-        return pendingTabDrafts[tabID] != nil || scope.sessions[tabID].map { scope.presentation.hasPresenter(for: $0) } == true
+        return pendingTabDrafts[tabID] != nil && !scope.isRetiring || scope.sessions[tabID].map { scope.presentation.hasPresenter(for: $0) } == true
     }
 
     /// Input returned to a chat that can save belongs to the chat's own file.

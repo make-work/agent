@@ -289,7 +289,8 @@ extension AgentModeViewModel {
             guard let workspace else { return [:] }
             // Only move drafts for tabs still owned by this workspace. Capture after any
             // suspension during preparation so edits made while Retry runs are included.
-            let current = workspaceManager?.activeWorkspace ?? workspace
+            // Another workspace can be active by now.
+            let current = workspaceManager?.workspace(withID: workspace.id) ?? workspace
             return Dictionary(uniqueKeysWithValues: current.composeTabs.compactMap { tab in
                 // Without a retry, only what was typed here before this workspace's own chats arrived.
                 guard preservesDrafts || outgoing.w25_liveSession(for: tab.id) == nil else { return nil }
@@ -384,6 +385,9 @@ extension AgentModeViewModel {
                 }
             #endif
             await w25_drainPendingDraftWrites()
+            #if DEBUG
+                await test_beforeMovingDrafts?()
+            #endif
             let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 movedDrafts: movedDrafts,
@@ -398,7 +402,7 @@ extension AgentModeViewModel {
             if let movedDrafts {
                 let tabIDs = Set(movedDrafts.keys).union(typedDrafts.keys)
                 for tabID in tabIDs {
-                    // Another workspace may be active by now. Its tabs say nothing about text that was moved.
+                    // The tab may be closed by now. That says nothing about text that was moved.
                     let cached = outgoing.w25CachedDraftText(for: tabID)
                     let moved = movedDrafts[tabID] ?? "", typed = cached.isEmpty ? typedDrafts[tabID] ?? "" : cached
                     guard typed != moved else { continue }
@@ -433,7 +437,14 @@ extension AgentModeViewModel {
             agentSessionLinkProjectionDidChange()
             guard sessionIndexStore.isOwnerCurrent(owner), runtimeHost === destination,
                   !hasDetachedClosingPresentation, !hasPreparedForWindowClose
-            else { return }
+            else {
+                // Without a chat, this host ends at the next switch. Text that was moved here must be saved by then.
+                if let workspace {
+                    let workflowsByID = Dictionary(uniqueKeysWithValues: workflowStore.allWorkflows.map { ($0.id, $0) })
+                    Task { await destination.w25OpenUnsentText(workspaceID: workspace.id, workflowsByID: workflowsByID) }
+                }
+                return
+            }
         } else {
             completeWorkspaceAdoption(owner)
         }
