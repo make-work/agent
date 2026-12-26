@@ -87,7 +87,6 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
         /// before that deadline. Ordinary scrolling never enters this path.
         mutating func landing(for event: Event, witnessID: UUID, measuredAtBottom: Bool) -> Landing {
             if case .deadline = event {
-                readyID = witnessID
                 return placedWitnessID == witnessID && measuredAtBottom ? .finishInPlace : .finish
             }
             guard placedWitnessID != witnessID else { return .wait }
@@ -101,10 +100,11 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
 
         /// A sentinel can reach the bottom before the lazy stack mounts its last row.
         /// A tall interaction card can also fill the viewport, witnessed by the tail.
-        func needsSettledRetry(isNearBottom: Bool, revision: Int, alreadyRetried: Bool) -> Bool {
+        func needsSettledRetry(isNearBottom: Bool, witnessID: UUID?, alreadyRetried: Bool) -> Bool {
             guard isNearBottom else { return true }
-            guard let readyID, !alreadyRetried else { return false }
-            return !hasWitness(readyID, revision: revision)
+            guard let witnessID, !alreadyRetried else { return false }
+            // Streaming can revise a mounted row. Changing the last entry changes its witness ID.
+            return earlyRow?.requestID != witnessID && earlyTail?.requestID != witnessID
         }
 
         mutating func resolve(_ action: Action, for event: Event, revision: Int) -> Action {
