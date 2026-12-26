@@ -1258,7 +1258,7 @@ package final class AgentSessionRuntimeStore {
             }
         }
 
-        package var onSessionsDidChange: (@AgentSessionActor () -> Void)?
+        package var onSessionsDidChange: (@AgentSessionActor (Set<UUID>) -> Void)?
         private nonisolated let pendingRemovedSessionIDsLock = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
         private nonisolated let w25SessionsByTabIDLock = OSAllocatedUnfairLock<[UUID: AgentTabSession]>(initialState: [:])
 
@@ -1397,7 +1397,9 @@ package final class AgentSessionRuntimeStore {
                     tabIDs: Array(changedTabIDs),
                     affectedSessionIDs: Array(affectedSessionIDs)
                 )
-                onSessionsDidChange?()
+                if !changedTabIDs.isEmpty {
+                    onSessionsDidChange?(changedTabIDs)
+                }
             }
             presentation.refreshDetachedState()
             store.refreshBackgroundProjectHostSnapshot(for: self)

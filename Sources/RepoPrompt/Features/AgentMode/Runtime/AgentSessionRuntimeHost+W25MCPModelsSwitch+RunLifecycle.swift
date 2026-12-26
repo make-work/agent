@@ -130,7 +130,9 @@ extension AgentSessionRuntimeHost {
                     guard let self, let store = aux?.workspaceInputs.workspaceFileContextStore else { return nil }
                     return .init(store: store, lookupSource: self.w25_workspaceLookupContextSource(for: session))
                 },
-                initialThreadInput: { _ in nil },
+                initialThreadInput: { [weak self] session in
+                    await self?.w25_captureLegacyInitialThreadInput(for: session)
+                },
                 composition: { [weak self, weak aux] in
                     let fallback = aux?.workspaceInputs.fallbackWorkspacePath
                     let resources = self?.providerResources ?? .init(

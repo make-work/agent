@@ -324,8 +324,8 @@ final class AgentSessionRuntimeHost {
             hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) }
         )
         scope.installExecutableHost(self)
-        scope.onSessionsDidChange = { [weak self] in
-            _ = self?.w25_refreshAllSnapshotCaches()
+        scope.onSessionsDidChange = { [weak self] changedTabIDs in
+            self?.w25_refreshSnapshotCaches(for: changedTabIDs)
         }
         codexCoordinator.setActiveAgentRunWaitDrain(makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()
@@ -435,8 +435,8 @@ final class AgentSessionRuntimeHost {
         didCompleteBootstrapSetup = true
         AgentSessionRuntimeStore.shared.attachDeferredScope(scope)
         scope.installExecutableHost(self)
-        scope.onSessionsDidChange = { [weak self] in
-            _ = self?.w25_refreshAllSnapshotCaches()
+        scope.onSessionsDidChange = { [weak self] changedTabIDs in
+            self?.w25_refreshSnapshotCaches(for: changedTabIDs)
         }
         codexCoordinator.setActiveAgentRunWaitDrain(activeAgentRunWaitDrain ?? pendingActiveAgentRunWaitDrain ?? makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()

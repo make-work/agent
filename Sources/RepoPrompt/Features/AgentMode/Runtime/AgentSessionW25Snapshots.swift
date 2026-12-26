@@ -339,8 +339,15 @@ struct W25RemovalPreflightClaim: Equatable {
     let saveRequestGeneration: UInt64
 }
 
+struct W25InitialThreadPresentationInput: Sendable {
+    let selection: StoredSelection
+    let promptText: String?
+}
+
 struct W25HostPresentationCallbacks {
     let onSessionsChanged: @Sendable ([UUID: W25TabSessionSnapshot]) async -> Void
+    let onSessionChanged: @Sendable (UUID, W25TabSessionSnapshot?) async -> Void
+    let onInitialThreadPresentationInput: @Sendable (UUID) async -> W25InitialThreadPresentationInput?
     let onRestorationNoticeChanged: @Sendable (UUID, AgentSessionRestorationRecoveryNotice?) async -> Void
     let onWorktreeGateChanged: @Sendable (UUID) async -> Void
     let onWorktreeLocationRequested: @Sendable (UUID) async -> AgentSessionWorktreeRuntime.OversightLocationSnapshot?
@@ -365,6 +372,111 @@ struct W25HostPresentationCallbacks {
 // MARK: - Live Snapshot & Draft Mirror Queries
 
 extension AgentSessionRuntimeHost {
+    func w25_refreshSnapshotCaches(for tabIDs: Set<UUID>) {
+        guard !tabIDs.isEmpty else { return }
+        var updatedSnapshots: [UUID: W25TabSessionSnapshot] = [:]
+        var updatedSessions: [UUID: AgentTabSession] = [:]
+        var updatedInteractions: [UUID: W25TabInteractionSnapshot] = [:]
+        var updatedPayloads: [UUID: [UUID: String]] = [:]
+        var updatedProviderSwitches: [UUID: W25ProviderSwitchTabCache] = [:]
+        var removedTabIDs: [UUID] = []
+        updatedSnapshots.reserveCapacity(tabIDs.count)
+        for tabID in tabIDs {
+            if let session = scope.sessions[tabID] {
+                updatedSnapshots[tabID] = w25_makeTabSessionSnapshot(session)
+                updatedSessions[tabID] = session
+                updatedInteractions[tabID] = w25_makeTabInteractionSnapshot(session)
+                updatedPayloads[tabID] = session.ephemeralToolResultPayloadByItemID
+                updatedProviderSwitches[tabID] = w25_makeProviderSwitchTabCache(session)
+            } else {
+                removedTabIDs.append(tabID)
+            }
+        }
+        let immutableSnapshots = updatedSnapshots
+        let immutableSessions = updatedSessions
+        let immutableInteractions = updatedInteractions
+        let immutablePayloads = updatedPayloads
+        let immutableProviderSwitches = updatedProviderSwitches
+        let immutableRemoved = removedTabIDs
+        let routeToolSupport = effectiveWorkflowRouteToolSupport
+        w25SnapshotCache.withLock { cache in
+            for tabID in immutableRemoved {
+                cache.tabSnapshots.removeValue(forKey: tabID)
+                cache.sessionsByTabID.removeValue(forKey: tabID)
+                cache.tabInteractions.removeValue(forKey: tabID)
+                cache.rawToolResultPayloads.removeValue(forKey: tabID)
+                cache.providerSwitchByTabID.removeValue(forKey: tabID)
+            }
+            for (tabID, snapshot) in immutableSnapshots {
+                cache.tabSnapshots[tabID] = snapshot
+                cache.sessionsByTabID[tabID] = immutableSessions[tabID]
+                cache.tabInteractions[tabID] = immutableInteractions[tabID]
+                cache.rawToolResultPayloads[tabID] = immutablePayloads[tabID]
+                cache.providerSwitchByTabID[tabID] = immutableProviderSwitches[tabID]
+            }
+            cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+        }
+    }
+
+    func w25_notifySessionsChanged() {
+        let snapshots = w25_refreshAllSnapshotCaches()
+        guard let callback = w25Aux.presentationCallbacks?.onSessionsChanged else { return }
+        Task { await callback(snapshots) }
+    }
+
+    @discardableResult
+    func w25_notifySessionChanged(tabID: UUID) -> W25TabSessionSnapshot? {
+        let snapshot: W25TabSessionSnapshot?
+        if let session = scope.sessions[tabID] {
+            let built = w25_makeTabSessionSnapshot(session)
+            let interaction = w25_makeTabInteractionSnapshot(session)
+            let payloads = session.ephemeralToolResultPayloadByItemID
+            let providerSwitch = w25_makeProviderSwitchTabCache(session)
+            let routeToolSupport = effectiveWorkflowRouteToolSupport
+            w25SnapshotCache.withLock { cache in
+                cache.tabSnapshots[tabID] = built
+                cache.sessionsByTabID[tabID] = session
+                cache.tabInteractions[tabID] = interaction
+                cache.rawToolResultPayloads[tabID] = payloads
+                cache.providerSwitchByTabID[tabID] = providerSwitch
+                cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+            }
+            snapshot = built
+        } else {
+            let routeToolSupport = effectiveWorkflowRouteToolSupport
+            w25SnapshotCache.withLock { cache in
+                cache.tabSnapshots.removeValue(forKey: tabID)
+                cache.sessionsByTabID.removeValue(forKey: tabID)
+                cache.tabInteractions.removeValue(forKey: tabID)
+                cache.rawToolResultPayloads.removeValue(forKey: tabID)
+                cache.providerSwitchByTabID.removeValue(forKey: tabID)
+                cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+            }
+            snapshot = nil
+        }
+        if let callback = w25Aux.presentationCallbacks?.onSessionChanged {
+            Task { await callback(tabID, snapshot) }
+        }
+        return snapshot
+    }
+
+    func w25_captureLegacyInitialThreadInput(
+        for session: AgentTabSession
+    ) async -> AgentSessionProviderInputRuntime.InitialThreadInput? {
+        guard scope.sessions[session.tabID] === session,
+              let store = w25Aux.workspaceInputs.workspaceFileContextStore,
+              let capture = w25Aux.presentationCallbacks?.onInitialThreadPresentationInput,
+              let presentation = await capture(session.tabID),
+              scope.sessions[session.tabID] === session
+        else { return nil }
+        let source: AgentWorkspaceLookupContextSource? = session.worktreeBindingTransitionInProgress ? nil : .init(
+            activeAgentSessionID: session.activeAgentSessionID,
+            worktreeBindings: session.worktreeBindings
+        )
+        let workspace = AgentSessionProviderInputRuntime.WorkspaceSource(store: store, lookupSource: source)
+        return .init(workspace: workspace, selection: presentation.selection, promptText: presentation.promptText)
+    }
+
     nonisolated func w25SetOptimisticDraftText(_ text: String, for tabID: UUID) {
         w25SnapshotCache.withLock { $0.optimisticDraftTextByTabID[tabID] = text }
     }

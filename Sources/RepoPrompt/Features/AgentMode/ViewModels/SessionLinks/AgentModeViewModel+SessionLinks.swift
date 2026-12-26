@@ -515,10 +515,9 @@ extension AgentModeViewModel {
         let persistedMeta = agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID ? agentSessionLinkPersistedSubagentMeta : []
         let indexEntries = ownerValidatedSessionIndex
         let candidateTabIDs = Set(w25_tabSessionSnapshotsByTabID.keys)
-        var carrierTabIDs: Set<UUID> = []
-        for tabID in candidateTabIDs where !workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: [tabID]).isEmpty {
-            carrierTabIDs.insert(tabID)
-        }
+        let carrierTabIDs: Set<UUID> = candidateTabIDs.isEmpty
+            ? []
+            : Set(workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: candidateTabIDs).map(\.tab.id))
         Task { [weak self, runtimeHost] in
             guard let updated = await runtimeHost.w25RebuildSubagentCensusSync(
                 activeWorkspaceID: activeWorkspaceID,

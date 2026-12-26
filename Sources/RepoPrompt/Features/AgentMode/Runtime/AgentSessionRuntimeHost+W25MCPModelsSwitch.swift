@@ -653,20 +653,28 @@ extension AgentSessionRuntimeHost {
         canAttach: Bool,
         callbacks: W25RunPresentationCallbacks
     ) -> [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] {
+        var changedTabIDs: Set<UUID> = []
         for (tabID, oldIdentity) in previousSessionObjectIDs {
             if scope.sessions[tabID].map(ObjectIdentifier.init) != oldIdentity {
+                changedTabIDs.insert(tabID)
                 if let attachment = w25Aux.runPresentationAttachments.removeValue(forKey: oldIdentity) {
                     scope.presentation.detach(attachment)
                 }
             }
         }
-        guard canAttach else { return w25Aux.runPresentationAttachments }
+        guard canAttach else {
+            w25_refreshSnapshotCaches(for: changedTabIDs)
+            return w25Aux.runPresentationAttachments
+        }
         scope.installDetachedNotificationSink(routeID: routeID)
         let candidates = scope.sessions.values.filter { session in
             previousSessionObjectIDs[session.tabID] != ObjectIdentifier(session)
         }
+        for session in candidates {
+            changedTabIDs.insert(session.tabID)
+        }
         w25_attachRunPresentations(candidates, attachments: &w25Aux.runPresentationAttachments, callbacks: callbacks)
-        _ = w25_refreshAllSnapshotCaches()
+        w25_refreshSnapshotCaches(for: changedTabIDs)
         return w25Aux.runPresentationAttachments
     }
 
