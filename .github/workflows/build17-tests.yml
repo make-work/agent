@@ -1,0 +1,170 @@
+name: Repeat the handover test class on Build 81
+
+on:
+  push:
+    branches: ['ci/build17-b81-class-repeat']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  repeat:
+    name: ${{ matrix.mode }}
+    runs-on: macos-26
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: idle-a
+            run: 51941160398
+            revision: 26d606feb9a713a203e3164d40d8fe19c5b5e593
+          - mode: idle-b
+            run: 51941160398
+            revision: 26d606feb9a713a203e3164d40d8fe19c5b5e593
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-minibrain
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - name: Run 20 isolated full-class passes
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          mkdir -p .build/modularization
+          mv tests.txt .build/modularization/ci-test-list.txt
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import ROOT, product_directory
+
+          mode = os.environ['MODE']
+          class_name = 'RepoPromptTests.AgentSessionLinkHandoffInheritanceTests'
+          suite = class_name
+          out = Path('repeat')
+          out.mkdir()
+          listing = set(Path('.build/modularization/ci-test-list.txt').read_text().splitlines())
+          expected = sorted(test for test in listing if test.startswith(class_name + '/'))
+          if not expected:
+              message = f'No tests found for {class_name} in the saved build listing'
+              (out / 'summary.txt').write_text(message + '\n')
+              print(message, flush=True)
+              sys.exit(1)
+          methods = {test: test.rsplit('/', 1)[1] for test in expected}
+          bundles = runner.resolve_bundle_selection(
+              swift_binary='swift', cwd=None, suites=[suite], prebuilt_bin_path=product_directory(ROOT))
+          command = runner.command_for_suite(suite, swift_binary='swift', bundle_selection=bundles)
+          assert command[-3:-1] == ('-XCTest', suite), command
+          print(*command, flush=True)
+          dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
+          case_pattern = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          error_pattern = re.compile(r":\d+: error:")
+          cores = os.cpu_count() or 1
+          pass_timeout = 900
+
+          def attempt(number):
+              log = out / f'{mode}-{number:02}.log'
+              domain = f'com.repoprompt.ce.test-sandbox.repeat.class.{mode}.{number}'
+              workers = []
+              home = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
+              try:
+                  env = runner.isolated_suite_environment(
+                      home, suite, userdefaults_dylib=dylib, userdefaults_suite=domain)
+                  env['SWIFT_TESTING_ENABLED'] = '0'
+                  if mode == 'loaded':
+                      for _ in range(2 * cores):
+                          workers.append(subprocess.Popen(['/bin/sh', '-c', 'while :; do :; done']))
+                  start = time.monotonic()
+                  with log.open('wb') as output:
+                      try:
+                          code = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT,
+                                                timeout=pass_timeout).returncode
+                      except subprocess.TimeoutExpired:
+                          code = 124
+                          output.write(f'\nPass exceeded {pass_timeout} seconds\n'.encode())
+                  elapsed = round(time.monotonic() - start, 3)
+              finally:
+                  for worker in workers:
+                      worker.terminate()
+                  for worker in workers:
+                      worker.wait()
+                  runner.cleanup_userdefaults_suite(domain)
+                  shutil.rmtree(home, ignore_errors=True)
+              text = log.read_text(errors='replace')
+              cases = {f'{cls}/{name}': (status, float(seconds))
+                       for cls, name, status, seconds in case_pattern.findall(text)}
+              missing = sorted(set(expected) - cases.keys())
+              not_passed = sorted(name for name, (status, _) in cases.items() if status != 'passed')
+              errors = [line.strip() for line in text.splitlines() if error_pattern.search(line)]
+              errors_by_test = {}
+              for line in errors:
+                  for test, method in methods.items():
+                      if test not in errors_by_test and re.search(rf"\b{re.escape(method)}\b", line):
+                          errors_by_test[test] = line
+              passed = code == 0 and not missing and not not_passed
+              print(f'{log.name}: exit {code}, {len(cases)}/{len(expected)} results, {elapsed}s', flush=True)
+              return dict(run=number, log=log.name, code=code, seconds=elapsed, passed=passed,
+                          cases=cases, missing=missing, not_passed=not_passed,
+                          errors_by_test=errors_by_test, first_error=errors[0] if errors else None)
+
+          results = [attempt(number) for number in range(1, 21)]
+          passed_passes = sum(1 for result in results if result['passed'])
+          summary = [
+              f'Mode: {mode}',
+              f'Cores: {cores}',
+              f'Tests in {class_name}: {len(expected)}',
+              f'Passes: {len(results)} total, {passed_passes} passed, {len(results) - passed_passes} failed',
+              'Pass results:',
+          ]
+          for result in results:
+              state = 'passed' if result['passed'] else 'failed'
+              missing_note = f', missing {len(result["missing"])}' if result['missing'] else ''
+              summary.append(f"  pass {result['run']:02}: {state}, exit {result['code']}, {len(result['cases'])}/{len(expected)} results, {result['seconds']}s{missing_note}")
+          failing = []
+          for test in expected:
+              statuses = [result['cases'].get(test, ('missing', 0))[0] for result in results]
+              passed_count = statuses.count('passed')
+              if passed_count == len(results):
+                  continue
+              failed_count = statuses.count('failed')
+              skipped_count = statuses.count('skipped')
+              missing_count = statuses.count('missing')
+              first_error = next((result['errors_by_test'][test] for result in results if test in result['errors_by_test']), None)
+              if first_error is None:
+                  first_error = next((result['first_error'] for result in results if not result['passed'] and result['first_error']), None)
+              failing.append((test, failed_count, skipped_count, missing_count, first_error))
+          if failing:
+              summary.append('Failing tests:')
+              for test, failed_count, skipped_count, missing_count, first_error in failing:
+                  summary.append(
+                      f'  {test}: failed {failed_count}/{len(results)} passes, skipped {skipped_count}, missing {missing_count}; '
+                      f'first error: {first_error or "none recorded"}')
+          else:
+              summary.append('Failing tests: none')
+          (out / 'summary.txt').write_text('\n'.join(summary) + '\n')
+          print('\n'.join(summary), flush=True)
+          sys.exit(0 if passed_passes == len(results) and not failing else 1)
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: class-repeat-${{ matrix.mode }}
+          path: repeat
+          retention-days: 7
