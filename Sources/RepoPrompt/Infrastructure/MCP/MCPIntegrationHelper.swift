@@ -1630,40 +1630,4 @@ enum MCPIntegrationHelper {
     static var cliInstallPath: String {
         CLIPathInstaller.installPath
     }
-
-    // MARK: - claude-rp Wrapper Installation ----------------------------------------
-
-    /// Installs the Claude wrapper beside the CLI command.
-    /// This wrapper runs Claude Code with RepoPrompt's MCP tools preferred over built-in tools.
-    /// RepoPrompt CE asks for admin privileges.
-    static func installClaudeRP() async throws {
-        try await CLIPathInstaller.installClaudeRP()
-    }
-
-    /// Uninstalls the Claude wrapper. RepoPrompt CE asks for admin privileges.
-    static func uninstallClaudeRP() async throws {
-        try await CLIPathInstaller.uninstallClaudeRP()
-    }
-
-    /// Returns the current claude-rp wrapper installation status.
-    @MainActor
-    static func claudeRPInstallStatus() -> CLIPathInstaller.ClaudeRPInstallationStatus {
-        CLIPathInstaller.checkClaudeRPStatus()
-    }
-
-    /// Human-readable description of the claude-rp wrapper status.
-    @MainActor
-    static func claudeRPStatusDescription() -> String {
-        CLIPathInstaller.claudeRPStatusDescription()
-    }
-
-    /// The claude-rp command name that will be installed (claude-rpce or claude-rpce-debug).
-    static var claudeRPCommandName: String {
-        CLIPathInstaller.claudeRPCommandName
-    }
-
-    /// The full path where the claude-rp wrapper will be installed.
-    static var claudeRPInstallPath: String {
-        CLIPathInstaller.claudeRPInstallPath
-    }
 }

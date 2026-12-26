@@ -805,8 +805,10 @@ private struct MCPSetupStepView: View {
                     Menu {
                         Button("Install \(MCPIntegrationHelper.cliCommandName)") { viewModel.installCLI() }
                             .disabled(viewModel.cliInstallStatus == .installed)
-                        Button("Install \(CLIPathInstaller.claudeRPCommandName)") { viewModel.installClaudeRP() }
-                            .disabled(viewModel.claudeRPInstallStatus == .installed)
+                        if CLIPathInstaller.canInstallClaudeRP {
+                            Button("Install \(CLIPathInstaller.claudeRPCommandName)") { viewModel.installClaudeRP() }
+                                .disabled(viewModel.claudeRPInstallStatus == .installed)
+                        }
                     } label: {
                         Label("CLI Tools...", systemImage: "apple.terminal")
                     }

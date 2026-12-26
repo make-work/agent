@@ -65,7 +65,7 @@ struct MCPSettingsView: View {
 
     // CLI Installation state
     @State private var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
-    @State private var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    @State private var claudeRPInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @State private var commandProblem: String?
 
     // Inline feedback
@@ -645,37 +645,16 @@ struct MCPSettingsView: View {
             Text("CLI Tools")
                 .font(fontPreset.subHeadlineBoldFont)
 
-            // RepoPrompt CE CLI
-            HStack {
-                cliStatusIcon(for: cliInstallStatus)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(MCPIntegrationHelper.cliCommandName)
-                        .font(.system(size: fontPreset.rawValue, design: .monospaced))
-                        .fontWeight(.medium)
-                    Text(cliStatusText(for: cliInstallStatus))
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                cliActionButton(for: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
+            cliRow(MCPIntegrationHelper.cliCommandName, status: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
+            if CLIPathInstaller.canInstallClaudeRP {
+                cliRow(CLIPathInstaller.claudeRPCommandName, status: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
+                    .hoverTooltip("Run Claude Code with RepoPrompt's MCP tools")
+            } else if claudeRPInstallStatus == .installed {
+                Button("Uninstall \(CLIPathInstaller.claudeRPCommandName)", action: uninstallClaudeRP)
+                    .buttonStyle(CustomButtonStyle())
             }
 
-            // claude-rp
-            HStack {
-                claudeRPStatusIcon(for: claudeRPInstallStatus)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(CLIPathInstaller.claudeRPCommandName)
-                        .font(.system(size: fontPreset.rawValue, design: .monospaced))
-                        .fontWeight(.medium)
-                    Text(claudeRPStatusText(for: claudeRPInstallStatus))
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                claudeRPActionButton(for: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
-            }
-
-            Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal. \(CLIPathInstaller.claudeRPCommandName) is a Claude Code wrapper that uses RepoPrompt's MCP tools.")
+            Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal.")
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -693,7 +672,7 @@ struct MCPSettingsView: View {
             }
 
             #if DEBUG
-                Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName) and \(CLIPathInstaller.claudeRPCommandName).")
+                Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName).")
                     .font(fontPreset.captionFont)
                     .foregroundColor(.orange)
             #endif
@@ -848,7 +827,22 @@ struct MCPSettingsView: View {
         }
     }
 
-    /// CLI status helpers
+    private func cliRow(_ name: String, status: CLIPathInstaller.InstallationStatus, install: @escaping () -> Void, uninstall: @escaping () -> Void) -> some View {
+        HStack {
+            cliStatusIcon(for: status)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.system(size: fontPreset.rawValue, design: .monospaced))
+                    .fontWeight(.medium)
+                Text(cliStatusText(for: status))
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            cliActionButton(for: status, install: install, uninstall: uninstall)
+        }
+    }
+
     @ViewBuilder
     private func cliStatusIcon(for status: CLIPathInstaller.InstallationStatus) -> some View {
         switch status {
@@ -878,44 +872,6 @@ struct MCPSettingsView: View {
         case .installed:
             Button("Uninstall") { uninstall() }.buttonStyle(CustomButtonStyle())
         case .installedButStale:
-            HStack(spacing: 6) {
-                Button("Update") { install() }.buttonStyle(CustomButtonStyle())
-                Button("Uninstall") { uninstall() }.buttonStyle(CustomButtonStyle())
-            }
-        case .installedByOther:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
-    private func claudeRPStatusIcon(for status: CLIPathInstaller.ClaudeRPInstallationStatus) -> some View {
-        switch status {
-        case .installed: Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-        case .installedButOutdated: Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-        case .notInstalled: Image(systemName: "circle").foregroundColor(.secondary)
-        case .installedByOther: Image(systemName: "xmark.circle.fill").foregroundColor(.red)
-        case .directoryMissing: Image(systemName: "folder.badge.questionmark").foregroundColor(.orange)
-        }
-    }
-
-    private func claudeRPStatusText(for status: CLIPathInstaller.ClaudeRPInstallationStatus) -> String {
-        switch status {
-        case .installed: "Installed"
-        case .installedButOutdated: "Needs update"
-        case .notInstalled: "Not installed"
-        case .installedByOther: "Exists but not managed"
-        case .directoryMissing: "Directory missing"
-        }
-    }
-
-    @ViewBuilder
-    private func claudeRPActionButton(for status: CLIPathInstaller.ClaudeRPInstallationStatus, install: @escaping () -> Void, uninstall: @escaping () -> Void) -> some View {
-        switch status {
-        case .notInstalled, .directoryMissing:
-            Button("Install") { install() }.buttonStyle(CustomButtonStyle())
-        case .installed:
-            Button("Uninstall") { uninstall() }.buttonStyle(CustomButtonStyle())
-        case .installedButOutdated:
             HStack(spacing: 6) {
                 Button("Update") { install() }.buttonStyle(CustomButtonStyle())
                 Button("Uninstall") { uninstall() }.buttonStyle(CustomButtonStyle())

@@ -54,6 +54,8 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             XCTAssertEqual(release[keyPath: row.name], row.release)
             XCTAssertEqual(debug[keyPath: row.name], row.debug)
         }
+        XCTAssertEqual(release.claudeWrapperInstallPrefix, "claude-rp-")
+        XCTAssertEqual(debug.claudeWrapperInstallPrefix, "claude-rp-")
         XCTAssertFalse(release.isolatesState)
         XCTAssertTrue(debug.isolatesState)
     }
@@ -75,7 +77,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.cursorInstallName, "RepoPrompt"),
             (\.cliClientNamePrefix, "RepoPrompt CLI"),
             (\.claudeWrapperLabel, "claude-rpce"),
-            (\.claudeWrapperTemporaryPrefix, "claude-rp-"),
             (\.documentedCLICommandName, "rpce-cli"),
             (\.workflowCommandPrefix, "rp-"),
             (\.managedSkillKeyPrefix, "repoprompt_"),
@@ -146,7 +147,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.socketOwnershipRecordPrefix, "minibrain-agent-socket-identity-v1", "minibrain-agent-debug-socket-identity-v1"),
             (\.externalEventsDirectoryName, "MCPEvents-MBA-7", "MCPEvents-MBA-D-7"),
             (\.killSignalsDirectoryName, "MCPKillSignals-MBA-7", "MCPKillSignals-MBA-D-7"),
-            (\.stableWrapperConfigFileName, "discovery.json", "discovery_debug.json"),
             (\.networkConfigFileName, "mcp-config.json", "mcp-config_debug.json"),
             (\.routingStateFileName, "mcp-routing.json", "mcp-routing_debug.json"),
             (\.userSpaceCLIDirectoryName, ".minibrain/bin", ".minibrain-debug/bin"),
@@ -154,9 +154,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.pathCLICommandName, "minibrain-agent", "minibrain-agent-debug"),
             (\.documentedCLICommandName, "minibrain-agent", "minibrain-agent-debug"),
             (\.cliClientNamePrefix, "Minibrain Agent CLI", "Minibrain Agent Debug CLI"),
-            (\.claudeWrapperCommandName, "claude-minibrain-agent", "claude-minibrain-agent-debug"),
-            (\.claudeWrapperLabel, "claude-minibrain-agent", "claude-minibrain-agent-debug"),
-            (\.claudeWrapperTemporaryPrefix, "claude-mba-", "claude-mba-"),
             (\.mcpServerName, "MinibrainAgent", "MinibrainAgentDebug"),
             (\.grokRuntimeServerName, "MinibrainAgentGrokRuntime", "MinibrainAgentDebugGrokRuntime"),
             (\.mcpToolNamespace, "mcp__MinibrainAgent", "mcp__MinibrainAgentDebug"),
@@ -188,6 +185,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             XCTAssertEqual(minibrainDebug[keyPath: row.name], row.debug)
         }
         for identity in [minibrain, minibrainDebug] {
+            XCTAssertNil(identity.claudeWrapperInstallPrefix)
             XCTAssertTrue(identity.isolatesState)
             XCTAssertTrue(identity.grantsOverseerFullAccessByDefault)
             XCTAssertTrue(identity.allowsSelfWakeConfigurationByDefault)

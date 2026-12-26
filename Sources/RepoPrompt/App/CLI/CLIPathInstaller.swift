@@ -27,7 +27,7 @@ enum CLIPathInstaller {
         identity.claudeWrapperCommandName
     }
 
-    /// The directory that holds the CLI command and the Claude wrapper.
+    /// The directory that holds the CLI command.
     nonisolated static var installDirectory: String {
         switch identity.product {
         case .repoPromptCE: "/usr/local/bin"
@@ -40,8 +40,7 @@ enum CLIPathInstaller {
         "\(installDirectory)/\(cliCommandName)"
     }
 
-    /// Full path where the claude-rp wrapper will be created
-    nonisolated static var claudeRPInstallPath: String {
+    private static var claudeRPInstallPath: String {
         "\(installDirectory)/\(claudeRPCommandName)"
     }
 
@@ -55,10 +54,6 @@ enum CLIPathInstaller {
     /// These overlap with RepoPrompt MCP tools and should use RP versions instead.
     private static let claudeRPDisallowedTools = ["Read", "Write", "Edit", "Glob", "Grep"]
     private static let claudeRPManagedMarker = ManagedCLIPathPolicy.claudeWrapperMarker(for: identity)
-
-    private static func isManagedClaudeRPScript(_ content: String) -> Bool {
-        ManagedCLIPathPolicy.isManagedWrapper(content)
-    }
 
     /// Path to the stable MCP config file used by claude-rp wrapper.
     private static var claudeRPConfigPath: String {
@@ -110,8 +105,8 @@ enum CLIPathInstaller {
     enum InstallationStatus: Equatable {
         case notInstalled
         case installed
-        case installedButStale // Points to wrong location
-        case installedByOther // Not our symlink (file exists but not our symlink)
+        case installedButStale
+        case installedByOther
         case directoryMissing
     }
 
@@ -360,18 +355,16 @@ enum CLIPathInstaller {
 
     // MARK: - claude-rp Wrapper Installation
 
-    /// Installation status specific to claude-rp wrapper
-    enum ClaudeRPInstallationStatus: Equatable {
-        case notInstalled
-        case installed
-        case installedButOutdated // Script exists but content differs
-        case installedByOther // File exists but not our script
-        case directoryMissing
+    static var canInstallClaudeRP: Bool {
+        identity.claudeWrapperInstallPrefix != nil
     }
 
-    /// Check the claude-rp wrapper installation status
     @MainActor
-    static func checkClaudeRPStatus() -> ClaudeRPInstallationStatus {
+    static func checkClaudeRPStatus() -> InstallationStatus {
+        // Older installations can still be removed, but never offer an update.
+        guard canInstallClaudeRP else {
+            return wrapperOwnership(claudeRPInstallPath) == .managed ? .installed : .notInstalled
+        }
         let fm = FileManager.default
         let path = claudeRPInstallPath
 
@@ -390,42 +383,16 @@ enum CLIPathInstaller {
         case .managedCurrent:
             return .installed
         case .managedOutdated:
-            return .installedButOutdated
+            return .installedButStale
         case .unmanaged:
             return .installedByOther
-        }
-    }
-
-    /// Human-readable description of claude-rp status
-    @MainActor
-    static func claudeRPStatusDescription() -> String {
-        switch checkClaudeRPStatus() {
-        case .notInstalled:
-            "Not installed"
-        case .installed:
-            "Installed at \(claudeRPInstallPath)"
-        case .installedButOutdated:
-            "Installed but needs update"
-        case .installedByOther:
-            "Path exists but not managed by \(identity.shortDisplayName)"
-        case .directoryMissing:
-            "\(installDirectory) does not exist"
         }
     }
 
     /// Install the claude-rp wrapper script using AppleScript for admin privileges
     @MainActor
     static func installClaudeRP() async throws {
-        switch identity.product {
-        case .minibrainAgent:
-            // The wrapper only names the config file, so render that first and leave no
-            // wrapper behind when the link is unusable.
-            try await MCPConfigExportService.shared.prepareStableWrapperConfigFile()
-            try installUserSpaceWrapper(claudeRPScriptContent(), at: URL(fileURLWithPath: claudeRPInstallPath))
-            return
-        case .repoPromptCE:
-            break
-        }
+        guard let prefix = identity.claudeWrapperInstallPrefix else { throw CocoaError(.featureUnsupported) }
 
         let status = checkClaudeRPStatus()
 
@@ -440,14 +407,14 @@ enum CLIPathInstaller {
             try await MCPConfigExportService.shared.prepareStableWrapperConfigFile()
             logger.info("MCP config file refreshed at \(claudeRPConfigPath)")
             return
-        case .notInstalled, .installedButOutdated:
+        case .notInstalled, .installedButStale:
             break
         }
 
         // Write the script content to a temp file, then move it with admin privileges
         let scriptContent = claudeRPScriptContent()
         let tempDir = FileManager.default.temporaryDirectory
-        let tempFile = tempDir.appendingPathComponent(identity.claudeWrapperTemporaryPrefix + "\(UUID().uuidString).sh")
+        let tempFile = tempDir.appendingPathComponent(prefix + "\(UUID().uuidString).sh")
 
         do {
             try scriptContent.write(to: tempFile, atomically: true, encoding: .utf8)
@@ -508,7 +475,7 @@ enum CLIPathInstaller {
             return
         case .installedByOther:
             throw InstallError.pathExistsNotOurs(path: claudeRPInstallPath)
-        case .installed, .installedButOutdated:
+        case .installed, .installedButStale:
             break
         }
 
@@ -533,17 +500,6 @@ enum CLIPathInstaller {
             }
             throw InstallError.unknown(error)
         }
-    }
-
-    static func installUserSpaceWrapper(_ content: String, at wrapper: URL) throws {
-        try UserSpaceCLIDirectory.prepare(wrapper.deletingLastPathComponent())
-        let temporary = UserSpaceCLIDirectory.temporaryEntry(for: wrapper)
-        guard FileManager.default.createFile(
-            atPath: temporary.path,
-            contents: Data(content.utf8),
-            attributes: [.posixPermissions: 0o700]
-        ) else { throw UserSpaceCLIDirectory.Failure.notCommitted(path: wrapper.path) }
-        try UserSpaceCLIDirectory.commit(temporary, to: wrapper, ownership: wrapperOwnership)
     }
 
     private static func wrapperOwnership(_ path: String) -> UserSpaceCLIDirectory.Ownership {

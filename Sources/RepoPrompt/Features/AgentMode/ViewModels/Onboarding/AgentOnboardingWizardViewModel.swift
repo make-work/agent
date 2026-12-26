@@ -81,7 +81,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     // MCP & CLI installers
     @Published var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
-    @Published var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    @Published var claudeRPInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @Published var installFeedback: String?
     @Published var installFeedbackIsError = false
 
@@ -381,7 +381,9 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     func refreshInstallStatuses() {
         cliInstallStatus = MCPIntegrationHelper.cliPathInstallStatus()
-        claudeRPInstallStatus = CLIPathInstaller.checkClaudeRPStatus()
+        if CLIPathInstaller.canInstallClaudeRP {
+            claudeRPInstallStatus = CLIPathInstaller.checkClaudeRPStatus()
+        }
     }
 
     func installMCPServer(in client: String) {
