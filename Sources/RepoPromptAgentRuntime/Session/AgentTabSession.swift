@@ -779,16 +779,15 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     /// These gate delivery readiness and published `idle_for_send`, so wake observers when either
     /// non-published transition changes.
-    private var initialWorktreePreparationInProgress = false
+    private(set) var initialWorktreePreparationInProgress = false {
+        didSet {
+            if oldValue != initialWorktreePreparationInProgress { noteMonitorObservationInputsChanged() }
+        }
+    }
+
     package var isPreparingInitialWorktree: Bool {
         get { initialWorktreePreparationInProgress || pendingHandoff.executionLocationFailure != nil }
-        set {
-            let wasPreparing = isPreparingInitialWorktree
-            initialWorktreePreparationInProgress = newValue
-            if wasPreparing != isPreparingInitialWorktree {
-                noteMonitorObservationInputsChanged()
-            }
-        }
+        set { initialWorktreePreparationInProgress = newValue }
     }
 
     /// A direct setter takes over the gate; an old runtime lease may only clear its own token.

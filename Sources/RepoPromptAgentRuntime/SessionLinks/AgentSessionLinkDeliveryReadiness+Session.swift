@@ -116,7 +116,9 @@ package extension AgentSessionLinkDeliveryReadiness {
 
     /// Local activity uses the send queue and interaction gates without inspecting handover history or permissions.
     static func isLocallyIdle(_ session: AgentTabSession) -> Bool {
-        let activity = activitySnapshot(session: session, endpointMatchesGrant: true, isClosing: false)
+        var activity = activitySnapshot(session: session, endpointMatchesGrant: true, isClosing: false)
+        // A saved installation failure still blocks sends after the work has ended.
+        activity.isPreparingInitialWorktree = session.initialWorktreePreparationInProgress || session.isInstallingHandoffWorktreeBindings
         return !isTargetBusy(activity) && session.pendingCodexHookReview == nil && providerQueueIsIdle(session)
     }
 
