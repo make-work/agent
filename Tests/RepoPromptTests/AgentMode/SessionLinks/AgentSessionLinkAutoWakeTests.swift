@@ -4201,7 +4201,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let interactions = try XCTUnwrap(host.scope.installedInteractions)
         let command = try host.scope.admit(session: session)
         let approvalScope = ApplyEditsApprovalScope(windowID: host.routeID, tabID: session.tabID)
-        await interactions.approvalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+        await interactions.approvalStore.setAutoEditEnabled(false, for: approvalScope)
         let operationID = "visible-host-edit-witness"
         var earlyResult: Result<Value, Error>?
         let edit = Task<Value, Error> { @AgentSessionActor in

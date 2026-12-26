@@ -291,7 +291,7 @@ final class AgentSessionInteractionRuntime {
             guard let scope, let session, scope.holds(record.identity, for: session),
                   !session.subscriptionAccountBinding.blocksProviderOperations,
                   command?.isCurrent != false, let lease = record.lease else { return }
-            committed = await store.setAutoEditEnabled(enabled, for: address, lease: lease, updateGlobalDefault: false)
+            committed = await store.setAutoEditEnabled(enabled, for: address, lease: lease)
         }
         return Task {
             await write.value

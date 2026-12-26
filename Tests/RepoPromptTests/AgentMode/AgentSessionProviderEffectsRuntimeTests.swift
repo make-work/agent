@@ -952,7 +952,7 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
             let store = AgentSessionRuntimeStore()
             let approvals = ApplyEditsApprovalStore()
             let address = ApplyEditsApprovalScope(windowID: 42, tabID: UUID())
-            await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+            await approvals.setAutoEditEnabled(false, for: address)
             let override = await approvals.prepareAutoEditOverride(for: address)
             let applied = await approvals.applyAutoEditOverride(override)
             XCTAssertTrue(applied)
@@ -2592,7 +2592,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let renewed = await store.commitSync(preparation, initialValue: false, replacePayload: true)
         let successor = try XCTUnwrap(renewed)
         await store.cleanupSync(scope: address, lease: original.lease, admittedAtOrBefore: .now)
-        let oldWrite = await store.setAutoEditEnabled(false, for: address, lease: original.lease, updateGlobalDefault: false)
+        let oldWrite = await store.setAutoEditEnabled(false, for: address, lease: original.lease)
         XCTAssertFalse(oldWrite)
         let overridden = await store.autoEditEnabled(for: address)
         XCTAssertTrue(overridden, "Initialization and old cleanup must preserve an intervening MCP override")
@@ -2619,7 +2619,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
             runtime.ensureApprovalSync(for: session)
             await runtime.drainPendingEffects(for: session)
             if manualChoice {
-                await store.setAutoEditEnabled(true, for: runtime.approvalScope(for: session), updateGlobalDefault: false)
+                await store.setAutoEditEnabled(true, for: runtime.approvalScope(for: session))
             }
             session.autoEditEnabled = false
             session.hasLoadedPersistedState = true
@@ -2909,7 +2909,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         replacement.autoEditEnabled = true
         scope.replaceSessions([replacement.tabID: replacement])
         scope.presentation.detach(attachment)
-        await store.setAutoEditEnabled(false, for: runtime.approvalScope(for: replacement), updateGlobalDefault: false)
+        await store.setAutoEditEnabled(false, for: runtime.approvalScope(for: replacement))
         await task.value
         XCTAssertTrue(replacement.autoEditEnabled)
         XCTAssertNil(replacement.pendingApplyEditsReview)

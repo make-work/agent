@@ -657,7 +657,7 @@ import XCTest
             let server = fixture.window.mcpServer
             let scope = ApplyEditsApprovalScope(windowID: fixture.window.windowID, tabID: fixture.contextID)
             let approvals = ApplyEditsApprovalStore.shared
-            await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+            await approvals.setAutoEditEnabled(false, for: scope)
             let run = UUID(), outsideApp = UUID()
             await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: run)
             addTeardownBlock {

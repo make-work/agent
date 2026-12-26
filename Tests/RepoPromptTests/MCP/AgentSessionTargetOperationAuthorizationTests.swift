@@ -1086,7 +1086,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
         let vm = window.agentModeViewModel
         let approvalScope = vm.applyEditsScope(for: child.tabID)
-        await vm.applyEditsApprovalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+        await vm.applyEditsApprovalStore.setAutoEditEnabled(false, for: approvalScope)
         let context = try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
         addTeardownBlock { @MainActor in
             _ = await vm.mcpDeactivateOwnedControlContext(sessionID: childID, expectedContext: context)
