@@ -110,6 +110,11 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         }
     }
 
+    /// `advanceDeadline()` wakes only a deadline that is already asleep. Counting yields does not ensure that.
+    private func waitUntilDeadlineSleeps(_ fake: Fake) async {
+        try? await AsyncTestWait.waitUntil("deadline asleep", timeout: 30) { !fake.pendingSleeps.isEmpty }
+    }
+
     func testCodexSteerRejectionsReparkOnlyOnDefinitiveNonAttempt() throws {
         let failure = CodexAppServerClient.RequestFailure(
             method: "turn/steer", code: nil, message: "rejected", data: nil
@@ -707,10 +712,10 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             .init(requestID: requestID, stage: .compact),
             runID: fake.compactRunID, runAttemptID: fake.compactAttemptID
         ))
-        await drain()
+        await waitUntilDeadlineSleeps(fake)
         XCTAssertEqual(fake.slept, [.seconds(300)])
         fake.advanceDeadline()
-        await drain()
+        try? await AsyncTestWait.waitUntil("note parked", timeout: 30) { fake.state.active?.phase == .parked }
         XCTAssertNil(fake.state.latest)
         XCTAssertEqual(fake.state.active?.phase, .parked)
         XCTAssertEqual(fake.state.active?.acpCompletionUnverified, true)
@@ -729,10 +734,10 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             runID: fake.compactRunID,
             runAttemptID: fake.compactAttemptID
         ))
-        await drain()
+        await waitUntilDeadlineSleeps(fake)
         fake.ownerIsCurrent = false
         fake.advanceDeadline()
-        await drain()
+        try? await AsyncTestWait.waitUntil("attempt settled", timeout: 30) { fake.state.active == nil }
         XCTAssertNil(fake.state.active)
         XCTAssertEqual(fake.state.latest?.outcome, .cancelled)
         XCTAssertEqual(fake.state.latest?.noteDelivery, .notSent)
@@ -748,7 +753,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             runID: fake.compactRunID,
             runAttemptID: fake.compactAttemptID
         ))
-        await drain()
+        await waitUntilDeadlineSleeps(fake)
         XCTAssertEqual(fake.slept, [.seconds(300)])
         coordinator.cancelRuntimeWork()
         fake.advanceDeadline()
