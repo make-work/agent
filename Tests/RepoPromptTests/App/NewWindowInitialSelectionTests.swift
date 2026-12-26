@@ -653,6 +653,44 @@ import XCTest
             }
         }
 
+        func testLateNativeOwnerKeepsSavedWorkspaceWhenPendingOpenIsCancelled() async throws {
+            let workspace = Fixture.model(id: Fixture.requestedID, name: "Returning project")
+            try await Fixture.run(seeds: [workspace]) { f in
+                let requested = Signal("explicit window requested")
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: f.base.appendingPathComponent("windows.json"),
+                    restoreConfiguration: .init(launchWindowGrace: .zero),
+                    openMainWindow: { intent in
+                        if case .restore = intent { throw WindowOpenError.openerUnavailable }
+                        requested.fire()
+                    },
+                    discardPendingIntent: { _ in }
+                )
+                let native = f.makeWindow(intent: .nativeRestored, registry: registry)
+                defer {
+                    registry.setTerminatingForTesting(true)
+                    registry.unregisterWindowState(native)
+                }
+                await native.workspaceManager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(native)
+                var entry = f.restoreEntry(for: workspace.id, window: native)
+                entry.sceneID = native.sceneID
+                let coordinator = registry.restoreCoordinator
+                coordinator.beginLoading()
+                coordinator.finishLoading(entries: [entry])
+                try await AsyncTestWait.waitUntil("failed saved window") { coordinator.phase == .settled(.incomplete(unopened: 1)) }
+                let task = Task { try await registry.openNewMainWindow(matchingRestoreWorkspaceID: workspace.id) }
+                defer { task.cancel() }
+                try await f.wait(requested)
+                registry.registerWindowState(native)
+                try await AsyncTestWait.waitUntil("returning scene applied") { !native.hasUnfinishedRestoreExecution }
+                task.cancel()
+                _ = await task.result
+                XCTAssertTrue(native.isSettledShowingWorkspace(workspace.id))
+                XCTAssertEqual(registry.captureCurrentSessionForTesting().windows.map(\.sceneID), [native.sceneID])
+            }
+        }
+
         func testFailedCancelledAndTimedOutWindowOpensReleaseDestination() async throws {
             enum Failure: CaseIterable { case rejected, cancelled, timedOut }
             let workspace = Fixture.model(id: UUID(), name: "Retry")

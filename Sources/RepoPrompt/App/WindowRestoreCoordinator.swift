@@ -725,6 +725,7 @@ final class WindowRestoreCoordinator {
         heldEntries.removeAll { $0.workspaceID == workspaceID }
         for index in slots.indices where slots[index].entry.workspaceID == workspaceID && slots[index].state == .failed {
             discardedSceneIDs.insert(slots[index].id)
+            blockedKeys.remove(slots[index].id)
             slots[index].state = .closedByUser
         }
     }
@@ -986,12 +987,13 @@ final class WindowRestoreCoordinator {
     /// only unfinished groups in snapshot order. Respect the live placement of
     /// windows the user has since moved out of an unfinished group.
     func interruptedSnapshot(
-        candidates: [WindowSessionCaptureCandidate],
+        candidates allCandidates: [WindowSessionCaptureCandidate],
         excluding closed: Set<Int>,
         tabHosts: [Int: Int],
         settledLeftovers: [WindowSessionEntry]? = nil
     ) -> WindowSessionSnapshot {
-        let live = Dictionary(uniqueKeysWithValues: candidates.filter { !closed.contains($0.windowID) }.map { ($0.windowID, $0) })
+        let candidates = WindowSessionCaptureCandidate.surviving(allCandidates, excluding: closed)
+        let live = Dictionary(uniqueKeysWithValues: candidates.map { ($0.windowID, $0) })
         let liveIDs = Set(live.values.compactMap { $0.entry?.workspaceID })
         var pendingGroups = Set<Int>()
         var anchors = tabHosts
@@ -1016,7 +1018,7 @@ final class WindowRestoreCoordinator {
         var destination: [Int: Int] = [:]
         for group in pendingGroups.sorted() {
             let host = anchors[group].flatMap { live[$0]?.entry }
-            destination[group] = host?.tabGroup ?? (candidates.count + destination.count)
+            destination[group] = host?.tabGroup ?? (allCandidates.count + destination.count)
         }
 
         // Keep missing slots in place, but fill the positions of attached tabs

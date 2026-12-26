@@ -223,7 +223,13 @@ extension WindowState {
         if let target = resolveWorkspace(for: entry) {
             resolvedTarget = 1
             // Older snapshots can resolve two different rows to one catalog identity.
-            if workspaceManager.isWorkspaceOccupied(target), !supersededStartupRestore,
+            let wasSuperseded = supersededStartupRestore
+            await workspaceManager.workspaceActivityCoordinator.waitForCompetingActivation(
+                workspaceID: target.id, ownerID: workspaceManager.instanceID
+            )
+            guard !Task.isCancelled, !isClosing, supersededStartupRestore == wasSuperseded,
+                  restoreLifetime.isCurrentDispatch(acceptanceSequence) else { return }
+            if !supersededStartupRestore, let owner = windowStatesManager?.findWindowState(showing: target.id), owner !== self,
                workspaceManager.activeWorkspaceID == nil, !workspaceManager.isSwitchingWorkspace,
                restoreLifetime.discardDuplicate(acceptanceSequence: acceptanceSequence)
             {
@@ -352,7 +358,7 @@ extension WindowState {
             entry.sceneID = sceneID
             entry.frame = frameDescriptor ?? entry.frame
             entry.isMiniaturized = sessionMiniaturized ?? entry.isMiniaturized
-            return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
+            return WindowSessionCaptureCandidate(windowID: windowID, entry: entry, preservesRestore: true)
         case .captureLive:
             guard let workspace else {
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)

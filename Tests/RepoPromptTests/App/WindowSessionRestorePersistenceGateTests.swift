@@ -553,6 +553,12 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         coordinator.beginLoading()
         coordinator.finishLoading(entries: [saved])
         XCTAssertEqual(coordinator.interruptedSnapshot(candidates: candidates, excluding: [], tabHosts: [:]).windows, [active])
+
+        let chooser = WindowSessionCaptureCandidate(windowID: 20, entry: saved, preservesRestore: true)
+        let both = [chooser] + candidates
+        XCTAssertEqual(WindowSessionSnapshotBuilder.build(candidates: both, excludedWindowIDs: []).windows, [active])
+        XCTAssertEqual(coordinator.interruptedSnapshot(candidates: both, excluding: [], tabHosts: [:]).windows, [active])
+        XCTAssertEqual(WindowSessionSnapshotBuilder.build(candidates: both, excludedWindowIDs: [10]).windows, [saved])
     }
 
     func testDuplicateAndClosedKeysRequireProvenStartupRetirement() async throws {
@@ -2718,8 +2724,8 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(migrated.version, 6)
         XCTAssertEqual(Set(migrated.windows.compactMap(\.sceneID)), Set(createdWindows.prefix(3).map(\.sceneID)))
         // Flush the snapshot and prevent asynchronous close writes racing directory removal.
-        manager.setTerminatingForTesting(true)
         await manager.persistWindowSessionImmediately(reason: "testMigration")
+        manager.setTerminatingForTesting(true)
         let disk = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
         XCTAssertEqual(disk.windows.count, 3)
         XCTAssertEqual(disk.windows.filter { $0.workspaceID == wsC }.map(\.workspaceName), ["Gamma"])

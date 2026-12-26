@@ -1771,7 +1771,7 @@ extension WindowRoutingService {
                   existing.isSettledShowingWorkspace(id), existing.nsWindow != nil
             else { throw MCPError.invalidRequest("Saved workspace is unavailable.") }
             try Task.checkCancellation()
-            agentOpen.reusedWindow = true
+            agentOpen.reusedWindow = existing !== agentOpen.window
             return existing
         }
         if let existing = try await existingWindow() { return existing }

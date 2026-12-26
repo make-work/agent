@@ -728,8 +728,8 @@ class WindowStatesManager: ObservableObject {
     private func configureRestoreCoordinator() {
         workspaceActivityCoordinator.windowOpenIsReserved = { [weak self] id, owner in
             guard let self else { return false }
-            return windowOpenWaiters.contains { $0.restoreWorkspaceID == id }
-                || hasReservedRestore(for: id, excluding: owner)
+            let pending = windowOpenWaiters.contains { $0.restoreWorkspaceID == id }
+            return hasReservedRestore(for: id, excluding: owner, pendingOpen: pending)
         }
         restoreCoordinator.retireDuplicateWindow = { [weak self] id in
             guard let state = self?.window(withID: id), state.openIntent == .nativeRestored else { return }
@@ -1436,7 +1436,8 @@ class WindowStatesManager: ObservableObject {
 
         let candidates = orderedWindows.map { host -> WindowSessionCaptureCandidate in
             let window = host.placementOwner
-            var entry = host.readyState?.sessionCaptureCandidate().entry
+            let capture = host.readyState?.sessionCaptureCandidate()
+            var entry = capture?.entry
             let awaitingTabs = window.pendingRestorePlacement?.tabOrderIndex != nil
                 || (host.awaitingNativeTabs && window.tabGroupPosition == nil)
                 || (window.nsWindow == nil && window.restoredTabOrderIndex != nil)
@@ -1444,7 +1445,8 @@ class WindowStatesManager: ObservableObject {
             entry?.tabGroup = tabGroupIndex(for: window)
             entry?.isSelectedTab = window.tabGroupPosition?.selected
             return WindowSessionCaptureCandidate(
-                windowID: host.windowID, entry: entry, awaitingTabPlacement: awaitingTabs
+                windowID: host.windowID, entry: entry, awaitingTabPlacement: awaitingTabs,
+                preservesRestore: capture?.preservesRestore == true
             )
         }
 

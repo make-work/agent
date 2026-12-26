@@ -61,6 +61,10 @@ struct WindowRestoreLifetime {
 
     private(set) var redundantRestore = false
 
+    func isCurrentDispatch(_ sequence: UInt64) -> Bool {
+        sequence == acceptanceSequence && inFlightAcceptances.contains(sequence)
+    }
+
     /// The dispatch still owns its completion. Only the duplicate's capture protection ends.
     mutating func discardDuplicate(acceptanceSequence sequence: UInt64) -> Bool {
         guard protection?.acceptanceSequence == sequence, inFlightAcceptances.contains(sequence) else { return false }
