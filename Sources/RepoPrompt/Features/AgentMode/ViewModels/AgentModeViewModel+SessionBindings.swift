@@ -212,28 +212,26 @@ extension AgentModeViewModel {
     /// actively running in another host (preserving active-run safety), or retires an idle retained
     /// oversight host before unstashing so the tab lands directly in its live interactive view.
     func prepareStashedTabForRestore(tabID: UUID, sessionID: UUID?, workspaceID: UUID) async -> Bool {
-        guard let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
+        guard !Task.isCancelled, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
+        let refusal = AgentSidebarBulkActionNotice(
+            severity: .warning, title: "Chat is still archived",
+            message: "Another operation is using this chat. Try restoring it again when that finishes."
+        )
+        if ui.sessionSidebar.selectionState.notice == refusal { ui.sessionSidebar.dismissBulkActionNotice() }
         if presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: workspace) {
             return false
         }
-        if let sessionID,
-           let owners = preparedSessionRuntimes,
-           await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: sessionID)
-        {
-            guard await runtimeHost.w25_claimPreparedRuntimeVisit(owners, sessionID: sessionID) else { return false }
-            let released = await owners.releasePreparedOversightOwnerForVisit(
-                sessionID: sessionID,
-                preparingReplacement: false
-            )
-            await runtimeHost.w25_finishPreparedRuntimeVisit(owners, sessionID: sessionID)
-            guard released else {
-                if let current = workspaceManager?.activeWorkspace, current.id == workspaceID {
-                    _ = presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: current)
-                }
-                return false
+        guard let sessionID, let owners = preparedSessionRuntimes else { return true }
+        let host = runtimeHost
+        let released = await host.w25_prepareStashedRuntimeVisit(owners, sessionID: sessionID, tabID: tabID, workspaceID: workspaceID)
+        guard !Task.isCancelled, let current = workspaceManager?.activeWorkspace, current.id == workspaceID else { return false }
+        guard host === runtimeHost, released else {
+            if !presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: current) {
+                ui.sessionSidebar.setActionNotice(refusal)
             }
+            return false
         }
-        return !Task.isCancelled && workspaceManager?.activeWorkspaceID == workspaceID
+        return true
     }
 
     func w25_liveActiveAgentSessionID(

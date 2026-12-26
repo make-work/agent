@@ -36,6 +36,7 @@ final class AgentSessionRuntimeHost {
     private let releaseExecutionRoute: (@AgentSessionActor () async -> Void)?
     #if DEBUG
         private let usesInjectedTestRouting: Bool
+        var test_beforeReleasingResources: (@AgentSessionActor () async -> Void)?
     #endif
     var routeID: Int {
         route.identity.routeID
@@ -189,6 +190,9 @@ final class AgentSessionRuntimeHost {
     }
 
     private func releaseOwnedResources() async {
+        #if DEBUG
+            await test_beforeReleasingResources?()
+        #endif
         if let releaseExecutionRoute {
             await workspaceActivation?.release()
             await releaseExecutionRoute()

@@ -1770,7 +1770,22 @@ import XCTest
         }
 
         func testPrepareStashedTabForRestoreRetiresIdleOversightHostAndPreservesRunningSafety() async throws {
-            for isRunning in [false, true] {
+            try await checkStashedRestore(.idle, .running)
+        }
+
+        func testStashedRestoreSucceedsWhileReleasedHostStillClosesResources() async throws {
+            try await checkStashedRestore(.closing)
+        }
+
+        func testStashedRestoreRefusesReplacementWriterAndShowsNotice() async throws {
+            try await checkStashedRestore(.replacement)
+        }
+
+        private enum StashedRestoreCase { case idle, running, closing, replacement }
+
+        private func checkStashedRestore(_ cases: StashedRestoreCase...) async throws {
+            for scenario in cases {
+                let isRunning = scenario == .running
                 let sessionID = UUID()
                 let selected = ComposeTabState(name: "Selected")
                 let tab = ComposeTabState(name: "Bridge", activeAgentSessionID: sessionID)
@@ -1821,6 +1836,24 @@ import XCTest
                         }
                         do {
                             await manager.preparedOversightCleanupTask?.value
+                            await linksHost.runPreparedOversightCleanup()
+                            let cleanup = TestReleaseFence(name: "resource release after writer retirement")
+                            defer { cleanup.release() }
+                            let tabID = tab.id, workspaceID = active.id
+                            let replacement = await AgentSessionActor.run { () -> AgentSessionRuntimeStore.Scope? in
+                                if scenario == .closing {
+                                    writerHost.test_beforeReleasingResources = { await cleanup.enterAndWait() }
+                                } else if scenario == .replacement {
+                                    let scope = AgentSessionRuntimeStore.shared.makeScope()
+                                    writerHost.test_beforeReleasingResources = {
+                                        let successor = scope.makeSession(tabID: tabID)
+                                        successor.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+                                        scope.replaceSessions([tabID: successor])
+                                    }
+                                    return scope
+                                }
+                                return nil
+                            }
                             manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
 
                             let canUnstash = await vm.prepareStashedTabForRestore(
@@ -1828,13 +1861,31 @@ import XCTest
                                 sessionID: sessionID,
                                 workspaceID: active.id
                             )
-                            if isRunning {
+                            if let replacement {
+                                XCTAssertFalse(canUnstash)
+                                XCTAssertEqual(vm.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+                                XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
+                                await AgentSessionActor.run {
+                                    defer { replacement.removeAllSessions() }
+                                    guard case let .unique(current) = replacement.resolveWriter(sessionID: sessionID) else {
+                                        return XCTFail("The replacement must remain the only writer")
+                                    }
+                                    XCTAssertTrue(current.scope === replacement)
+                                }
+                            } else if isRunning {
                                 XCTAssertFalse(canUnstash)
                                 XCTAssertNotNil(vm.ui.runningSessionTranscript.transcript)
                                 let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
                                 XCTAssertTrue(writerCurrent)
                                 XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
                             } else {
+                                if scenario == .closing {
+                                    await cleanup.waitUntilEntered()
+                                    await AgentSessionActor.run {
+                                        XCTAssertTrue(writer.scope.hasReleasedWriterClaims)
+                                        XCTAssertNotNil(writer.scope.retainedDrain)
+                                    }
+                                }
                                 XCTAssertTrue(canUnstash)
                                 let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
                                 XCTAssertFalse(writerCurrent)
