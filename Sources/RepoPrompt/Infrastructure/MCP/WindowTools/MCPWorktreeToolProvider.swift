@@ -837,12 +837,12 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         _ identity: WorktreeVisualIdentity,
         repositoryID: String,
         worktreeID: String,
-        store: GlobalSettingsStore = .shared
+        store: GlobalSettingsStore? = nil
     ) throws {
         do {
             // Persist precisely the plan carried by the binding and reply, not a second
             // merge against settings that may have changed while preparation awaited.
-            try store.setWorktreeVisualIdentity(identity, repositoryID: repositoryID, worktreeID: worktreeID)
+            try (store ?? .shared).setWorktreeVisualIdentity(identity, repositoryID: repositoryID, worktreeID: worktreeID)
         } catch let error as GlobalSettingsStore.WorktreeVisualIdentityError {
             throw MCPError.invalidParams("Invalid worktree visual identity: \(error)")
         }
