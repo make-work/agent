@@ -39,6 +39,7 @@ final class OptionalFeatureLaunchTests: XCTestCase {
             settings: settings, manager: manager,
             workers: [
                 .mobileRemote: counted(.mobileRemote), .spotlight: counted(.spotlight),
+                .agentsMapLiveState: counted(.agentsMapLiveState),
                 .operatorPresence: .init(start: {
                     starts.append(.operatorPresence)
                     presence.start(in: manager)
@@ -91,17 +92,17 @@ final class OptionalFeatureLaunchTests: XCTestCase {
         XCTAssertTrue(starts.isEmpty)
         assertRunning(false)
 
-        let appWide: Set<OptionalFeature> = [.mobileRemote, .spotlight, .operatorPresence]
+        let appWide: Set<OptionalFeature> = [.mobileRemote, .spotlight, .operatorPresence, .agentsMapLiveState]
         settings.setFeatures(everyFeature(true))
-        XCTAssertEqual(starts.count, 3)
+        XCTAssertEqual(starts.count, appWide.count)
         XCTAssertEqual(Set(starts), appWide)
         XCTAssertTrue(stops.isEmpty)
         assertRunning(true)
 
         retired = []
         settings.setFeatures(everyFeature(false))
-        XCTAssertEqual(starts.count, 3)
-        XCTAssertEqual(stops.count, 3)
+        XCTAssertEqual(starts.count, appWide.count)
+        XCTAssertEqual(stops.count, appWide.count)
         XCTAssertEqual(Set(stops), appWide)
         await reconciler.test_awaitPendingSwitchReconcile()
         // The runtime store is process-wide, so count only the chats made here.
@@ -140,6 +141,62 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir
+    }
+
+    func testLiveStateTimestampsKeepUTCMilliseconds() {
+        let cases: [(TimeInterval, String)] = [
+            (-0.125, "1969-12-31T23:59:59.875Z"),
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400.5, "2000-02-29T00:00:00.500Z"),
+            (1_766_650_000.123, "2025-12-25T08:06:40.123Z")
+        ]
+        for (seconds, expected) in cases {
+            XCTAssertEqual(AgentsMapLiveStateProjection.formatISO8601UTC(Date(timeIntervalSince1970: seconds)), expected)
+        }
+    }
+
+    @AgentSessionActor
+    func testCaptureLooksUpNamesOnlyForLoadedChats() async {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let saved = (0 ..< 4000).map { (id: UUID(), name: "Saved \($0)") }
+        let names = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0.name) })
+        var loaded: [UUID: AgentTabSession] = [:]
+        var expected: [String: String] = [:]
+        var titles: [UUID: String] = [:]
+        for (i, row) in saved.prefix(300).enumerated() {
+            let tabID = UUID()
+            let session = scope.makeSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: row.id, workspaceID: workspaceID))
+            loaded[tabID] = session
+            if i.isMultiple(of: 2) {
+                titles[tabID] = "Tab \(i)"
+            }
+            expected[row.id.uuidString] = titles[tabID] ?? row.name
+        }
+        let unbound = scope.makeSession(tabID: UUID())
+        loaded[unbound.tabID] = unbound
+        scope.replaceSessions(loaded)
+
+        let tabReads = OSAllocatedUnfairLock(initialState: 0)
+        let savedReads = OSAllocatedUnfairLock(initialState: 0)
+        let window = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+            scope: scope, workspaceID: workspaceID, workspaceName: "Project", primaryRepoPath: nil,
+            isSystemWorkspace: false, activeTabID: nil, fallbackActiveSessionID: nil,
+            tabName: { [titles] id in
+                tabReads.withLock { $0 += 1 }
+                return titles[id]
+            },
+            savedName: { id in
+                savedReads.withLock { $0 += 1 }
+                return names[id]
+            }
+        )
+        let content = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: store)
+        XCTAssertEqual(content.sessions.mapValues(\.name), expected)
+        XCTAssertEqual(tabReads.withLock { $0 }, 300)
+        XCTAssertEqual(savedReads.withLock { $0 }, 150)
     }
 
     func testAtomicSchemaEncodingAndExplicitNulls() async throws {

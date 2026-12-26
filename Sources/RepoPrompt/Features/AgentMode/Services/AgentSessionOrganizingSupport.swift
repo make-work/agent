@@ -175,8 +175,10 @@ struct AgentSessionAdminItemResult {
 }
 
 enum AgentSessionAdminRendering {
+    private static let timestampFormatter = ISO8601DateFormatter()
+
     static func iso(_ date: Date) -> String {
-        ISO8601DateFormatter().string(from: date)
+        timestampFormatter.string(from: date)
     }
 
     /// Set (to `true`) when a call committed durable side effects that per-item `changed` statuses
