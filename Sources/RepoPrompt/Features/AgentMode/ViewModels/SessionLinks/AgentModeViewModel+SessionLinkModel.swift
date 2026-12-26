@@ -9,7 +9,9 @@ extension AgentModeViewModel {
         guard let tab = workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
               tab.activeAgentSessionID == sessionID
         else { return nil }
-        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], snapshot.activeAgentSessionID == sessionID {
+        if let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID) ?? w25_tabSessionSnapshotsByTabID[tabID],
+           snapshot.activeAgentSessionID == sessionID
+        {
             return AgentSessionLifecycleAuthority.Identity(
                 workspaceID: workspaceID,
                 tabID: tabID,

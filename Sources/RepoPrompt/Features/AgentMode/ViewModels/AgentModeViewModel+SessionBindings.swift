@@ -457,6 +457,7 @@ extension AgentModeViewModel {
                 return nil
             #endif
         }()
+        let singleClaimWorkspaceID = explicitSessionID != nil ? w25_lookupSingleClaimWorkspaceID(forTabID: tabID) : nil
         guard let resolved = await host.w25_resolveOrCreateSession(
             tabID: tabID,
             explicitSessionID: explicitSessionID,
@@ -474,9 +475,7 @@ extension AgentModeViewModel {
             approvalStore: applyEditsApprovalStore,
             perfRecorder: perfRecorder,
             coalescesDerivedRefresh: coalescesDerivedRefresh,
-            lookupSingleClaimWorkspaceID: { [weak self] targetTabID in
-                await self?.w25_lookupSingleClaimWorkspaceID(forTabID: targetTabID)
-            }
+            singleClaimWorkspaceID: singleClaimWorkspaceID
         ) else {
             if let pendingDraft, tabDraftText[tabID] == nil {
                 tabDraftText[tabID] = pendingDraft
@@ -1557,11 +1556,13 @@ extension AgentModeViewModel {
             "[AgentModeVM][PersistedLoad] start tab=\(tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
         )
         await persistedLoadTask.value
-        await runtimeHost.w25_finishPersistedLoadTask(
+        if let snapshot = await runtimeHost.w25_finishPersistedLoadTask(
             tabID: tabID,
             loadOperationID: loadOperationID,
             task: persistedLoadTask
-        )
+        ) {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
         transcriptRestoration.finishProducer(persistedLoadTask, tabID: tabID)
         #if DEBUG
             logLoadTask(outcome: "createdTaskComplete")

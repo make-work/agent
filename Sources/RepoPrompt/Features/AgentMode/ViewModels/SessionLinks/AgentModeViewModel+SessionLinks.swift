@@ -114,7 +114,7 @@ extension AgentModeViewModel {
         isWindowClosing: Bool,
         includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+        guard let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID) ?? w25_tabSessionSnapshotsByTabID[tabID],
               let sessionID = identity.sessionID
         else { return nil }
         let locationLabel: String? = if includeLocation {

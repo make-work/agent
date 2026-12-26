@@ -31,7 +31,7 @@ extension AgentSessionRuntimeHost {
         draft: (text: String, attachments: [AgentFileAttachment], tags: [AgentTaggedFileAttachment])?,
         perfRecorder: any AgentModePerfRecording,
         coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil
-    ) async -> AgentTabSession {
+    ) -> AgentTabSession {
         #if DEBUG
             if let coalescesDerivedRefresh {
                 scope.observation.coalescesDerivedRefresh = coalescesDerivedRefresh
@@ -76,8 +76,8 @@ extension AgentSessionRuntimeHost {
         approvalStore: ApplyEditsApprovalStore,
         perfRecorder: any AgentModePerfRecording,
         coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil,
-        lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?
-    ) async -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
+        singleClaimWorkspaceID: UUID?
+    ) -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         if let existing = scope.sessions[tabID] {
             interactions.ensureApprovalSync(for: existing)
@@ -98,7 +98,7 @@ extension AgentSessionRuntimeHost {
                 return nil
             }
         }
-        let newSession = await w25_makeSession(
+        let newSession = w25_makeSession(
             tabID: tabID,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
@@ -110,12 +110,11 @@ extension AgentSessionRuntimeHost {
             coalescesDerivedRefresh: coalescesDerivedRefresh
         )
         if let explicitSessionID, scope.permitsBinding(explicitSessionID, on: newSession) {
-            let claimWorkspaceID = await lookupSingleClaimWorkspaceID(tabID)
             _ = newSession.beginPersistentBindingTransition()
             newSession.installPersistentSessionBinding(.init(
                 tabID: tabID,
                 sessionID: explicitSessionID,
-                workspaceID: claimWorkspaceID
+                workspaceID: singleClaimWorkspaceID
             ))
         }
         if newSession.activeAgentSessionID == nil {
@@ -147,8 +146,8 @@ extension AgentSessionRuntimeHost {
         tabLastModified: Date?,
         approvalStore: ApplyEditsApprovalStore,
         perfRecorder: any AgentModePerfRecording,
-        lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?
-    ) async -> W25TabActivationResult {
+        singleClaimWorkspaceID: UUID?
+    ) -> W25TabActivationResult {
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         let session: AgentTabSession
         if let existing = scope.sessions[tabID] {
@@ -189,12 +188,11 @@ extension AgentSessionRuntimeHost {
                 newSession.pendingTaggedFileAttachments = draft.tags
             }
             if let explicitSessionID, scope.permitsBinding(explicitSessionID, on: newSession) {
-                let claimWorkspaceID = await lookupSingleClaimWorkspaceID(tabID)
                 _ = newSession.beginPersistentBindingTransition()
                 newSession.installPersistentSessionBinding(.init(
                     tabID: tabID,
                     sessionID: explicitSessionID,
-                    workspaceID: claimWorkspaceID
+                    workspaceID: singleClaimWorkspaceID
                 ))
             }
             if newSession.activeAgentSessionID == nil {

@@ -1142,7 +1142,11 @@ extension AgentModeViewModel {
         for (sessionID, parentSessionID) in provisionalParentSessionIDBySessionID {
             merge(sessionID: sessionID, parentSessionID: parentSessionID)
         }
-        for snapshot in w25_tabSessionSnapshotsByTabID.values where validComposeTabIDs.contains(snapshot.tabID) {
+        var liveSnapshotsByTabID = w25_tabSessionSnapshotsByTabID
+        for (tabID, snapshot) in runtimeHost.w25SnapshotCache.withLock({ $0.tabSnapshots }) {
+            liveSnapshotsByTabID[tabID] = snapshot
+        }
+        for snapshot in liveSnapshotsByTabID.values where validComposeTabIDs.contains(snapshot.tabID) {
             guard let sessionID = snapshot.activeAgentSessionID else { continue }
             if let explicitSessionID = explicitSessionIDByTabID[snapshot.tabID],
                explicitSessionID != sessionID
@@ -1157,7 +1161,7 @@ extension AgentModeViewModel {
         }
         if let scopeID = w25_runtimeScopeID {
             for entry in sessionDirectory.snapshot.entries(inScope: scopeID) where validComposeTabIDs.contains(entry.tabID) {
-                guard w25_tabSessionSnapshotsByTabID[entry.tabID] == nil,
+                guard liveSnapshotsByTabID[entry.tabID] == nil,
                       let sessionID = entry.sessionID
                 else { continue }
                 if let explicitSessionID = explicitSessionIDByTabID[entry.tabID],

@@ -521,7 +521,12 @@ extension AgentSessionRuntimeHost {
         }
         let messages = (failures + outcome.failures).map(Self.w25AttachmentFailureMessage)
         let showsNotice = scope.sessions[tabID].map { w25PublishAttachmentFailures(messages, to: $0) } ?? false
-        if !outcome.imported.isEmpty { scope.drafts.attach(outcome.imported, tabID: tabID) }
+        if !outcome.imported.isEmpty {
+            scope.drafts.attach(outcome.imported, tabID: tabID)
+            if let session = scope.sessions[tabID] {
+                w25_refreshSnapshotCache(for: session)
+            }
+        }
         if showsNotice { await refreshNotice(tabID) }
         return messages.isEmpty
     }
@@ -546,15 +551,20 @@ extension AgentSessionRuntimeHost {
 
     private func w25PublishAttachmentFailures(_ messages: [String], to session: AgentTabSession) -> Bool {
         guard !messages.isEmpty else { return false }
-        if AgentSessionAttachmentRuntime.presentAttachmentFailures(messages, to: session) { return true }
+        if AgentSessionAttachmentRuntime.presentAttachmentFailures(messages, to: session) {
+            w25_refreshSnapshotCache(for: session)
+            return true
+        }
         scope.presentation.bindingChanged(session)
         scope.persistence.scheduleSave(for: session)
+        w25_refreshSnapshotCache(for: session)
         return false
     }
 
     func w25AcknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: AgentTabSession, refreshNotice: @Sendable () -> Void) {
         guard scope.sessions[notice.tabID] === session,
               AgentSessionAttachmentRuntime.acknowledgeAttachmentNotice(notice.id, for: session) else { return }
+        w25_refreshSnapshotCache(for: session)
         refreshNotice()
     }
 

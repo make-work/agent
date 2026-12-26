@@ -212,6 +212,7 @@ extension AgentSessionRuntimeHost {
     func w25_setLinkRunCatalogProjection(
         _ projection: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection]
     ) async {
+        w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint = projection }
         scope.linkExecution?.agentSessionLinkRunCatalogProjectionByEndpoint = projection
     }
 
@@ -256,6 +257,9 @@ extension AgentSessionRuntimeHost {
             }
             return try await defaultSaver(payload, workspace, count)
         }
+        #if DEBUG
+            w25_installLockBackedTestHooksIfNeeded()
+        #endif
     }
 
     func w25_setPersistenceSaver(
@@ -504,14 +508,16 @@ extension AgentSessionRuntimeHost {
         tabID: UUID,
         loadOperationID: UUID,
         task: Task<Void, Never>
-    ) async {
-        guard let session = scope.sessions[tabID] else { return }
+    ) async -> W25TabSessionSnapshot? {
+        guard let session = scope.sessions[tabID] else { return nil }
         if session.activePersistedLoadID == loadOperationID {
             session.activePersistedLoadID = nil
         }
         if session.persistedLoadTask == task {
             session.persistedLoadTask = nil
         }
+        w25_refreshSnapshotCache(for: session)
+        return w25_makeTabSessionSnapshot(session)
     }
 
     func w25_captureHydrationAttempt(
@@ -1131,6 +1137,9 @@ extension AgentSessionRuntimeHost {
 
         let resolvedCatalog = w25_resolvedSkillCatalog()
         let providerInput = scope.providerInput(skillCatalog: resolvedCatalog, perfRecorder: perfRecorder)
+        #if DEBUG
+            w25_installLockBackedTestHooksIfNeeded()
+        #endif
 
         if scope.linkExecution == nil {
             if useBootstrapPlaceholderLinks {
