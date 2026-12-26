@@ -378,6 +378,7 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
         guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        let base = pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
         pending.draftsByQuestionID[questionID] = draft
         let identity = identity
         let tabID = tabID
@@ -387,7 +388,7 @@ final class AgentWindowSessionProjection: Identifiable {
                 tabID: tabID,
                 interactionID: interactionID,
                 questionID: questionID,
-                draft: draft
+                draft: draft, editing: base
             )
         }
     }

@@ -421,10 +421,10 @@ extension AgentSessionRuntimeStore {
     }
 
     static func w25UpdateAskUserDraft(
-        identity: WriterIdentity, tabID: UUID, interactionID: UUID, questionID: String, draft: AgentAskUserDraft
+        identity: WriterIdentity, tabID: UUID, interactionID: UUID, questionID: String, draft: AgentAskUserDraft, editing base: AgentAskUserDraft
     ) async -> AgentAskUserPendingState? {
         guard let context = w25AdmitInteractionContext(identity: identity, tabID: tabID) else { return nil }
-        context.runtime.updateAskUserDraft(command: context.command, interactionID: interactionID, questionID: questionID, draft: draft)
+        context.runtime.updateAskUserDraft(command: context.command, interactionID: interactionID, questionID: questionID, draft: draft, editing: base)
         return context.command.writer.session.pendingAskUser
     }
 
