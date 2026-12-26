@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
-@MainActor
+@AgentSessionActor
 final class AgentProviderPreferenceSnapshotStore {
     typealias CodexMCPServerEntriesProvider = @Sendable () -> [MCPIntegrationHelper.CodexServerEntry]
 
@@ -12,7 +12,7 @@ final class AgentProviderPreferenceSnapshotStore {
     private let codexMCPServerEntriesProvider: CodexMCPServerEntriesProvider
     private var revisionByProviderID: [AgentProviderBindingID: Int]
 
-    init(
+    nonisolated init(
         defaults: UserDefaults = .standard,
         securePermissions: AgentPermissionSecureStore? = nil,
         codexMCPServerEntries: @escaping CodexMCPServerEntriesProvider = { MCPIntegrationHelper.codexMCPServerEntries() }

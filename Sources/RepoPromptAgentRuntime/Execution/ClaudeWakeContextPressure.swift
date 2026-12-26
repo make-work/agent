@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptSettingsCore
 
 /// Proactive maintenance is based on a live Claude occupancy count and a provider-vouched
@@ -18,7 +19,7 @@ package struct ClaudeWakeContextPressure: Equatable, Sendable {
         package let pressure: ClaudeWakeContextPressure?
         package let episodeSpent: Bool
 
-        @MainActor
+        @AgentSessionActor
         package init?(session: AgentTabSession) {
             guard session.selectedAgent == .claudeCode, let conversation = session.providerSessionID else { return nil }
             pressure = ClaudeWakeContextPressure.current(for: session)
@@ -56,7 +57,7 @@ package struct ClaudeWakeContextPressure: Equatable, Sendable {
         effectiveWindow - used <= Self.wakeReserve(pendingOverseerMessageBytes: pendingOverseerMessageBytes) + effectiveWindow / 10
     }
 
-    @MainActor
+    @AgentSessionActor
     package static func current(for session: AgentTabSession) -> Self? {
         guard session.selectedAgent == .claudeCode, session.claudeController != nil,
               let conversation = session.providerSessionID, !conversation.isEmpty,
@@ -85,7 +86,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
     package let boundaryID: UUID?
     package let stopFence: AgentRunStartStopFence
     package let thresholdPercent: Int?
-    package let wakeIsStillEligible: @MainActor () -> Bool
+    package let wakeIsStillEligible: @AgentSessionActor () -> Bool
 
     package init(
         wakeID: UUID,
@@ -97,7 +98,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
         boundaryID: UUID?,
         stopFence: AgentRunStartStopFence,
         thresholdPercent: Int? = nil,
-        wakeIsStillEligible: @escaping @MainActor () -> Bool
+        wakeIsStillEligible: @escaping @AgentSessionActor () -> Bool
     ) {
         self.wakeID = wakeID
         self.composerAttemptID = composerAttemptID
@@ -115,7 +116,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
         lhs.id == rhs.id
     }
 
-    @MainActor
+    @AgentSessionActor
     package func isCurrent(for session: AgentTabSession, thresholdPercent: Int? = nil) -> Bool {
         guard !Task.isCancelled, stopFence.permitsStart(of: session),
               session.permitsBoundOperationAndSave, !session.isChangingExecutionLocation,

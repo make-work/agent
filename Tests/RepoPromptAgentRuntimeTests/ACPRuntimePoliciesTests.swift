@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -23,7 +24,7 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         XCTAssertEqual(ACPExecutionPolicy.displayText(for: customNSError), "Transport disconnected")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testExecuteTransientOperationClassifiesAllDispositions() async {
         let completed = await ACPExecutionPolicy.executeTransientOperation { .completed }
         XCTAssertFalse(completed.retainsController)
@@ -56,7 +57,7 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testPerformConfigurationSequenceStopsOnStaleOrInterrupt() async throws {
         var current = true
         var executed: [Int] = []
@@ -112,8 +113,8 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         )
     }
 
-    @MainActor
-    func testToolCorrelationStatePairingAliasesPlaceholdersAndReset() {
+    @AgentSessionActor
+    func testToolCorrelationStatePairingAliasesPlaceholdersAndReset() async {
         let state = ACPToolCorrelationState()
         let tabID = UUID()
         let trackerID = UUID()

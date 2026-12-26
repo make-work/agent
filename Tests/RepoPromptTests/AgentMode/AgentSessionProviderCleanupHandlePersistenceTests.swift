@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -93,7 +94,7 @@ final class AgentSessionProviderCleanupHandlePersistenceTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionProviderCleanupHandlePersistenceTests {
     func testLegacyDoesNotEmitAnAccountEnvelopeAndRetainsCleanup() throws {
         let session = AgentSession(

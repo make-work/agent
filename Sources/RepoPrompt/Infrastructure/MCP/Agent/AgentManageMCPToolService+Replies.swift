@@ -1,7 +1,125 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptPersistence
+import RepoPromptShared
+
+// W4 `@AgentSessionActor` flip target — session-domain summary, stop, and cleanup helpers.
+@AgentSessionActor
+extension AgentManageMCPToolService {
+    /// `savedParentID` stands in until a chat that is still loading knows its own parent.
+    static func summary(_ writer: AgentSessionRuntimeStore.Writer, savedParentID: UUID? = nil) -> [String: Value] {
+        let session = writer.session
+        return summary(
+            session, id: writer.identity.sessionID, name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
+            parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID : savedParentID
+        )
+    }
+
+    static func summary(_ session: AgentTabSession, id: UUID?, name: String, parentSessionID: UUID?) -> [String: Value] {
+        AgentManageSessionSummary.object(
+            sessionID: id,
+            name: name,
+            lastModified: session.lastActivityAt,
+            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
+            agentRaw: session.selectedAgent.rawValue,
+            modelRaw: session.selectedModelRaw,
+            stateRaw: session.runState.rawValue,
+            isLive: true,
+            parentSessionID: parentSessionID,
+            isMCPOriginated: session.isMCPOriginated,
+            modelParameterSelections: session.acpModelParameterSelections
+        )
+    }
+
+    static func stopReply(_ session: AgentTabSession, id: UUID, name: String, wasActive: Bool) -> Value {
+        var summary = AgentManageSessionSummary.object(
+            sessionID: id,
+            name: name,
+            lastModified: session.lastActivityAt,
+            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
+            agentRaw: session.selectedAgent.rawValue,
+            modelRaw: session.selectedModelRaw,
+            stateRaw: session.runState.rawValue,
+            isLive: true,
+            modelParameterSelections: session.acpModelParameterSelections
+        )
+        summary["stop_requested"] = .bool(wasActive)
+        return .object(summary)
+    }
+
+    /// Ends the chat's run, if one is active.
+    static func stop(_ writer: AgentSessionRuntimeStore.Writer, session: AgentTabSession) async -> Value {
+        let wasActive = session.runState.isActive
+        if wasActive {
+            await writer.scope.execution?.cancelRun(
+                tabID: session.tabID,
+                session: session,
+                completion: .terminalPublished,
+                origin: .explicitStop
+            )
+            await Task.yield()
+        }
+        return stopReply(
+            session, id: writer.identity.sessionID, name: AgentMCPCanonicalSessionResolver.displayName(for: writer), wasActive: wasActive
+        )
+    }
+
+    static func writerBlocksCleanup(_ writer: AgentSessionRuntimeStore.Writer?) -> Bool {
+        guard let writer else { return false }
+        // A dedicated or detached-retained host still owns its control and workspace resources after its run ends.
+        // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
+        return hasUnfinishedWork(writer)
+            || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
+            || writer.hasDetachedCanonicalHost
+    }
+
+    static func hasUnfinishedWork(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
+        writer.session.blocksOwnedSubagentCleanup
+            || writer.session.selfCompactState.blocksOverseerDelivery
+            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
+    }
+
+    static func cleanupWriter(
+        _ id: UUID, workspaceID: UUID
+    ) throws -> AgentSessionRuntimeStore.Writer? {
+        let store = AgentSessionRuntimeStore.shared
+        guard !store.hasRetiringWriter(sessionID: id) else { throw AgentSessionDestructiveCommitRefused() }
+        switch store.resolveWriter(workspaceID: workspaceID, sessionID: id) {
+        case let .unique(writer): return writer
+        case .unavailable(.absent): return nil
+        case .conflicting, .unavailable: throw AgentSessionDestructiveCommitRefused()
+        }
+    }
+
+    static func beginCleanup(
+        _ id: UUID,
+        in workspace: WorkspaceModel,
+        saved: AgentSession?,
+        origin: AgentSessionDeletionOrigin
+    ) async throws -> AgentSessionDeletionRegistry.AttemptToken {
+        let tabs = (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).filter { $0.activeAgentSessionID == id }.map(\.id)
+        for tab in tabs {
+            if try await hasSavedInput(tab, in: workspace) { throw CleanupAuthorityFailure(subreason: "unsent_input") }
+        }
+        // Checking the composer and detaching it via deletionStatus share a single session-actor turn.
+        let session = try cleanupWriter(id, workspaceID: workspace.id)?.session
+        guard session?.holdsUnsentInput != true,
+              session?.hasLoadedPersistedState == true || saved?.pendingComposerQueueRecovery?.isEmpty != false,
+              !tabs.contains(where: { AgentUnsentTextStore.shared.hasRecordedInput(for: $0, in: workspace.id) })
+        else { throw CleanupAuthorityFailure(subreason: "unsent_input") }
+        return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: id, origin: origin)
+    }
+
+    static func hasSavedInput(_ tabID: UUID, in workspace: WorkspaceModel) async throws -> Bool {
+        try await AgentUnsentTextStore.shared.hasInput(for: tabID, in: workspace.id) {
+            workspace.isEphemeral ? nil : WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        }
+    }
+}
 
 /// The parts of `agent_manage` that don't depend on where a chat is open.
 extension AgentManageMCPToolService {
@@ -54,66 +172,56 @@ extension AgentManageMCPToolService {
         )
     }
 
-    /// `savedParentID` stands in until a chat that is still loading knows its own parent.
-    static func summary(_ writer: AgentSessionRuntimeStore.Writer, savedParentID: UUID? = nil) -> [String: Value] {
-        let session = writer.session
-        return summary(
-            session, id: writer.identity.sessionID, name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
-            parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID : savedParentID
-        )
-    }
-
-    static func summary(_ session: AgentTabSession, id: UUID?, name: String, parentSessionID: UUID?) -> [String: Value] {
-        AgentManageSessionSummary.object(
-            sessionID: id,
-            name: name,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            parentSessionID: parentSessionID,
-            isMCPOriginated: session.isMCPOriginated,
-            modelParameterSelections: session.acpModelParameterSelections
-        )
-    }
-
-    static func stopReply(_ session: AgentTabSession, id: UUID, name: String, wasActive: Bool) -> Value {
-        var summary = AgentManageSessionSummary.object(
-            sessionID: id,
-            name: name,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            modelParameterSelections: session.acpModelParameterSelections
-        )
-        summary["stop_requested"] = .bool(wasActive)
-        return .object(summary)
-    }
-
     nonisolated static func notLive(_ reference: String) -> MCPError {
         .invalidParams("Session '\(reference)' is not currently live and cannot be stopped.")
     }
 
-    /// Ends the chat's run, if one is active.
-    static func stop(_ writer: AgentSessionRuntimeStore.Writer, session: AgentTabSession) async -> Value {
-        let wasActive = session.runState.isActive
-        if wasActive {
-            await writer.scope.execution?.cancelRun(
-                tabID: session.tabID,
-                session: session,
-                completion: .terminalPublished,
-                origin: .explicitStop
-            )
-            await Task.yield()
+    nonisolated static func listWorkflows(
+        _ catalog: [AgentWorkflowDefinition],
+        routeToolSupport: MCPRouteToolSupport = MCPIndependentHostCapabilities.independentRouteToolSupport,
+        sessionPolicy: AgentWorkflowAvailability.SessionPolicy = .init(),
+        disabledToolNames: Set<String>
+    ) -> Value {
+        let enabled = ServerNetworkManager.shared.toolsGloballyEnabled
+        let workflows = catalog.filter {
+            AgentWorkflowAvailability.evaluate(
+                $0.builtInWorkflow,
+                routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
+                disabledToolNames: disabledToolNames,
+                isMCPEnabled: enabled
+            ) == .available
+        }.map { workflow in
+            Value.object([
+                "id": .string(workflow.id),
+                "name": .string(workflow.displayName),
+                "source": .string(workflow.isBuiltIn ? "built_in" : "custom"),
+                "icon": .string(workflow.iconName),
+                "description": workflow.descriptionText.map(Value.string) ?? .null,
+                "tooltip": workflow.tooltipText.map(Value.string) ?? .null
+            ])
         }
-        return stopReply(
-            session, id: writer.identity.sessionID, name: AgentMCPCanonicalSessionResolver.displayName(for: writer), wasActive: wasActive
-        )
+        return .object([
+            "workflows": .array(workflows)
+        ])
+    }
+
+    /// Resolves agent, model, and reasoning effort from pre-resolved selection + raw args.
+    nonisolated static func resolvedModelAndEffort(
+        agentRaw: String?,
+        modelRaw: String?,
+        args: [String: Value]
+    ) -> (agent: String?, model: String?, effort: String?) {
+        if let explicitEffort = AgentMCPToolHelpers.normalizedString(args["reasoning_effort"]) {
+            return (agentRaw, modelRaw, explicitEffort)
+        }
+        guard let modelRaw, !modelRaw.isEmpty else { return (agentRaw, modelRaw, nil) }
+        if let effort = CodexModelSpecifier(raw: modelRaw).reasoningEffort {
+            return (agentRaw, modelRaw, effort.rawValue)
+        }
+        if let effort = ClaudeModelSpecifier(raw: modelRaw).explicitEffortLevel {
+            return (agentRaw, modelRaw, effort.rawValue)
+        }
+        return (agentRaw, modelRaw, nil)
     }
 
     // MARK: Transcripts
@@ -252,7 +360,7 @@ extension AgentManageMCPToolService {
         let title: String
     }
 
-    static func pinnedChats(_ rows: [AgentModeViewModel.SidebarSession]) -> [PinnedChat] {
+    nonisolated static func pinnedChats(_ rows: [AgentModeViewModel.SidebarSession]) -> [PinnedChat] {
         rows.compactMap { row in
             guard row.isPinned, let sessionID = row.sessionID else { return nil }
             return .init(sessionID: sessionID, tabID: row.tabID, title: row.title)
@@ -338,7 +446,7 @@ extension AgentManageMCPToolService {
     }
 
     /// The chats to delete, named one by one.
-    static func cleanupSessionIDs(_ args: [String: Value]) throws -> [UUID] {
+    nonisolated static func cleanupSessionIDs(_ args: [String: Value]) throws -> [UUID] {
         guard let sessionIDValues = args["session_ids"]?.arrayValue, !sessionIDValues.isEmpty else {
             throw MCPError.invalidParams("cleanup_sessions requires a non-empty `session_ids` array of session UUIDs to delete.")
         }
@@ -373,7 +481,7 @@ extension AgentManageMCPToolService {
         return requestedIDs
     }
 
-    static func cleanupSubagentsRequest(_ args: [String: Value]) throws -> (action: String, limit: Int) {
+    nonisolated static func cleanupSubagentsRequest(_ args: [String: Value]) throws -> (action: String, limit: Int) {
         guard Set(args.keys).isSubset(of: ["op", "action", "limit"]),
               let action = args["action"]?.stringValue, action == "delete" || action == "archive",
               args["limit"] == nil || args["limit"]?.intValue != nil,

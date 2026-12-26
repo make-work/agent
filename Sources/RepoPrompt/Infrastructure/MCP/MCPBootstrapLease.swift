@@ -173,12 +173,12 @@ actor MCPBootstrapLease {
     private let routingOwner: MCPHostRouteResources?
     private let originatingContextSource: MCPHostRouteResources.ProviderContextSource?
     private let acquisitionDeadline: ContinuousClock.Instant?
-    private let processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)?
+    private let processRegistrationProvider: (@Sendable () async -> MCPRunRoutingProcessRegistration?)?
     private var routingWaitGeneration: UUID?
     private var cleanupReceipts: [MCPRunRoutingCleanupReceipt] = []
     private let expectedPIDPolicyArmer: (MCPBootstrapLeaseSpec) async -> Bool
     private let policyClearer: (MCPBootstrapLeaseSpec) async -> Void
-    private let routingStateOwner: (@MainActor @Sendable () -> Bool)?
+    private let routingStateOwner: (@Sendable () async -> Bool)?
     private let routeAuthorityResolver: (MCPBootstrapLeaseSpec) async -> MCPRunRouteAuthorityDecision
 
     private(set) var lastAcquireWasTimeout = false
@@ -230,12 +230,12 @@ actor MCPBootstrapLease {
         policyInstaller: ((MCPBootstrapLeaseSpec) async -> Void)? = nil,
         expectedPIDPolicyArmer: ((MCPBootstrapLeaseSpec) async -> Bool)? = nil,
         policyClearer: ((MCPBootstrapLeaseSpec) async -> Void)? = nil,
-        routingStateOwner: (@MainActor @Sendable () -> Bool)? = nil,
+        routingStateOwner: (@Sendable () async -> Bool)? = nil,
         routeAuthorityResolver: ((MCPBootstrapLeaseSpec) async -> MCPRunRouteAuthorityDecision)? = nil,
         routingOwner: MCPHostRouteResources? = nil,
         originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil,
         acquisitionDeadline: ContinuousClock.Instant? = nil,
-        processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)? = nil
+        processRegistrationProvider: (@Sendable () async -> MCPRunRoutingProcessRegistration?)? = nil
     ) {
         self.spec = spec
         runID = spec.runID

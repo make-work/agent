@@ -1,6 +1,7 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
-@MainActor
+@AgentSessionActor
 package enum AgentModeProcessRunIdentity {
     package static func existingProcessRunID(for session: AgentTabSession) -> UUID? {
         session.runID

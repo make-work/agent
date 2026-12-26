@@ -511,11 +511,12 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
 
     // MARK: Guards
 
-    func testOnlyNativeClaudeSessionsFeedTheCatalog() {
+    func testOnlyNativeClaudeSessionsFeedTheCatalog() async {
         let viewModel = AgentModeViewModel(
             testWorkspacePath: FileManager.default.currentDirectoryPath,
             codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Discovery tests must not start a Codex session") }
         )
+        await viewModel.test_ensureRuntimeBootstrapped()
         let status = NativeAgentRuntimeRuntimeInitStatus(
             sessionID: nil, tools: [], mcpServerStatuses: [:],
             initializeResponse: NativeAgentRuntimeRuntimeInitStatus.InitializeResponseSnapshot(
@@ -524,17 +525,20 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             )
         )
         let store = emptyStore()
-        bind(store) {
-            for agent in [AgentProviderKind.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
-                let session = AgentTabSession(tabID: UUID())
-                session.selectedAgent = agent
-                viewModel.claudeCoordinator.observeRuntimeInit(status, session: session)
-                XCTAssertEqual(store.models, ClaudeDiscoveredModels(), agent.rawValue)
+        await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            await AgentSessionActor.run {
+                let claudeCoordinator = viewModel.test_runtimeHost.claudeCoordinator
+                for agent in [AgentProviderKind.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
+                    let session = AgentTabSession(tabID: UUID())
+                    session.selectedAgent = agent
+                    claudeCoordinator.observeRuntimeInit(status, session: session)
+                    XCTAssertEqual(store.models, ClaudeDiscoveredModels(), agent.rawValue)
+                }
+                let native = AgentTabSession(tabID: UUID())
+                native.selectedAgent = .claudeCode
+                claudeCoordinator.observeRuntimeInit(status, session: native)
+                XCTAssertEqual(store.models.entries.map(\.id), ["claude-opus-5-7", "claude-fable-6"])
             }
-            let native = AgentTabSession(tabID: UUID())
-            native.selectedAgent = .claudeCode
-            viewModel.claudeCoordinator.observeRuntimeInit(status, session: native)
-            XCTAssertEqual(store.models.entries.map(\.id), ["claude-opus-5-7", "claude-fable-6"])
         }
     }
 

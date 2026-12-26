@@ -6,7 +6,7 @@ import RepoPromptAIContracts
 
 /// Product composition owns provider construction. Execution admits a turn and either finishes on
 /// a live runtime or returns immutable resource requests; it never retains these factories.
-@MainActor
+@AgentSessionActor
 final class AgentModeRunComposition {
     let execution: AgentModeRunService
     private let resources: AgentRunProviderComposition
@@ -63,23 +63,28 @@ final class AgentModeRunComposition {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentRunProviderComposition {
-    private let headless: AgentRunExecutionContracts.HeadlessProviderFactory
-    private let acp: AgentRunExecutionContracts.ACPProviderFactory
-    private let controller: AgentRunExecutionContracts.ACPControllerFactory
+    private struct Factories: @unchecked Sendable {
+        let headless: AgentRunExecutionContracts.HeadlessProviderFactory
+        let acp: AgentRunExecutionContracts.ACPProviderFactory
+        let controller: AgentRunExecutionContracts.ACPControllerFactory
+    }
 
-    init(
+    private nonisolated let factories: Factories
+    private var headless: AgentRunExecutionContracts.HeadlessProviderFactory { factories.headless }
+    private var acp: AgentRunExecutionContracts.ACPProviderFactory { factories.acp }
+    private var controller: AgentRunExecutionContracts.ACPControllerFactory { factories.controller }
+
+    nonisolated init(
         headless: @escaping AgentRunExecutionContracts.HeadlessProviderFactory,
         acp: @escaping AgentRunExecutionContracts.ACPProviderFactory,
         controller: @escaping AgentRunExecutionContracts.ACPControllerFactory
     ) {
-        self.headless = headless
-        self.acp = acp
-        self.controller = controller
+        self.factories = Factories(headless: headless, acp: acp, controller: controller)
     }
 
-    static func live() -> AgentRunProviderComposition {
+    nonisolated static func live() -> AgentRunProviderComposition {
         .init(
             headless: makeHeadlessProvider,
             acp: { try await ACPAgentProviderFactory.makeProvider(for: $0, modelString: $1) },

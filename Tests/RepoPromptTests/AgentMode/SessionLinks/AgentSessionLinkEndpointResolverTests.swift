@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -101,8 +102,11 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             defer {
                 windows.allWindows = originalWindows
                 window.workspaceManager.setComposeTabFastStateDidApplyHandlerForTesting(nil)
-                for session in window.agentModeViewModel.sessions.values {
-                    session.saveDebounceTask?.cancel()
+                let vm = window.agentModeViewModel
+                Task { @AgentSessionActor in
+                    for session in vm.test_sessions.values {
+                        session.saveDebounceTask?.cancel()
+                    }
                 }
                 try? FileManager.default.removeItem(at: root)
             }
@@ -110,6 +114,8 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             await manager.awaitInitialized()
             let workspace = manager.createWorkspace(name: "Badge routing", repoPaths: [], ephemeral: true)
             await manager.switchWorkspace(to: workspace, saveState: false, reason: "badgeRoutingTest")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
             let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspace.id })
             manager.workspaces[index].customStoragePath = root
             try window.promptManager.loadComposeTabsFromWorkspace(XCTUnwrap(manager.activeWorkspace), syncPromptText: true)
@@ -117,8 +123,9 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             let createdSourceTabID = await vm.createAndActivateSessionTab()
             let sourceTabID = try XCTUnwrap(createdSourceTabID)
             let source = try XCTUnwrap(vm.sessions[sourceTabID])
-            let sourceID = try XCTUnwrap(source.activeAgentSessionID)
-            let sourceBinding = source.persistentSessionBindingIdentity
+            let (sourceID, sourceBinding) = try await AgentSessionActor.run {
+                (try XCTUnwrap(source.activeAgentSessionID), source.persistentSessionBindingIdentity)
+            }
             let replacementID = UUID()
             let replacement = AgentSession(id: replacementID, workspaceID: workspace.id, composeTabID: sourceTabID, name: "New selection")
             _ = try await AgentSessionDataService.shared.saveAgentSession(replacement, for: XCTUnwrap(manager.activeWorkspace))
@@ -145,11 +152,15 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
                 manager.activeWorkspace?.composeTabs.first { $0.id == sourceTabID }?.activeAgentSessionID,
                 replaceSource ? replacementID : sourceID
             )
-            XCTAssertEqual(vm.sessions[sourceTabID]?.activeAgentSessionID, replaceSource ? replacementID : sourceID)
+            let (finalSessionID, finalBinding) = await AgentSessionActor.run {
+                let current = vm.test_session(for: sourceTabID)
+                return (current?.activeAgentSessionID, current?.persistentSessionBindingIdentity)
+            }
+            XCTAssertEqual(finalSessionID, replaceSource ? replacementID : sourceID)
             if replaceSource {
                 XCTAssertEqual(replacementResult, .ready)
             } else {
-                XCTAssertEqual(vm.sessions[sourceTabID]?.persistentSessionBindingIdentity, sourceBinding)
+                XCTAssertEqual(finalBinding, sourceBinding)
             }
             await vm.test_retireAndCancelFixture()
             await vm.test_drainSessionPersistenceAfterWindowClose()

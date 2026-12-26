@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,9 +14,9 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
-    typealias CodexControllerFactory = @MainActor (
+    typealias CodexControllerFactory = @AgentSessionActor (
         _ runID: UUID,
         _ tabID: UUID,
         _ windowID: Int,
@@ -27,7 +28,7 @@ extension CodexAgentModeCoordinator {
         _ contextWindowSelection: CodexContextWindowPreferences.Selection
     ) -> any CodexSessionControlling
 
-    typealias BeforeShutdownAction = @MainActor () async -> Void
+    typealias BeforeShutdownAction = @AgentSessionActor () async -> Void
 
     struct FeaturePreferences: Equatable, Sendable {
         let goalSupportEnabled: Bool
@@ -51,7 +52,7 @@ extension CodexAgentModeCoordinator {
         }
     }
 
-    typealias FeaturePreferencesProvider = @MainActor () -> FeaturePreferences
+    typealias FeaturePreferencesProvider = @AgentSessionActor () -> FeaturePreferences
 
     static func liveFeaturePreferences() -> FeaturePreferences {
         FeaturePreferences(
@@ -59,7 +60,7 @@ extension CodexAgentModeCoordinator {
             computerUseEnabled: CodexComputerUseWorkflow.isEnabled,
             reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
             memoriesEnabled: CodexMemories.isEnabled,
-            showBuiltInWorkflowCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+            showBuiltInWorkflowCleanupGuidance: GlobalSettingsStore.sharedSessionSettings().showBuiltInWorkflowCleanupGuidance
         )
     }
 
@@ -685,10 +686,16 @@ extension CodexAgentModeCoordinator {
         handoverStartup: HandoverStartup? = nil
     ) async {
         guard session.operationAdmissionFailureMessage == nil else { return }
-        let managedSessionFence = CodexManagedSessionFence.shared
-        let sessionInstallationToken = managedSessionFence.capturePublicationToken()
+        let (sessionInstallationToken, initialInstallationAllowed) = await MainActor.run {
+            let managedSessionFence = CodexManagedSessionFence.shared
+            let token = managedSessionFence.capturePublicationToken()
+            return (token, managedSessionFence.allowsCodexSessionInstallation(token))
+        }
+        func allowsCodexInstallation() async -> Bool {
+            await MainActor.run { CodexManagedSessionFence.shared.allowsCodexSessionInstallation(sessionInstallationToken) }
+        }
         guard session.selectedAgent == .codexExec,
-              managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+              initialInstallationAllowed,
               providerLaunchInput?.isCurrent(for: session) != false,
               startupRouting.map({ session.runID == $0.lease.runID && $0.stopFence.permitsStart(of: session) }) != false
         else { return }
@@ -804,7 +811,7 @@ extension CodexAgentModeCoordinator {
             wantsComputerUse = try await computerUseForNextTurn(session: session)
         } catch {
             guard session.activeRunAttemptID == runAttemptIDAtEntry,
-                  managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                  await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false else { return }
             _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
             await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
@@ -812,7 +819,7 @@ extension CodexAgentModeCoordinator {
         }
         guard session.selectedAgent == .codexExec,
               session.activeRunAttemptID == runAttemptIDAtEntry,
-              managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+              await allowsCodexInstallation(),
               providerLaunchInput?.isCurrent(for: session) != false else { return }
         var desiredFeatureState = AgentTabSession.CodexControllerFeatureState(
             computerUseEnabled: wantsComputerUse,
@@ -876,31 +883,37 @@ extension CodexAgentModeCoordinator {
 
         let computerUseStartupStopFence = AgentRunStartStopFence(session: session)
         func computerUseStartupIsCurrent(_ controller: any CodexSessionControlling) async -> Bool {
-            guard providerLaunchInput?.isCurrent(for: session) != false,
-                  startupRouting.map({ $0.stopFence.permitsStart(of: session)
-                          && session.runID == $0.lease.runID && session.activeRunAttemptID == runAttemptIDAtEntry
-                          && session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
-                          && session.selectedAgent == .codexExec && !Task.isCancelled
-                          && managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken)
-                  }) != false else { return false }
+            guard providerLaunchInput?.isCurrent(for: session) != false else { return false }
+            if let startupRouting {
+                guard startupRouting.stopFence.permitsStart(of: session),
+                      session.runID == startupRouting.lease.runID,
+                      session.activeRunAttemptID == runAttemptIDAtEntry,
+                      session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
+                      session.selectedAgent == .codexExec,
+                      !Task.isCancelled,
+                      await allowsCodexInstallation()
+                else { return false }
+            }
             if computerUseActivationID != nil {
                 guard computerUseStartupStopFence.permitsStart(of: session),
                       session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry else { return false }
             }
             guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else { return false }
-            return providerLaunchInput?.isCurrent(for: session) != false
-                && startupRouting.map { $0.stopFence.permitsStart(of: session)
-                    && session.runID == $0.lease.runID && session.activeRunAttemptID == runAttemptIDAtEntry
-                    && session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
-                    && session.selectedAgent == .codexExec && !Task.isCancelled
-                    && managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken)
-                } != false
-                && (
-                    computerUseActivationID == nil
-                        || (
-                            computerUseStartupStopFence.permitsStart(of: session)
-                                && session.runID == runID && session.activeRunAttemptID == runAttemptIDAtEntry
-                        )
+            guard providerLaunchInput?.isCurrent(for: session) != false else { return false }
+            if let startupRouting {
+                guard startupRouting.stopFence.permitsStart(of: session),
+                      session.runID == startupRouting.lease.runID,
+                      session.activeRunAttemptID == runAttemptIDAtEntry,
+                      session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
+                      session.selectedAgent == .codexExec,
+                      !Task.isCancelled,
+                      await allowsCodexInstallation()
+                else { return false }
+            }
+            return computerUseActivationID == nil
+                || (
+                    computerUseStartupStopFence.permitsStart(of: session)
+                        && session.runID == runID && session.activeRunAttemptID == runAttemptIDAtEntry
                 )
         }
 
@@ -909,7 +922,7 @@ extension CodexAgentModeCoordinator {
             guard session.selectedAgent == .codexExec,
                   session.runID == runID,
                   session.activeRunAttemptID == runAttemptIDAtEntry,
-                  managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                  await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting?.stopFence.permitsStart(of: session) != false
             else {
@@ -944,7 +957,7 @@ extension CodexAgentModeCoordinator {
                 }
             } catch {
                 guard session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
-                      managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                      await allowsCodexInstallation(),
                       providerLaunchInput?.isCurrent(for: session) != false else { return nil }
                 _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
                 await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
@@ -952,7 +965,7 @@ extension CodexAgentModeCoordinator {
             }
             guard session.selectedAgent == .codexExec, session.runID == runID,
                   session.activeRunAttemptID == runAttemptIDAtEntry,
-                  managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                  await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting?.stopFence.permitsStart(of: session) != false else { return nil }
             let refreshedFeatures = featurePreferences()
@@ -1000,7 +1013,7 @@ extension CodexAgentModeCoordinator {
                     desiredFeatureState.capabilities,
                     contextWindowSelection
                 )
-                guard managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                guard await allowsCodexInstallation(),
                       providerLaunchInput?.isCurrent(for: session) != false
                 else {
                     logCodex("[AgentModeVM][CodexLogout] retiring controller created after managed sign-out invalidated its session token tab=\(session.tabID)")
@@ -1015,7 +1028,7 @@ extension CodexAgentModeCoordinator {
                 session.codexControllerFeatureState = desiredFeatureState
             }
             guard let controller = session.codexController,
-                  managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                  await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false
             else { return nil }
             if let startupRouting {
@@ -1027,7 +1040,7 @@ extension CodexAgentModeCoordinator {
                       session.codexControllerGeneration == generation,
                       session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
                       startupRouting.stopFence.permitsStart(of: session), !Task.isCancelled,
-                      managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                      await allowsCodexInstallation(),
                       providerLaunchInput?.isCurrent(for: session) != false
                 else {
                     await lease.failAndCleanup()
@@ -1047,7 +1060,7 @@ extension CodexAgentModeCoordinator {
                       session.codexControllerGeneration == generation,
                       session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
                       startupRouting.stopFence.permitsStart(of: session), !Task.isCancelled,
-                      managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                      await allowsCodexInstallation(),
                       providerLaunchInput?.isCurrent(for: session) != false,
                       let receipts, !receipts.isEmpty,
                       receipts.allSatisfy({ controller.retainRoutingCleanup($0) })
@@ -1231,11 +1244,13 @@ extension CodexAgentModeCoordinator {
             let startupController = session.codexController
             let startupControllerID = startupController.map(ObjectIdentifier.init)
             let startupControllerGeneration = session.codexControllerGeneration
-            let routingStateOwner: (@MainActor @Sendable () -> Bool)? = if forIdleNativeCompact {
+            let routingStateOwner: (@Sendable () async -> Bool)? = if forIdleNativeCompact {
                 { [weak session] in
-                    guard let session, session.runID == runID, session.codexController != nil else { return true }
-                    return session.codexControllerGeneration == startupControllerGeneration
-                        && session.codexController.map(ObjectIdentifier.init) == startupControllerID
+                    await AgentSessionActor.run {
+                        guard let session, session.runID == runID, session.codexController != nil else { return true }
+                        return session.codexControllerGeneration == startupControllerGeneration
+                            && session.codexController.map(ObjectIdentifier.init) == startupControllerID
+                    }
                 }
             } else {
                 nil
@@ -1383,35 +1398,37 @@ extension CodexAgentModeCoordinator {
                         expectedAgentPID: pid, registration: registration
                     )
                 }
+                let validateBeforeRoutingCleanup: @AgentSessionActor () async -> Bool = { [weak self, weak session] in
+                    guard let self, let session,
+                          !Task.isCancelled,
+                          session.runID == runID,
+                          session.activeRunAttemptID == runAttemptIDAtEntry,
+                          session.codexController.map(ObjectIdentifier.init) == expectedControllerID,
+                          session.codexControllerGeneration == pendingStart.controllerGeneration,
+                          await allowsCodexInstallation(),
+                          providerLaunchInput?.isCurrent(for: session) != false
+                    else { return false }
+                    guard let linkExecutionRuntime else { return false }
+                    let readiness = await linkExecutionRuntime.qualifyProviderInputRoute(for: session)
+                    guard readiness.allowsDispatch else { return false }
+                    // Validate inside the lease boundary: a stale .routed outcome
+                    // cannot retain an unconsumed policy for another process.
+                    let routeBelongsToController = await validateRoutingProcess()
+                    let fenceAllows = await allowsCodexInstallation()
+                    return !Task.isCancelled
+                        && routeBelongsToController
+                        && linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness)
+                        && session.runID == runID
+                        && session.activeRunAttemptID == runAttemptIDAtEntry
+                        && session.codexController.map(ObjectIdentifier.init) == expectedControllerID
+                        && session.codexControllerGeneration == pendingStart.controllerGeneration
+                        && fenceAllows
+                        && providerLaunchInput?.isCurrent(for: session) != false
+                }
                 do {
                     try await lease.requireRouting(
                         timeoutMs: codexLeaseRoutingTimeoutMs,
-                        beforeRoutingCleanup: { [weak self, weak session] in
-                            guard let self, let session,
-                                  !Task.isCancelled,
-                                  session.runID == runID,
-                                  session.activeRunAttemptID == runAttemptIDAtEntry,
-                                  session.codexController.map(ObjectIdentifier.init) == expectedControllerID,
-                                  session.codexControllerGeneration == pendingStart.controllerGeneration,
-                                  managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
-                                  providerLaunchInput?.isCurrent(for: session) != false
-                            else { return false }
-                            guard let linkExecutionRuntime else { return false }
-                            let readiness = await linkExecutionRuntime.qualifyProviderInputRoute(for: session)
-                            guard readiness.allowsDispatch else { return false }
-                            // Validate inside the lease boundary: a stale .routed outcome
-                            // cannot retain an unconsumed policy for another process.
-                            let routeBelongsToController = await validateRoutingProcess()
-                            return !Task.isCancelled
-                                && routeBelongsToController
-                                && linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness)
-                                && session.runID == runID
-                                && session.activeRunAttemptID == runAttemptIDAtEntry
-                                && session.codexController.map(ObjectIdentifier.init) == expectedControllerID
-                                && session.codexControllerGeneration == pendingStart.controllerGeneration
-                                && managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken)
-                                && providerLaunchInput?.isCurrent(for: session) != false
-                        }
+                        beforeRoutingCleanup: { await validateBeforeRoutingCleanup() }
                     )
                     guard await computerUseStartupIsCurrent(expectedController) else {
                         discardPendingCodexStart(for: session, controllerID: expectedControllerID)
@@ -1450,7 +1467,7 @@ extension CodexAgentModeCoordinator {
                             return
                         }
                     }
-                    guard managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
+                    guard await allowsCodexInstallation(),
                           providerLaunchInput?.isCurrent(for: session) != false,
                           commitPendingCodexStart(for: session, runID: runID)
                     else {

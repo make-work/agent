@@ -20,12 +20,28 @@ extension AgentModeViewModel {
               let sessionID = expectedSessionID ?? tab.activeAgentSessionID,
               !workspace.composeTabs.contains(where: { $0.id != tabID && $0.activeAgentSessionID == sessionID }),
               !stashedTabs.contains(where: { $0.id != tabID && $0.activeAgentSessionID == sessionID }),
-              let transcript = runtimeSessionStore.runningSessionTranscript(
-                  workspaceID: workspace.id, tabID: tabID, sessionID: sessionID,
-                  title: tab.activeAgentSessionID == sessionID ? tab.name : nil,
-                  screenUpdates: ui.screenUpdates
-              )
+              sessions[tabID] == nil || (expectedSessionID != nil && tab.activeAgentSessionID != sessionID)
         else { return false }
+        _ = sessionDirectory.flushPendingBatch()
+        guard let entry = sessionDirectory.uniqueEntry(forSessionID: sessionID, workspaceID: workspace.id),
+              entry.tabID == tabID,
+              entry.runState.isActive,
+              entry.hasLoadedPersistedState,
+              let writerIdentity = entry.writerIdentity
+        else { return false }
+        if let localScopeID = ui.statusPills.cachedScopeID(forHost: ObjectIdentifier(runtimeHost)),
+           entry.scopeID == localScopeID
+        {
+            return false
+        }
+        let title = (tab.activeAgentSessionID == sessionID ? tab.name : nil)
+            ?? entry.title
+            ?? "Agent Session"
+        let transcript = AgentRunningSessionTranscript(
+            writerIdentity: writerIdentity,
+            title: title,
+            screenUpdates: ui.screenUpdates
+        )
         ui.runningSessionTranscript.transcript = transcript
         if sidebarForeignWriters[tabID]?.identity == transcript.writerIdentity {
             acknowledgeSidebarRunAttention(tabID: tabID)

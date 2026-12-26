@@ -1,15 +1,16 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// Borrowed storage inputs; composition may use canonical async point reads for persistence.
 /// Synchronous reads remain the legacy/attachment adapter, not a cached replacement catalog.
 /// This value owns no catalog, selected tab, binding map or lifetime; reads must remain current.
-@MainActor
+@AgentSessionActor
 struct AgentSessionStorageInputs {
-    typealias WorkspaceLookup = @MainActor (UUID) -> WorkspaceModel?
+    typealias WorkspaceLookup = @AgentSessionActor (UUID) -> WorkspaceModel?
     typealias DisplayNameLookup = AgentSessionPersistenceRuntime.Composition.DisplayNameLookup
     typealias Flag = AgentSessionPersistenceRuntime.Composition.Flag
-    typealias AttachmentDirectoryLookup = @MainActor () -> URL?
+    typealias AttachmentDirectoryLookup = @AgentSessionActor () -> URL?
     typealias SaveAdmissionCheck = AgentSessionPersistenceRuntime.Composition.SaveAdmissionCheck
 
     let workspaceID: UUID
@@ -62,7 +63,7 @@ struct AgentSessionStorageInputs {
         canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage? = nil
     ) -> AgentSessionPersistenceRuntime.Composition {
         precondition(canonicalStorage == nil || canonicalStorage?.workspaceID == workspaceID)
-        let currentWriter: @MainActor (AgentTabSession) -> AgentSessionRuntimeStore.Writer? = { [weak scope] session in
+        let currentWriter: @AgentSessionActor (AgentTabSession) -> AgentSessionRuntimeStore.Writer? = { [weak scope] session in
             guard let scope, scope.sessions[session.tabID] === session,
                   let id = session.activeAgentSessionID,
                   case let .unique(writer) = scope.resolveWriter(sessionID: id, expectedWorkspaceID: workspaceID),

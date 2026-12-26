@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 package enum OperatorPresenceState: String, Codable, Sendable {
@@ -49,7 +50,7 @@ package struct OperatorPresenceAnnouncement: Codable, Equatable, Sendable {
 
 /// Proof is not release: callers must complete their existing stop/route fences after the await,
 /// then synchronously obtain this typed handoff and invoke the provider without an app-owned hop.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionLinkProviderInputRelease {
     package struct QuietOffer {
         package let wakeID: UUID

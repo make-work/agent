@@ -16,7 +16,7 @@ package enum ClaudeAttemptEvent {
 }
 
 /// One recoverable inbox per attempt. Cancelling its waiter never cancels the controller iterator.
-@MainActor
+@AgentSessionActor
 package final class ClaudeAttemptEventSubscription {
     private var events: [ClaudeAttemptEvent] = []
     private var head = 0
@@ -61,7 +61,7 @@ package final class ClaudeAttemptEventSubscription {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { waiter = $0 }
         } onCancel: {
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 self.waiter?.resume(returning: nil)
                 self.waiter = nil
             }
@@ -138,7 +138,7 @@ package final class ClaudeAttemptEventSubscription {
 
 /// The only controller-stream iterator. Ownership changes return unread live events here,
 /// before terminal publication suspends; idle history is never retained.
-@MainActor
+@AgentSessionActor
 package final class ClaudeControllerEventListener {
     /// Original controller registration, copied into a turn's terminal resources before suspension.
     package var routingCleanup: (any ClaudeControllerRoutingCleanupToken)?

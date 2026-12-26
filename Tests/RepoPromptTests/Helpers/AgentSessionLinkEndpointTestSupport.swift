@@ -1,9 +1,131 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import XCTest
+
+/// Shared W4 test-support bridges on `AgentModeViewModel` so test lanes cross between
+/// `@MainActor` view-model setup and `@AgentSessionActor` runtime assertions cleanly,
+/// without `MainActor.assumeIsolated` shims or `Sources/` modifications.
+extension AgentModeViewModel {
+    /// Ensures the runtime host's initial composition (`scope.linkExecution`, persistence,
+    /// attachments, worktrees, MCP) has finished and pushes the latest `@MainActor` workspace
+    /// inputs to `@AgentSessionActor`. Safe to call repeatedly; if composition is already
+    /// installed, only refreshes `w25Aux.workspaceInputs`.
+    @MainActor
+    func test_ensureRuntimeBootstrapped() async {
+        await w25_initialBootstrapTask?.value
+        let inputs = w25_captureWorkspaceInputs()
+        let hasLinkExecution = await AgentSessionActor.run { [scope = w25_currentRuntimeScope] in
+            scope.linkExecution != nil
+        }
+        if !hasLinkExecution {
+            #if DEBUG
+                let useBootstrapPlaceholder = canonicalWorkspaceHostPreparation != nil
+            #else
+                let useBootstrapPlaceholder = true
+            #endif
+            await w25_bootstrapRuntimeHostComposition(
+                useBootstrapPlaceholderLinks: useBootstrapPlaceholder,
+                usesSharedSkillCatalog: false
+            )
+        } else {
+            await runtimeHost.w25_updateWorkspaceInputs(inputs)
+        }
+    }
+
+    /// Synchronously awaits pushing current `@MainActor` workspace/tab inputs onto the runtime host.
+    @MainActor
+    func test_syncWorkspaceInputsToRuntime() async {
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+    }
+
+    @AgentSessionActor
+    var test_runtimeHost: AgentSessionRuntimeHost {
+        w25_currentRuntimeHost
+    }
+
+    @AgentSessionActor
+    var test_runtimeScope: AgentSessionRuntimeStore.Scope {
+        w25_currentRuntimeScope
+    }
+
+    @AgentSessionActor
+    var test_linkExecution: AgentSessionLinkExecutionRuntime {
+        guard let runtime = w25_currentRuntimeScope.linkExecution else {
+            preconditionFailure(
+                "AgentModeViewModel runtime composition not bootstrapped yet; await viewModel.test_ensureRuntimeBootstrapped() first."
+            )
+        }
+        return runtime
+    }
+
+    @AgentSessionActor
+    var test_drafts: AgentSessionDraftRuntime {
+        w25_currentRuntimeScope.drafts
+    }
+
+    @AgentSessionActor
+    var test_persistence: AgentSessionPersistenceRuntime {
+        w25_currentRuntimeScope.persistence
+    }
+
+    @AgentSessionActor
+    var test_stream: AgentSessionStreamRuntime {
+        w25_currentRuntimeScope.stream
+    }
+
+    @AgentSessionActor
+    var test_usage: AgentSessionUsageRuntime {
+        w25_currentRuntimeScope.usage
+    }
+
+    @AgentSessionActor
+    var test_mcp: AgentSessionMCPRuntime {
+        w25_currentRuntimeScope.mcp
+    }
+
+    @AgentSessionActor
+    var test_attachments: AgentSessionAttachmentRuntime {
+        w25_currentRuntimeScope.attachments
+    }
+
+    @AgentSessionActor
+    var test_handoff: AgentSessionHandoffRuntime {
+        w25_currentRuntimeScope.handoff
+    }
+
+    @AgentSessionActor
+    var test_interactions: AgentSessionInteractionRuntime? {
+        w25_currentRuntimeScope.installedInteractions
+    }
+
+    @AgentSessionActor
+    var test_execution: AgentModeRunService? {
+        w25_currentRuntimeScope.execution
+    }
+
+    @AgentSessionActor
+    var test_sessions: [UUID: AgentTabSession] {
+        w25_currentRuntimeScope.sessions
+    }
+
+    @AgentSessionActor
+    func test_session(for tabID: UUID) -> AgentTabSession? {
+        w25_currentRuntimeScope.sessions[tabID]
+    }
+
+    @AgentSessionActor
+    func test_refreshDerivedTranscriptState(
+        _ session: AgentTabSession,
+        reason: DerivedTranscriptRefreshReason = .liveMutation
+    ) {
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: reason)
+    }
+}
 
 /// Minimal live workspace wiring for monitor-endpoint resolution.
 ///
@@ -31,6 +153,19 @@ enum AgentSessionLinkEndpointTestSupport {
         let manager = makeWorkspace(tabID: tabID, name: name, tabName: tabName)
         viewModel.workspaceManager = manager
         viewModel.test_setCurrentTabIDOverride(tabID)
+        viewModel.w25_pushWorkspaceInputs()
+        return manager
+    }
+
+    /// Installs the workspace and awaits runtime bootstrap + workspace-input synchronization.
+    static func installWorkspaceAndSync(
+        on viewModel: AgentModeViewModel,
+        tabID: UUID,
+        name: String,
+        tabName: String = "T1"
+    ) async -> WorkspaceManagerViewModel {
+        let manager = installWorkspace(on: viewModel, tabID: tabID, name: name, tabName: tabName)
+        await viewModel.test_ensureRuntimeBootstrapped()
         return manager
     }
 
@@ -69,14 +204,28 @@ enum AgentSessionLinkEndpointTestSupport {
     }
 
     /// The exact live incarnation bound to `tabID`, failing the test rather than yielding `nil`.
-    static func endpoint(
+    nonisolated static func endpoint(
+        _ viewModel: AgentModeViewModel,
+        tabID: UUID,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> DomainAgentSessionLinkEndpointIdentity {
+        await viewModel.test_ensureRuntimeBootstrapped()
+        return try await AgentSessionActor.run {
+            try endpointOnSessionActor(viewModel, tabID: tabID, file: file, line: line)
+        }
+    }
+
+    /// Synchronous session-actor lookup after runtime bootstrap has already completed.
+    @AgentSessionActor
+    static func endpointOnSessionActor(
         _ viewModel: AgentModeViewModel,
         tabID: UUID,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws -> DomainAgentSessionLinkEndpointIdentity {
         try XCTUnwrap(
-            viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
+            viewModel.w25_currentRuntimeScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID),
             "expected a resolvable oversight endpoint",
             file: file,
             line: line
@@ -84,7 +233,22 @@ enum AgentSessionLinkEndpointTestSupport {
     }
 
     /// The claim epoch for one live incarnation, defaulting to a supplement-eligible observer.
-    static func epoch(
+    nonisolated static func epoch(
+        _ viewModel: AgentModeViewModel,
+        tabID: UUID,
+        allowsSupplement: Bool = true,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> AgentSessionLinkPromptEpoch {
+        try await AgentSessionLinkPromptEpoch(
+            endpoint: endpoint(viewModel, tabID: tabID, file: file, line: line),
+            allowsSupplement: allowsSupplement
+        )
+    }
+
+    /// Synchronous session-actor epoch lookup after runtime bootstrap has already completed.
+    @AgentSessionActor
+    static func epochOnSessionActor(
         _ viewModel: AgentModeViewModel,
         tabID: UUID,
         allowsSupplement: Bool = true,
@@ -92,7 +256,7 @@ enum AgentSessionLinkEndpointTestSupport {
         line: UInt = #line
     ) throws -> AgentSessionLinkPromptEpoch {
         try AgentSessionLinkPromptEpoch(
-            endpoint: endpoint(viewModel, tabID: tabID, file: file, line: line),
+            endpoint: endpointOnSessionActor(viewModel, tabID: tabID, file: file, line: line),
             allowsSupplement: allowsSupplement
         )
     }

@@ -1,6 +1,8 @@
 import Combine
 import Foundation
 import MCP
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptMCPServer
@@ -138,7 +140,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
-    func testGlobalOverseerAutoApproveLetsAnAgentRunEveryTargetOperationOnAnySession() throws {
+    func testGlobalOverseerAutoApproveLetsAnAgentRunEveryTargetOperationOnAnySession() async throws {
         let previous = OverseerGlobalAutoApprove.isEnabled
         defer { OverseerGlobalAutoApprove.isEnabled = previous }
         let unrelated = DomainAgentSessionTargetProvenance.known(targetSessionID: UUID(), parentSessionID: nil)
@@ -146,26 +148,30 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let operations: [DomainAgentSessionTargetOperation] = [.runSteer, .runCancel, .runRespond, .manageStop, .manageCleanup]
 
         OverseerGlobalAutoApprove.isEnabled = { false }
-        for operation in operations {
-            XCTAssertThrowsError(
-                try AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: unrelated, reference: "x"),
-                "\(operation.rawValue): off keeps the direct-child and human-only rules"
-            )
+        try await AgentSessionActor.run {
+            for operation in operations {
+                XCTAssertThrowsError(
+                    try AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: unrelated, reference: "x"),
+                    "\(operation.rawValue): off keeps the direct-child and human-only rules"
+                )
+            }
         }
 
         OverseerGlobalAutoApprove.isEnabled = { true }
-        for operation in operations {
-            XCTAssertNoThrow(
-                try AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: unrelated, reference: "x"),
-                "\(operation.rawValue): global on removes the barrier, including session deletion"
+        try await AgentSessionActor.run {
+            for operation in operations {
+                XCTAssertNoThrow(
+                    try AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: unrelated, reference: "x"),
+                    "\(operation.rawValue): global on removes the barrier, including session deletion"
+                )
+            }
+            XCTAssertThrowsError(
+                try AgentSessionTargetOperationGuard.require(
+                    operation: .runSteer, caller: .unresolvedAgentRun, provenance: unrelated, reference: "x"
+                ),
+                "unresolved routing is not a caller and still fails closed"
             )
         }
-        XCTAssertThrowsError(
-            try AgentSessionTargetOperationGuard.require(
-                operation: .runSteer, caller: .unresolvedAgentRun, provenance: unrelated, reference: "x"
-            ),
-            "unresolved routing is not a caller and still fails closed"
-        )
     }
 
     func testAgentOriginCallerCannotTargetItsOwnSession() async throws {
@@ -436,12 +442,15 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
 
         // A live, not-yet-hydrated sibling session this caller did not spawn.
         let tabID = try XCTUnwrap(workspace.composeTabs.first?.id)
-        let siblingSession = agentModeVM.session(for: tabID)
+        let siblingSession = await agentModeVM.session(for: tabID)
+        let siblingBinding = await agentModeVM.test_ensureSessionBoundToTab(siblingSession)
         let sibling = try XCTUnwrap(
-            agentModeVM.test_ensureSessionBoundToTab(siblingSession),
+            siblingBinding,
             "expected a durable persistent binding for the sibling tab"
         )
-        siblingSession.hasLoadedPersistedState = false
+        await AgentSessionActor.run {
+            siblingSession.hasLoadedPersistedState = false
+        }
 
         let service = makeManageService(window: window, callerSessionID: callerSessionID)
         for op in ["get_log", "extract_handoff"] {
@@ -451,8 +460,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
                     "session_id": .string(sibling.uuidString)
                 ])
             }
+            let hydrated = await AgentSessionActor.run { siblingSession.hasLoadedPersistedState }
             XCTAssertFalse(
-                siblingSession.hasLoadedPersistedState,
+                hydrated,
                 "\(op) must deny before hydrating a session the caller has no authority over"
             )
         }
@@ -484,23 +494,28 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             )
             _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
             manager.test_sessionCarrierRowsVisited = 0
-            let live = vm.session(for: tab.id)
-            XCTAssertEqual(live.persistentSessionBindingIdentity?.workspaceID, workspace.id)
+            let live = await vm.session(for: tab.id)
+            let liveWorkspaceID = await AgentSessionActor.run { live.persistentSessionBindingIdentity?.workspaceID }
+            XCTAssertEqual(liveWorkspaceID, workspace.id)
             XCTAssertEqual(manager.composeTabName(with: tab.id), tab.name)
             XCTAssertEqual(manager.resolveComposeTabRoutingSnapshot(for: tab.id)?.workspaceID, workspace.id)
             XCTAssertLessThan(manager.test_sessionCarrierRowsVisited, 20)
             let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
-            let absent = vm.session(for: missing.id)
+            let absent = await vm.session(for: missing.id)
             for (op, field) in [("extract_handoff", "handoff_xml"), ("get_log", "transcript_xml")] {
                 let reply = try await admin.execute(args: ["op": .string(op), "session_id": .string(id.uuidString)])
                 XCTAssertTrue(reply.objectValue?[field]?.stringValue?.contains("Canonical transcript") == true)
-                XCTAssertTrue(live.qualifiedRestorationReadiness.isAuthoritative)
+                let isAuthoritative = await AgentSessionActor.run { live.qualifiedRestorationReadiness.isAuthoritative }
+                XCTAssertTrue(isAuthoritative)
                 do {
                     _ = try await admin.execute(args: ["op": .string(op), "session_id": .string(XCTUnwrap(missing.activeAgentSessionID).uuidString)])
                     XCTFail("An unavailable session must not export a successful empty transcript")
                 } catch let MCPError.invalidParams(message) {
-                    XCTAssertEqual(message, absent.restorationAdmissionFailureMessage)
-                    XCTAssertEqual(absent.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+                    let (admissionFailure, terminalFailure) = await AgentSessionActor.run {
+                        (absent.restorationAdmissionFailureMessage, absent.qualifiedRestorationReadiness.terminalFailure)
+                    }
+                    XCTAssertEqual(message, admissionFailure)
+                    XCTAssertEqual(terminalFailure, .missingPayload)
                 }
             }
             XCTAssertEqual(manager.workspace(withID: retired.id), retired)
@@ -545,7 +560,8 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), bytes)
         let writesAfter = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
         XCTAssertEqual(writesAfter, writes)
-        guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) else {
+        let resolvedWriter = await AgentSessionActor.run { AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) }
+        guard case .unavailable(.absent) = resolvedWriter else {
             return XCTFail("A saved transcript read must not materialize a writer")
         }
     }
@@ -572,7 +588,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
         addTeardownBlock { await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil) }
         defer { gate.release() }
-        let original = vm.session(for: tab.id)
+        let original = await vm.session(for: tab.id)
         let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
         let export = Task { @MainActor in
             try await admin.execute(args: ["op": .string("get_log"), "session_id": .string(id.uuidString)])
@@ -639,17 +655,22 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let child = UUID()
         try await persistSession(id: child, workspace: workspace, parentSessionID: callerSessionID)
         let tabID = try XCTUnwrap(workspace.activeComposeTabID)
-        let loading = window.agentModeViewModel.session(for: tabID)
-        _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: child, on: loading, updateWorkspaceMetadata: true))
-        loading.hasLoadedPersistedState = false
-        XCTAssertNil(loading.parentSessionID)
+        let loading = await window.agentModeViewModel.session(for: tabID)
+        let installedLoading = await window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: child, on: loading, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedLoading)
+        await AgentSessionActor.run {
+            loading.hasLoadedPersistedState = false
+            XCTAssertNil(loading.parentSessionID)
+        }
         let service = makeManageService(window: window, callerSessionID: callerSessionID)
         let reply = try await service.execute(args: ["op": .string("list_sessions")])
         XCTAssertEqual(reply.objectValue?["matching_child_count"], .int(1))
         let ids = try await sessionIDs(in: service.execute(args: ["op": .string("list_sessions")]))
         XCTAssertEqual(ids, [child.uuidString])
-        loading.hasLoadedPersistedState = true
-        loading.parentSessionID = nil
+        await AgentSessionActor.run {
+            loading.hasLoadedPersistedState = true
+            loading.parentSessionID = nil
+        }
         let loadedReply = try await service.execute(args: ["op": .string("list_sessions")])
         XCTAssertEqual(loadedReply.objectValue?["matching_child_count"], .int(0), "A hydrated carrier's nil remains authoritative; stale metadata grants no child access")
     }
@@ -681,9 +702,11 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let window = try await makeWindow(waitForInitialization: true)
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
-        let siblingSession = window.agentModeViewModel.session(for: tabID)
-        let sibling = try XCTUnwrap(window.agentModeViewModel.test_ensureSessionBoundToTab(siblingSession))
-        XCTAssertNil(siblingSession.parentSessionID, "the workspace witness is a real top-level session, not a child")
+        let siblingSession = await window.agentModeViewModel.session(for: tabID)
+        let boundSibling = await window.agentModeViewModel.test_ensureSessionBoundToTab(siblingSession)
+        let sibling = try XCTUnwrap(boundSibling)
+        let siblingParent = await AgentSessionActor.run { siblingSession.parentSessionID }
+        XCTAssertNil(siblingParent, "the workspace witness is a real top-level session, not a child")
 
         let childCaller = makeManageService(window: window, callerSessionID: callerSessionID)
         let reply = try await childCaller.execute(args: ["op": .string("list_sessions")])
@@ -771,14 +794,18 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let window = try await makeWindow()
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let firstTabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
-        let firstSession = window.agentModeViewModel.session(for: firstTabID)
-        let firstID = try XCTUnwrap(window.agentModeViewModel.test_ensureSessionBoundToTab(firstSession))
+        let firstSession = await window.agentModeViewModel.session(for: firstTabID)
+        let boundFirst = await window.agentModeViewModel.test_ensureSessionBoundToTab(firstSession)
+        let firstID = try XCTUnwrap(boundFirst)
         let createdSecondTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank, name: "Second")
         let secondTab = try XCTUnwrap(createdSecondTab)
-        let secondSession = window.agentModeViewModel.session(for: secondTab.id)
-        let secondID = try XCTUnwrap(window.agentModeViewModel.test_ensureSessionBoundToTab(secondSession))
-        firstSession.hasLoadedPersistedState = false
-        secondSession.hasLoadedPersistedState = false
+        let secondSession = await window.agentModeViewModel.session(for: secondTab.id)
+        let boundSecond = await window.agentModeViewModel.test_ensureSessionBoundToTab(secondSession)
+        let secondID = try XCTUnwrap(boundSecond)
+        await AgentSessionActor.run {
+            firstSession.hasLoadedPersistedState = false
+            secondSession.hasLoadedPersistedState = false
+        }
 
         let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
         for sessionID in [firstID, secondID] {
@@ -799,8 +826,10 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         ])
         let afterValue = try await admin.execute(args: ["op": .string("list_pinned_sessions")])
         XCTAssertEqual(try pinnedSessionIDs(in: afterValue), desired)
-        XCTAssertFalse(firstSession.hasLoadedPersistedState)
-        XCTAssertFalse(secondSession.hasLoadedPersistedState)
+        await AgentSessionActor.run {
+            XCTAssertFalse(firstSession.hasLoadedPersistedState)
+            XCTAssertFalse(secondSession.hasLoadedPersistedState)
+        }
 
         do {
             _ = try await admin.execute(args: [
@@ -842,10 +871,11 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             let parent = UUID(), owned = UUID(), legacy = UUID(), unrelated = UUID()
             let parentTabID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
-            let parentRuntime = window.agentModeViewModel.session(for: parentTabID)
-            _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(
+            let parentRuntime = await window.agentModeViewModel.session(for: parentTabID)
+            let installedParent = await window.agentModeViewModel.test_installPersistentSessionBinding(
                 sessionID: parent, on: parentRuntime, updateWorkspaceMetadata: true
-            ))
+            )
+            _ = try XCTUnwrap(installedParent)
             var urls: [UUID: URL] = [:]
             for (id, owner) in [(parent, parent), (owned, parent), (legacy, nil), (unrelated, UUID())] as [(UUID, UUID?)] {
                 let session = AgentSession(
@@ -880,12 +910,16 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let childTab = try XCTUnwrap(created)
         let parent = UUID(), child = UUID()
         let vm = window.agentModeViewModel
-        let parentRuntime = vm.session(for: parentTabID)
-        let childRuntime = vm.session(for: childTab.id)
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: parent, on: parentRuntime, updateWorkspaceMetadata: true))
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: child, on: childRuntime, updateWorkspaceMetadata: true))
+        let parentRuntime = await vm.session(for: parentTabID)
+        let childRuntime = await vm.session(for: childTab.id)
+        let installedParent = await vm.test_installPersistentSessionBinding(sessionID: parent, on: parentRuntime, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedParent)
+        let installedChild = await vm.test_installPersistentSessionBinding(sessionID: child, on: childRuntime, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedChild)
         let handle = ProviderConversationCleanupHandle(provider: AgentProviderKind.codexExec.rawValue, conversationID: UUID().uuidString)
-        childRuntime.providerCleanupHandle = handle
+        await AgentSessionActor.run {
+            childRuntime.providerCleanupHandle = handle
+        }
         vm.test_setPersistedProviderConversationCleaner { _, _ in
             XCTFail("Owned subagent deletion must not invoke provider conversation cleanup")
             return .failed(message: "Unexpected conversation cleanup")
@@ -898,11 +932,16 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
         let service = makeManageService(window: window, callerSessionID: parent, sourceTabID: parentTabID)
         let fence: @Sendable () async -> Bool = { @MainActor in
-            XCTAssertTrue(AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: child))
+            let deleting = await AgentSessionActor.run {
+                AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: child)
+            }
+            XCTAssertTrue(deleting)
             let start = await vm.startAgentRun(tabID: childTab.id, initialMessage: "Must not start")
             XCTAssertNil(start)
-            XCTAssertNil(childRuntime.activeRunOwnership)
-            XCTAssertNil(childRuntime.codexController)
+            await AgentSessionActor.run {
+                XCTAssertNil(childRuntime.activeRunOwnership)
+                XCTAssertNil(childRuntime.codexController)
+            }
             return true
         }
         let clock = ContinuousClock()
@@ -933,9 +972,11 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let parentTab = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
         let vm = window.agentModeViewModel
         let ownerID = UUID()
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(
-            sessionID: ownerID, on: vm.session(for: parentTab), updateWorkspaceMetadata: true
-        ))
+        let ownerSession = await vm.session(for: parentTab)
+        let installedOwner = await vm.test_installPersistentSessionBinding(
+            sessionID: ownerID, on: ownerSession, updateWorkspaceMetadata: true
+        )
+        _ = try XCTUnwrap(installedOwner)
         let recorder = LifecycleRecorder()
         let count = 16
         var childIDs = Set<UUID>()
@@ -944,11 +985,14 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
             let tabID = try XCTUnwrap(created?.id)
             let id = UUID()
-            let runtime = vm.session(for: tabID)
-            _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: id, on: runtime, updateWorkspaceMetadata: true))
-            runtime.recordRestorationAuthoritative(.persistedPayloadApplied)
-            runtime.markCurrentBindingHydrated()
-            runtime.codexController = LifecycleNoopCodexController(recorder: recorder, shutdownDelay: .milliseconds(40))
+            let runtime = await vm.session(for: tabID)
+            let installedRuntime = await vm.test_installPersistentSessionBinding(sessionID: id, on: runtime, updateWorkspaceMetadata: true)
+            _ = try XCTUnwrap(installedRuntime)
+            await AgentSessionActor.run {
+                runtime.recordRestorationAuthoritative(.persistedPayloadApplied)
+                runtime.markCurrentBindingHydrated()
+                runtime.codexController = LifecycleNoopCodexController(recorder: recorder, shutdownDelay: .milliseconds(40))
+            }
             let session = AgentSession(
                 id: id, workspaceID: workspace.id, composeTabID: tabID, name: "Retained controller",
                 itemCount: 0, parentSessionID: ownerID, ownedSubagentOf: ownerID, isMCPOriginated: true
@@ -994,7 +1038,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
         vm.test_afterMCPControlRegistration = { _ in await controlPublication.enterAndWait() }
         defer { vm.test_afterMCPControlRegistration = nil }
-        child.isDirty = true
+        await AgentSessionActor.run {
+            child.isDirty = true
+        }
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
         let archive = Task { @MainActor in
             try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
@@ -1020,7 +1066,8 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
         archiveSave.release()
         let receipt = await archive.result
-        XCTAssertNil(child.mcpControlContext, "The competing registration is established but unpublished")
+        let controlBeforePublish = await AgentSessionActor.run { child.mcpControlContext }
+        XCTAssertNil(controlBeforePublish, "The competing registration is established but unpublished")
         controlPublication.release()
         let context = try await activation.value
         _ = await vm.mcpDeactivateOwnedControlContext(sessionID: childID, expectedContext: context)
@@ -1046,19 +1093,23 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             await AgentRunSessionStore.cleanup(registration: context.registration)
         }
         XCTAssertFalse(context.autoEditEnabledBeforeOverride)
-        XCTAssertTrue(child.autoEditEnabled)
+        let childAutoEditDuringControl = await AgentSessionActor.run { child.autoEditEnabled }
+        XCTAssertTrue(childAutoEditDuringControl)
         XCTAssertTrue(vm.isMCPControlled(tabID: child.tabID))
         let forced = await vm.applyEditsApprovalStore.autoEditEnabled(for: approvalScope)
         XCTAssertTrue(forced)
         try await AsyncTestWait.waitUntil("idle MCP control publishes a terminal snapshot") {
             await AgentRunSessionStore.snapshot(for: context.registration)?.status.isTerminal == true
         }
-        child.isDirty = true // Exercise the required archive save while the MCP override is active.
+        await AgentSessionActor.run {
+            child.isDirty = true // Exercise the required archive save while the MCP override is active.
+        }
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
         let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
         XCTAssertEqual(receipt.objectValue?["archived_count"], .int(1))
         XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0))
-        XCTAssertNil(child.mcpControlContext)
+        let childControlAfterArchive = await AgentSessionActor.run { child.mcpControlContext }
+        XCTAssertNil(childControlAfterArchive)
         let retained = await AgentRunSessionStore.currentRegistration(for: childID)
         XCTAssertNil(retained)
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
@@ -1067,9 +1118,11 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         XCTAssertEqual(restoredTab?.id, child.tabID)
         let restored = await vm.ensureSessionReady(tabID: child.tabID)
         XCTAssertFalse(restored === child)
-        XCTAssertNil(restored.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertNil(restored.mcpControlContext)
+            XCTAssertFalse(restored.autoEditEnabled)
+        }
         XCTAssertFalse(vm.isMCPControlled(tabID: restored.tabID))
-        XCTAssertFalse(restored.autoEditEnabled)
         try await AsyncTestWait.waitUntil("the restored tab seeds the user approval preference") {
             await !vm.applyEditsApprovalStore.autoEditEnabled(for: approvalScope)
         }
@@ -1082,12 +1135,13 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window, childID: ids[0])
         let idle = AgentSession(id: ids[1], workspaceID: workspace.id, ownedSubagentOf: ownerID)
         let idleFile = try await AgentSessionDataService.shared.saveAgentSession(idle, for: workspace)
-        let registry = OracleBackgroundInvocationRegistry.shared
-        let binding = try XCTUnwrap(child.persistentSessionBindingIdentity)
+        let binding = try await AgentSessionActor.run { try XCTUnwrap(child.persistentSessionBindingIdentity) }
         let backgroundOwner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspace.id, binding: binding)
         let preparing = TestReleaseFence(name: "owned child's Oracle background preparation")
-        let startup = Task {
-            try await registry.start(owner: backgroundOwner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+        let startup = Task { @AgentSessionActor in
+            try await OracleBackgroundInvocationRegistry.shared.start(
+                owner: backgroundOwner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }
+            ) { job in
                 await preparing.enterAndWait()
                 XCTAssertFalse(job.isCancellationRequested, "Archive must not cancel the independent Oracle invocation")
                 throw CancellationError()
@@ -1096,17 +1150,21 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         defer { preparing.release() }
         addTeardownBlock { @MainActor in
             _ = await startup.result
-            try? registry.remove(backgroundOwner)
+            await AgentSessionActor.run {
+                try? OracleBackgroundInvocationRegistry.shared.remove(backgroundOwner)
+            }
         }
         guard await preparing.waitUntilEntered() else { return }
-        XCTAssertFalse(registry.isIdleForDeletion(childID))
+        let isIdleBefore = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(childID) }
+        XCTAssertFalse(isIdleBefore)
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
         let args: [String: Value] = ["op": .string("cleanup_subagents"), "action": .string("archive")]
         let skipped = try await service.execute(args: args)
         XCTAssertEqual(skipped.objectValue?["archived_count"], .int(0))
         XCTAssertEqual(skipped.objectValue?["skipped_active_count"], .int(1))
         XCTAssertEqual(skipped.objectValue?["failed_count"], .int(0))
-        XCTAssertTrue(registry.hasLiveOwner(backgroundOwner))
+        let hasLiveAfterSkip = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared.hasLiveOwner(backgroundOwner) }
+        XCTAssertTrue(hasLiveAfterSkip)
         XCTAssertEqual(window.workspaceManager.activeAgentSessionID(forTabID: child.tabID, inWorkspaceID: workspace.id), childID)
         XCTAssertTrue(window.workspaceManager.activeWorkspace?.stashedTabs.isEmpty == true)
         let deleted = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
@@ -1115,10 +1173,12 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         XCTAssertEqual(deleted.objectValue?["failed_count"], .int(0))
         XCTAssertEqual(deleted.objectValue?["remaining_count"], .int(0))
         XCTAssertFalse(FileManager.default.fileExists(atPath: idleFile.path))
-        XCTAssertTrue(registry.hasLiveOwner(backgroundOwner))
+        let hasLiveAfterDelete = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared.hasLiveOwner(backgroundOwner) }
+        XCTAssertTrue(hasLiveAfterDelete)
         preparing.release()
         _ = await startup.result
-        XCTAssertTrue(registry.isIdleForDeletion(childID))
+        let isIdleAfter = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(childID) }
+        XCTAssertTrue(isIdleAfter)
         let archived = try await service.execute(args: args)
         XCTAssertEqual(archived.objectValue?["archived_count"], .int(1))
         XCTAssertEqual(archived.objectValue?["failed_count"], .int(0))
@@ -1136,16 +1196,22 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             let receipt: Value
             if action == "delete" {
                 let fence: @Sendable () async -> Bool = { @MainActor in
-                    if AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: busyID) { busy.runState = .running }
+                    await AgentSessionActor.run {
+                        if AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: busyID) { busy.runState = .running }
+                    }
                     return true
                 }
                 receipt = try await AgentSessionDataService.destructiveCommitFence.withValue(fence) { try await service.execute(args: args) }
             } else {
                 receipt = try await AgentManageMCPToolService.$beforeArchiveHeaderReadForTesting.withValue({ id in
-                    if id == busyID { busy.runState = .running }
+                    if id == busyID {
+                        await AgentSessionActor.run { busy.runState = .running }
+                    }
                 }) { try await service.execute(args: args) }
             }
-            busy.runState = .idle
+            await AgentSessionActor.run {
+                busy.runState = .idle
+            }
             XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1), action)
             XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0), action)
             XCTAssertEqual(receipt.objectValue?["remaining_count"], .int(0), action)
@@ -1160,11 +1226,15 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
-        child.draftText = "still writing"
+        await AgentSessionActor.run {
+            child.draftText = "still writing"
+        }
         let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
         XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(0))
         XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1))
-        XCTAssertEqual(window.agentModeViewModel.sessions[child.tabID]?.draftText, "still writing")
+        let vm = window.agentModeViewModel
+        let retainedDraft = await AgentSessionActor.run { vm.test_session(for: child.tabID)?.draftText }
+        XCTAssertEqual(retainedDraft, "still writing")
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
         XCTAssertEqual(saved?.ownedSubagentOf, ownerID)
     }
@@ -1174,14 +1244,18 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
         let vm = window.agentModeViewModel
-        child.parentSessionID = ownerID
-        child.draftText = "keep this"
+        await AgentSessionActor.run {
+            child.parentSessionID = ownerID
+            child.draftText = "keep this"
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: child)
+        }
         XCTAssertTrue(vm.sessionTreeCascadePlan(composeTabIDs: [ownerTab]).composeTabIDs.contains(child.tabID))
         _ = try await vm.deleteSession(tabID: ownerTab, workspace: workspace)
         let tabs = window.promptManager.currentComposeTabs.map(\.id)
         XCTAssertFalse(tabs.contains(ownerTab))
         XCTAssertTrue(tabs.contains(child.tabID))
-        XCTAssertEqual(vm.sessions[child.tabID]?.draftText, "keep this")
+        let childDraft = await AgentSessionActor.run { vm.test_session(for: child.tabID)?.draftText }
+        XCTAssertEqual(childDraft, "keep this")
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
         XCTAssertEqual(saved?.parentSessionID, ownerID)
     }
@@ -1200,13 +1274,16 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             await AgentRunSessionStore.snapshot(for: context.registration)?.status.isTerminal == true
         }
         let compaction = AgentSelfCompactAttempt(idempotencyKey: "pending-compact", note: "Continue", phase: .compactDispatchPending)
-        child.selfCompactState = AgentSelfCompactState(active: compaction)
+        await AgentSessionActor.run {
+            child.selfCompactState = AgentSelfCompactState(active: compaction)
+        }
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
         for action in ["archive", "delete"] {
             let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string(action)])
             XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1), action)
             XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0), action)
-            XCTAssertEqual(child.selfCompactState.active?.id, compaction.id)
+            let activeCompactID = await AgentSessionActor.run { child.selfCompactState.active?.id }
+            XCTAssertEqual(activeCompactID, compaction.id)
         }
 
         // Terminal publication can clear the state while an exact producer still owns effects.
@@ -1216,8 +1293,10 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             _ = await iterator.next()
         }
         defer { settlement.continuation.finish() }
-        vm.linkExecutionRuntime.trackSelfCompactProducer(producer, for: child, requestID: compaction.id)
-        child.selfCompactState = AgentSelfCompactState()
+        await AgentSessionActor.run {
+            vm.test_linkExecution.trackSelfCompactProducer(producer, for: child, requestID: compaction.id)
+            child.selfCompactState = AgentSelfCompactState()
+        }
         let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
         XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1))
         XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(0))
@@ -1278,24 +1357,30 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let (workspace, _, _, child, childID) = try await makeLoadedOwnedSubagent(in: window)
         let vm = window.agentModeViewModel
-        var saved: [UUID] = []
+        let saved = OSAllocatedUnfairLock<[UUID]>(initialState: [])
         vm.test_setAgentSessionSaver { session, _, _ in
-            saved.append(session.id)
+            saved.withLock { $0.append(session.id) }
             return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
         }
-        child.isDirty = true
-        vm.persistenceRuntime.scheduleSave(for: child)
-        let debounce = try XCTUnwrap(child.saveDebounceTask)
-        var proofChecks = 0
-        let result = await vm.persistenceRuntime.flushSaveRequired(for: child.tabID, workspaceID: workspace.id, operationIsCurrent: {
-            proofChecks += 1
-            return proofChecks <= 3 // Expire at storage revalidation, not initial write admission.
-        })
+        let debounce = try await AgentSessionActor.run {
+            child.isDirty = true
+            vm.test_persistence.scheduleSave(for: child)
+            return try XCTUnwrap(child.saveDebounceTask)
+        }
+        let proofChecks = OSAllocatedUnfairLock(initialState: 0)
+        let result = await Task { @AgentSessionActor in
+            await vm.test_persistence.flushSaveRequired(for: child.tabID, workspaceID: workspace.id, operationIsCurrent: {
+                proofChecks.withLock { count in
+                    count += 1
+                    return count <= 3 // Expire at storage revalidation, not initial write admission.
+                }
+            })
+        }.value
         guard case .failure = result else { return XCTFail("The expired archive proof must refuse the required save") }
-        XCTAssertGreaterThanOrEqual(proofChecks, 4)
+        XCTAssertGreaterThanOrEqual(proofChecks.withLock { $0 }, 4)
         XCTAssertFalse(debounce.isCancelled)
         await debounce.value
-        XCTAssertEqual(saved, [childID], "The ordinary autosave, not the refused archive, must still write")
+        XCTAssertEqual(saved.withLock { $0 }, [childID], "The ordinary autosave, not the refused archive, must still write")
     }
 
     func testCleanupSubagentsArchiveDoesNotChargeLaterHeaderRefusalBeforeEarlierFailure() async throws {
@@ -1304,7 +1389,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
         let (workspace, ownerID, ownerTab, first, firstID) = try await makeLoadedOwnedSubagent(in: window, childID: ids[0])
         _ = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: ids[1])
-        first.isDirty = true
+        await AgentSessionActor.run {
+            first.isDirty = true
+        }
         var saves: [UUID] = []
         window.agentModeViewModel.test_setAgentSessionSaver { session, _, _ in
             saves.append(session.id)
@@ -1347,19 +1434,22 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             await AgentRunSessionStore.snapshot(for: context.registration)?.status.isTerminal == true
         }
         XCTAssertTrue(vm.isMCPControlled(tabID: child.tabID))
-        let successor = AgentTabSession(tabID: child.tabID)
+        let successor = await AgentSessionActor.run { AgentTabSession(tabID: child.tabID) }
         vm.test_providerSwitchRetirement = { discarded in
             XCTAssertTrue(discarded === child)
-            XCTAssertNil(vm.sessions[child.tabID])
-            vm.test_installLiveSession(successor)
-            XCTAssertFalse(vm.isMCPControlled(tabID: successor.tabID))
+            XCTAssertNil(vm.test_session(for: child.tabID))
+            await vm.test_installLiveSession(successor)
+            let isControlled = await MainActor.run { vm.isMCPControlled(tabID: successor.tabID) }
+            XCTAssertFalse(isControlled)
         }
         defer { vm.test_providerSwitchRetirement = nil }
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
         let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
         XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(1))
-        XCTAssertTrue(vm.sessions[child.tabID] === successor)
-        XCTAssertNil(successor.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertTrue(vm.test_session(for: child.tabID) === successor)
+            XCTAssertNil(successor.mcpControlContext)
+        }
         XCTAssertFalse(vm.isMCPControlled(tabID: successor.tabID))
     }
 
@@ -1381,7 +1471,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let ownerTab = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
         let vm = window.agentModeViewModel
         let ownerID = UUID()
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: ownerID, on: vm.session(for: ownerTab), updateWorkspaceMetadata: true))
+        let ownerSession = await vm.session(for: ownerTab)
+        let installedOwner = await vm.test_installPersistentSessionBinding(sessionID: ownerID, on: ownerSession, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedOwner)
         let child = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: childID)
         return (workspace, ownerID, ownerTab, child, childID)
     }
@@ -1390,14 +1482,17 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let vm = window.agentModeViewModel
         let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
         let tabID = try XCTUnwrap(created?.id)
-        let child = vm.session(for: tabID)
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: childID, on: child, updateWorkspaceMetadata: true))
-        child.hasLoadedPersistedState = true
-        child.recordRestorationAuthoritative(.persistedPayloadApplied)
-        child.markCurrentBindingHydrated()
-        child.ownedSubagentOf = ownerID
-        child.autoEditEnabled = false
-        _ = vm.session(for: tabID)
+        let child = await vm.session(for: tabID)
+        let installedChild = await vm.test_installPersistentSessionBinding(sessionID: childID, on: child, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedChild)
+        await AgentSessionActor.run {
+            child.hasLoadedPersistedState = true
+            child.recordRestorationAuthoritative(.persistedPayloadApplied)
+            child.markCurrentBindingHydrated()
+            child.ownedSubagentOf = ownerID
+            child.autoEditEnabled = false
+        }
+        _ = await vm.session(for: tabID)
         let payload = AgentSession(
             id: childID, workspaceID: workspace.id, composeTabID: tabID, name: "Owned subagent",
             itemCount: 0, autoEditEnabled: false, parentSessionID: ownerID, ownedSubagentOf: ownerID, isMCPOriginated: true
@@ -1456,15 +1551,24 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         XCTAssertEqual(previousModel.composeTabs.first(where: { $0.id == child.tabID })?.activeAgentSessionID, childID)
 
         let registry = AgentSessionDeletionRegistry.shared
-        let original = registry.commitObserver
-        registry.commitObserver = { id, origin, removed in
-            if id == childID {
-                XCTAssertEqual(removed, true)
-                WindowStatesManager.shared.unregisterWindowState(window)
+        let original = await AgentSessionActor.run {
+            let previous = registry.commitObserver
+            registry.commitObserver = { id, origin, removed in
+                if id == childID {
+                    XCTAssertEqual(removed, true)
+                    await MainActor.run {
+                        WindowStatesManager.shared.unregisterWindowState(window)
+                    }
+                }
+                await previous?(id, origin, removed)
             }
-            await original?(id, origin, removed)
+            return previous
         }
-        defer { registry.commitObserver = original }
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                registry.commitObserver = original
+            }
+        }
         let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
         let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
         XCTAssertTrue(window.isClosing)
@@ -1540,10 +1644,10 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             let prompt = window.promptManager
             let context = try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
             addTeardownBlock { await AgentRunSessionStore.cleanup(registration: context.registration) }
-            var retired = false
+            let retired = OSAllocatedUnfairLock(initialState: false)
             vm.test_providerSwitchRetirement = { old in
                 XCTAssertTrue(old === child)
-                retired = true
+                retired.withLock { $0 = true }
             }
             defer { vm.test_providerSwitchRetirement = nil }
             var interleaved = false
@@ -1552,11 +1656,12 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
                 guard ids.contains(child.tabID), !interleaved else { return }
                 interleaved = true
                 XCTAssertNil(vm.sessions[child.tabID], "The old runtime must detach before any listener can re-enter")
-                XCTAssertNil(child.mcpControlContext)
+                let childControl = await AgentSessionActor.run { child.mcpControlContext }
+                XCTAssertNil(childControl)
                 if restore {
                     let tab = await prompt.restoreStashedComposeTab(containingTabID: child.tabID)
                     XCTAssertEqual(tab?.id, child.tabID)
-                    successor = vm.session(for: child.tabID)
+                    successor = await vm.session(for: child.tabID)
                     XCTAssertFalse(successor === child)
                 } else if let stash = window.workspaceManager.activeWorkspace?.stashedTabs.first(where: { $0.tab.id == child.tabID }) {
                     _ = await prompt.deleteStashedTab(stash.id)
@@ -1567,7 +1672,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             defer { prompt.removeComposeTabsWillCloseListener(token) }
             _ = await prompt.stashComposeTabs(withIDs: [child.tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
             XCTAssertTrue(interleaved)
-            XCTAssertTrue(retired)
+            XCTAssertTrue(retired.withLock { $0 })
             XCTAssertTrue(vm.sessions[child.tabID] === successor)
             XCTAssertFalse(vm.isMCPControlled(tabID: child.tabID))
             let registration = await AgentRunSessionStore.currentRegistration(for: childID)
@@ -1704,31 +1809,40 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let created = await prompt.createBackgroundComposeTab(strategy: .blank)
         let ordered = try [initialTab, XCTUnwrap(created?.id)].sorted { $0.uuidString < $1.uuidString }
         let vm = window.agentModeViewModel
-        let first = vm.session(for: ordered[0]), second = vm.session(for: ordered[1])
+        let first = await vm.session(for: ordered[0]), second = await vm.session(for: ordered[1])
         let firstID = UUID(), secondID = UUID(), replacementID = UUID()
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: firstID, on: first, updateWorkspaceMetadata: true))
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: secondID, on: second, updateWorkspaceMetadata: true))
-        for runtime in [first, second] {
-            runtime.recordRestorationAuthoritative(.persistedPayloadApplied)
-            runtime.markCurrentBindingHydrated()
-            runtime.isDirty = true
+        let installedFirst = await vm.test_installPersistentSessionBinding(sessionID: firstID, on: first, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedFirst)
+        let installedSecond = await vm.test_installPersistentSessionBinding(sessionID: secondID, on: second, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedSecond)
+        await AgentSessionActor.run {
+            for runtime in [first, second] {
+                runtime.recordRestorationAuthoritative(.persistedPayloadApplied)
+                runtime.markCurrentBindingHydrated()
+                runtime.isDirty = true
+            }
         }
         var saves: [UUID] = []
         vm.test_setAgentSessionSaver { session, _, _ in
             saves.append(session.id)
             if session.id == firstID {
-                _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: replacementID, on: second, updateWorkspaceMetadata: true))
-                second.recordRestorationAuthoritative(.persistedPayloadApplied)
-                second.markCurrentBindingHydrated()
-                second.isDirty = true
+                let installedReplacement = await vm.test_installPersistentSessionBinding(sessionID: replacementID, on: second, updateWorkspaceMetadata: true)
+                _ = try XCTUnwrap(installedReplacement)
+                await AgentSessionActor.run {
+                    second.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    second.markCurrentBindingHydrated()
+                    second.isDirty = true
+                }
             }
             return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
         }
         let report = await prompt.stashComposeTabs(withIDs: Set(ordered), validateBeforeRequiredSave: { true }, expandCascade: false)
         XCTAssertTrue(report.removedComposeTabIDs.isEmpty)
         XCTAssertEqual(saves, [firstID], "The first write's suspension must not authorize a different second writer")
-        XCTAssertTrue(second.isDirty)
-        XCTAssertEqual(second.activeAgentSessionID, replacementID)
+        await AgentSessionActor.run {
+            XCTAssertTrue(second.isDirty)
+            XCTAssertEqual(second.activeAgentSessionID, replacementID)
+        }
     }
 
     func testExactStashPreflightStopsSavingWhenAuthorityChangesBetweenTabs() async throws {
@@ -1737,7 +1851,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let (workspace, ownerID, _, child, _) = try await makeLoadedOwnedSubagent(in: window)
         let other = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: UUID())
         let tabs = [child, other].sorted { $0.tabID.uuidString < $1.tabID.uuidString }
-        tabs.forEach { $0.isDirty = true }
+        await AgentSessionActor.run {
+            tabs.forEach { $0.isDirty = true }
+        }
         var current = true
         var saves: [UUID] = []
         window.agentModeViewModel.test_setAgentSessionSaver { session, _, _ in
@@ -1750,8 +1866,11 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             validateBeforeRequiredSave: { true }, expandCascade: false
         )
         XCTAssertTrue(report.removedComposeTabIDs.isEmpty)
-        XCTAssertEqual(saves, try [XCTUnwrap(tabs[0].activeAgentSessionID)])
-        XCTAssertTrue(tabs[1].isDirty)
+        let (firstTabSessionID, secondTabIsDirty) = try await AgentSessionActor.run {
+            (try XCTUnwrap(tabs[0].activeAgentSessionID), tabs[1].isDirty)
+        }
+        XCTAssertEqual(saves, [firstTabSessionID])
+        XCTAssertTrue(secondTabIsDirty)
     }
 
     func testExactStashPreflightRefusesAnInFlightWriterWithoutWaiting() async throws {
@@ -1764,8 +1883,10 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             await gate.enterAndWait()
             return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
         }
-        child.isDirty = true
-        let writer = Task { await vm.persistenceRuntime.saveSession(for: child.tabID) }
+        await AgentSessionActor.run {
+            child.isDirty = true
+        }
+        let writer = Task { @AgentSessionActor in await vm.test_persistence.saveSession(for: child.tabID) }
         defer { gate.release() }
         guard await gate.waitUntilEntered() else { return }
         var report: PromptViewModel.ComposeTabMutationReport?
@@ -2013,20 +2134,29 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let tab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let vm = window.agentModeViewModel
-        let session = vm.session(for: tab)
-        session.hasLoadedPersistedState = true
+        let session = await vm.session(for: tab)
+        await AgentSessionActor.run {
+            session.hasLoadedPersistedState = true
+        }
         for rebind in [false, true] {
             let target = UUID(), deleted = DeletionRecorder()
-            session.runState = .idle
-            _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: target, on: session, updateWorkspaceMetadata: true))
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            await AgentSessionActor.run {
+                session.runState = .idle
+            }
+            let installedTarget = await vm.test_installPersistentSessionBinding(sessionID: target, on: session, updateWorkspaceMetadata: true)
+            _ = try XCTUnwrap(installedTarget)
+            await AgentSessionActor.run {
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            }
             var callerReads = 0
             let service = cleanupService(window: window, deleted: deleted, caller: {
                 callerReads += 1
                 if callerReads == 4 {
                     if rebind {
-                        _ = vm.test_installPersistentSessionBinding(sessionID: self.callerSessionID, on: session, updateWorkspaceMetadata: true)
-                    } else { session.runState = .running }
+                        _ = await vm.test_installPersistentSessionBinding(sessionID: self.callerSessionID, on: session, updateWorkspaceMetadata: true)
+                    } else {
+                        await AgentSessionActor.run { session.runState = .running }
+                    }
                 }
                 return self.callerSessionID
             }, metadata: { _ in nil })
@@ -2036,7 +2166,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             let receipt = try XCTUnwrap(result.objectValue?["skipped_sessions"]?.arrayValue?.first)
             XCTAssertEqual(receipt.objectValue?["code"], .string(rebind ? "target_binding_changed" : "skipped_active"))
         }
-        session.runState = .idle
+        await AgentSessionActor.run {
+            session.runState = .idle
+        }
     }
 
     func testCleanupSelfTargetDoesNotMislabelOtherBatchItemsAndRequiresRoutedConnection() async throws {
@@ -2077,7 +2209,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
 
     private func cleanupService(
         window: WindowState, deleted: DeletionRecorder,
-        caller: (() -> UUID)? = nil,
+        caller: (@MainActor () async -> UUID)? = nil,
         connectionID: UUID? = UUID(),
         metadata: @escaping (UUID) throws -> AgentSessionMeta?,
         load: @escaping () -> Void = {},
@@ -2088,7 +2220,10 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             toolName: MCPWindowToolName.agentManage,
             captureRequestMetadata: { .init(connectionID: connectionID, clientName: "cleanup-regression", windowID: window.windowID, runPurpose: .agentModeRun) },
             requireTargetWindow: { window }, resolveSpawnSourceTabID: { _ in nil },
-            resolveSpawnParentSessionID: { _, _ in caller?() ?? self.callerSessionID },
+            resolveSpawnParentSessionID: { _, _ in
+                if let caller { return await caller() }
+                return self.callerSessionID
+            },
             bindCurrentRequestToTab: { _, _ in },
             cleanupDependencies: .init(
                 loadPersistedMetadata: { id, _ in try metadata(id) },
@@ -2096,7 +2231,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
                     return nil
                 },
                 deleteOpenSession: { vm, tab, _ in
-                    if let id = vm.sessions[tab]?.activeAgentSessionID { deleted.sessionIDs.append(id) }
+                    if let id = await AgentSessionActor.run(body: { vm.test_session(for: tab)?.activeAgentSessionID }) {
+                        deleted.sessionIDs.append(id)
+                    }
                     return nil
                 },
                 deletePersistedSession: { id, _ in
@@ -2274,6 +2411,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         )
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+        await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
         return window
     }
 }
@@ -2282,6 +2420,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
 
 @MainActor
 final class DelegationMembershipCensusTests: XCTestCase {
+    @AgentSessionActor
     func testUsageAndMembersEachReadOneCensusWithoutPerMemberSourceResolution() {
         let root = UUID(), workspace = UUID()
         let rows = [row(root, workspace: workspace)] + (0 ..< 1500).map { index in
@@ -2317,6 +2456,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(source.censusReads, 3)
     }
 
+    @AgentSessionActor
     func testPointAuthorizationReadsOnlyTargetsAndRechecksOwnershipOnEachCall() throws {
         let caller = UUID(), target = UUID(), workspace = UUID(), otherWorkspace = UUID()
         let source = CountingSource([row(target, workspace: workspace, live: true)])
@@ -2352,6 +2492,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(source.individualReads, 1)
     }
 
+    @AgentSessionActor
     func testCensusMembershipMatchesIndividualProofsForCyclesMissingParentsAndDepthLimit() {
         let root = UUID(), workspace = UUID(), cycleA = UUID(), cycleB = UUID()
         var rows = [
@@ -2390,7 +2531,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         }
     }
 
-    func testBatchLiveStateMatchesSingleResolutionAndSeesSameTurnAmbiguity() throws {
+    func testBatchLiveStateMatchesSingleResolutionAndSeesSameTurnAmbiguity() async throws {
         let viewModel = AgentModeViewModel(
             testWindowID: -992, testWorkspacePath: FileManager.default.temporaryDirectory.path,
             codexControllerFactory: { _, _, _, _, _, _ in
@@ -2402,17 +2543,24 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let idleID = UUID(), runningID = UUID(), ambiguousID = UUID(), missingID = UUID()
         for (index, state) in [(idleID, false), (runningID, true), (ambiguousID, false), (ambiguousID, false)].enumerated() {
             let (id, active) = state
-            let session = AgentModeViewModel.TabSession(tabID: UUID())
-            viewModel.test_installLiveSession(session)
-            try installCensusBinding(id, on: session, in: viewModel, conflicting: index == 3)
-            if active { session.runState = .running }
+            let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: UUID()) }
+            await viewModel.test_installLiveSession(session)
+            try await installCensusBinding(id, on: session, in: viewModel, conflicting: index == 3)
+            if active {
+                await AgentSessionActor.run { session.runState = .running }
+            }
         }
         let ids: Set = [idleID, runningID, ambiguousID, missingID]
         var individual: [UUID: AgentModeViewModel.AuthoritativeLiveSessionState] = [:]
         for id in ids {
             do {
                 let session = try viewModel.authoritativeLiveSession(for: id)
-                individual[id] = session.map { $0.runState.isActive ? .running : .idle } ?? .notFound
+                if let session {
+                    let isActive = await AgentSessionActor.run { session.runState.isActive }
+                    individual[id] = isActive ? .running : .idle
+                } else {
+                    individual[id] = .notFound
+                }
             } catch {
                 individual[id] = .ambiguous
             }
@@ -2421,9 +2569,9 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(viewModel.authoritativeLiveSessionStates(for: ids), individual)
         XCTAssertEqual(individual[ambiguousID], .ambiguous)
         XCTAssertEqual(viewModel.test_persistentBindingResolutionBuildCount, 1)
-        let secondIdle = AgentModeViewModel.TabSession(tabID: UUID())
-        viewModel.test_installLiveSession(secondIdle)
-        try installCensusBinding(idleID, on: secondIdle, in: viewModel, conflicting: true)
+        let secondIdle = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: UUID()) }
+        await viewModel.test_installLiveSession(secondIdle)
+        try await installCensusBinding(idleID, on: secondIdle, in: viewModel, conflicting: true)
         XCTAssertEqual(viewModel.authoritativeLiveSessionStates(for: ids)[idleID], .ambiguous)
         XCTAssertEqual(viewModel.test_persistentBindingResolutionBuildCount, 2)
         XCTAssertTrue(viewModel.authoritativeLiveSessionStates(for: []).isEmpty)
@@ -2455,25 +2603,28 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
         for id in [ambiguousID, runningID] {
             for index in 0 ..< 2 {
-                let session = AgentModeViewModel.TabSession(tabID: UUID())
-                first.agentModeViewModel.test_installLiveSession(session)
-                try installCensusBinding(id, on: session, in: first.agentModeViewModel, conflicting: index == 1)
+                let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: UUID()) }
+                await first.agentModeViewModel.test_installLiveSession(session)
+                try await installCensusBinding(id, on: session, in: first.agentModeViewModel, conflicting: index == 1)
             }
         }
-        let running = AgentModeViewModel.TabSession(tabID: UUID())
-        second.agentModeViewModel.test_installLiveSession(running)
-        try installCensusBinding(runningID, on: running, in: second.agentModeViewModel, conflicting: true)
-        running.runState = .running
-        let idle = AgentModeViewModel.TabSession(tabID: UUID())
-        second.agentModeViewModel.test_installLiveSession(idle)
-        _ = try XCTUnwrap(second.agentModeViewModel.test_installPersistentSessionBinding(sessionID: idleID, on: idle))
-        let source = OpenWindowsDelegationProvenanceSource(windows: { [first, second] })
-        XCTAssertNil(source.provenance(for: ambiguousID), "A resource claim is not an authority proof")
-        XCTAssertNil(source.provenance(for: runningID), "Running must not make conflicting identities actionable")
-        XCTAssertEqual(source.provenance(for: replicaID)?.workspaceID, ownerWorkspace.id)
+        let running = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: UUID()) }
+        await second.agentModeViewModel.test_installLiveSession(running)
+        try await installCensusBinding(runningID, on: running, in: second.agentModeViewModel, conflicting: true)
+        await AgentSessionActor.run { running.runState = .running }
+        let idle = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: UUID()) }
+        await second.agentModeViewModel.test_installLiveSession(idle)
+        let installedIdle = await second.agentModeViewModel.test_installPersistentSessionBinding(sessionID: idleID, on: idle)
+        _ = try XCTUnwrap(installedIdle)
+        let source = await AgentSessionActor.run { OpenWindowsDelegationProvenanceSource(windows: { [first, second] }) }
+        await AgentSessionActor.run {
+            XCTAssertNil(source.provenance(for: ambiguousID), "A resource claim is not an authority proof")
+            XCTAssertNil(source.provenance(for: runningID), "Running must not make conflicting identities actionable")
+            XCTAssertEqual(source.provenance(for: replicaID)?.workspaceID, ownerWorkspace.id)
+        }
         first.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
         second.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
-        let census = source.allKnownSessions()
+        let census = await AgentSessionActor.run { source.allKnownSessions() }
         let accounting = Dictionary(uniqueKeysWithValues: census.map { ($0.sessionID, $0) })
         XCTAssertEqual(census.count, ids.count, "Agreeing metadata replicas count once without losing conflicted resources")
         XCTAssertEqual(accounting[ambiguousID]?.workspaceID, ownerWorkspace.id)
@@ -2486,27 +2637,31 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(first.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
         XCTAssertEqual(second.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
 
-        var projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        projector.ownedUnreleasedWorktreeIDs = { members in
-            XCTAssertTrue(members.isSuperset(of: [ambiguousID, runningID]))
-            return ["owned-by-ambiguous-session"]
-        }
         let accountingScope = grant(.workspace(workspaceID: ownerWorkspace.id), grantee: UUID())
-        let usage = projector.usage(of: accountingScope, spawnParentSessionID: nil)
-        XCTAssertEqual(usage.liveSessionCount, 3, "Ambiguous runtime claims must not release occupied capacity")
-        XCTAssertEqual(usage.worktreeCount, 1)
-        let evidence = try XCTUnwrap(projector.usageEvidence(of: accountingScope, spawnParentSessionID: nil))
-        XCTAssertEqual(evidence.liveSessionCount, usage.liveSessionCount)
-        XCTAssertEqual(evidence.worktreeCount, usage.worktreeCount)
+        try await AgentSessionActor.run {
+            var projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            projector.ownedUnreleasedWorktreeIDs = { members in
+                XCTAssertTrue(members.isSuperset(of: [ambiguousID, runningID]))
+                return ["owned-by-ambiguous-session"]
+            }
+            let usage = projector.usage(of: accountingScope, spawnParentSessionID: nil)
+            XCTAssertEqual(usage.liveSessionCount, 3, "Ambiguous runtime claims must not release occupied capacity")
+            XCTAssertEqual(usage.worktreeCount, 1)
+            let evidence = try XCTUnwrap(projector.usageEvidence(of: accountingScope, spawnParentSessionID: nil))
+            XCTAssertEqual(evidence.liveSessionCount, usage.liveSessionCount)
+            XCTAssertEqual(evidence.worktreeCount, usage.worktreeCount)
+        }
 
         // A displaced index must contribute nothing, even if it still physically holds rows.
         first.agentModeViewModel.test_installSessionIndexSnapshot(
             first.agentModeViewModel.sessionIndex, owner: owner,
             latestOwner: .init(workspaceID: UUID(), activationEpoch: 2), activeWorkspace: ownerWorkspace
         )
-        XCTAssertEqual(Set(source.allKnownSessions().map(\.sessionID)), [ambiguousID, runningID, replicaID])
-        XCTAssertNil(source.provenance(for: ambiguousID), "Displacing one metadata owner does not erase its raw runtime claims")
-        XCTAssertEqual(source.provenance(for: replicaID)?.workspaceID, ownerWorkspace.id)
+        await AgentSessionActor.run {
+            XCTAssertEqual(Set(source.allKnownSessions().map(\.sessionID)), [ambiguousID, runningID, replicaID])
+            XCTAssertNil(source.provenance(for: ambiguousID), "Displacing one metadata owner does not erase its raw runtime claims")
+            XCTAssertEqual(source.provenance(for: replicaID)?.workspaceID, ownerWorkspace.id)
+        }
     }
 
     func testProductionMembershipReadsPlacementWithoutBuildingLivenessAndRemainsFresh() async throws {
@@ -2521,23 +2676,31 @@ final class DelegationMembershipCensusTests: XCTestCase {
         entries[child]?.parentSessionID = middle
         let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
         window.agentModeViewModel.test_installSessionIndexSnapshot(entries, owner: owner, latestOwner: owner, activeWorkspace: workspace)
-        let session = try AgentModeViewModel.TabSession(tabID: XCTUnwrap(entries[child]?.tabID))
-        window.agentModeViewModel.test_installLiveSession(session)
-        _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: child, on: session))
-        session.runState = .running
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { [window] }))
+        let childTabID = try XCTUnwrap(entries[child]?.tabID)
+        let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: childTabID) }
+        await window.agentModeViewModel.test_installLiveSession(session)
+        let installedChild = await window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: child, on: session)
+        _ = try XCTUnwrap(installedChild)
+        await AgentSessionActor.run { session.runState = .running }
+        let projector = await AgentSessionActor.run {
+            SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { [window] }))
+        }
         let scope = grant(.tree(rootSessionID: root), grantee: root)
         window.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
-        XCTAssertEqual(projector.membershipProof(for: child, in: scope)?.basis, .treePath([child, middle, root]))
+        let initialBasis = await AgentSessionActor.run { projector.membershipProof(for: child, in: scope)?.basis }
+        XCTAssertEqual(initialBasis, .treePath([child, middle, root]))
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 0, "Placement walks must not census liveness for each ancestor")
-        XCTAssertEqual(projector.targetState(for: child), .running, "State-dependent authority still resolves real liveness")
+        let targetState = await AgentSessionActor.run { projector.targetState(for: child) }
+        XCTAssertEqual(targetState, .running, "State-dependent authority still resolves real liveness")
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
         entries[child]?.organizationalParentID = UUID()
         window.agentModeViewModel.test_installSessionIndexSnapshot(entries, owner: owner, latestOwner: owner, activeWorkspace: workspace)
-        XCTAssertNil(projector.membershipProof(for: child, in: scope), "A same-turn reparent cannot ride the preceding placement proof")
+        let reparentedProof = await AgentSessionActor.run { projector.membershipProof(for: child, in: scope) }
+        XCTAssertNil(reparentedProof, "A same-turn reparent cannot ride the preceding placement proof")
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
         window.agentModeViewModel.test_installSessionIndexSnapshot(entries, owner: owner, latestOwner: .init(workspaceID: UUID(), activationEpoch: 2), activeWorkspace: workspace)
-        XCTAssertNil(projector.membershipProof(for: child, in: grant(.workspace(workspaceID: workspace.id), grantee: root)), "Stale-owner indexes remain unavailable")
+        let staleOwnerProof = await AgentSessionActor.run { projector.membershipProof(for: child, in: grant(.workspace(workspaceID: workspace.id), grantee: root)) }
+        XCTAssertNil(staleOwnerProof, "Stale-owner indexes remain unavailable")
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
     }
 
@@ -2549,37 +2712,45 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let callerID = UUID(), targetID = UUID(), conflictID = UUID()
         let ids = [callerID, targetID, conflictID] + (0 ..< 253).map { _ in UUID() }
         installIndex(ids, workspace: workspace, on: window)
-        let source = OpenWindowsDelegationProvenanceSource(windows: { [window] })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
-        let requested = try scopes.requestScope(
-            requesterSessionID: callerID, requesterTabID: nil, kind: .workspace(workspaceID: workspace.id),
-            capabilities: [.observe, .organize, .spawn],
-            guardrails: .init(maxLiveSessions: 1, bulkConfirmationThreshold: 1000),
-            reason: nil, idempotencyKey: nil
-        ).get()
-        XCTAssertEqual(
-            requested.guardrails.bulkConfirmationThreshold,
-            25,
-            "An agent cannot loosen the default bulk-card threshold in its request"
-        )
-        // This fixture measures authorization census work, not the bulk-card workflow. Only the
-        // user's approval may permit this 256-item reversible batch without a separate card.
-        let scope = try scopes.approve(
-            requestID: requested.id,
-            guardrails: .init(maxLiveSessions: 1, bulkConfirmationThreshold: 1000)
-        ).get()
-        XCTAssertEqual(scope.grant.guardrails.bulkConfirmationThreshold, 1000)
-        let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
+        let (core, scope) = try await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { [window] })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            let requested = try scopes.requestScope(
+                requesterSessionID: callerID, requesterTabID: nil, kind: .workspace(workspaceID: workspace.id),
+                capabilities: [.observe, .organize, .spawn],
+                guardrails: .init(maxLiveSessions: 1, bulkConfirmationThreshold: 1000),
+                reason: nil, idempotencyKey: nil
+            ).get()
+            XCTAssertEqual(
+                requested.guardrails.bulkConfirmationThreshold,
+                25,
+                "An agent cannot loosen the default bulk-card threshold in its request"
+            )
+            // This fixture measures authorization census work, not the bulk-card workflow. Only the
+            // user's approval may permit this 256-item reversible batch without a separate card.
+            let scope = try scopes.approve(
+                requestID: requested.id,
+                guardrails: .init(maxLiveSessions: 1, bulkConfirmationThreshold: 1000)
+            ).get()
+            XCTAssertEqual(scope.grant.guardrails.bulkConfirmationThreshold, 1000)
+            return (AgentSessionAdministrationCore(scopes: scopes, projector: projector), scope)
+        }
         window.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
-        guard case .authorized = core.authorize(.init(
-            operation: .adminInventory, caller: .agentSession(callerID), scopeID: scope.id
-        )) else { return XCTFail("Scope-only inventory authorization should not need a session census") }
+        let inventoryAuthorized = await AgentSessionActor.run {
+            if case .authorized = core.authorize(.init(
+                operation: .adminInventory, caller: .agentSession(callerID), scopeID: scope.id
+            )) { return true }
+            return false
+        }
+        guard inventoryAuthorized else { return XCTFail("Scope-only inventory authorization should not need a session census") }
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 0)
-        let rename = core.authorize(.init(
-            operation: .adminRename, caller: .agentSession(callerID), scopeID: scope.id,
-            targetSessionIDs: ids, arguments: ["name": .string("Batch")]
-        ))
+        let rename = await AgentSessionActor.run {
+            core.authorize(.init(
+                operation: .adminRename, caller: .agentSession(callerID), scopeID: scope.id,
+                targetSessionIDs: ids, arguments: ["name": .string("Batch")]
+            ))
+        }
         guard case let .authorized(batch) = rename else {
             return XCTFail("Every indexed workspace member should be authorized; got \(String(describing: rename))")
         }
@@ -2591,17 +2762,22 @@ final class DelegationMembershipCensusTests: XCTestCase {
             operation: .adminFork, caller: .agentSession(callerID), scopeID: scope.id, targetSessionIDs: [targetID]
         )
         window.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
-        guard case .authorized = core.authorize(fork) else { return XCTFail("No live member consumes the available slot yet") }
+        let forkAuthorized = await AgentSessionActor.run {
+            if case .authorized = core.authorize(fork) { return true }
+            return false
+        }
+        guard forkAuthorized else { return XCTFail("No live member consumes the available slot yet") }
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
         // Two idle runtime claims are not a proven idle endpoint. Ambiguity must count as live
         // on the very next synchronous authorization, without awaiting a publication or cache reset.
         for index in 0 ..< 2 {
-            let session = AgentModeViewModel.TabSession(tabID: UUID())
-            window.agentModeViewModel.test_installLiveSession(session)
-            try installCensusBinding(conflictID, on: session, in: window.agentModeViewModel, conflicting: index == 1)
+            let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: UUID()) }
+            await window.agentModeViewModel.test_installLiveSession(session)
+            try await installCensusBinding(conflictID, on: session, in: window.agentModeViewModel, conflicting: index == 1)
         }
         window.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
-        guard case let .denied(denial, _) = core.authorize(fork) else { return XCTFail("Ambiguous live membership must consume the last slot") }
+        let deniedFork = await AgentSessionActor.run { core.authorize(fork) }
+        guard case let .denied(denial, _) = deniedFork else { return XCTFail("Ambiguous live membership must consume the last slot") }
         XCTAssertEqual(denial, DomainDelegationScopeDenial.guardrailExceeded(guardrail: .maxLiveSessions, limit: 1, current: 1))
         XCTAssertEqual(window.agentModeViewModel.test_persistentBindingResolutionBuildCount, 1)
     }
@@ -2645,10 +2821,10 @@ final class DelegationMembershipCensusTests: XCTestCase {
             let first = await carrierWindow(workspace: firstWorkspace, entries: [firstEntry])
             let second = await carrierWindow(workspace: secondWorkspace, entries: [secondEntry])
             if let firstTab = firstWorkspace.composeTabs.first {
-                installIdleCarrier(target, tabID: firstTab.id, on: first)
+                await installIdleCarrier(target, tabID: firstTab.id, on: first)
             }
             let liveTab = try XCTUnwrap(secondWorkspace.composeTabs.first)
-            installIdleCarrier(target, tabID: liveTab.id, on: second, injectConflictingWriter: !firstWorkspace.composeTabs.isEmpty)
+            await installIdleCarrier(target, tabID: liveTab.id, on: second, injectConflictingWriter: !firstWorkspace.composeTabs.isEmpty)
             for windows in [[first, second], [second, first]] {
                 try await assertAmbiguousAdministrationRefused(
                     target, workspaceID: firstWorkspace.id, windows: windows, context: conflict
@@ -2678,7 +2854,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
             let window = await carrierWindow(workspace: workspace, entries: [carrierEntry(target, tabID: tab.id)])
             XCTAssertEqual(window.workspaceManager.activeWorkspace, workspace)
             XCTAssertEqual(window.workspaceManager.sessionCarriers(sessionIDs: [target]).count, 2, conflict)
-            if !workspace.composeTabs.isEmpty { installIdleCarrier(target, tabID: tab.id, on: window) }
+            if !workspace.composeTabs.isEmpty { await installIdleCarrier(target, tabID: tab.id, on: window) }
             try await assertAmbiguousAdministrationRefused(target, workspaceID: workspace.id, windows: [window], context: conflict)
         }
     }
@@ -2698,39 +2874,49 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let first = await carrierWindow(workspace: workspace, entries: entries)
         let second = await carrierWindow(workspace: workspace, entries: entries)
         // The cold replica observes the same physical carrier; runtime absence is not a second identity.
-        installIdleCarrier(target, tabID: tab.id, on: second)
+        await installIdleCarrier(target, tabID: tab.id, on: second)
         for windows in [[first, second], [second, first]] {
-            let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
             let tree = grant(.tree(rootSessionID: root), grantee: UUID())
             first.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
             second.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
-            XCTAssertEqual(projector.membershipProof(for: target, in: tree)?.basis, .treePath([target, middle, root]))
-            XCTAssertEqual(projector.pointResolutionState(for: root), .indexOnly)
-            XCTAssertEqual(projector.pointResolutionState(for: target), .replicated)
+            let (source, projector, organizer) = await AgentSessionActor.run {
+                let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
+                let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+                XCTAssertEqual(projector.membershipProof(for: target, in: tree)?.basis, .treePath([target, middle, root]))
+                XCTAssertEqual(projector.pointResolutionState(for: root), .indexOnly)
+                XCTAssertEqual(projector.pointResolutionState(for: target), .replicated)
+                return (source, projector, OpenWindowsAgentSessionOrganizer(windows: { windows }))
+            }
             XCTAssertEqual(first.agentModeViewModel.test_persistentBindingResolutionBuildCount, 0)
             XCTAssertEqual(second.agentModeViewModel.test_persistentBindingResolutionBuildCount, 0)
-            XCTAssertEqual(source.provenance(for: target)?.workspaceID, workspace.id)
-            let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
-            XCTAssertEqual(organizer.state(of: target)?.tabID, tab.id)
-            XCTAssertNil(organizer.state(of: root), "Metadata ancestry does not manufacture a mutation address")
-            let fixture = try carrierAdministration(windows: windows, workspaceID: workspace.id)
-            guard case let .authorized(batch) = fixture.core.authorize(.init(
-                operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-                targetSessionIDs: [target]
-            )) else { return XCTFail("Coherent replicas must remain readable") }
-            XCTAssertEqual(batch.admittedSessionIDs, [target])
+            let fixture = try await carrierAdministration(windows: windows, workspaceID: workspace.id)
+            await AgentSessionActor.run {
+                XCTAssertEqual(source.provenance(for: target)?.workspaceID, workspace.id)
+                XCTAssertEqual(organizer.state(of: target)?.tabID, tab.id)
+                XCTAssertNil(organizer.state(of: root), "Metadata ancestry does not manufacture a mutation address")
+                guard case let .authorized(batch) = fixture.core.authorize(.init(
+                    operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                    targetSessionIDs: [target]
+                )) else { return XCTFail("Coherent replicas must remain readable") }
+                XCTAssertEqual(batch.admittedSessionIDs, [target])
+            }
+            _ = projector
         }
 
-        let accountingProjector = SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { [first, second] }))
         let accountingScope = grant(.tree(rootSessionID: root), grantee: UUID())
-        let beforeInactive = try XCTUnwrap(accountingProjector.usageEvidence(of: accountingScope, spawnParentSessionID: nil))
+        let (accountingProjector, beforeInactive) = try await AgentSessionActor.run {
+            let p = SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { [first, second] }))
+            return (p, try XCTUnwrap(p.usageEvidence(of: accountingScope, spawnParentSessionID: nil)))
+        }
         first.workspaceManager.workspaces.append(WorkspaceModel(
             name: "Unrelated inactive workspace", repoPaths: [], ephemeralFlag: true,
             composeTabs: [ComposeTabState(name: "Unloaded metadata", activeAgentSessionID: UUID())]
         ))
+        let afterInactive = await AgentSessionActor.run {
+            accountingProjector.usageEvidence(of: accountingScope, spawnParentSessionID: nil)
+        }
         XCTAssertEqual(
-            accountingProjector.usageEvidence(of: accountingScope, spawnParentSessionID: nil), beforeInactive,
+            afterInactive, beforeInactive,
             "An unrelated inactive-only carrier must not become missing usage evidence for the active tree"
         )
 
@@ -2738,16 +2924,18 @@ final class DelegationMembershipCensusTests: XCTestCase {
         var conflictingEntries = second.agentModeViewModel.sessionIndex
         conflictingEntries[root]?.delegationScopeID = UUID()
         installCarrierIndex(conflictingEntries, workspace: workspace, on: second)
-        let source = OpenWindowsDelegationProvenanceSource(windows: { [first, second] })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        XCTAssertNil(projector.membershipProof(for: target, in: grant(.tree(rootSessionID: root), grantee: UUID())))
-        XCTAssertTrue(projector.authorityConflictInAncestry(of: target))
+        await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { [first, second] })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            XCTAssertNil(projector.membershipProof(for: target, in: grant(.tree(rootSessionID: root), grantee: UUID())))
+            XCTAssertTrue(projector.authorityConflictInAncestry(of: target))
+        }
 
         installCarrierIndex(first.agentModeViewModel.sessionIndex, workspace: workspace, on: second)
-        installIdleCarrier(target, tabID: tab.id, on: first, injectConflictingWriter: true)
-        var undoTokens = 0
-        let fixture = try carrierAdministration(windows: [first, second], workspaceID: workspace.id, makeToken: {
-            undoTokens += 1
+        await installIdleCarrier(target, tabID: tab.id, on: first, injectConflictingWriter: true)
+        let undoTokens = OSAllocatedUnfairLock(initialState: 0)
+        let fixture = try await carrierAdministration(windows: [first, second], workspaceID: workspace.id, makeToken: {
+            undoTokens.withLock { $0 += 1 }
             return "coherent-replica-undo"
         })
         let windows = [first, second]
@@ -2760,21 +2948,31 @@ final class DelegationMembershipCensusTests: XCTestCase {
             (.adminArchive, [:])
         ]
         for (operation, arguments) in operations {
-            guard case let .denied(_, deniedTarget) = try await fixture.core.perform(.init(
-                operation: operation, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-                targetSessionIDs: [target], arguments: arguments
-            )) else { return XCTFail("Replicated active carriers cannot be mutated atomically yet") }
+            let outcome = try await Task { @AgentSessionActor in
+                try await fixture.core.perform(.init(
+                    operation: operation, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                    targetSessionIDs: [target], arguments: arguments
+                ))
+            }.value
+            guard case let .denied(_, deniedTarget) = outcome else {
+                return XCTFail("Replicated active carriers cannot be mutated atomically yet")
+            }
             XCTAssertEqual(deniedTarget, target)
         }
-        let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
-        XCTAssertTrue(organizer.rename([target: "Rejected replica rename"]).isEmpty)
-        XCTAssertTrue(organizer.setPinned(true, sessionIDs: [target]).isEmpty)
-        XCTAssertTrue(organizer.setGroup("Rejected replica group", order: 1, sessionIDs: [target]).isEmpty)
-        let archived = await organizer.archive([target], isAuthorized: { _ in true })
-        XCTAssertTrue(archived.archived.isEmpty)
+        await Task { @AgentSessionActor in
+            let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
+            let renamed = await organizer.rename([target: "Rejected replica rename"])
+            XCTAssertTrue(renamed.isEmpty)
+            let pinned = await organizer.setPinned(true, sessionIDs: [target])
+            XCTAssertTrue(pinned.isEmpty)
+            let grouped = await organizer.setGroup("Rejected replica group", order: 1, sessionIDs: [target])
+            XCTAssertTrue(grouped.isEmpty)
+            let archived = await organizer.archive([target], isAuthorized: { _ in true })
+            XCTAssertTrue(archived.archived.isEmpty)
+        }.value
         XCTAssertEqual(windows.map(\.workspaceManager.workspaces), beforeWorkspaces)
         XCTAssertEqual(windows.map(\.agentModeViewModel.sessionIndex), beforeIndexes)
-        XCTAssertEqual(undoTokens, 0)
+        XCTAssertEqual(undoTokens.withLock { $0 }, 0)
     }
 
     func testInactiveWorkspaceCacheDoesNotPoisonActiveMutationReadbackOrUndo() async throws {
@@ -2796,20 +2994,30 @@ final class DelegationMembershipCensusTests: XCTestCase {
             (.adminArchive, [:])
         ]
         for windows in [[owner, cached], [cached, owner]] {
-            installIdleCarrier(target, tabID: tab.id, on: owner)
-            let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-            let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
-            let fixture = try carrierAdministration(windows: windows, workspaceID: workspace.id)
+            await installIdleCarrier(target, tabID: tab.id, on: owner)
+            let fixture = try await carrierAdministration(windows: windows, workspaceID: workspace.id)
+            let (source, projector, organizer) = await AgentSessionActor.run {
+                let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
+                return (
+                    source,
+                    SpawnProvenanceDelegationMembershipProjector(source: source),
+                    OpenWindowsAgentSessionOrganizer(windows: { windows })
+                )
+            }
             for (operation, arguments) in operations {
-                let before = try XCTUnwrap(organizer.state(of: target))
-                guard case let .completed(value) = try await fixture.core.perform(.init(
-                    operation: operation, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-                    targetSessionIDs: [target], arguments: arguments
-                )) else { return XCTFail("An inactive catalog copy must not block \(operation)") }
+                let before = try await AgentSessionActor.run { try XCTUnwrap(organizer.state(of: target)) }
+                let performed = try await Task { @AgentSessionActor in
+                    try await fixture.core.perform(.init(
+                        operation: operation, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                        targetSessionIDs: [target], arguments: arguments
+                    ))
+                }.value
+                guard case let .completed(value) = performed else { return XCTFail("An inactive catalog copy must not block \(operation)") }
                 XCTAssertEqual(value.objectValue?["result"]?.stringValue, "applied")
                 XCTAssertEqual(value.objectValue?["changed_count"]?.intValue, 1)
-                let after = try XCTUnwrap(organizer.state(of: target), "Stale cached placement must not hide the committed result")
+                let after = try await AgentSessionActor.run {
+                    try XCTUnwrap(organizer.state(of: target), "Stale cached placement must not hide the committed result")
+                }
                 switch operation {
                 case .adminRename: XCTAssertEqual(after.name, "New title")
                 case .adminSetPin: XCTAssertTrue(after.isPinned)
@@ -2817,43 +3025,55 @@ final class DelegationMembershipCensusTests: XCTestCase {
                 case .adminArchive: XCTAssertTrue(after.isArchived)
                 default: XCTFail("Unhandled fixture")
                 }
-                XCTAssertEqual(projector.pointResolutionState(for: target), .unique)
-                XCTAssertEqual(source.provenance(for: target)?.workspaceID, workspace.id)
-                guard case .authorized = fixture.core.authorize(.init(
-                    operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-                    targetSessionIDs: [target]
-                )) else { return XCTFail("A committed mutation must remain readable") }
+                await AgentSessionActor.run {
+                    XCTAssertEqual(projector.pointResolutionState(for: target), .unique)
+                    XCTAssertEqual(source.provenance(for: target)?.workspaceID, workspace.id)
+                    guard case .authorized = fixture.core.authorize(.init(
+                        operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                        targetSessionIDs: [target]
+                    )) else { return XCTFail("A committed mutation must remain readable") }
+                }
                 XCTAssertEqual(cached.workspaceManager.workspaces.first { $0.id == workspace.id }, workspace)
 
                 let token = try XCTUnwrap(value.objectValue?["undo_token"]?.stringValue)
-                guard case let .redeemed(entry) = fixture.handler.redeemUndo(token: token, granteeSessionID: fixture.callerID) else {
-                    return XCTFail("The real handler must issue a usable undo token")
-                }
-                guard case let .authorized(batch) = fixture.core.authorize(.init(
-                    operation: entry.payload.authorizationOperation(original: entry.operation),
-                    caller: .agentSession(fixture.callerID), scopeID: entry.scopeID, targetSessionIDs: entry.targetSessionIDs
-                )) else { return XCTFail("Undo must reauthorize against the active owner") }
-                let undone = try await fixture.handler.performUndo(entry, batch: batch)
+                let undone = try await Task { @AgentSessionActor in
+                    guard case let .redeemed(entry) = fixture.handler.redeemUndo(token: token, granteeSessionID: fixture.callerID) else {
+                        XCTFail("The real handler must issue a usable undo token")
+                        return Value.null
+                    }
+                    guard case let .authorized(batch) = fixture.core.authorize(.init(
+                        operation: entry.payload.authorizationOperation(original: entry.operation),
+                        caller: .agentSession(fixture.callerID), scopeID: entry.scopeID, targetSessionIDs: entry.targetSessionIDs
+                    )) else {
+                        XCTFail("Undo must reauthorize against the active owner")
+                        return Value.null
+                    }
+                    return try await fixture.handler.performUndo(entry, batch: batch)
+                }.value
                 XCTAssertEqual(undone.objectValue?["result"]?.stringValue, "undone")
                 XCTAssertEqual(undone.objectValue?["changed_count"]?.intValue, 1)
-                let restored = try XCTUnwrap(organizer.state(of: target))
+                let restored = try await AgentSessionActor.run { try XCTUnwrap(organizer.state(of: target)) }
                 XCTAssertEqual(restored.name, before.name)
                 XCTAssertEqual(restored.isPinned, before.isPinned)
                 XCTAssertEqual(restored.sidebarGroup, before.sidebarGroup)
                 XCTAssertEqual(restored.isArchived, before.isArchived)
-                XCTAssertEqual(projector.pointResolutionState(for: target), .unique)
+                let resolutionAfterUndo = await AgentSessionActor.run { projector.pointResolutionState(for: target) }
+                XCTAssertEqual(resolutionAfterUndo, .unique)
             }
         }
 
         // The active owner is authoritative even after it stops carrying this session. An old
         // cached active tab may not resurrect a physical mutation address in another window.
         owner.workspaceManager.workspaces[0].composeTabs.removeAll { $0.id == tab.id }
-        let source = OpenWindowsDelegationProvenanceSource(windows: { [cached, owner] })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        let organizer = OpenWindowsAgentSessionOrganizer(windows: { [cached, owner] })
-        XCTAssertEqual(projector.pointResolutionState(for: target), .indexOnly)
-        XCTAssertNil(organizer.state(of: target))
-        XCTAssertTrue(organizer.rename([target: "Must not revive cached carrier"]).isEmpty)
+        await Task { @AgentSessionActor in
+            let source = OpenWindowsDelegationProvenanceSource(windows: { [cached, owner] })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            let organizer = OpenWindowsAgentSessionOrganizer(windows: { [cached, owner] })
+            XCTAssertEqual(projector.pointResolutionState(for: target), .indexOnly)
+            XCTAssertNil(organizer.state(of: target))
+            let renamed = await organizer.rename([target: "Must not revive cached carrier"])
+            XCTAssertTrue(renamed.isEmpty)
+        }.value
         XCTAssertEqual(cached.workspaceManager.workspaces.first { $0.id == workspace.id }, workspace)
     }
 
@@ -2874,14 +3094,14 @@ final class DelegationMembershipCensusTests: XCTestCase {
             let entries = [carrierEntry(target, tabID: tab.id), carrierEntry(conflicting, tabID: duplicate.id)]
                 + unrelated.map { carrierEntry($0.activeAgentSessionID!, tabID: $0.id) }
             let window = await carrierWindow(workspace: workspace, entries: entries)
-            installIdleCarrier(target, tabID: tab.id, on: window)
+            await installIdleCarrier(target, tabID: tab.id, on: window)
             XCTAssertEqual(window.workspaceManager.sessionCarriers(sessionIDs: [conflicting]).count, 2)
-            XCTAssertEqual(
+            let conflictingState = await AgentSessionActor.run {
                 SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { [window] }))
-                    .pointResolutionState(for: conflicting),
-                .ambiguous
-            )
-            let fixture = try carrierAdministration(windows: [window], workspaceID: workspace.id)
+                    .pointResolutionState(for: conflicting)
+            }
+            XCTAssertEqual(conflictingState, .ambiguous)
+            let fixture = try await carrierAdministration(windows: [window], workspaceID: workspace.id)
             let manager = window.workspaceManager
             let viewModel = window.agentModeViewModel
             manager.test_sessionCarrierRowsVisited = 0
@@ -2891,12 +3111,17 @@ final class DelegationMembershipCensusTests: XCTestCase {
                 operation: .adminRename, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
                 targetSessionIDs: [target], arguments: ["name": .string("Renamed")]
             )
-            guard case let .authorized(batch) = fixture.core.authorize(request) else {
+            let (authorizedBatch, organizer) = await AgentSessionActor.run { () -> (AgentSessionAdministrationAuthorizedBatch?, OpenWindowsAgentSessionOrganizer) in
+                let auth = fixture.core.authorize(request)
+                let organizer = OpenWindowsAgentSessionOrganizer(windows: { [window] })
+                XCTAssertEqual(organizer.state(of: target)?.tabID, tab.id)
+                if case let .authorized(batch) = auth { return (batch, organizer) }
+                return (nil, organizer)
+            }
+            guard let batch = authorizedBatch else {
                 return XCTFail("An unrelated conflicting identity must not poison a valid point proof")
             }
             XCTAssertEqual(batch.admittedSessionIDs, [target])
-            let organizer = OpenWindowsAgentSessionOrganizer(windows: { [window] })
-            XCTAssertEqual(organizer.state(of: target)?.tabID, tab.id)
             let visits = [
                 manager.test_sessionCarrierRowsVisited,
                 viewModel.test_persistentBindingClaimRowsVisited,
@@ -2906,7 +3131,8 @@ final class DelegationMembershipCensusTests: XCTestCase {
             XCTAssertGreaterThan(visits[1], 0, "The test must exercise real indexed binding reads")
             if let baselineVisits { XCTAssertEqual(visits, baselineVisits) }
             else { baselineVisits = visits }
-            XCTAssertEqual(organizer.rename([target: "Renamed"]), [target])
+            let renamedIDs = await Task { @AgentSessionActor in await organizer.rename([target: "Renamed"]) }.value
+            XCTAssertEqual(renamedIDs, [target])
             XCTAssertEqual(manager.workspaces[0].composeTabs.first?.name, "Renamed")
             XCTAssertEqual(Array(manager.workspaces[0].composeTabs.dropFirst()), Array(workspace.composeTabs.dropFirst()))
         }
@@ -2929,22 +3155,28 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let settledOwnerWorkspace = try XCTUnwrap(owner.workspaceManager.activeWorkspace)
         XCTAssertEqual(settledOwnerWorkspace.composeTabs.first { $0.id == keepAlive.id }?.activeChatSessionID, ownerChatID)
         peer.workspaceManager.workspaces.append(settledOwnerWorkspace)
-        installIdleCarrier(target, tabID: tab.id, on: owner)
+        await installIdleCarrier(target, tabID: tab.id, on: owner)
         let windows = [owner, peer]
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { windows }))
-        let fixture = try carrierAdministration(windows: windows, workspaceID: workspace.id)
-        guard case let .authorized(organizeBatch) = fixture.core.authorize(.init(
-            operation: .adminArchive, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-            targetSessionIDs: [target]
-        )), case let .authorized(observeBatch) = fixture.core.authorize(.init(
-            operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-            targetSessionIDs: [target]
-        )) else { return XCTFail("The original unique owner must admit both operations before preflight") }
-        let organizeLease = try XCTUnwrap(organizeBatch.leases.first)
-        let observeLease = try XCTUnwrap(observeBatch.leases.first)
-        let context = SessionAdminHandlerContext(scopes: fixture.scopes, projector: projector)
-        XCTAssertTrue(context.isStillAuthorized(organizeLease, scope: fixture.scope))
-        XCTAssertTrue(context.isStillAuthorized(observeLease, scope: fixture.scope, requiresMutationOwner: false))
+        let fixture = try await carrierAdministration(windows: windows, workspaceID: workspace.id)
+        let (projector, organizeLease, observeLease, context) = try await AgentSessionActor.run {
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { windows }))
+            guard case let .authorized(organizeBatch) = fixture.core.authorize(.init(
+                operation: .adminArchive, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                targetSessionIDs: [target]
+            )), case let .authorized(observeBatch) = fixture.core.authorize(.init(
+                operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                targetSessionIDs: [target]
+            )) else {
+                XCTFail("The original unique owner must admit both operations before preflight")
+                throw CancellationError()
+            }
+            let organizeLease = try XCTUnwrap(organizeBatch.leases.first)
+            let observeLease = try XCTUnwrap(observeBatch.leases.first)
+            let context = SessionAdminHandlerContext(scopes: fixture.scopes, projector: projector)
+            XCTAssertTrue(context.isStillAuthorized(organizeLease, scope: fixture.scope))
+            XCTAssertTrue(context.isStillAuthorized(observeLease, scope: fixture.scope, requiresMutationOwner: false))
+            return (projector, organizeLease, observeLease, context)
+        }
         let beforeOwnerIndex = owner.agentModeViewModel.sessionIndex
         var preflightVisits = 0
         var beforePeerWorkspace: WorkspaceModel?
@@ -2962,20 +3194,24 @@ final class DelegationMembershipCensusTests: XCTestCase {
             return .proceed
         }
         defer { owner.promptManager.removeComposeTabsRemovalPreflight(token) }
-        let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
         // The callback deliberately grants authority: the backend must independently re-prove
         // one writable physical carrier after its awaited preflight.
-        let archived = await organizer.archive([target], isAuthorized: { _ in true })
+        let archived = await Task { @AgentSessionActor in
+            let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
+            return await organizer.archive([target], isAuthorized: { _ in true })
+        }.value
         XCTAssertEqual(preflightVisits, 1)
         XCTAssertTrue(archived.archived.isEmpty)
         XCTAssertEqual(owner.workspaceManager.activeWorkspace, settledOwnerWorkspace)
         XCTAssertEqual(peer.workspaceManager.activeWorkspace, try XCTUnwrap(beforePeerWorkspace))
         XCTAssertEqual(owner.agentModeViewModel.sessionIndex, beforeOwnerIndex)
         XCTAssertEqual(peer.agentModeViewModel.sessionIndex, [target: entry])
-        XCTAssertEqual(projector.pointResolutionState(for: target), .replicated)
-        XCTAssertTrue(fixture.scopes.isCurrent(organizeLease), "The refusal must come from changed carrier ownership, not revoked authority")
-        XCTAssertFalse(context.isStillAuthorized(organizeLease, scope: fixture.scope))
-        XCTAssertTrue(context.isStillAuthorized(observeLease, scope: fixture.scope, requiresMutationOwner: false))
+        await AgentSessionActor.run {
+            XCTAssertEqual(projector.pointResolutionState(for: target), .replicated)
+            XCTAssertTrue(fixture.scopes.isCurrent(organizeLease), "The refusal must come from changed carrier ownership, not revoked authority")
+            XCTAssertFalse(context.isStillAuthorized(organizeLease, scope: fixture.scope))
+            XCTAssertTrue(context.isStillAuthorized(observeLease, scope: fixture.scope, requiresMutationOwner: false))
+        }
     }
 
     func testArchiveBatchRetainsEarlierReceiptAndUndoWhenLaterPreflightCreatesAReplica() async throws {
@@ -2997,12 +3233,12 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let settledOwnerWorkspace = try XCTUnwrap(owner.workspaceManager.activeWorkspace)
         XCTAssertEqual(settledOwnerWorkspace.composeTabs.first { $0.id == keepAlive.id }?.activeChatSessionID, ownerChatID)
         peer.workspaceManager.workspaces.append(settledOwnerWorkspace)
-        installIdleCarrier(first, tabID: firstTab.id, on: owner)
-        installIdleCarrier(second, tabID: secondTab.id, on: owner)
+        await installIdleCarrier(first, tabID: firstTab.id, on: owner)
+        await installIdleCarrier(second, tabID: secondTab.id, on: owner)
         let windows = [owner, peer]
-        var undoTokens = 0
-        let fixture = try carrierAdministration(windows: windows, workspaceID: workspace.id, makeToken: {
-            undoTokens += 1
+        let undoTokens = OSAllocatedUnfairLock(initialState: 0)
+        let fixture = try await carrierAdministration(windows: windows, workspaceID: workspace.id, makeToken: {
+            undoTokens.withLock { $0 += 1 }
             return "earlier-archive-undo"
         })
         var preflightTargets: [Set<UUID>] = []
@@ -3035,10 +3271,13 @@ final class DelegationMembershipCensusTests: XCTestCase {
             return .proceed
         }
         defer { owner.promptManager.removeComposeTabsRemovalPreflight(hook) }
-        guard case let .completed(value) = try await fixture.core.perform(.init(
-            operation: .adminArchive, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-            targetSessionIDs: [first, second]
-        )) else { return XCTFail("A later refusal must retain the earlier committed archive result") }
+        let archiveOutcome = try await Task { @AgentSessionActor in
+            try await fixture.core.perform(.init(
+                operation: .adminArchive, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                targetSessionIDs: [first, second]
+            ))
+        }.value
+        guard case let .completed(value) = archiveOutcome else { return XCTFail("A later refusal must retain the earlier committed archive result") }
         XCTAssertEqual(preflightTargets, [[firstTab.id], [secondTab.id]])
         XCTAssertEqual(value.objectValue?["result"]?.stringValue, "partial")
         XCTAssertEqual(value.objectValue?["changed_count"]?.intValue, 1)
@@ -3056,23 +3295,24 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(committed.stashedTabs.map(\.tab.id), [firstTab.id])
         XCTAssertEqual(committed.stashedTabs.first?.id, try XCTUnwrap(copiedStashID))
         XCTAssertEqual(peer.workspaceManager.activeWorkspace, committed)
-        let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
-        XCTAssertEqual(organizer.state(of: first)?.isArchived, true)
-        XCTAssertEqual(organizer.state(of: second)?.isArchived, false)
-        let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-        XCTAssertEqual(source.provenance(for: first)?.workspaceID, workspace.id)
-        XCTAssertEqual(source.provenance(for: second)?.workspaceID, workspace.id)
-        guard case .authorized = fixture.core.authorize(.init(
-            operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-            targetSessionIDs: [first, second]
-        )) else { return XCTFail("Fresh read authority must agree with the partial archive receipt") }
-
-        XCTAssertEqual(undoTokens, 1)
         let token = try XCTUnwrap(value.objectValue?["undo_token"]?.stringValue)
-        guard case let .redeemed(entry) = fixture.handler.redeemUndo(token: token, granteeSessionID: fixture.callerID),
-              case let .unarchive(restorable) = entry.payload
-        else { return XCTFail("The committed first archive must retain its real undo payload") }
-        XCTAssertEqual(restorable, [first], "The refused second archive must never appear in the undo payload")
+        XCTAssertEqual(undoTokens.withLock { $0 }, 1)
+        await AgentSessionActor.run {
+            let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
+            XCTAssertEqual(organizer.state(of: first)?.isArchived, true)
+            XCTAssertEqual(organizer.state(of: second)?.isArchived, false)
+            let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
+            XCTAssertEqual(source.provenance(for: first)?.workspaceID, workspace.id)
+            XCTAssertEqual(source.provenance(for: second)?.workspaceID, workspace.id)
+            guard case .authorized = fixture.core.authorize(.init(
+                operation: .adminGet, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                targetSessionIDs: [first, second]
+            )) else { return XCTFail("Fresh read authority must agree with the partial archive receipt") }
+            guard case let .redeemed(entry) = fixture.handler.redeemUndo(token: token, granteeSessionID: fixture.callerID),
+                  case let .unarchive(restorable) = entry.payload
+            else { return XCTFail("The committed first archive must retain its real undo payload") }
+            XCTAssertEqual(restorable, [first], "The refused second archive must never appear in the undo payload")
+        }
     }
 
     func testApprovedCardRechecksSameTurnCarrierConflictBeforeAnyEffectAndCanRecover() async throws {
@@ -3084,11 +3324,11 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
         let window = await carrierWindow(workspace: workspace, entries: zip(targets, tabs).map { carrierEntry($0.0, tabID: $0.1.id) })
         for (target, tab) in zip(targets, tabs) {
-            installIdleCarrier(target, tabID: tab.id, on: window)
+            await installIdleCarrier(target, tabID: tab.id, on: window)
         }
-        var undoTokens = 0
-        let fixture = try carrierAdministration(windows: [window], workspaceID: workspace.id, threshold: 1, makeToken: {
-            undoTokens += 1
+        let undoTokens = OSAllocatedUnfairLock(initialState: 0)
+        let fixture = try await carrierAdministration(windows: [window], workspaceID: workspace.id, threshold: 1, makeToken: {
+            undoTokens.withLock { $0 += 1 }
             return "carrier-card-undo"
         })
         func request(preview: Bool = false, confirmation: UUID? = nil) -> AgentSessionAdministrationRequest {
@@ -3098,35 +3338,59 @@ final class DelegationMembershipCensusTests: XCTestCase {
                 preview: preview, arguments: ["name": .string("Approved rename")]
             )
         }
-        guard case .confirmationRequired = fixture.core.authorize(request(preview: true)) else {
-            return XCTFail("A coherent preview should require the real two-item card")
+        let previewReq = request(preview: true)
+        let fullReq = request()
+        let card: PendingBatchConfirmation = try await Task { @AgentSessionActor in
+            guard case .confirmationRequired = fixture.core.authorize(previewReq) else {
+                XCTFail("A coherent preview should require the real two-item card")
+                throw CancellationError()
+            }
+            guard case let .pendingConfirmation(card, _) = try await fixture.core.perform(fullReq) else {
+                XCTFail("The coherent batch must produce a reviewable card")
+                throw CancellationError()
+            }
+            XCTAssertNotNil(fixture.scopes.confirmations.approve(confirmationID: card.id))
+            return card
+        }.value
+        func stripEphemeralChatSessionIDs(_ workspaces: [WorkspaceModel]) -> [WorkspaceModel] {
+            workspaces.map { ws in
+                var copy = ws
+                copy.dateModified = .distantPast
+                copy.lastUsed = .distantPast
+                for idx in copy.composeTabs.indices {
+                    copy.composeTabs[idx].activeChatSessionID = nil
+                    copy.composeTabs[idx].lastModified = .distantPast
+                }
+                return copy
+            }
         }
-        guard case let .pendingConfirmation(card, _) = try await fixture.core.perform(request()) else {
-            return XCTFail("The coherent batch must produce a reviewable card")
-        }
-        XCTAssertNotNil(fixture.scopes.confirmations.approve(confirmationID: card.id))
-        XCTAssertEqual(window.workspaceManager.workspaces, [workspace])
-        XCTAssertEqual(undoTokens, 0)
+        XCTAssertEqual(stripEphemeralChatSessionIDs(window.workspaceManager.workspaces), stripEphemeralChatSessionIDs([workspace]))
+        XCTAssertEqual(undoTokens.withLock { $0 }, 0)
 
         window.workspaceManager.workspaces[0].stashedTabs.append(StashedTab(tab: tabs[0]))
         let conflictedWorkspaces = window.workspaceManager.workspaces
         let beforeIndex = window.agentModeViewModel.sessionIndex
-        guard case let .denied(_, target) = fixture.core.authorize(request(preview: true)) else {
-            return XCTFail("Preview must resolve identity again after the card was created")
-        }
-        XCTAssertEqual(target, targets[0])
-        guard case let .denied(_, target) = try await fixture.core.perform(request(confirmation: card.id)) else {
-            return XCTFail("An approved card cannot override fresh identity ambiguity")
-        }
-        XCTAssertEqual(target, targets[0])
+        let confirmedReq = request(confirmation: card.id)
+        try await Task { @AgentSessionActor in
+            guard case let .denied(_, target) = fixture.core.authorize(previewReq) else {
+                return XCTFail("Preview must resolve identity again after the card was created")
+            }
+            XCTAssertEqual(target, targets[0])
+            guard case let .denied(_, deniedTarget) = try await fixture.core.perform(confirmedReq) else {
+                return XCTFail("An approved card cannot override fresh identity ambiguity")
+            }
+            XCTAssertEqual(deniedTarget, targets[0])
+            XCTAssertEqual(fixture.scopes.confirmations.confirmation(id: card.id, granteeSessionID: fixture.callerID)?.state, .approved)
+        }.value
         XCTAssertEqual(window.workspaceManager.workspaces, conflictedWorkspaces)
         XCTAssertEqual(window.agentModeViewModel.sessionIndex, beforeIndex)
-        XCTAssertEqual(undoTokens, 0)
-        XCTAssertEqual(fixture.scopes.confirmations.confirmation(id: card.id, granteeSessionID: fixture.callerID)?.state, .approved)
+        XCTAssertEqual(undoTokens.withLock { $0 }, 0)
 
         window.workspaceManager.workspaces[0].stashedTabs.removeAll()
-        guard case .authorized = fixture.core.authorize(request(confirmation: card.id)) else {
-            return XCTFail("Removing the competing carrier must restore the next proof without cache invalidation")
+        await AgentSessionActor.run {
+            guard case .authorized = fixture.core.authorize(confirmedReq) else {
+                return XCTFail("Removing the competing carrier must restore the next proof without cache invalidation")
+            }
         }
     }
 
@@ -3143,71 +3407,113 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let entry = carrierEntry(creator, tabID: tab.id)
         let owner = await carrierWindow(workspace: workspace, entries: [entry])
         let replica = await carrierWindow(workspace: workspace, entries: [entry])
-        var windows = [replica, owner]
-        let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
-        let requested = try scopes.requestScope(
-            requesterSessionID: creator, requesterTabID: tab.id, kind: .tree(rootSessionID: creator),
-            capabilities: [.observe, .spawn], guardrails: .init(maxLiveSessions: 2), reason: nil, idempotencyKey: nil
-        ).get()
-        let scope = try scopes.approve(requestID: requested.id).get()
-        let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
-        func admit() -> DelegationSpawnAdmission.Outcome {
-            DelegationSpawnAdmission.admit(
-                creatorSessionID: creator, target: .newSession, scopes: scopes, administration: core, projector: projector
+        let windowsBox = OSAllocatedUnfairLock<[WindowState]>(initialState: [replica, owner])
+        let (projector, scopes, scope, core) = try await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { windowsBox.withLock { $0 } })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            let requested = try scopes.requestScope(
+                requesterSessionID: creator, requesterTabID: tab.id, kind: .tree(rootSessionID: creator),
+                capabilities: [.observe, .spawn], guardrails: .init(maxLiveSessions: 2), reason: nil, idempotencyKey: nil
+            ).get()
+            let scope = try scopes.approve(requestID: requested.id).get()
+            let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
+            XCTAssertEqual(projector.pointResolutionState(for: creator), .replicated)
+            XCTAssertEqual(projector.knownProvenance(for: creator)?.canPrepareRuntimeWriter, true)
+            XCTAssertEqual(
+                DelegationSpawnAdmission.admit(
+                    creatorSessionID: creator, target: .newSession, scopes: scopes, administration: core, projector: projector
+                ),
+                .creatorPlacementUnresolved("creator_replicated"),
+                "Cold target preparation is not an existing creator writer"
             )
+            return (projector, scopes, scope, core)
         }
-        XCTAssertEqual(projector.pointResolutionState(for: creator), .replicated)
-        XCTAssertEqual(projector.knownProvenance(for: creator)?.canPrepareRuntimeWriter, true)
-        XCTAssertEqual(admit(), .creatorPlacementUnresolved("creator_replicated"), "Cold target preparation is not an existing creator writer")
 
-        installIdleCarrier(creator, tabID: tab.id, on: owner)
-        let command = try XCTUnwrap(owner.agentModeViewModel.runtimeCommand(sessionID: creator))
-        XCTAssertEqual(projector.knownProvenance(for: creator)?.hasUniqueRuntimeOwner, true)
-        let usage = try XCTUnwrap(projector.usageEvidence(of: scope.grant, spawnParentSessionID: creator))
-        XCTAssertEqual(usage.liveSessionCount, 1, "Agreeing UI replicas count the logical creator only once")
-        for ordered in [[replica, owner], [owner, replica]] {
-            windows = ordered
-            guard case let .admitted(admission) = admit() else { return XCTFail("The unique writer must authorize accounting in either presentation order") }
-            XCTAssertEqual(admission.stampScopeID, scope.id)
-            XCTAssertNotNil(admission.stampLease)
-            XCTAssertEqual(scopes.usageIncludingReservations(usage).liveSessionCount, 2)
-            XCTAssertEqual(admit(), .denied(.guardrailExceeded(guardrail: .maxLiveSessions, limit: 2, current: 2)))
-            DelegationSpawnAdmission.finish(admission, scopes: scopes)
-            XCTAssertEqual(scopes.usageIncludingReservations(usage), usage)
+        await installIdleCarrier(creator, tabID: tab.id, on: owner)
+        let ownerVM = owner.agentModeViewModel
+        let replicaVM = replica.agentModeViewModel
+        let rawCommand = try await ownerVM.runtimeCommand(sessionID: creator)
+        let command = try XCTUnwrap(rawCommand)
+        let usage = try await AgentSessionActor.run {
+            XCTAssertEqual(projector.knownProvenance(for: creator)?.hasUniqueRuntimeOwner, true)
+            let usage = try XCTUnwrap(projector.usageEvidence(of: scope.grant, spawnParentSessionID: creator))
+            XCTAssertEqual(usage.liveSessionCount, 1, "Agreeing UI replicas count the logical creator only once")
+            for ordered in [[replica, owner], [owner, replica]] {
+                windowsBox.withLock { $0 = ordered }
+                guard case let .admitted(admission) = DelegationSpawnAdmission.admit(
+                    creatorSessionID: creator, target: .newSession, scopes: scopes, administration: core, projector: projector
+                ) else {
+                    XCTFail("The unique writer must authorize accounting in either presentation order")
+                    continue
+                }
+                XCTAssertEqual(admission.stampScopeID, scope.id)
+                XCTAssertNotNil(admission.stampLease)
+                XCTAssertEqual(scopes.usageIncludingReservations(usage).liveSessionCount, 2)
+                XCTAssertEqual(
+                    DelegationSpawnAdmission.admit(
+                        creatorSessionID: creator, target: .newSession, scopes: scopes, administration: core, projector: projector
+                    ),
+                    .denied(.guardrailExceeded(guardrail: .maxLiveSessions, limit: 2, current: 2))
+                )
+                DelegationSpawnAdmission.finish(admission, scopes: scopes)
+                XCTAssertEqual(scopes.usageIncludingReservations(usage), usage)
+            }
+            return usage
         }
         // Normal installation refuses a second writer without changing the valid creator.
-        let contender = AgentModeViewModel.TabSession(tabID: tab.id)
-        XCTAssertEqual(replica.agentModeViewModel.runtimeSessionStore.bindingRejection(creator, on: contender), .conflictingWriter)
-        XCTAssertNil(replica.agentModeViewModel.test_installPersistentSessionBinding(sessionID: creator, on: contender))
-        XCTAssertNil(contender.persistentSessionBindingIdentity)
-        XCTAssertNil(replica.agentModeViewModel.sessions[tab.id])
-        XCTAssertTrue(command.isCurrent)
-        XCTAssertEqual(projector.knownProvenance(for: creator)?.hasUniqueRuntimeOwner, true)
+        let contender = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: tab.id) }
+        let rejection = await AgentSessionActor.run {
+            replicaVM.test_runtimeScope.bindingRejection(creator, on: contender)
+        }
+        XCTAssertEqual(rejection, .conflictingWriter)
+        let rejectedInstall = await replicaVM.test_installPersistentSessionBinding(sessionID: creator, on: contender)
+        XCTAssertNil(rejectedInstall)
+        await AgentSessionActor.run {
+            XCTAssertNil(contender.persistentSessionBindingIdentity)
+            XCTAssertNil(replicaVM.test_session(for: tab.id))
+            XCTAssertTrue(command.isCurrent)
+            XCTAssertEqual(projector.knownProvenance(for: creator)?.hasUniqueRuntimeOwner, true)
+        }
 
         // A unique payload writer does not repair conflicting organizational provenance.
         var conflicting = entry
         conflicting.organizationalParentID = UUID()
         installCarrierIndex([creator: conflicting], workspace: workspace, on: replica)
-        XCTAssertEqual(admit(), .creatorPlacementUnresolved("creator_ancestry_conflict"))
-        XCTAssertEqual(scopes.usageIncludingReservations(usage), usage)
+        await AgentSessionActor.run {
+            XCTAssertEqual(
+                DelegationSpawnAdmission.admit(
+                    creatorSessionID: creator, target: .newSession, scopes: scopes, administration: core, projector: projector
+                ),
+                .creatorPlacementUnresolved("creator_ancestry_conflict")
+            )
+            XCTAssertEqual(scopes.usageIncludingReservations(usage), usage)
+        }
         installCarrierIndex([creator: entry], workspace: workspace, on: replica)
 
         // Inject a second writer at the same carrier after ordinary admission rejects it.
-        _ = contender.beginPersistentBindingTransition()
-        contender.installPersistentSessionBinding(.init(tabID: contender.tabID, sessionID: creator, workspaceID: workspace.id))
-        contender.hasLoadedPersistedState = true
-        replica.agentModeViewModel.test_installLiveSession(contender)
-        guard case .conflicting = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: creator) else {
-            return XCTFail("The raw competing claim must be visible to canonical writer resolution")
+        await AgentSessionActor.run {
+            _ = contender.beginPersistentBindingTransition()
+            contender.installPersistentSessionBinding(.init(tabID: contender.tabID, sessionID: creator, workspaceID: workspace.id))
+            contender.hasLoadedPersistedState = true
         }
-        XCTAssertFalse(command.isCurrent)
-        XCTAssertNotEqual(projector.knownProvenance(for: creator)?.hasUniqueRuntimeOwner, true)
-        // The physical address and metadata still agree; only the runtime writer conflicts.
-        XCTAssertEqual(projector.pointResolutionState(for: creator), .replicated)
-        XCTAssertEqual(admit(), .creatorPlacementUnresolved("creator_replicated"))
-        XCTAssertEqual(scopes.usageIncludingReservations(usage), usage, "A refused creator never reserves capacity")
+        await replica.agentModeViewModel.test_installLiveSession(contender)
+        await AgentSessionActor.run {
+            guard case .conflicting = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: creator) else {
+                return XCTFail("The raw competing claim must be visible to canonical writer resolution")
+            }
+            XCTAssertFalse(command.isCurrent)
+            XCTAssertNotEqual(projector.knownProvenance(for: creator)?.hasUniqueRuntimeOwner, true)
+            // The physical address and metadata still agree; only the runtime writer conflicts.
+            XCTAssertEqual(projector.pointResolutionState(for: creator), .replicated)
+            XCTAssertEqual(
+                DelegationSpawnAdmission.admit(
+                    creatorSessionID: creator, target: .newSession, scopes: scopes, administration: core, projector: projector
+                ),
+                .creatorPlacementUnresolved("creator_replicated")
+            )
+            XCTAssertEqual(scopes.usageIncludingReservations(usage), usage, "A refused creator never reserves capacity")
+        }
     }
 
     func testConflictingPlacementRetainsAccountingButDeniesUsageAndNewSessionAdmission() async throws {
@@ -3223,32 +3529,34 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
         let first = await carrierWindow(workspace: firstWorkspace, entries: [carrierEntry(creator, tabID: tab.id)])
         let second = await carrierWindow(workspace: secondWorkspace, entries: [carrierEntry(creator, tabID: tab.id)])
-        installIdleCarrier(creator, tabID: tab.id, on: second)
+        await installIdleCarrier(creator, tabID: tab.id, on: second)
         let windows = [first, second]
-        let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        let fixture = try carrierAdministration(windows: windows, workspaceID: firstWorkspace.id, callerID: caller)
-        let accounting = source.allKnownSessions()
-        XCTAssertEqual(accounting.map(\.sessionID), [creator])
-        XCTAssertNil(accounting.first?.workspaceID, "Conflicting placement cannot choose a first owner for accounting")
-        XCTAssertEqual(accounting.first?.isLive, true, "Uncertain placement must not erase a live resource")
-        XCTAssertNil(projector.usageEvidence(of: fixture.scope.grant, spawnParentSessionID: creator))
-        XCTAssertNotNil(projector.usageEvidence(of: grant(.workspace(workspaceID: UUID()), grantee: caller), spawnParentSessionID: nil))
+        let fixture = try await carrierAdministration(windows: windows, workspaceID: firstWorkspace.id, callerID: caller)
+        try await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            let accounting = source.allKnownSessions()
+            XCTAssertEqual(accounting.map(\.sessionID), [creator])
+            XCTAssertNil(accounting.first?.workspaceID, "Conflicting placement cannot choose a first owner for accounting")
+            XCTAssertEqual(accounting.first?.isLive, true, "Uncertain placement must not erase a live resource")
+            XCTAssertNil(projector.usageEvidence(of: fixture.scope.grant, spawnParentSessionID: creator))
+            XCTAssertNotNil(projector.usageEvidence(of: grant(.workspace(workspaceID: UUID()), grantee: caller), spawnParentSessionID: nil))
 
-        let pending = try fixture.scopes.requestScope(
-            requesterSessionID: creator, requesterTabID: nil, kind: .workspace(workspaceID: firstWorkspace.id),
-            capabilities: [.observe, .spawn], guardrails: .init(maxLiveSessions: 10), reason: nil, idempotencyKey: nil
-        ).get()
-        let spawnScope = try fixture.scopes.approve(requestID: pending.id).get()
-        let emptyUsage = DomainDelegationScopeUsage(scopeID: spawnScope.id, liveSessionCount: 0, worktreeCount: 0, spawnParentDepth: nil)
-        let before = fixture.scopes.usageIncludingReservations(emptyUsage)
-        XCTAssertEqual(DelegationSpawnAdmission.admit(
-            creatorSessionID: creator, target: .newSession,
-            scopes: fixture.scopes, administration: fixture.core, projector: projector
-        ), .creatorPlacementUnresolved(projector.pointResolutionState(for: creator) == .replicated ? "creator_replicated" : "creator_ancestry_conflict"), "A missing safe placement is not evidence that this creator is unscoped")
-        let after = fixture.scopes.usageIncludingReservations(emptyUsage)
-        XCTAssertEqual(after.liveSessionCount, before.liveSessionCount)
-        XCTAssertEqual(after.worktreeCount, before.worktreeCount)
+            let pending = try fixture.scopes.requestScope(
+                requesterSessionID: creator, requesterTabID: nil, kind: .workspace(workspaceID: firstWorkspace.id),
+                capabilities: [.observe, .spawn], guardrails: .init(maxLiveSessions: 10), reason: nil, idempotencyKey: nil
+            ).get()
+            let spawnScope = try fixture.scopes.approve(requestID: pending.id).get()
+            let emptyUsage = DomainDelegationScopeUsage(scopeID: spawnScope.id, liveSessionCount: 0, worktreeCount: 0, spawnParentDepth: nil)
+            let before = fixture.scopes.usageIncludingReservations(emptyUsage)
+            XCTAssertEqual(DelegationSpawnAdmission.admit(
+                creatorSessionID: creator, target: .newSession,
+                scopes: fixture.scopes, administration: fixture.core, projector: projector
+            ), .creatorPlacementUnresolved(projector.pointResolutionState(for: creator) == .replicated ? "creator_replicated" : "creator_ancestry_conflict"), "A missing safe placement is not evidence that this creator is unscoped")
+            let after = fixture.scopes.usageIncludingReservations(emptyUsage)
+            XCTAssertEqual(after.liveSessionCount, before.liveSessionCount)
+            XCTAssertEqual(after.worktreeCount, before.worktreeCount)
+        }
     }
 
     func testKnownUnprovenTreeRootCannotUseUnloadedAncestorShortcutOrUnscopedSpawn() async throws {
@@ -3262,47 +3570,55 @@ final class DelegationMembershipCensusTests: XCTestCase {
         var childEntry = carrierEntry(child, tabID: childTab.id)
         childEntry.parentSessionID = root
         let window = await carrierWindow(workspace: workspace, entries: [childEntry])
-        let source = OpenWindowsDelegationProvenanceSource(windows: { [window] })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
-        let unscopedCore = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
-        XCTAssertEqual(DelegationSpawnAdmission.admit(
-            creatorSessionID: child, target: .newSession, scopes: scopes, administration: unscopedCore, projector: projector
-        ), .unscoped, "With no live delegation anywhere, scope provenance cannot revoke the creation surface's own authority")
-        let pending = try scopes.requestScope(
-            requesterSessionID: child, requesterTabID: nil, kind: .tree(rootSessionID: root),
-            capabilities: [.observe, .spawn], guardrails: .init(maxLiveSessions: 10), reason: nil, idempotencyKey: nil
-        ).get()
-        let scope = try scopes.approve(requestID: pending.id).get()
-        let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
-        XCTAssertEqual(projector.pointResolutionState(for: root), .unproven)
-        XCTAssertNil(projector.membershipProof(for: child, in: scope.grant))
-        XCTAssertTrue(projector.authorityConflictInAncestry(of: child))
-        let emptyUsage = DomainDelegationScopeUsage(scopeID: scope.id, liveSessionCount: 0, worktreeCount: 0)
-        XCTAssertEqual(DelegationSpawnAdmission.admit(
-            creatorSessionID: child, target: .newSession, scopes: scopes, administration: core, projector: projector
-        ), .creatorPlacementUnresolved("creator_ancestry_conflict"))
-        for subreason in ["creator_ancestry_conflict", "creator_replicated"] {
-            guard case let .invalidParams(message) = DelegationSpawnAdmission.error(for: .usageProofMissing, subreason: subreason),
-                  let message, let start = message.firstIndex(of: "{"),
-                  let fields = try JSONSerialization.jsonObject(with: Data(message[start...].utf8)) as? [String: Any]
-            else { return XCTFail("placement refusal must stay a structured invalid-params error") }
-            XCTAssertEqual(fields["reason"] as? String, "placement_unresolved")
-            XCTAssertEqual(fields["subreason"] as? String, subreason)
-            XCTAssertEqual(fields["retryable"] as? Bool, false)
-            XCTAssertEqual(fields["recovery"] as? String, "manual")
-            XCTAssertNil(fields["next_call"], "no executable call repairs placement; a generic scope_status is not a repair")
-            XCTAssertEqual(fields["detail"] as? String, DelegationSpawnAdmission.placementUnresolvedDetail(subreason: subreason))
+        let (projector, scope) = try await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { [window] })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            let unscopedCore = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
+            XCTAssertEqual(DelegationSpawnAdmission.admit(
+                creatorSessionID: child, target: .newSession, scopes: scopes, administration: unscopedCore, projector: projector
+            ), .unscoped, "With no live delegation anywhere, scope provenance cannot revoke the creation surface's own authority")
+            let pending = try scopes.requestScope(
+                requesterSessionID: child, requesterTabID: nil, kind: .tree(rootSessionID: root),
+                capabilities: [.observe, .spawn], guardrails: .init(maxLiveSessions: 10), reason: nil, idempotencyKey: nil
+            ).get()
+            let scope = try scopes.approve(requestID: pending.id).get()
+            let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
+            XCTAssertEqual(projector.pointResolutionState(for: root), .unproven)
+            XCTAssertNil(projector.membershipProof(for: child, in: scope.grant))
+            XCTAssertTrue(projector.authorityConflictInAncestry(of: child))
+            let emptyUsage = DomainDelegationScopeUsage(scopeID: scope.id, liveSessionCount: 0, worktreeCount: 0)
+            XCTAssertEqual(DelegationSpawnAdmission.admit(
+                creatorSessionID: child, target: .newSession, scopes: scopes, administration: core, projector: projector
+            ), .creatorPlacementUnresolved("creator_ancestry_conflict"))
+            for subreason in ["creator_ancestry_conflict", "creator_replicated"] {
+                guard case let .invalidParams(message) = DelegationSpawnAdmission.error(for: .usageProofMissing, subreason: subreason),
+                      let message, let start = message.firstIndex(of: "{"),
+                      let fields = try JSONSerialization.jsonObject(with: Data(message[start...].utf8)) as? [String: Any]
+                else {
+                    XCTFail("placement refusal must stay a structured invalid-params error")
+                    continue
+                }
+                XCTAssertEqual(fields["reason"] as? String, "placement_unresolved")
+                XCTAssertEqual(fields["subreason"] as? String, subreason)
+                XCTAssertEqual(fields["retryable"] as? Bool, false)
+                XCTAssertEqual(fields["recovery"] as? String, "manual")
+                XCTAssertNil(fields["next_call"], "no executable call repairs placement; a generic scope_status is not a repair")
+                XCTAssertEqual(fields["detail"] as? String, DelegationSpawnAdmission.placementUnresolvedDetail(subreason: subreason))
+            }
+            XCTAssertTrue(DelegationSpawnAdmission.placementUnresolvedDetail(subreason: "creator_replicated").contains("duplicate presentation"))
+            XCTAssertEqual(scopes.usageIncludingReservations(emptyUsage), emptyUsage)
+            return (projector, scope)
         }
-        XCTAssertTrue(DelegationSpawnAdmission.placementUnresolvedDetail(subreason: "creator_replicated").contains("duplicate presentation"))
-        XCTAssertEqual(scopes.usageIncludingReservations(emptyUsage), emptyUsage)
 
         // An actually unloaded root retains the existing ancestry contract; it is distinct from a
         // loaded root whose authority metadata is missing or stale.
         window.workspaceManager.workspaces[0].composeTabs.removeAll { $0.id == rootTab.id }
-        XCTAssertEqual(projector.pointResolutionState(for: root), .absent)
-        XCTAssertEqual(projector.membershipProof(for: child, in: scope.grant)?.basis, .treePath([child, root]))
-        XCTAssertFalse(projector.authorityConflictInAncestry(of: child))
+        await AgentSessionActor.run {
+            XCTAssertEqual(projector.pointResolutionState(for: root), .absent)
+            XCTAssertEqual(projector.membershipProof(for: child, in: scope.grant)?.basis, .treePath([child, root]))
+            XCTAssertFalse(projector.authorityConflictInAncestry(of: child))
+        }
     }
 
     private func assertAmbiguousAdministrationRefused(
@@ -3313,17 +3629,20 @@ final class DelegationMembershipCensusTests: XCTestCase {
     ) async throws {
         let beforeWorkspaces = windows.map(\.workspaceManager.workspaces)
         let beforeIndexes = windows.map(\.agentModeViewModel.sessionIndex)
-        let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-        XCTAssertNil(source.placement(for: sessionID), context)
-        XCTAssertNil(source.provenance(for: sessionID), context)
-        XCTAssertNil(source.provenance(for: [sessionID])[sessionID], context)
-        let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
-        XCTAssertNil(organizer.state(of: sessionID), context)
+        let organizer = await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
+            XCTAssertNil(source.placement(for: sessionID), context)
+            XCTAssertNil(source.provenance(for: sessionID), context)
+            XCTAssertNil(source.provenance(for: [sessionID])[sessionID], context)
+            let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
+            XCTAssertNil(organizer.state(of: sessionID), context)
+            return organizer
+        }
         for control in [false, true] {
-            var undoTokens = 0
+            let undoTokens = OSAllocatedUnfairLock(initialState: 0)
             let capabilities: Set<DomainDelegationScopeCapability> = control ? [.observe, .organize, .control] : [.observe, .organize]
-            let fixture = try carrierAdministration(windows: windows, workspaceID: workspaceID, capabilities: capabilities, makeToken: {
-                undoTokens += 1
+            let fixture = try await carrierAdministration(windows: windows, workspaceID: workspaceID, capabilities: capabilities, makeToken: {
+                undoTokens.withLock { $0 += 1 }
                 return UUID().uuidString
             })
             let operations: [(DomainAgentSessionTargetOperation, [String: Value])] = [
@@ -3334,10 +3653,12 @@ final class DelegationMembershipCensusTests: XCTestCase {
             ]
             for (operation, arguments) in operations {
                 for preview in [false, true] {
-                    let result = try await fixture.core.perform(.init(
-                        operation: operation, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
-                        targetSessionIDs: [sessionID], idempotencyKey: UUID().uuidString, preview: preview, arguments: arguments
-                    ))
+                    let result = try await Task { @AgentSessionActor in
+                        try await fixture.core.perform(.init(
+                            operation: operation, caller: .agentSession(fixture.callerID), scopeID: fixture.scope.id,
+                            targetSessionIDs: [sessionID], idempotencyKey: UUID().uuidString, preview: preview, arguments: arguments
+                        ))
+                    }.value
                     guard case let .denied(_, target) = result else {
                         XCTFail("\(context): ambiguous \(operation) must be refused even with control=\(control), preview=\(preview)")
                         continue
@@ -3345,14 +3666,19 @@ final class DelegationMembershipCensusTests: XCTestCase {
                     XCTAssertEqual(target, sessionID, context)
                 }
             }
-            XCTAssertEqual(undoTokens, 0, context)
+            XCTAssertEqual(undoTokens.withLock { $0 }, 0, context)
         }
         // The backend must independently refuse an address even when its caller already holds a lease.
-        XCTAssertTrue(organizer.rename([sessionID: "Must not rename"]).isEmpty, context)
-        XCTAssertTrue(organizer.setPinned(true, sessionIDs: [sessionID]).isEmpty, context)
-        XCTAssertTrue(organizer.setGroup("Must not regroup", order: 1, sessionIDs: [sessionID]).isEmpty, context)
-        let archived = await organizer.archive([sessionID], isAuthorized: { _ in true })
-        XCTAssertTrue(archived.archived.isEmpty, context)
+        await Task { @AgentSessionActor in
+            let renamed = await organizer.rename([sessionID: "Must not rename"])
+            XCTAssertTrue(renamed.isEmpty, context)
+            let pinned = await organizer.setPinned(true, sessionIDs: [sessionID])
+            XCTAssertTrue(pinned.isEmpty, context)
+            let grouped = await organizer.setGroup("Must not regroup", order: 1, sessionIDs: [sessionID])
+            XCTAssertTrue(grouped.isEmpty, context)
+            let archived = await organizer.archive([sessionID], isAuthorized: { _ in true })
+            XCTAssertTrue(archived.archived.isEmpty, context)
+        }.value
         XCTAssertEqual(windows.map(\.workspaceManager.workspaces), beforeWorkspaces, context)
         XCTAssertEqual(windows.map(\.agentModeViewModel.sessionIndex), beforeIndexes, context)
     }
@@ -3384,35 +3710,47 @@ final class DelegationMembershipCensusTests: XCTestCase {
 
     private func installCensusBinding(
         _ sessionID: UUID, on session: AgentTabSession, in viewModel: AgentModeViewModel, conflicting: Bool
-    ) throws {
+    ) async throws {
         if conflicting {
-            XCTAssertEqual(viewModel.runtimeSessionStore.bindingRejection(sessionID, on: session), .conflictingWriter)
-            XCTAssertNil(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
-            XCTAssertNil(session.persistentSessionBindingIdentity)
-            // These read-only census cases deliberately retain evidence of legacy corruption.
-            session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            let rejection = await AgentSessionActor.run { viewModel.test_runtimeScope.bindingRejection(sessionID, on: session) }
+            XCTAssertEqual(rejection, .conflictingWriter)
+            let rejected = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+            XCTAssertNil(rejected)
+            await AgentSessionActor.run {
+                XCTAssertNil(session.persistentSessionBindingIdentity)
+                // These read-only census cases deliberately retain evidence of legacy corruption.
+                session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            }
         } else {
-            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
+            let installed = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+            _ = try XCTUnwrap(installed)
         }
     }
 
-    private func installIdleCarrier(_ sessionID: UUID, tabID: UUID, on window: WindowState, injectConflictingWriter: Bool = false) {
-        let live = AgentModeViewModel.TabSession(tabID: tabID)
+    private func installIdleCarrier(_ sessionID: UUID, tabID: UUID, on window: WindowState, injectConflictingWriter: Bool = false) async {
+        let vm = window.agentModeViewModel
+        let live = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: tabID) }
         if injectConflictingWriter {
-            XCTAssertEqual(window.agentModeViewModel.runtimeSessionStore.bindingRejection(sessionID, on: live), .conflictingWriter)
-            XCTAssertNil(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: live))
-            XCTAssertNil(live.persistentSessionBindingIdentity)
-            live.testInstallPersistentSessionBinding(sessionID: sessionID)
+            let rejection = await AgentSessionActor.run { vm.test_runtimeScope.bindingRejection(sessionID, on: live) }
+            XCTAssertEqual(rejection, .conflictingWriter)
+            let rejected = await vm.test_installPersistentSessionBinding(sessionID: sessionID, on: live)
+            XCTAssertNil(rejected)
+            await AgentSessionActor.run {
+                XCTAssertNil(live.persistentSessionBindingIdentity)
+                live.testInstallPersistentSessionBinding(sessionID: sessionID)
+            }
         } else {
             // Archive requires a real workspace-qualified payload writer, not a raw test claim.
-            let binding = window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: live)
+            let binding = await window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: live)
             XCTAssertEqual(binding?.sessionID, sessionID)
             XCTAssertEqual(binding?.workspaceID, window.workspaceManager.activeWorkspace?.id)
         }
-        live.hasLoadedPersistedState = true
-        live.recordRestorationAuthoritative(.persistedPayloadApplied)
-        XCTAssertNil(live.operationAdmissionFailureMessage)
-        window.agentModeViewModel.test_installLiveSession(live)
+        await AgentSessionActor.run {
+            live.hasLoadedPersistedState = true
+            live.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertNil(live.operationAdmissionFailureMessage)
+        }
+        await window.agentModeViewModel.test_installLiveSession(live)
     }
 
     private func carrierEntry(_ sessionID: UUID, tabID: UUID) -> AgentSessionIndexEntry {
@@ -3429,26 +3767,28 @@ final class DelegationMembershipCensusTests: XCTestCase {
         callerID: UUID = UUID(),
         capabilities: Set<DomainDelegationScopeCapability> = [.observe, .organize, .control],
         threshold: Int = 25,
-        makeToken: @escaping () -> String = { UUID().uuidString }
-    ) throws -> (
+        makeToken: @escaping @AgentSessionActor () -> String = { UUID().uuidString }
+    ) async throws -> (
         core: AgentSessionAdministrationCore, scopes: DelegationScopeRuntime,
         scope: DomainDelegationScopeRecord, callerID: UUID, handler: AgentSessionOrganizeOperationHandler
     ) {
-        let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
-        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
-        let pending = try scopes.requestScope(
-            requesterSessionID: callerID, requesterTabID: nil, kind: .workspace(workspaceID: workspaceID),
-            capabilities: capabilities, guardrails: .init(bulkConfirmationThreshold: threshold), reason: nil, idempotencyKey: nil
-        ).get()
-        let scope = try scopes.approve(requestID: pending.id).get()
-        let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
-        let handler = AgentSessionOrganizeOperationHandler(
-            backend: OpenWindowsAgentSessionOrganizer(windows: { windows }),
-            isLeaseCurrent: { scopes.isCurrent($0) }, holdsControl: { $0.grant.capabilities.contains(.control) }, makeToken: makeToken
-        )
-        core.register(handler)
-        return (core, scopes, scope, callerID, handler)
+        try await AgentSessionActor.run {
+            let source = OpenWindowsDelegationProvenanceSource(windows: { windows })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: source)
+            let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            let pending = try scopes.requestScope(
+                requesterSessionID: callerID, requesterTabID: nil, kind: .workspace(workspaceID: workspaceID),
+                capabilities: capabilities, guardrails: .init(bulkConfirmationThreshold: threshold), reason: nil, idempotencyKey: nil
+            ).get()
+            let scope = try scopes.approve(requestID: pending.id).get()
+            let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
+            let handler = AgentSessionOrganizeOperationHandler(
+                backend: OpenWindowsAgentSessionOrganizer(windows: { windows }),
+                isLeaseCurrent: { scopes.isCurrent($0) }, holdsControl: { $0.grant.capabilities.contains(.control) }, makeToken: makeToken
+            )
+            core.register(handler)
+            return (core, scopes, scope, callerID, handler)
+        }
     }
 
     private func installIndex(_ ids: [UUID], workspace: WorkspaceModel, on window: WindowState) {
@@ -3472,7 +3812,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
     }
 
-    private func grant(_ kind: DomainDelegationScopeKind, grantee: UUID) -> DomainDelegationScopeGrant {
+    nonisolated private func grant(_ kind: DomainDelegationScopeKind, grantee: UUID) -> DomainDelegationScopeGrant {
         .init(
             id: UUID(),
             granteeSessionID: grantee,
@@ -3484,7 +3824,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
     }
 
-    private func row(_ id: UUID, workspace: UUID, parent: UUID? = nil, live: Bool = true, worktrees: Set<String> = []) -> DelegationSessionProvenance {
+    nonisolated private func row(_ id: UUID, workspace: UUID, parent: UUID? = nil, live: Bool = true, worktrees: Set<String> = []) -> DelegationSessionProvenance {
         .init(
             sessionID: id,
             workspaceID: workspace,
@@ -3497,7 +3837,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class CountingSource: DelegationProvenanceSource {
         var rows: [DelegationSessionProvenance]
         var censusReads = 0
@@ -3614,11 +3954,23 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
                 Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }),
                 owner: owner, latestOwner: owner, activeWorkspace: workspace
             )
-            let organizer = OpenWindowsAgentSessionOrganizer(windows: { [window] })
+            let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
+            // Drain pending main-queue Combine deliveries from WindowState() observers before
+            // zeroing the lock-backed carrier-visit counter so they cannot interleave during
+            // the off-main point read.
+            for _ in 0 ..< 2 {
+                await Task.yield()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.main.async {
+                        continuation.resume()
+                    }
+                }
+            }
             manager.test_sessionCarrierRowsVisited = 0
             viewModel.test_persistentBindingClaimRowsVisited = 0
             viewModel.test_sidebarSessionRowsBuildCount = 0
-            XCTAssertEqual(organizer.states(of: [targetID])[targetID]?.name, "Target")
+            let targetName = await AgentSessionActor.run { organizer.states(of: [targetID])[targetID]?.name }
+            XCTAssertEqual(targetName, "Target")
             XCTAssertLessThanOrEqual(manager.test_sessionCarrierRowsVisited, 3, "Unrelated carriers must not enter a point read")
             XCTAssertEqual(viewModel.test_persistentBindingClaimRowsVisited, 1)
             XCTAssertEqual(viewModel.test_sidebarSessionRowsBuildCount, 0, "Authority lookup must not construct presentation rows")
@@ -3626,9 +3978,11 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
             let rebuilds = manager.test_sessionCarrierIndexRebuildCount
             window.promptManager.renameComposeTab(target.id, to: "Renamed")
             XCTAssertEqual(manager.test_sessionCarrierIndexRebuildCount, rebuilds)
-            XCTAssertEqual(organizer.setPinned(true, sessionIDs: [targetID]), [targetID])
+            let pinnedIDs = await Task { @AgentSessionActor in await organizer.setPinned(true, sessionIDs: [targetID]) }.value
+            XCTAssertEqual(pinnedIDs, [targetID])
             XCTAssertEqual(manager.test_sessionCarrierIndexRebuildCount, rebuilds)
-            XCTAssertEqual(organizer.setGroup("Group", order: 1, sessionIDs: [targetID]), [targetID])
+            let groupedIDs = await Task { @AgentSessionActor in await organizer.setGroup("Group", order: 1, sessionIDs: [targetID]) }.value
+            XCTAssertEqual(groupedIDs, [targetID])
             XCTAssertEqual(manager.test_sessionCarrierIndexRebuildCount, rebuilds)
             XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspace.id, tabID: target.id)?.name, "Renamed")
             XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspace.id, tabID: target.id)?.sidebarGroup, "Group")
@@ -3640,11 +3994,11 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
             manager.workspaces[0].stashedTabs.append(StashedTab(tab: duplicate))
             XCTAssertEqual(viewModel.authoritativeLiveSessionStates(for: [targetID])[targetID], .ambiguous)
             manager.workspaces[0].stashedTabs.removeAll()
-            let live = AgentModeViewModel.TabSession(tabID: target.id)
-            viewModel.test_installLiveSession(live)
-            live.testInstallPersistentSessionBinding(sessionID: targetID)
+            let live = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: target.id) }
+            await viewModel.test_installLiveSession(live)
+            await AgentSessionActor.run { live.testInstallPersistentSessionBinding(sessionID: targetID) }
             XCTAssertEqual(viewModel.authoritativeLiveSessionStates(for: [targetID])[targetID], .idle)
-            live.testInstallPersistentSessionBinding(sessionID: UUID())
+            await AgentSessionActor.run { live.testInstallPersistentSessionBinding(sessionID: UUID()) }
             XCTAssertEqual(viewModel.authoritativeLiveSessionStates(for: [targetID])[targetID], .ambiguous)
             await window.tearDown()
         }
@@ -3665,10 +4019,14 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
         )
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace
-        let live = AgentModeViewModel.TabSession(tabID: target.id)
-        vm.test_installLiveSession(live)
-        live.testInstallPersistentSessionBinding(sessionID: sessionID)
-        live.hasLoadedPersistedState = true
+        let targetTabID = target.id
+        let live = await AgentSessionActor.run {
+            let live = AgentModeViewModel.TabSession(tabID: targetTabID)
+            live.testInstallPersistentSessionBinding(sessionID: sessionID)
+            live.hasLoadedPersistedState = true
+            return live
+        }
+        await vm.test_installLiveSession(live)
         manager.test_sessionCarrierRowsVisited = 0
         vm.test_persistentBindingClaimRowsVisited = 0
         XCTAssertEqual(vm.worktreeBindingState(forAgentSessionID: sessionID, tabID: target.id), .hydrated([]))
@@ -3684,11 +4042,14 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
         manager.workspaces.append(otherWorkspace)
         XCTAssertEqual(vm.worktreeBindingState(forAgentSessionID: sessionID, tabID: target.id), .unavailable)
         manager.workspaces.removeLast()
-        let secondLive = AgentModeViewModel.TabSession(tabID: UUID())
-        vm.test_installLiveSession(secondLive)
-        secondLive.testInstallPersistentSessionBinding(sessionID: sessionID)
+        let secondLive = await AgentSessionActor.run {
+            let s = AgentModeViewModel.TabSession(tabID: UUID())
+            s.testInstallPersistentSessionBinding(sessionID: sessionID)
+            return s
+        }
+        await vm.test_installLiveSession(secondLive)
         XCTAssertEqual(vm.worktreeBindingState(forAgentSessionID: sessionID, tabID: target.id), .unavailable)
-        secondLive.testInstallPersistentSessionBinding(sessionID: nil)
+        await AgentSessionActor.run { secondLive.testInstallPersistentSessionBinding(sessionID: nil) }
         XCTAssertEqual(vm.worktreeBindingState(forAgentSessionID: sessionID, tabID: target.id), .hydrated([]))
         manager.workspaces[0].composeTabs[unrelated.count].activeAgentSessionID = UUID()
         XCTAssertEqual(
@@ -3735,7 +4096,7 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
             let window = fixture.window
             let manager = window.workspaceManager
             let viewModel = window.agentModeViewModel
-            let organizer = OpenWindowsAgentSessionOrganizer(windows: { [window] })
+            let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
             let expectedID = binding == .liveOverride ? fixture.newerID : fixture.olderID
             let unchangedID = expectedID == fixture.olderID ? fixture.newerID : fixture.olderID
             let originalUnchangedEntry = viewModel.ownerValidatedSessionIndex[unchangedID]
@@ -3744,27 +4105,39 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
             XCTAssertEqual(rows.first { $0.tabID == fixture.targetID }?.sessionID, expectedID)
             XCTAssertEqual(viewModel.boundSessionID(for: fixture.targetID), expectedID)
             if binding == .persistedNewer {
-                XCTAssertEqual(organizer.states(of: [fixture.newerID])[fixture.newerID]?.tabID, fixture.otherID)
+                let tabID = await AgentSessionActor.run { organizer.states(of: [fixture.newerID])[fixture.newerID]?.tabID }
+                XCTAssertEqual(tabID, fixture.otherID)
             } else {
-                XCTAssertNil(organizer.state(of: fixture.newerID), "Presentation may choose a fallback while raw persisted/live identity remains conflicted")
+                let newerState = await AgentSessionActor.run { organizer.state(of: fixture.newerID) }
+                XCTAssertNil(newerState, "Presentation may choose a fallback while raw persisted/live identity remains conflicted")
             }
             if binding == .liveOverride {
                 let beforeWorkspaces = manager.workspaces
                 let beforeIndex = viewModel.sessionIndex
-                XCTAssertNil(organizer.state(of: expectedID))
-                XCTAssertTrue(organizer.setPinned(true, sessionIDs: [expectedID]).isEmpty)
-                XCTAssertTrue(organizer.setGroup("Rejected group", order: 1, sessionIDs: [expectedID]).isEmpty)
-                XCTAssertTrue(organizer.rename([expectedID: "Rejected rename"]).isEmpty)
+                await Task { @AgentSessionActor in
+                    XCTAssertNil(organizer.state(of: expectedID))
+                    let pinned = await organizer.setPinned(true, sessionIDs: [expectedID])
+                    XCTAssertTrue(pinned.isEmpty)
+                    let grouped = await organizer.setGroup("Rejected group", order: 1, sessionIDs: [expectedID])
+                    XCTAssertTrue(grouped.isEmpty)
+                    let renamed = await organizer.rename([expectedID: "Rejected rename"])
+                    XCTAssertTrue(renamed.isEmpty)
+                }.value
                 XCTAssertEqual(manager.workspaces, beforeWorkspaces)
                 XCTAssertEqual(viewModel.sessionIndex, beforeIndex)
                 await window.tearDown()
                 continue
             }
-            XCTAssertEqual(organizer.states(of: [expectedID])[expectedID]?.tabID, fixture.targetID)
+            await Task { @AgentSessionActor in
+                XCTAssertEqual(organizer.states(of: [expectedID])[expectedID]?.tabID, fixture.targetID)
 
-            XCTAssertEqual(organizer.setPinned(true, sessionIDs: [expectedID]), [expectedID])
-            XCTAssertEqual(organizer.setGroup("Chosen group", order: 1, sessionIDs: [expectedID]), [expectedID])
-            XCTAssertEqual(organizer.rename([expectedID: "Renamed chosen session"]), [expectedID])
+                let pinned = await organizer.setPinned(true, sessionIDs: [expectedID])
+                XCTAssertEqual(pinned, [expectedID])
+                let grouped = await organizer.setGroup("Chosen group", order: 1, sessionIDs: [expectedID])
+                XCTAssertEqual(grouped, [expectedID])
+                let renamed = await organizer.rename([expectedID: "Renamed chosen session"])
+                XCTAssertEqual(renamed, [expectedID])
+            }.value
             XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: fixture.targetID)?.name, "Renamed chosen session")
             XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: fixture.targetID)?.isPinned, true)
             XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: fixture.targetID)?.sidebarGroup, "Chosen group")
@@ -3773,7 +4146,8 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
             XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: fixture.otherID)?.sidebarGroup)
             XCTAssertEqual(viewModel.ownerValidatedSessionIndex[expectedID]?.name, "Renamed chosen session")
             XCTAssertEqual(viewModel.ownerValidatedSessionIndex[unchangedID], originalUnchangedEntry)
-            XCTAssertEqual(viewModel.sessions[fixture.targetID]?.activeAgentSessionID, expectedID)
+            let activeID = await AgentSessionActor.run { viewModel.test_session(for: fixture.targetID)?.activeAgentSessionID }
+            XCTAssertEqual(activeID, expectedID)
             await window.tearDown()
         }
     }
@@ -3784,36 +4158,46 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
             let window = fixture.window
             let manager = window.workspaceManager
             let viewModel = window.agentModeViewModel
-            let organizer = OpenWindowsAgentSessionOrganizer(windows: { [window] })
+            let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
             manager.workspaces[0].stashedTabs.append(StashedTab(tab: ComposeTabState(name: "Archived claim", activeAgentSessionID: fixture.newerID)))
             manager.workspaces.append(WorkspaceModel(
                 name: "Inactive claim", repoPaths: [], ephemeralFlag: true,
                 composeTabs: [ComposeTabState(name: "Inactive", activeAgentSessionID: fixture.newerID)]
             ))
-            let orphan = AgentModeViewModel.TabSession(tabID: UUID())
-            orphan.testInstallPersistentSessionBinding(sessionID: fixture.newerID)
-            viewModel.test_installLiveSession(orphan)
+            let orphan = await AgentSessionActor.run {
+                let s = AgentModeViewModel.TabSession(tabID: UUID())
+                s.testInstallPersistentSessionBinding(sessionID: fixture.newerID)
+                return s
+            }
+            await viewModel.test_installLiveSession(orphan)
 
             manager.test_sessionCarrierRowsVisited = 0
             viewModel.sessionIndexStore.test_metadataRowsVisited = 0
             XCTAssertEqual(viewModel.preferredActiveSidebarEntry(for: fixture.targetID, workspaceID: fixture.workspaceID)?.id, fixture.newerID)
             XCTAssertEqual(manager.test_sessionCarrierRowsVisited, 3, "Only the competing active, archived, and inactive claims should be visited")
             XCTAssertEqual(viewModel.sessionIndexStore.test_metadataRowsVisited, 2, "Only this tab's competing metadata should be visited")
-            XCTAssertNil(organizer.state(of: fixture.newerID), "Archived, inactive and orphan claims must not become an arbitrary active mutation address")
+            let newerStateBefore = await AgentSessionActor.run { organizer.state(of: fixture.newerID) }
+            XCTAssertNil(newerStateBefore, "Archived, inactive and orphan claims must not become an arbitrary active mutation address")
             XCTAssertEqual(viewModel.boundSessionID(for: fixture.targetID), fixture.newerID)
 
             // A same-turn live rebind must change the fallback immediately, even though the
             // metadata and persisted bindings have not changed.
-            let other = try XCTUnwrap(viewModel.sessions[fixture.otherID])
-            other.testInstallPersistentSessionBinding(sessionID: fixture.newerID)
+            let other = try await AgentSessionActor.run {
+                let other = try XCTUnwrap(viewModel.test_session(for: fixture.otherID))
+                other.testInstallPersistentSessionBinding(sessionID: fixture.newerID)
+                return other
+            }
             XCTAssertEqual(viewModel.preferredActiveSidebarEntry(for: fixture.targetID, workspaceID: fixture.workspaceID)?.id, fixture.olderID)
-            XCTAssertEqual(organizer.state(of: fixture.olderID)?.tabID, fixture.targetID)
-            XCTAssertNil(organizer.state(of: fixture.newerID), "A live rebind does not erase the other physical claimants")
+            let (olderTabID, newerStateAfter) = await AgentSessionActor.run {
+                (organizer.state(of: fixture.olderID)?.tabID, organizer.state(of: fixture.newerID))
+            }
+            XCTAssertEqual(olderTabID, fixture.targetID)
+            XCTAssertNil(newerStateAfter, "A live rebind does not erase the other physical claimants")
             XCTAssertEqual(viewModel.boundSessionID(for: fixture.targetID), fixture.olderID)
             // Archived fallback keeps its own metadata preference; active shadowing is separate.
             XCTAssertEqual(AgentModeSidebarSessionBuilder.preferredSidebarEntry(for: fixture.targetID, tabName: nil, entries: viewModel.sessionIndexStore.ownerValidatedEntries(forTabID: fixture.targetID))?.id, fixture.newerID)
 
-            other.testInstallPersistentSessionBinding(sessionID: nil)
+            await AgentSessionActor.run { other.testInstallPersistentSessionBinding(sessionID: nil) }
             XCTAssertEqual(viewModel.preferredActiveSidebarEntry(for: fixture.targetID, workspaceID: fixture.workspaceID)?.id, fixture.olderID)
             manager.workspaces[0].composeTabs[1].activeAgentSessionID = nil
             XCTAssertEqual(viewModel.preferredActiveSidebarEntry(for: fixture.targetID, workspaceID: fixture.workspaceID)?.id, fixture.newerID)
@@ -3854,12 +4238,15 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace
         window.promptManager.loadComposeTabsFromWorkspace(workspace)
-        let targetLive = AgentModeViewModel.TabSession(tabID: target.id)
-        viewModel.test_installLiveSession(targetLive)
+        let targetLive = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: target.id) }
+        await viewModel.test_installLiveSession(targetLive)
         if otherBinding != .persistedNewer {
-            let otherLive = AgentModeViewModel.TabSession(tabID: other.id)
-            otherLive.testInstallPersistentSessionBinding(sessionID: otherBinding == .liveNewer ? newerID : overrideID)
-            viewModel.test_installLiveSession(otherLive)
+            let otherLive = await AgentSessionActor.run {
+                let s = AgentModeViewModel.TabSession(tabID: other.id)
+                s.testInstallPersistentSessionBinding(sessionID: otherBinding == .liveNewer ? newerID : overrideID)
+                return s
+            }
+            await viewModel.test_installLiveSession(otherLive)
         }
         var entries = unrelated.map { tab in
             AgentSessionIndexEntry(

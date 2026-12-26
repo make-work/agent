@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -88,7 +89,7 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         AgentModeViewModel.SessionIndexOwner(workspaceID: id(900), activationEpoch: 1)
     }
 
-    func testSevenRestoreStagesKeepBaselinePositionsAndHeadingsUntilRelease() {
+    func testSevenRestoreStagesKeepBaselinePositionsAndHeadingsUntilRelease() async {
         let tabs = baseTabs()
         let baseline = makeBaseline(tabs)
         let selected = entry(2, interaction: -7200)
@@ -135,10 +136,10 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             groups: stableGroups,
             sections: stableSections
         )
-        let live = hydratedSelectedSession()
+        let live = await hydratedSelectedSessionSnapshot()
         assertProjection(
             "6 selected hydration before index complete",
-            build(tabs, entries: [selected], sessions: [id(2): live], baseline: baseline),
+            build(tabs, entries: [selected], sessionSnapshots: [id(2): live], baseline: baseline),
             rows: "2/102/-/0/-1440/-1440/-;3/103/-/0/-1440/-/-;4/-/-/0/-2880/-/-;1/101/-/0/-4320/-/-",
             groups: stableGroups,
             sections: stableSections
@@ -146,7 +147,7 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         // One release: both completion orders consume the same final authoritative inputs.
         assertProjection(
             "7 final newer selected transcript",
-            build(tabs, entries: full, sessions: [id(2): live]),
+            build(tabs, entries: full, sessionSnapshots: [id(2): live]),
             rows: "1/101/-/0/0/0/-;2/102/-/0/-1440/-1440/-;3/103/-/0/-1440/-/-;4/-/-/0/-2880/-/-",
             groups: "1:today:1;2:yesterday:2;3:yesterday:3;4:previous:4",
             sections: "1:today:1;2:yesterday:2,3;4:previous:4"
@@ -391,13 +392,13 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         _ allTabs: [ComposeTabState],
         visible: [ComposeTabState]? = nil,
         entries: [AgentSessionIndexEntry] = [],
-        sessions: [UUID: AgentModeViewModel.TabSession] = [:],
+        sessionSnapshots: [UUID: AgentSidebarLiveSessionSnapshot] = [:],
         baseline: AgentSidebarRestoreBaseline? = nil
     ) -> [Row] {
         AgentModeSidebarSessionBuilder(
             allTabs: allTabs,
             rowTabs: visible ?? allTabs,
-            sessions: sessions,
+            sessionSnapshots: sessionSnapshots,
             authoritativeSessionIDByTabID: Dictionary(uniqueKeysWithValues: allTabs.compactMap { tab in tab.activeAgentSessionID.map { (tab.id, $0) } }),
             sessionIndex: Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }),
             sessionListSortDates: [:],
@@ -429,16 +430,23 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         )
     }
 
-    private func hydratedSelectedSession() -> AgentModeViewModel.TabSession {
-        let session = AgentModeViewModel.TabSession(tabID: id(2))
-        session.installPersistentSessionBinding(AgentPersistentSessionBindingIdentity(tabID: id(2), sessionID: id(102)))
-        session.hasLoadedPersistedState = true
-        session.lastActivityAt = date(-1440)
-        // Deliberately leave the cached last-user date stale: the actual source
-        // item interaction, not a fixture-computed sort date, must win.
-        session.lastUserMessageAt = date(-7200)
-        session.items = [AgentChatItem(id: id(1000), timestamp: date(-1440), kind: .user, text: "Selected restored interaction")]
-        return session
+    private func hydratedSelectedSessionSnapshot() async -> AgentSidebarLiveSessionSnapshot {
+        let tabID = id(2)
+        let sessionID = id(102)
+        let itemID = id(1000)
+        let activityDate = date(-1440)
+        let staleLastUserMessageAt = date(-7200)
+        return await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: tabID)
+            session.installPersistentSessionBinding(AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID))
+            session.hasLoadedPersistedState = true
+            session.lastActivityAt = activityDate
+            // Deliberately leave the cached last-user date stale: the actual source
+            // item interaction, not a fixture-computed sort date, must win.
+            session.lastUserMessageAt = staleLastUserMessageAt
+            session.items = [AgentChatItem(id: itemID, timestamp: activityDate, kind: .user, text: "Selected restored interaction")]
+            return session.w25SidebarLiveSessionSnapshot()
+        }
     }
 
     private func makeViewModel() -> AgentModeViewModel {
@@ -512,7 +520,7 @@ private actor PinRaceGate {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionPinDuringInitTests: XCTestCase {
     private struct Harness {
         let host: AgentSessionRuntimeHost
@@ -964,8 +972,9 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
     }
 
     func testAnotherChatsEditWhileAWindowPreparesItsWorkspaceKeepsTheLease() async throws {
+        let fileSystemSettings = await MainActor.run { GlobalSettingsStore.shared.fileSystemSettingsSnapshot() }
         try await assertAnotherChatsEditKeepsTheLease {
-            try await $0.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
+            try await $0.prepareVisibleWorkspace(fileSystemSettings: fileSystemSettings)
         }
     }
 
@@ -973,21 +982,27 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         _ prepare: (AgentSessionHostWorkspaceActivation) async throws -> AgentHostWorkspaceResources.Lease
     ) async throws {
         let harness = try await makeHarness(boundCanonicalCarrier: true)
-        var resources = AgentHostWorkspaceResources(files: harness.files, contexts: harness.domain.contextStore)
         var edits = 0
-        resources.test_afterRetainRootsBeforeRecheck = {
-            do {
-                try await self.mutateCanonicalWorkspace(in: harness) {
-                    try Self.editAnotherChat(in: &$0, besides: harness.tabID)
-                }
-                edits += 1
-            } catch { XCTFail("\(error)") }
+        let (resources, settingsLease) = try await MainActor.run {
+            var resources = AgentHostWorkspaceResources(files: harness.files, contexts: harness.domain.contextStore)
+            resources.test_afterRetainRootsBeforeRecheck = {
+                do {
+                    try await self.mutateCanonicalWorkspace(in: harness) {
+                        try Self.editAnotherChat(in: &$0, besides: harness.tabID)
+                    }
+                    await AgentSessionActor.run {
+                        edits += 1
+                    }
+                } catch { XCTFail("\(error)") }
+            }
+            let lease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: harness.settingsLease.settings))
+            return (resources, lease)
         }
         let activation = try AgentSessionHostWorkspaceActivation(
             windowID: harness.host.routeID + 1,
             authority: DomainWorkspaceAuthorityClient(store: harness.domain.workspaceStore, windowID: harness.host.routeID + 1),
             activations: harness.activations, resources: resources,
-            settings: XCTUnwrap(APISettingsRuntimeLease.acquire(from: harness.settingsLease.settings))
+            settings: settingsLease
         )
         addTeardownBlock { await activation.release() }
 
@@ -998,7 +1013,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private static func editAnotherChat(in workspace: inout WorkspaceModel, besides tabID: UUID) throws {
+    private nonisolated static func editAnotherChat(in workspace: inout WorkspaceModel, besides tabID: UUID) throws {
         let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id != tabID })
         workspace.composeTabs[index].selection = StoredSelection(selectedPaths: ["/project/Other.swift"])
     }
@@ -1134,28 +1149,31 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
                 await MCPRoutingWaiter.notifyRouted(runID: runID)
             }
         }
+        let globalSettings = await MainActor.run { GlobalSettingsStore.shared }
         let codex = CodexAgentModeCoordinator(
             windowID: route.identity.routeID,
             runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("ACP must not construct Codex") },
             connectionPolicyInstaller: policy,
             shouldManageCodexTooling: false,
-            codexHookApprovalSettings: GlobalSettingsStore.shared
+            codexHookApprovalSettings: globalSettings
         )
-        let host = AgentSessionRuntimeHost(
-            route: route,
-            codexCoordinator: codex,
-            claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in directory.path }),
-            providerResources: .init(
-                headless: { _, _ in preconditionFailure("ACP must not construct headless provider") },
-                acp: { _, _ in provider },
-                controller: {
-                    try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true)
-                }
-            ),
-            runRoutingCleaner: { _, _, _ in },
-            runToolCanceller: { _, _ in 0 }
-        )
+        let host = await MainActor.run {
+            AgentSessionRuntimeHost(
+                route: route,
+                codexCoordinator: codex,
+                claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in directory.path }),
+                providerResources: .init(
+                    headless: { _, _ in preconditionFailure("ACP must not construct headless provider") },
+                    acp: { _, _ in provider },
+                    controller: {
+                        try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true)
+                    }
+                ),
+                runRoutingCleaner: { _, _, _ in },
+                runToolCanceller: { _, _ in 0 }
+            )
+        }
 
         var workspace = WorkspaceModel(
             name: "Pin during init",
@@ -1168,33 +1186,41 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         tab.promptText = "Initial prompt"
         let unrelated = ComposeTabState()
         workspace.composeTabs = [unrelated, tab]
-        let fileURL = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+        let workspaceSnapshot = workspace
+        let fileURL = try await MainActor.run {
+            try CanonicalSavedWorkspaceFixture.documentURL(for: workspaceSnapshot)
+        }
 
         var authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
         let created = try await authority.create(workspace, fileURL: fileURL)
         XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
 
         let files = WorkspaceFileContextStore()
-        let keys = KeyManager()
-        let settings = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keys),
-            keyManager: keys,
-            loadStoredDataOnInit: false
-        )
-        settings.isOpenCodeConnected = true
-        let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
+        let (settingsLease, activations, resources, fileSystemSettings) = try await MainActor.run {
+            let keys = KeyManager()
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys),
+                keyManager: keys,
+                loadStoredDataOnInit: false
+            )
+            settings.isOpenCodeConnected = true
+            let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
+            let activations = AgentWorkspaceSessionIndexStore()
+            activations.receiveWorkspaceSwitchNotification(workspaceSnapshot)
+            let resources = AgentHostWorkspaceResources(files: files, contexts: domain.contextStore)
+            let fileSystemSettings = GlobalSettingsStore.shared.fileSystemSettingsSnapshot()
+            return (settingsLease, activations, resources, fileSystemSettings)
+        }
         addTeardownBlock {
             await MainActor.run { settingsLease.release() }
         }
 
-        let activations = AgentWorkspaceSessionIndexStore()
-        activations.receiveWorkspaceSwitchNotification(workspace)
         authority.commandWillExecuteForTesting = commandWillExecute
         let activation = try AgentSessionHostWorkspaceActivation(
             windowID: host.routeID,
             authority: authority,
             activations: activations,
-            resources: .init(files: files, contexts: domain.contextStore),
+            resources: resources,
             settings: settingsLease
         )
         try await host.installWorkspaceActivation(
@@ -1202,7 +1228,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             attachmentWorkspaceDirectory: directory,
             suppressesAttachmentPersistence: false
         )
-        _ = try await activation.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
+        _ = try await activation.prepareVisibleWorkspace(fileSystemSettings: fileSystemSettings)
 
         let links = try host.installCanonicalLinkExecution(
             skillCatalog: AgentSkillCatalog(),
@@ -1257,7 +1283,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
         host.scope.installExecution(execution)
 
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await session.agentTask?.value
             await session.acpController?.shutdown()
             await host.scope.persistence.flushSave(for: session.tabID)

@@ -22,130 +22,63 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
-    func slashSkillSuggestions(for query: String, tabID explicitTabID: UUID? = nil) async -> [MentionSuggestion] {
-        let sourceTabID = explicitTabID ?? currentTabID
-        let sourceSnapshot = sourceTabID.flatMap {
-            runtimeSessionStore.administration.captureSlashSkillSessionSnapshot(forTabID: $0)
-        }
-        // Workspace search/catalog resources cannot serve a stashed project's tab. Never
-        // borrow the foreground project's skills, or materialize a missing session to suggest.
-        if explicitTabID != nil {
-            guard let sourceSnapshot else { return [] }
-            if let bound = sourceSnapshot.persistentBinding,
-               workspaceManager?.activeWorkspaceID != bound.workspaceID { return [] }
-        }
-        let sourceSession = sourceTabID.flatMap { sessions[$0] }
-        let slashSession: TabSession? = {
-            if let sourceSession {
-                return sourceSession
-            }
-            guard explicitTabID == nil, selectedAgent == .codexExec,
-                  let tabID = currentTabID
-            else {
-                return nil
-            }
-            let ephemeralSession = TabSession(tabID: tabID, perfRecorder: perfRecorder)
-            ephemeralSession.selectedAgent = selectedAgent
-            ephemeralSession.runState = runState
-            return ephemeralSession
-        }()
-        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isExplicitSkillNamespaceQuery = normalizedQuery.hasPrefix("skill:")
-        let skillQuery = isExplicitSkillNamespaceQuery
-            ? String(query.dropFirst("skill:".count))
-            : query
-        let agentKind = sourceSnapshot?.selectedAgent ?? slashSession?.selectedAgent ?? selectedAgent
-        func requestIsCurrent() -> Bool {
-            if let sourceSnapshot, let sourceTabID {
-                let ownsPresentation = explicitTabID == nil
-                    ? currentTabID == sourceTabID
-                    : (sourceSnapshot.persistentBinding == nil || workspaceManager?.activeWorkspaceID == sourceSnapshot.persistentBinding?.workspaceID)
-                return ownsPresentation
-                    && runtimeSessionStore.administration.matchesSlashSkillSessionSnapshot(sourceSnapshot, tabID: sourceTabID)
-            }
+    private func w25_isSlashSkillContextCurrent(
+        explicitTabID: UUID?,
+        sourceTabID: UUID?,
+        persistentBinding: AgentPersistentSessionBindingIdentity?,
+        agentKind: AgentProviderKind
+    ) -> Bool {
+        if let sourceTabID, persistentBinding != nil || explicitTabID != nil {
             return explicitTabID == nil
-                && currentTabID == sourceTabID
-                && sourceTabID.flatMap { runtimeSessionStore.administration.captureSlashSkillSessionSnapshot(forTabID: $0) } == nil
-                && selectedAgent == agentKind
+                ? currentTabID == sourceTabID
+                : (persistentBinding == nil || workspaceManager?.activeWorkspaceID == persistentBinding?.workspaceID)
         }
-        var nativeSuggestions = isExplicitSkillNamespaceQuery ? [] : (slashSession.map {
-            codexCoordinator.nativeSlashCommandSuggestions(
-                for: $0,
-                query: query,
-                limit: Self.slashSkillSuggestionLimit
-            )
-        } ?? [])
-        if agentKind == .claudeCode, !isExplicitSkillNamespaceQuery {
-            let runtimeInfo: (commands: [NativeAgentRuntimeSlashCommand], canCompact: Bool)
-            if let sourceTabID, sourceSnapshot != nil {
-                guard let info = await runtimeSessionStore.administration.claudeSlashRuntimeInfo(
-                    forTabID: sourceTabID,
-                    isCurrent: requestIsCurrent
-                ) else { return [] }
-                runtimeInfo = info
-            } else {
-                guard requestIsCurrent() else { return [] }
-                runtimeInfo = ([], false)
+        return explicitTabID == nil
+            && currentTabID == sourceTabID
+            && selectedAgent == agentKind
+    }
+
+    private func w25_matchesSkillCatalogContext(paths: [String], tabID: UUID?, agent: AgentProviderKind) -> Bool {
+        currentWorkspacePaths() == paths && currentTabID == tabID && activeSelectedAgentSnapshot() == agent
+    }
+
+    func slashSkillSuggestions(for query: String, tabID explicitTabID: UUID? = nil) async -> [MentionSuggestion] {
+        let currentTabSnapshot = currentTabID
+        let activeWorkspaceID = workspaceManager?.activeWorkspaceID
+        let fallbackAgent = selectedAgent
+        let fallbackState = runState
+        let paths = currentWorkspacePaths()
+        let rawSuggestions = await runtimeHost.w25_slashSkillSuggestions(
+            query: query,
+            explicitTabID: explicitTabID,
+            currentTabID: currentTabSnapshot,
+            activeWorkspaceID: activeWorkspaceID,
+            fallbackSelectedAgent: fallbackAgent,
+            fallbackRunState: fallbackState,
+            workspacePaths: paths,
+            suggestionLimit: Self.slashSkillSuggestionLimit,
+            perfRecorder: perfRecorder,
+            claudeSuggestionsFormatter: { q, commands, canCompact in
+                Self.claudeSlashCommandSuggestions(for: q, runtimeCommands: commands, canCompact: canCompact)
+            },
+            claudeMerger: { native, skills, q in
+                Self.mergeClaudeSlashSuggestions(native: native, skills: skills, query: q)
+            },
+            mainContextIsCurrent: { [weak self] sourceTabID, persistentBinding, agentKind in
+                await self?.w25_isSlashSkillContextCurrent(
+                    explicitTabID: explicitTabID,
+                    sourceTabID: sourceTabID,
+                    persistentBinding: persistentBinding,
+                    agentKind: agentKind
+                ) ?? false
             }
-            nativeSuggestions = Self.claudeSlashCommandSuggestions(
-                for: query,
-                runtimeCommands: runtimeInfo.commands,
-                canCompact: runtimeInfo.canCompact
-            )
-        }
-        let nativeNames: Set<String> = switch agentKind {
-        case .codexExec where slashSession != nil:
-            Set(CodexAgentModeCoordinator.NativeSlashCommand.allCases.map { $0.rawValue.lowercased() })
-        case .claudeCode:
-            [AgentProviderControlCommand.Kind.compact.rawValue]
-        default:
-            []
-        }
-        guard requestIsCurrent() else { return [] }
-        let nativeCommandOwner = agentKind == .claudeCode ? "Claude Code" : "Codex"
-        if explicitTabID == nil {
-            await refreshSkillCatalog(force: false, agentKind: agentKind)
-        } else {
-            await refreshSkillCatalog(force: false, agentKind: agentKind, shouldPublish: requestIsCurrent)
-        }
-        guard requestIsCurrent() else { return [] }
-        // Preserve local-skill precedence for non-compact collisions, even an advertised
-        // built-in such as /context. The local row describes what expansion will execute.
-        // /compact is the reserved exception, with its skill available as /skill:compact.
-        nativeSuggestions.removeAll {
-            !nativeNames.contains($0.relativePath.lowercased()) && skillCatalog.contains(name: $0.relativePath)
-        }
-        let skillLimit = agentKind == .claudeCode
-            ? Self.slashSkillSuggestionLimit
-            : max(0, Self.slashSkillSuggestionLimit - nativeSuggestions.count)
-        let skillSuggestions = skillCatalog.suggestions(prefix: skillQuery, limit: Self.slashSkillSuggestionLimit)
-            .prefix(skillLimit)
-            .map { suggestion in
-                let description = suggestion.description?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let baseSubtitle = (description?.isEmpty == false) ? description : nil
-                let collidesWithNativeCommand = nativeNames.contains(suggestion.name.lowercased())
-                let relativePath = collidesWithNativeCommand ? "skill:\(suggestion.name)" : suggestion.name
-                let displayName = collidesWithNativeCommand ? "/skill:\(suggestion.name)" : "/\(suggestion.name)"
-                let subtitle = collidesWithNativeCommand
-                    ? ["Slash skill — use /skill:\(suggestion.name) to bypass \(nativeCommandOwner) native /\(suggestion.name)", baseSubtitle]
-                    .compactMap(\.self)
-                    .joined(separator: " — ")
-                    : baseSubtitle
-                return MentionSuggestion(
-                    displayName: displayName,
-                    relativePath: relativePath,
-                    kind: .skill,
-                    subtitle: subtitle
-                )
-            }
-        return agentKind == .claudeCode
-            ? Self.mergeClaudeSlashSuggestions(native: nativeSuggestions, skills: skillSuggestions, query: query)
-            : nativeSuggestions + skillSuggestions
+        )
+        return rawSuggestions
     }
 
     /// Use advertised headless commands, not the interactive terminal's command catalog.
     /// A stored provider conversation permits /compact even without a live runtime.
-    static func claudeSlashCommandSuggestions(
+    nonisolated static func claudeSlashCommandSuggestions(
         for query: String,
         runtimeCommands: [NativeAgentRuntimeSlashCommand],
         canCompact: Bool
@@ -188,7 +121,7 @@ extension AgentModeViewModel {
         // Apply the cap only after merging with local skills.
     }
 
-    static func mergeClaudeSlashSuggestions(
+    nonisolated static func mergeClaudeSlashSuggestions(
         native: [MentionSuggestion],
         skills: [MentionSuggestion],
         query: String
@@ -212,30 +145,58 @@ extension AgentModeViewModel {
         return Array(merged.prefix(Self.slashSkillSuggestionLimit))
     }
 
+    private func w25_worktreeBindings(for session: TabSession) -> [AgentSessionWorktreeBinding] {
+        guard let tabID = w25_tabID(for: session) else { return [] }
+        return w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings ?? []
+    }
+
     func effectiveWorkspacePath(for session: TabSession) throws -> String? {
-        try Self.effectiveWorkspacePath(
-            for: session,
+        try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(
+            bindings: w25_worktreeBindings(for: session),
             fallbackWorkspacePath: workspacePathProvider()
         )
     }
 
     func codexRuntimeWorkspacePaths(for session: TabSession) throws -> CodexRuntimeWorkspacePaths {
-        try Self.codexRuntimeWorkspacePaths(
-            for: session,
+        try AgentWorktreeRuntimeWorkspaceResolver.codexRuntimeWorkspacePaths(
+            bindings: w25_worktreeBindings(for: session),
             fallbackWorkspacePath: workspacePathProvider()
         )
     }
 
     func primaryExecutionBinding(for session: TabSession) -> AgentSessionWorktreeBinding? {
-        Self.primaryExecutionBinding(in: session.worktreeBindings, fallbackWorkspacePath: workspacePathProvider())
+        Self.primaryExecutionBinding(
+            in: w25_worktreeBindings(for: session),
+            fallbackWorkspacePath: workspacePathProvider()
+        )
     }
 
     func primaryExecutionWorktreeIndicator(forTabID tabID: UUID) -> AgentWorktreeIndicator? {
-        runtimeSessionStore.worktrees.primaryExecutionWorktreeIndicator(
-            forTabID: tabID,
-            fallbackWorkspacePath: workspacePathProvider(),
-            fallbackSummaries: worktreeBindingSummaries(forTabID: tabID)
-        )
+        let fallbackWorkspacePath = workspacePathProvider()
+        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+           let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
+               in: snapshot.worktreeBindings,
+               fallbackWorkspacePath: fallbackWorkspacePath
+           )
+        {
+            return AgentWorktreeIndicatorResolver.indicator(for: binding.summary)
+        }
+        let fallbackSummaries: [AgentSessionWorktreeBindingSummary]
+        if let scopeID = w25_runtimeScopeID,
+           let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
+           !entry.worktreeBindingSummaries.isEmpty
+        {
+            fallbackSummaries = entry.worktreeBindingSummaries
+        } else {
+            fallbackSummaries = worktreeBindingSummaries(forTabID: tabID)
+        }
+        let indicators = AgentWorktreeIndicatorResolver.indicators(for: fallbackSummaries)
+        let primaryWorkspacePath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(fallbackWorkspacePath)
+        return primaryWorkspacePath.flatMap { primaryPath in
+            indicators.first {
+                AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.logicalRootPath) == primaryPath
+            }
+        } ?? (primaryWorkspacePath == nil && indicators.count == 1 ? indicators[0] : nil)
     }
 
     static func primaryExecutionBinding(
@@ -244,26 +205,6 @@ extension AgentModeViewModel {
     ) -> AgentSessionWorktreeBinding? {
         AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
             in: bindings,
-            fallbackWorkspacePath: fallbackWorkspacePath
-        )
-    }
-
-    static func effectiveWorkspacePath(
-        for session: TabSession,
-        fallbackWorkspacePath: String?
-    ) throws -> String? {
-        try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(
-            bindings: session.worktreeBindings,
-            fallbackWorkspacePath: fallbackWorkspacePath
-        )
-    }
-
-    private static func codexRuntimeWorkspacePaths(
-        for session: TabSession,
-        fallbackWorkspacePath: String?
-    ) throws -> CodexRuntimeWorkspacePaths {
-        try AgentWorktreeRuntimeWorkspaceResolver.codexRuntimeWorkspacePaths(
-            bindings: session.worktreeBindings,
             fallbackWorkspacePath: fallbackWorkspacePath
         )
     }
@@ -286,38 +227,75 @@ extension AgentModeViewModel {
         }
     }
 
-    private func refreshSkillCatalog(force: Bool, agentKind: AgentProviderKind? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
+    private func activeSelectedAgentSnapshot() -> AgentProviderKind {
+        currentTabID.flatMap {
+            runtimeHost.scope.liveSessionMirror(forTabID: $0)?.selectedAgent
+                ?? w25_tabSessionSnapshotsByTabID[$0]?.selectedAgent
+        } ?? selectedAgent
+    }
+
+    private func refreshSkillCatalog(
+        force: Bool,
+        agentKind: AgentProviderKind? = nil,
+        shouldPublish: (@Sendable () async -> Bool)? = nil
+    ) async {
         let paths = currentWorkspacePaths()
-        let agent = agentKind ?? activeSession?.selectedAgent ?? selectedAgent
-        if force {
-            await skillCatalog.refresh(workspacePaths: paths, agentKind: agent, shouldPublish: shouldPublish)
-            return
-        }
-        await skillCatalog.refreshIfNeeded(workspacePaths: paths, agentKind: agent, shouldPublish: shouldPublish)
+        let fallbackAgent = activeSelectedAgentSnapshot()
+        await runtimeHost.w25_refreshSkillCatalog(
+            workspacePaths: paths,
+            agentKind: agentKind,
+            fallbackAgent: fallbackAgent,
+            currentTabID: currentTabID,
+            force: force,
+            shouldPublishOnMain: shouldPublish
+        )
     }
 
     /// Rescans unless another holder of the entry already has. The scan may finish after this window
     /// has moved to another project or provider, and must not bring the previous skills back.
     func refreshSkillCatalogAfterFileChange() async {
         let paths = currentWorkspacePaths()
-        let agent = activeSession?.selectedAgent ?? selectedAgent
-        await skillCatalog.refreshIfNeeded(workspacePaths: paths, agentKind: agent, shouldPublish: {
-            currentWorkspacePaths() == paths && (activeSession?.selectedAgent ?? selectedAgent) == agent
-        })
+        let tabID = currentTabID
+        let agent = activeSelectedAgentSnapshot()
+        await runtimeHost.w25_refreshSkillCatalog(
+            workspacePaths: paths,
+            agentKind: agent,
+            fallbackAgent: agent,
+            currentTabID: tabID,
+            force: false,
+            shouldPublishOnMain: { [weak self] in
+                await self?.w25_matchesSkillCatalogContext(paths: paths, tabID: tabID, agent: agent) ?? false
+            }
+        )
     }
 
     func scheduleInitialSkillCatalogRefresh() {
-        let catalog = skillCatalog
         let paths = currentWorkspacePaths()
-        let agent = activeSession?.selectedAgent ?? selectedAgent
-        Task {
-            await catalog.refreshIfNeeded(workspacePaths: paths, agentKind: agent)
+        let agent = activeSelectedAgentSnapshot()
+        let tabID = currentTabID
+        Task { [runtimeHost] in
+            await runtimeHost.w25_refreshSkillCatalog(
+                workspacePaths: paths,
+                agentKind: agent,
+                fallbackAgent: agent,
+                currentTabID: tabID,
+                force: false
+            )
         }
     }
 
     func scheduleSkillCatalogRefresh(agentKind: AgentProviderKind? = nil) {
-        let agent = agentKind ?? activeSession?.selectedAgent ?? selectedAgent
-        skillCatalog.scheduleRefresh(workspacePaths: currentWorkspacePaths(), agentKind: agent)
+        let paths = currentWorkspacePaths()
+        let fallbackAgent = activeSelectedAgentSnapshot()
+        let tabID = currentTabID
+        Task { [runtimeHost] in
+            await runtimeHost.w25_scheduleSkillCatalogRefresh(
+                workspacePaths: paths,
+                agentKind: agentKind,
+                fallbackAgent: fallbackAgent,
+                currentTabID: tabID
+            )
+        }
     }
 
     // MARK: - Skill catalog FS-delta filtering

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -44,7 +45,7 @@ final class CodexRuntimePoliciesTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testDispatchSerialGatePreservesFIFOAndHandlesCancellation() async {
         let gate = CodexDispatchSerialGate()
         let first = gate.issueTicket()
@@ -55,11 +56,11 @@ final class CodexRuntimePoliciesTests: XCTestCase {
         XCTAssertTrue(firstAcquired)
 
         var order: [String] = []
-        let secondTask = Task { @MainActor in
+        let secondTask = Task { @AgentSessionActor in
             let ok = await gate.awaitTurn(second)
             order.append(ok ? "second-ok" : "second-cancelled")
         }
-        let thirdTask = Task { @MainActor in
+        let thirdTask = Task { @AgentSessionActor in
             let ok = await gate.awaitTurn(third)
             order.append(ok ? "third-ok" : "third-cancelled")
             if ok {

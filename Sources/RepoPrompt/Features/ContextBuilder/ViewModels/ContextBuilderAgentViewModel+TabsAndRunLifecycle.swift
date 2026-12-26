@@ -1021,11 +1021,15 @@ extension ContextBuilderAgentViewModel {
                     workspacePath: providerWorkspacePath, modelParameterSelections: record.modelParameterSelections,
                     discoveryRegistration: registration,
                     replacementRegistration: { [weak self, weak record] in
-                        guard let self, let record, acceptsEvents(from: record),
+                        guard let self, let record else { throw CancellationError() }
+                        let acceptsBefore = await MainActor.run { self.acceptsEvents(from: record) }
+                        guard acceptsBefore,
                               await lease.reinstallPolicyForReplacementProcess(),
                               let next = await lease.originatingRoutingCleanupReceipts()?.last,
-                              next.routeOwner === route, next.runID == runID, acceptsEvents(from: record)
+                              next.routeOwner === route, next.runID == runID
                         else { throw CancellationError() }
+                        let acceptsAfter = await MainActor.run { self.acceptsEvents(from: record) }
+                        guard acceptsAfter else { throw CancellationError() }
                         return next
                     }
                 )
@@ -1111,12 +1115,20 @@ extension ContextBuilderAgentViewModel {
 /// Bridges a UI-launched Context Builder discovery child onto the independent host route.
 @MainActor
 private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegistration {
+    private final class WeakViewModelBox: @unchecked Sendable {
+        weak var value: ContextBuilderAgentViewModel?
+
+        init(_ value: ContextBuilderAgentViewModel) {
+            self.value = value
+        }
+    }
+
     let runID: UUID
     let tabID: UUID
     private(set) var policyID: UUID?
     let allowQuestions: Bool
     let questionTimeoutSeconds: TimeInterval
-    weak var viewModel: ContextBuilderAgentViewModel?
+    private let viewModelBox: WeakViewModelBox
     let route: MCPHostRouteResources
     let resources: MCPTabClientResources
 
@@ -1135,13 +1147,20 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
         self.policyID = policyID
         self.allowQuestions = allowQuestions
         self.questionTimeoutSeconds = questionTimeoutSeconds
-        self.viewModel = viewModel
+        viewModelBox = WeakViewModelBox(viewModel)
         self.route = route
         self.resources = resources
     }
 
+    private nonisolated var isActiveRun: Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { viewModelBox.value?.activeAgentRuns.contains(runID) == true }
+        }
+        return route.contextBuilderRuns[runID] === self
+    }
+
     var toolSupport: MCPRouteToolSupport {
-        guard viewModel?.activeAgentRuns.contains(runID) == true else { return .none }
+        guard isActiveRun else { return .none }
         var names = MCPIndependentHostCapabilities.fileTools.union([
             MCPWindowToolName.manageSelection, MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext, MCPWindowToolName.git
         ])
@@ -1153,7 +1172,7 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
     }
 
     func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool {
-        connection.runID == runID && viewModel?.activeAgentRuns.contains(runID) == true
+        connection.runID == runID && isActiveRun
     }
 
     func blocksSettlement(of _: ObjectIdentifier) -> Bool {
@@ -1165,7 +1184,11 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
     }
 
     func execute(name: String, args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard let viewModel, viewModel.activeAgentRuns.contains(runID) else {
+        guard let viewModel = viewModelBox.value else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        let isStillActive = await MainActor.run { viewModel.activeAgentRuns.contains(runID) }
+        guard isStillActive else {
             throw MCPFileToolAuthorityFailure.superseded
         }
         if name == MCPWindowToolName.askUser {
@@ -1180,25 +1203,31 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
             ) {
                 try await viewModel.askUserInteraction(tabID: tabID, interaction: parsed.interaction, runID: runID)
             }
-            return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
+            return await MainActor.run {
+                MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
+            }
         }
         if name == MCPWindowToolName.manageSelection {
-            let server = viewModel.mcpServer
-            let provider = MCPSelectionToolProvider(
-                runtime: server.makeWindowToolRuntime(route: route),
-                context: server.makeWindowToolContextCapabilities(route: route),
-                selection: server.makeWindowToolSelectionCapabilities(route: route),
-                files: server.makeWindowToolFileCapabilities(route: route)
-            )
+            let route = route
+            let provider = await MainActor.run {
+                let server = viewModel.mcpServer
+                return MCPSelectionToolProvider(
+                    runtime: server.makeWindowToolRuntime(route: route),
+                    context: server.makeWindowToolContextCapabilities(route: route),
+                    selection: server.makeWindowToolSelectionCapabilities(route: route),
+                    files: server.makeWindowToolFileCapabilities(route: route)
+                )
+            }
             return try await Value(provider.executeManageSelection(args: args, invocationContext: invocation))
         }
         if name == MCPWindowToolName.prompt {
             let op = (args["op"]?.stringValue ?? "get").lowercased()
             if op != "get" {
-                return try await viewModel.mcpServer.promptContextToolProvider.executePrompt(args: args)
+                let promptProvider = await MainActor.run { viewModel.mcpServer.promptContextToolProvider }
+                return try await promptProvider.executePrompt(args: args)
             }
         }
-        if let binding = viewModel.mcpServer.domainReadToolBinding(named: name, route: route) {
+        if let binding = await MainActor.run { viewModel.mcpServer.domainReadToolBinding(named: name, route: route) } {
             return try await binding(args)
         }
         let connection = try route.fileReadConnection(metadata: invocation.metadata)
@@ -1214,25 +1243,38 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
     }
 
     func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool {
-        guard let viewModel else { return false }
-        let didDetach = viewModel.mcpServer.detachContextBuilderTabContextForDiscoveryTeardown(
-            route: route, connectionID: connectionID, runID: runID
-        )
-        let isOrderlyPeerEOF = close.reason == MCPTransportTerminalCause.peerEOF.rawValue && close.initiator == .peer
-        let outcome: ContextBuilderTeardownPublicationOutcome = if didDetach {
-            if isOrderlyPeerEOF {
-                .peerEOFDetached
-            } else if delivery?.acceptedRequestsFullyResponded == true {
-                .detachedAfterResponseDeliveryDrained(reason: close.reason)
-            } else {
-                .detachedWithoutOrderlyPeerEOF(reason: close.reason)
+        guard let viewModel = viewModelBox.value else { return false }
+        let route = route
+        let runID = runID
+        let performDetach: @Sendable () -> Bool = {
+            MainActor.assumeIsolated {
+                let didDetach = viewModel.mcpServer.detachContextBuilderTabContextForDiscoveryTeardown(
+                    route: route, connectionID: connectionID, runID: runID
+                )
+                let isOrderlyPeerEOF = close.reason == MCPTransportTerminalCause.peerEOF.rawValue && close.initiator == .peer
+                let outcome: ContextBuilderTeardownPublicationOutcome = if didDetach {
+                    if isOrderlyPeerEOF {
+                        .peerEOFDetached
+                    } else if delivery?.acceptedRequestsFullyResponded == true {
+                        .detachedAfterResponseDeliveryDrained(reason: close.reason)
+                    } else {
+                        .detachedWithoutOrderlyPeerEOF(reason: close.reason)
+                    }
+                } else {
+                    .resolvedWithoutPeerEOFDetachment(reason: close.reason)
+                }
+                viewModel.mcpServer.contextBuilderTeardownPublicationCoordinator.publish(
+                    outcome, runID: runID, connectionID: connectionID
+                )
+                return didDetach
             }
-        } else {
-            .resolvedWithoutPeerEOFDetachment(reason: close.reason)
         }
-        viewModel.mcpServer.contextBuilderTeardownPublicationCoordinator.publish(
-            outcome, runID: runID, connectionID: connectionID
-        )
-        return didDetach
+        if Thread.isMainThread {
+            return performDetach()
+        }
+        Task {
+            await MainActor.run { _ = performDetach() }
+        }
+        return true
     }
 }

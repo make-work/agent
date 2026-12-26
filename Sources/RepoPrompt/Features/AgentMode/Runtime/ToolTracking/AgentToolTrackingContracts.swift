@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 // SEARCH-HELPER: AgentToolTracking, ToolStreamEvent, ToolTrackingHooks, ToolTrackingSupport
@@ -92,13 +93,13 @@ enum AgentToolStreamEvent {
 extension AgentRunTerminalSessionBinding {
     /// A quiet check-in makes no tool call. Only this run's own registered tracker can show that:
     /// first drain its queue, then require it to still be registered and empty when the turn seals.
-    @MainActor
+    @AgentSessionActor
     mutating func requireNoToolActivity(
         session: AgentTabSession, owner: AgentRunOwnership, runID: UUID?,
-        tracker: @escaping @MainActor () -> AgentToolTrackingController?,
-        hostIsDrained: @escaping @MainActor (UUID) -> Bool
+        tracker: @escaping @AgentSessionActor () -> AgentToolTrackingController?,
+        hostIsDrained: @escaping @AgentSessionActor (UUID) -> Bool
     ) {
-        let currentTracker: @MainActor () -> AgentToolTrackingController? = { [weak session] in
+        let currentTracker: @AgentSessionActor () -> AgentToolTrackingController? = { [weak session] in
             guard let session, let runID, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
                   session.quietLedger.candidateStartKey(owner: owner) != nil else { return nil }
             guard hostIsDrained(runID), let tracker = tracker(), tracker.isTracking(runID: runID, attemptID: owner.attemptID) else {
@@ -136,35 +137,35 @@ struct AgentToolTrackingHooks {
     // MARK: - Hook Closures
 
     /// Flush any pending assistant text delta before a tool event.
-    let flushPendingAssistantDelta: @MainActor @Sendable (_ session: AgentTabSession) -> Void
+    let flushPendingAssistantDelta: @AgentSessionActor @Sendable (_ session: AgentTabSession) -> Void
 
     /// End the active streaming assistant segment.
-    let endActiveAssistantSegment: @MainActor @Sendable (_ session: AgentTabSession) -> Void
+    let endActiveAssistantSegment: @AgentSessionActor @Sendable (_ session: AgentTabSession) -> Void
 
     /// End the active reasoning segment.
-    let endActiveReasoningSegment: @MainActor @Sendable (_ session: AgentTabSession) -> Void
+    let endActiveReasoningSegment: @AgentSessionActor @Sendable (_ session: AgentTabSession) -> Void
 
     /// Seal the assistant boundary so subsequent content starts a new bubble.
-    let sealAssistantBoundary: @MainActor @Sendable (_ session: AgentTabSession) -> Void
+    let sealAssistantBoundary: @AgentSessionActor @Sendable (_ session: AgentTabSession) -> Void
 
     /// Request a UI refresh for this exact session, never a recycled tab.
-    let requestUIRefresh: @MainActor @Sendable (_ session: AgentTabSession, _ urgent: Bool) -> Void
+    let requestUIRefresh: @AgentSessionActor @Sendable (_ session: AgentTabSession, _ urgent: Bool) -> Void
 
     /// Schedule persistence for this exact session.
-    let scheduleSave: @MainActor @Sendable (_ session: AgentTabSession) -> Void
+    let scheduleSave: @AgentSessionActor @Sendable (_ session: AgentTabSession) -> Void
 
     /// Account for tool input tokens from args payload.
-    let addToolInputTokens: @MainActor @Sendable (_ payload: String?, _ session: AgentTabSession) -> Void
+    let addToolInputTokens: @AgentSessionActor @Sendable (_ payload: String?, _ session: AgentTabSession) -> Void
 
     /// Account for tool output tokens from result payload.
-    let addToolOutputTokens: @MainActor @Sendable (_ payload: String?, _ session: AgentTabSession) -> Void
+    let addToolOutputTokens: @AgentSessionActor @Sendable (_ payload: String?, _ session: AgentTabSession) -> Void
 }
 
 // MARK: - Tool Tracking Support Utilities
 
 /// Shared static helpers for tool classification and formatting used across all providers.
 /// Consolidates logic that was previously scattered in `AgentModeViewModel` and coordinators.
-@MainActor
+@AgentSessionActor
 enum AgentToolTrackingSupport {
     /// Whether the tool name belongs to a RepoPrompt MCP tool (any naming convention).
     static func isRepoPromptTool(_ name: String) -> Bool {

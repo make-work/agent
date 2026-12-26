@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -7,7 +8,7 @@ import RepoPromptWorkspaceContext
 /// A request's existing authorities, not a new workspace, writer or activation owner. Visible
 /// edits must already be published to the canonical context before acquiring the supplied lease.
 /// The composing host owns release of both leases after joining their users.
-@MainActor
+@AgentSessionActor
 final class AgentSessionHostStartupResources {
     let origin: AgentSessionRuntimeStore.Command
     let context: DomainContextIdentity
@@ -23,6 +24,9 @@ final class AgentSessionHostStartupResources {
     private let selection: StoredSelection
     private let worktreeBindings: [AgentSessionWorktreeBinding]
     private let promptText: String
+    private var cachedSettingsReleased: Bool
+    private var cachedLatestActivation: AgentWorkspaceSessionIndexStore.SessionIndexOwner?
+    private var cachedAvailability: AgentModelCatalog.AvailabilityContext
 
     convenience init(
         scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
@@ -37,7 +41,9 @@ final class AgentSessionHostStartupResources {
         origin: AgentSessionRuntimeStore.Command, lease: AgentHostWorkspaceResources.Lease,
         settings: APISettingsRuntimeLease, activations: AgentWorkspaceSessionIndexStore,
         route: MCPHostRouteResources? = nil,
-        hostActivation: AgentSessionHostWorkspaceActivation? = nil
+        hostActivation: AgentSessionHostWorkspaceActivation? = nil,
+        precapturedSettingsReleased: Bool? = nil,
+        precapturedAvailability: AgentModelCatalog.AvailabilityContext? = nil
     ) throws {
         try origin.requireCurrent()
         let workspaceID = lease.snapshot.document.workspaceID
@@ -55,9 +61,23 @@ final class AgentSessionHostStartupResources {
             else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
             capturedActivation = hostActivation.key.owner
         } else {
-            capturedActivation = activations.latestSessionIndexOwner
+            capturedActivation = activations.latestSessionIndexOwnerSnapshot
         }
-        guard !lease.isReleased, !settings.isReleased,
+        let settingsReleased: Bool = if let precapturedSettingsReleased {
+            precapturedSettingsReleased
+        } else if let hostActivation {
+            hostActivation.settingsIsReleasedSnapshot
+        } else {
+            settings.isReleasedSnapshot
+        }
+        let initialAvailability: AgentModelCatalog.AvailabilityContext = if let precapturedAvailability {
+            precapturedAvailability
+        } else if let hostAvailability = hostActivation?.modelAvailability {
+            hostAvailability
+        } else {
+            settings.settings.agentAvailabilitySnapshot
+        }
+        guard !lease.isReleased, !settingsReleased,
               let activation = capturedActivation, activation.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
         // Decode the exact canonical bytes, not the currently selected tab or a later projection.
@@ -83,13 +103,20 @@ final class AgentSessionHostStartupResources {
         selection = tab.selection
         worktreeBindings = session.worktreeBindings
         promptText = tab.promptText
-        workspacePaths = lease.projectPaths
-        workspace = try AgentRunWorkspaceInput(fallbackWorkspacePath: lease.executionDirectory(for: worktreeBindings))
+        cachedSettingsReleased = settingsReleased
+        cachedLatestActivation = capturedActivation
+        cachedAvailability = initialAvailability
+        workspacePaths = W25LeaseHelpers.projectPaths(of: lease)
+        workspace = try AgentRunWorkspaceInput(fallbackWorkspacePath: W25LeaseHelpers.executionDirectory(of: lease, for: worktreeBindings))
+    }
+
+    private var settingsIsReleased: Bool {
+        settings.isReleasedSnapshot || cachedSettingsReleased || (hostActivation?.isReleased == true)
     }
 
     /// Command admission never substitutes for the independent activation/resource receipt.
     var isCurrent: Bool {
-        !Task.isCancelled && lease.rootsAreCurrent && !settings.isReleased && route?.isClosing != true
+        !Task.isCancelled && lease.rootsAreCurrent && !settingsIsReleased && route?.isClosing != true
             && activationResourcesAreCurrent
             && !origin.writer.session.worktreeBindingTransitionInProgress
             && origin.writer.session.worktreeBindings == worktreeBindings
@@ -102,10 +129,16 @@ final class AgentSessionHostStartupResources {
             return hostActivation.key.owner == activation
                 && hostActivation.owns(scope: origin.writer.scope, route: route)
         }
-        return activations.latestSessionIndexOwner == activation
+        return (activations.latestSessionIndexOwnerSnapshot ?? cachedLatestActivation) == activation
     }
 
     func validate() async -> Bool {
+        cachedSettingsReleased = settings.isReleasedSnapshot
+        cachedLatestActivation = activations.latestSessionIndexOwnerSnapshot
+        let availability = settings.settings.agentAvailabilitySnapshot
+        if availability != .none {
+            cachedAvailability = availability
+        }
         guard isCurrent else { return false }
         #if DEBUG
             await test_beforeValidation?()
@@ -114,6 +147,10 @@ final class AgentSessionHostStartupResources {
             await hostActivation.validateExecutionInput(lease: lease, command: origin)
         } else {
             await lease.isCurrent()
+        }
+        cachedSettingsReleased = settings.isReleasedSnapshot
+        if hostActivation == nil {
+            cachedLatestActivation = activations.latestSessionIndexOwnerSnapshot
         }
         return resourcesAreCurrent && isCurrent
     }
@@ -164,7 +201,8 @@ final class AgentSessionHostStartupResources {
     }
 
     func availabilityFailure(_ agent: AgentProviderKind) -> String? {
-        guard AgentModelCatalog.isAgentAvailable(agent, availability: settings.settings.agentModeAvailabilityContext) else {
+        let availability = settings.settings.agentAvailabilitySnapshot
+        guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else {
             return agent.switchedOffMessage ?? "\(agent.displayName) is not connected. Connect it in Settings before starting a run."
         }
         return nil
@@ -172,6 +210,6 @@ final class AgentSessionHostStartupResources {
 
     #if DEBUG
         /// Holds the real authority check; it cannot bypass or supply its result.
-        var test_beforeValidation: (@MainActor () async -> Void)?
+        var test_beforeValidation: (@AgentSessionActor () async -> Void)?
     #endif
 }

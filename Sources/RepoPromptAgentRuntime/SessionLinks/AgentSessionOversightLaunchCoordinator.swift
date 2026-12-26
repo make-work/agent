@@ -1,6 +1,63 @@
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+
+/// Thread-safe mirror of currently parked close-captured references owned by
+/// `AgentSessionOversightLaunchCoordinator`, allowing any-actor readers (such as
+/// `OperatorPresenceCoordinator`) to check parked status synchronously without stale caches.
+package final class AgentSessionOversightParkedReferenceIndex: Sendable {
+    package struct Key: Hashable, Sendable {
+        package let pair: AgentSessionOversightIntent
+        package let token: AgentSessionOversightIntentToken
+        package let assertionGeneration: UInt64
+
+        package init(
+            pair: AgentSessionOversightIntent,
+            token: AgentSessionOversightIntentToken,
+            assertionGeneration: UInt64
+        ) {
+            self.pair = pair
+            self.token = token
+            self.assertionGeneration = assertionGeneration
+        }
+    }
+
+    private let parkedByKey = OSAllocatedUnfairLock<[Key: DomainAgentSessionLinkReference]>(initialState: [:])
+
+    package init() {}
+
+    package func replace(_ entries: [Key: DomainAgentSessionLinkReference]) {
+        parkedByKey.withLock { $0 = entries }
+    }
+
+    package func update(
+        removing oldKey: Key?,
+        setting newEntry: (key: Key, reference: DomainAgentSessionLinkReference)?
+    ) {
+        guard oldKey != nil || newEntry != nil else { return }
+        parkedByKey.withLock { parked in
+            if let oldKey, oldKey != newEntry?.key {
+                parked.removeValue(forKey: oldKey)
+            }
+            if let newEntry {
+                parked[newEntry.key] = newEntry.reference
+            }
+        }
+    }
+
+    package func contains(
+        pair: AgentSessionOversightIntent,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64,
+        reference: DomainAgentSessionLinkReference
+    ) -> Bool {
+        parkedByKey.withLock {
+            $0[Key(pair: pair, token: token, assertionGeneration: generation)] == reference
+        }
+    }
+}
 
 // Restores durable oversight intents into live links after launch and window restore.
 //
@@ -22,7 +79,7 @@ import RepoPromptInstrumentation
 /// A protocol rather than closures so the whole pass algorithm can be exercised without an authority,
 /// a store, or a window — and so the coordinator can never reach past these five operations into
 /// authority state it has no business touching.
-@MainActor
+@AgentSessionActor
 package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
     var launchCoordinatorHost: (any AgentSessionOversightLaunchHost)? { get }
     /// Termination freeze. A frozen process makes no new missing classification and performs no
@@ -114,7 +171,7 @@ package extension AgentSessionOversightLaunchCoordinatorDelegate {
 ///
 /// Each automatic entry may reserve once, with one fresh allowance per exact captured window close.
 /// Other lifecycle revocation ends the entry permanently; no-reference waiting pairs are not rearmed.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionOversightLaunchCoordinator {
     private var restorePerfRecorder: any WorkspaceRestorePerfRecording
 
@@ -193,13 +250,64 @@ package final class AgentSessionOversightLaunchCoordinator {
         #endif
     }
 
+    @AgentSessionActor
+    private final class EntryTable {
+        private var storage: [AgentSessionOversightIntent: Entry] = [:]
+        private var activeParkedByPair: [AgentSessionOversightIntent: (key: AgentSessionOversightParkedReferenceIndex.Key, reference: DomainAgentSessionLinkReference)] = [:]
+        private let parkedReferences: AgentSessionOversightParkedReferenceIndex
+
+        init(parkedReferences: AgentSessionOversightParkedReferenceIndex) {
+            self.parkedReferences = parkedReferences
+            parkedReferences.replace([:])
+        }
+
+        var values: Dictionary<AgentSessionOversightIntent, Entry>.Values {
+            storage.values
+        }
+
+        subscript(_ pair: AgentSessionOversightIntent) -> Entry? {
+            get { storage[pair] }
+            set {
+                storage[pair] = newValue
+                syncParkedReference(for: pair, entry: newValue)
+            }
+        }
+
+        private func syncParkedReference(for pair: AgentSessionOversightIntent, entry: Entry?) {
+            let next: (key: AgentSessionOversightParkedReferenceIndex.Key, reference: DomainAgentSessionLinkReference)?
+            if let entry,
+               let parked = entry.parkedReference,
+               entry.closedReferences.contains(parked),
+               let token = entry.token
+            {
+                next = (
+                    key: .init(pair: pair, token: token, assertionGeneration: entry.assertionGeneration),
+                    reference: parked
+                )
+            } else {
+                next = nil
+            }
+            let previous = activeParkedByPair[pair]
+            if previous?.key == next?.key, previous?.reference == next?.reference {
+                return
+            }
+            if let next {
+                activeParkedByPair[pair] = next
+            } else {
+                activeParkedByPair.removeValue(forKey: pair)
+            }
+            parkedReferences.update(removing: previous?.key, setting: next)
+        }
+    }
+
     // MARK: State
 
     private weak var delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)?
-    private let deletionStatus: @MainActor (UUID) -> AgentSessionDeletionStatus
+    private let deletionStatus: @AgentSessionActor (UUID) -> AgentSessionDeletionStatus
+    package let parkedReferences: AgentSessionOversightParkedReferenceIndex
     /// Stable, serial pair order; extended only by exact close capture.
     private var launchPairOrder: [AgentSessionOversightIntent] = []
-    private var entries: [AgentSessionOversightIntent: Entry] = [:]
+    private let entries: EntryTable
 
     private var topology: AgentSessionOversightRestoreTopologyState = .pending
     private var automaticRestoreEnabled = false
@@ -216,12 +324,15 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     package init(
         delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)? = nil,
-        deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
-        restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
+        deletionStatus: @escaping @AgentSessionActor (UUID) -> AgentSessionDeletionStatus,
+        restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
+        parkedReferences: AgentSessionOversightParkedReferenceIndex = .init()
     ) {
         self.delegate = delegate
         self.deletionStatus = deletionStatus
         self.restorePerfRecorder = restorePerfRecorder
+        self.parkedReferences = parkedReferences
+        entries = EntryTable(parkedReferences: parkedReferences)
     }
 
     package func attach(delegate: any AgentSessionOversightLaunchCoordinatorDelegate) {
@@ -292,7 +403,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         guard !isFrozen else { return }
         isDirty = true
         guard drainTask == nil else { return }
-        drainTask = Task { @MainActor [weak self] in
+        drainTask = Task { @AgentSessionActor [weak self] in
             var work = DiscoveryWork()
             while let self, isDirty, !isFrozen {
                 isDirty = false
@@ -1467,7 +1578,7 @@ package final class AgentSessionOversightLaunchCoordinator {
               settled.state == entry.state, settled.closedReferences == entry.closedReferences,
               settled.parkedReference == nil
         else { return }
-        @MainActor func recordTerminalSettlement() {
+        @AgentSessionActor func recordTerminalSettlement() {
             settled.state = .terminal(reason)
             settled.token = nil
             settled.reference = nil

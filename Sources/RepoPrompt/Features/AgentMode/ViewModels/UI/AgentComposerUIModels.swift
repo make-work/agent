@@ -119,6 +119,7 @@ struct AgentComposerSessionSnapshot: Equatable {
     let isOwnedByCurrentViewModel: Bool
     let claudeEffortLevel: ClaudeCodeEffortLevel?
     let canQueueWhileRunning: Bool
+    var returnMustWait: Bool = false
     let queuedMessages: [AgentQueuedComposerMessageProps]
 }
 
@@ -342,6 +343,7 @@ struct AgentComposerProps: Equatable {
     var draftText: String?
     var draftReplacementSequence: UInt64 = 0
     var canQueueWhileRunning: Bool = false
+    var returnMustWait: Bool = false
     var hasSelectedWorkflow: Bool = false
     var queuedMessages: [AgentQueuedComposerMessageProps] = []
 

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -224,20 +225,17 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
     /// clear also bumped `rowContentRevision`, so the sidebar happened to update
     /// via a full row rebuild. Now the clear is presentation-only, so this proves
     /// the transition still reaches the sidebar through re-projection alone.
-    func testRunningTransitionClearingAttentionUpdatesSidebarWithoutRebuildingRows() {
+    func testRunningTransitionClearingAttentionUpdatesSidebarWithoutRebuildingRows() async {
         let viewModel = makeViewModel()
         let tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Session \($0)") }
         let store = viewModel.ui.sessionSidebar
         let backgroundTabID = id(2)
-        let session = AgentModeViewModel.TabSession(tabID: backgroundTabID)
 
         // Seed the observed run state so the first real transition is not swallowed.
-        session.runState = .idle
-        viewModel.observeSidebarRunStateTransition(for: session)
+        viewModel.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .idle)
 
         // A background completion raises an unseen-attention badge.
-        session.runState = .completed
-        viewModel.observeSidebarRunStateTransition(for: session)
+        viewModel.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .completed)
         XCTAssertEqual(store.attentionRunState(for: backgroundTabID), .completed)
 
         _ = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
@@ -247,8 +245,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         let rowContentRevisionBeforeClear = store.snapshot.rowContentRevision
 
         // Resuming the run supersedes the stale badge.
-        session.runState = .running
-        viewModel.observeSidebarRunStateTransition(for: session)
+        viewModel.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .running)
 
         XCTAssertNil(
             store.attentionRunState(for: backgroundTabID),
@@ -278,16 +275,20 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
-    func testBackgroundWaitingTransitionRefreshesCachedSearchFields() {
+    func testBackgroundWaitingTransitionRefreshesCachedSearchFields() async {
         let viewModel = makeViewModel()
         var tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Session \($0)") }
         let backgroundTabID = id(2)
         tabs[1].activeAgentSessionID = id(500)
-        let session = AgentModeViewModel.TabSession(tabID: backgroundTabID)
-        session.runState = .running
-        session.hasLoadedPersistedState = true
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: id(500), on: session))
-        viewModel.test_installLiveSession(session)
+        let session = await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: backgroundTabID)
+            session.runState = .running
+            session.hasLoadedPersistedState = true
+            return session
+        }
+        let binding = await viewModel.test_installPersistentSessionBinding(sessionID: id(500), on: session)
+        XCTAssertNotNil(binding)
+        await viewModel.test_installLiveSession(session)
 
         // Seed both transition observation and the content fingerprint while
         // the background session is running.
@@ -303,7 +304,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         // The tab remains active across this transition, so tabsWithActiveAgentRun
         // does not change. The transition observer must still refresh the row's
         // cached run-state search source.
-        session.runState = .waitingForApproval
+        await AgentSessionActor.run { session.runState = .waitingForApproval }
         viewModel.observeSidebarRunStateTransition(for: session)
 
         XCTAssertGreaterThan(
@@ -318,15 +319,19 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
     /// The row builder prefers the live session's worktree bindings, and the index-summary updates
     /// return early when the session has no owner-validated index entry. The live change must
     /// still refresh rows through the content fingerprint instead of waiting for a debounced save.
-    func testLiveWorktreeBindingChangeWithoutIndexEntryRefreshesRows() throws {
+    func testLiveWorktreeBindingChangeWithoutIndexEntryRefreshesRows() async throws {
         let viewModel = makeViewModel()
         var tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Session \($0)") }
         let tabID = id(2)
         tabs[1].activeAgentSessionID = id(600)
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: id(600), on: session))
-        viewModel.test_installLiveSession(session)
+        let session = await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: tabID)
+            session.hasLoadedPersistedState = true
+            return session
+        }
+        let binding = await viewModel.test_installPersistentSessionBinding(sessionID: id(600), on: session)
+        XCTAssertNotNil(binding)
+        await viewModel.test_installLiveSession(session)
         XCTAssertNil(viewModel.ownerValidatedSessionIndex[id(600)], "Precondition: no index entry carries the summary")
 
         viewModel.syncSidebarUIState(refresh: true, reason: .metadataUpdated, sidebarTabs: tabs)
@@ -334,13 +339,16 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertNil(before.filteredSessions.first { $0.tabID == tabID }?.worktree)
         let rowContentRevisionBefore = viewModel.ui.sessionSidebar.snapshot.rowContentRevision
 
-        session.worktreeBindings = [AgentSessionWorktreeBinding(
-            id: "bind_sidebar", repositoryID: "repo_sidebar", repoKey: "repo",
-            logicalRootPath: "/tmp/sidebar-repo", logicalRootName: "sidebar-repo",
-            worktreeID: "wt_sidebar", worktreeRootPath: "/tmp/sidebar-repo-wt", worktreeName: "sidebar-wt",
-            branch: "feature/sidebar", head: "abcdef", visualLabel: "sidebar", visualColorHex: "#3366FF",
-            boundAt: Date(timeIntervalSinceReferenceDate: 123), source: "test"
-        )]
+        await AgentSessionActor.run {
+            session.worktreeBindings = [AgentSessionWorktreeBinding(
+                id: "bind_sidebar", repositoryID: "repo_sidebar", repoKey: "repo",
+                logicalRootPath: "/tmp/sidebar-repo", logicalRootName: "sidebar-repo",
+                worktreeID: "wt_sidebar", worktreeRootPath: "/tmp/sidebar-repo-wt", worktreeName: "sidebar-wt",
+                branch: "feature/sidebar", head: "abcdef", visualLabel: "sidebar", visualColorHex: "#3366FF",
+                boundAt: Date(timeIntervalSinceReferenceDate: 123), source: "test"
+            )]
+        }
+        _ = viewModel.sessionDirectory.flushPendingBatch()
         viewModel.syncSidebarUIState(refresh: true, reason: .metadataUpdated, sidebarTabs: tabs)
 
         XCTAssertGreaterThan(
@@ -411,22 +419,32 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(result.effectiveVisibleSessionCount, paged.count)
     }
 
-    func testPinnedThreadAncestorsDoNotConsumeTheOrdinaryPageBudget() {
+    func testPinnedThreadAncestorsDoNotConsumeTheOrdinaryPageBudget() async {
         let viewModel = makeViewModel()
         let threadCount = AgentModeViewModel.sessionSidebarPageSize + 3
         var tabs: [ComposeTabState] = []
-        var sessions: [UUID: AgentModeViewModel.TabSession] = [:]
+        var sessionSnapshots: [UUID: AgentSidebarLiveSessionSnapshot] = [:]
         var bindings: [UUID: UUID] = [:]
         for thread in 0 ..< threadCount {
             for level in 0 ..< 3 {
                 let tabID = id(1000 + thread * 3 + level)
                 let sessionID = id(2000 + thread * 3 + level)
+                let parentSessionID = level == 0 ? nil : id(2000 + thread * 3 + level - 1)
                 tabs.append(ComposeTabState(id: tabID, name: "Thread \(thread) level \(level)", isPinned: level == 2))
-                let session = AgentModeViewModel.TabSession(tabID: tabID)
-                session.hasLoadedPersistedState = true
-                session.parentSessionID = level == 0 ? nil : id(2000 + thread * 3 + level - 1)
-                XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
-                sessions[tabID] = session
+                let session = await AgentSessionActor.run {
+                    let session = AgentModeViewModel.TabSession(tabID: tabID)
+                    session.hasLoadedPersistedState = true
+                    session.parentSessionID = parentSessionID
+                    return session
+                }
+                let installed = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+                XCTAssertNotNil(installed)
+                sessionSnapshots[tabID] = AgentSidebarLiveSessionSnapshot(
+                    tabID: tabID,
+                    activeAgentSessionID: sessionID,
+                    hasLoadedPersistedState: true,
+                    parentSessionID: parentSessionID
+                )
                 bindings[tabID] = sessionID
             }
         }
@@ -435,7 +453,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         }
         tabs.append(contentsOf: ordinary)
         let rows = AgentModeSidebarSessionBuilder(
-            allTabs: tabs, rowTabs: tabs, sessions: sessions, authoritativeSessionIDByTabID: bindings,
+            allTabs: tabs, rowTabs: tabs, sessionSnapshots: sessionSnapshots, authoritativeSessionIDByTabID: bindings,
             sessionIndex: [:], sessionListSortDates: [:], restoreBaseline: nil, mcpControlledTabIDs: []
         ).build()
         XCTAssertEqual(rows.filter(\.isPinned).map(\.depth), Array(repeating: 2, count: threadCount))
@@ -609,24 +627,19 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(AgentModeViewModel.sidebarDisplayOrder(result.pagedSessions, collapsedGroups: ["Team"]).map(\.tabID), [id(3), id(1)])
     }
 
-    func testPinnedSectionLeadsActiveAndPinnedTabs() {
+    func testPinnedSectionLeadsUnifiedSidebar() {
         let viewModel = makeViewModel()
         let tabs = [
             ComposeTabState(id: id(1), name: "Ordinary"),
             ComposeTabState(id: id(2), name: "Important", isPinned: true)
         ]
         let store = viewModel.ui.sessionSidebar
-        store.markRunStateAttention(tabID: id(1), state: .failed)
-        store.markRunStateAttention(tabID: id(2), state: .failed)
-        for tab in [AgentSidebarTab.active, .pinned] {
-            store.setSidebarTab(tab)
-            let rows = projection(viewModel, tabs: tabs, snapshot: store.snapshot).pagedSessions
-            let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
-                for: rows, collapsedGroups: [], now: tabs[0].lastModified
-            )
-            XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), tab == .active ? ["Pinned", "Today"] : ["Pinned"])
-            XCTAssertEqual(rendered.first?.session.tabID, id(2))
-        }
+        let rows = projection(viewModel, tabs: tabs, snapshot: store.snapshot).pagedSessions
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: rows, collapsedGroups: [], now: tabs[0].lastModified
+        )
+        XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Today"])
+        XCTAssertEqual(rendered.first?.session.tabID, id(2))
     }
 
     func testSelectionOrderFollowsGroupedVisibleRowsAndSkipsCollapsedGroups() {
@@ -736,15 +749,15 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
 /// process can render rows without delivering even a stationary control tap.
 @MainActor
 final class AgentSidebarRunningTapTests: XCTestCase {
-    func testFilterStripPreservesTopInsetAtEveryFontSize() {
+    func testSearchFieldPreservesTopInsetAtEveryFontSize() {
         for preset in FontScalePreset.allCases {
             let metrics = AgentSidebarMetrics(preset: preset)
             let host = NSHostingView(
-                rootView: AgentSidebarTabStrip(selection: .all, metrics: metrics, onSelect: { _ in })
+                rootView: AgentSidebarSearchField(text: .constant(""), placeholder: "Search sessions\u{2026}", metrics: metrics)
                     .padding(.top, metrics.topInset)
                     .frame(width: AgentSidebarSizing.minWidth(for: preset) - 2 * metrics.gutter)
             )
-            XCTAssertGreaterThanOrEqual(host.fittingSize.height, metrics.trackHeight + metrics.trackInset, "\(preset)")
+            XCTAssertGreaterThanOrEqual(host.fittingSize.height, metrics.searchHeight + metrics.topInset, "\(preset)")
         }
     }
 
@@ -1356,13 +1369,13 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
     func testBackgroundRunStateChangeReRendersOnlyThatRow() async throws {
         let fixture = try await makeFixture()
-        let session = fixture.vm.session(for: fixture.tabs[5].id)
-        session.runState = .idle
+        let session = await fixture.vm.session(for: fixture.tabs[5].id)
+        await AgentSessionActor.run { session.runState = .idle }
         fixture.vm.observeSidebarRunStateTransition(for: session)
         await render(fixture, currentTabID: fixture.tabs[0].id)
         renderedTitles = []
 
-        session.runState = .completed
+        await AgentSessionActor.run { session.runState = .completed }
         fixture.vm.observeSidebarRunStateTransition(for: session)
         await render(fixture, currentTabID: fixture.tabs[0].id)
 
@@ -1416,10 +1429,10 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             isPinned: true, sessionID: UUID(), parentSessionID: nil, depth: 0, isMCPControlled: false,
             hasThreadChildren: false
         )
-        let session = fixture.vm.session(for: tab.id)
-        session.hasLoadedPersistedState = false
+        let session = await fixture.vm.session(for: tab.id)
+        await AgentSessionActor.run { session.hasLoadedPersistedState = false }
         let loadingKey = try XCTUnwrap(actions.oversightFacts(for: unpreparedRow).preparationKey)
-        session.hasLoadedPersistedState = true
+        await AgentSessionActor.run { session.hasLoadedPersistedState = true }
         let loadedKey = try XCTUnwrap(actions.oversightFacts(for: unpreparedRow).preparationKey)
         XCTAssertFalse(loadingKey.hasLoadedPersistedState)
         XCTAssertTrue(loadedKey.hasLoadedPersistedState)
@@ -1534,7 +1547,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         AgentSidebarRowRenderProbe.onTitlebarToolbarBody = { toolbarBodies += 1 }
 
         fixture.state.promptManager.promptText = "unrelated draft text"
-        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        fixture.vm.setSessionSidebarSearchText("filter")
         await render(fixture, currentTabID: fixture.tabs[0].id)
         await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
         await render(fixture, currentTabID: fixture.tabs[1].id)
@@ -1548,11 +1561,9 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
     func testCollapseAllButtonFollowsItsOwnStateButNotUnrelatedPublishes() async throws {
         let fixture = try await makeFixture()
-        var renderedTabs: [AgentSidebarTab] = []
-        var renderedState: AgentModeViewModel.SidebarCollapseAllState?
-        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { tab, state in
-            renderedTabs.append(tab)
-            renderedState = state
+        var renderedStates: [AgentModeViewModel.SidebarCollapseAllState] = []
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { state in
+            renderedStates.append(state)
         }
         let host = NSHostingView(rootView: AgentSidebarCollapseAllControl(
             agentModeVM: fixture.vm, sidebarUI: fixture.vm.ui.sessionSidebar, promptManager: fixture.state.promptManager
@@ -1560,7 +1571,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         host.frame = NSRect(x: 0, y: 0, width: 60, height: 40)
         fixture.window.contentView = host
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(renderedTabs.last, fixture.vm.ui.sessionSidebar.snapshot.sidebarTab)
+        XCTAssertEqual(renderedStates.last, .unavailable)
 
         func settleButton() async {
             for _ in 0 ..< 3 {
@@ -1570,42 +1581,32 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             }
         }
         await settleButton()
-        renderedTabs = []
+        renderedStates = []
         fixture.state.promptManager.promptText = "unrelated draft text"
         await settleButton()
-        XCTAssertEqual(renderedTabs, [], "Typing must not redraw the collapse button")
+        XCTAssertEqual(renderedStates, [], "Typing must not redraw the collapse button")
 
-        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        let parentID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
+        let childSession = try XCTUnwrap(fixture.vm.sessions[fixture.tabs[1].id])
+        await AgentSessionActor.run {
+            childSession.parentSessionID = parentID
+        }
+        await fixture.vm.test_installLiveSession(childSession)
+        fixture.vm.ui.sessionSidebar.refresh()
         await settleButton()
-        XCTAssertEqual(renderedTabs.last, .overseers, "The button must follow the selected tab by itself")
-        XCTAssertEqual(renderedState, .unavailable, "Unlinked chats have no groups to fold")
-
-        // Links live outside both observed stores; the tab stays the same throughout.
-        let observerID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
-        let targetID = try XCTUnwrap(fixture.tabs[1].activeAgentSessionID)
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        let outcome = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetID.uuidString)
-        guard case .added = outcome else { return XCTFail("Real bridge grant failed: \(outcome)") }
-        await bridge.test_settleProjections()
-        await settleButton()
-        XCTAssertEqual(renderedState, .canCollapse, "The first link must enable the button")
+        XCTAssertEqual(renderedStates.last, .canCollapse, "A sub-agent thread must enable the button")
 
         let shownTabs = fixture.state.promptManager.currentComposeTabs
         fixture.state.promptManager.setCurrentComposeTabs([])
         await settleButton()
-        XCTAssertEqual(renderedState, .unavailable, "Without chats there is nothing to fold")
+        XCTAssertEqual(renderedStates.last, .unavailable, "Without chats there is nothing to fold")
         fixture.state.promptManager.setCurrentComposeTabs(shownTabs)
         await settleButton()
-        XCTAssertEqual(renderedState, .canCollapse, "The button must follow the open chats by itself")
+        XCTAssertEqual(renderedStates.last, .canCollapse, "The button must follow the open chats by itself")
 
-        let link = try XCTUnwrap(fixture.vm.monitorPillPropsByEndpoint.values.flatMap(\.outbound).first)
-        let stopped = await bridge.stopMonitorLink(
-            observerSessionID: observerID, targetSessionID: targetID, linkID: link.linkID, generation: link.generation
-        )
-        XCTAssertEqual(stopped, .stopped)
-        await bridge.test_settleProjections()
+        fixture.vm.collapseAllSidebarThreads(for: shownTabs, currentTabID: nil)
         await settleButton()
-        XCTAssertEqual(renderedState, .unavailable, "Removing the last link must disable the button")
+        XCTAssertEqual(renderedStates.last, .canExpand, "Collapsing all threads must flip the button to expand")
     }
 
     /// These notices don't follow their whole model, so each must still appear and clear by itself.
@@ -1634,13 +1635,17 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertEqual(recovery.fittingSize.height, 0)
         XCTAssertEqual(codeMaps.fittingSize.height, 0)
 
-        session.recordRestorationTerminal(.missingPayload)
+        await AgentSessionActor.run {
+            session.recordRestorationTerminal(.missingPayload)
+        }
         server.presentCodeStructureSettlementLimitNotice(generation: 1)
         await settle()
         XCTAssertGreaterThan(recovery.fittingSize.height, 0, "A chat that couldn't be restored must say so")
         XCTAssertGreaterThan(codeMaps.fittingSize.height, 0, "Unavailable tools must be reported")
 
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        }
         server.clearCodeStructureSettlementLimitNotice(generation: 1)
         await settle()
         XCTAssertEqual(recovery.fittingSize.height, 0, "A restored chat must drop the notice")
@@ -1758,13 +1763,20 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         vm.test_setCurrentTabIDOverride(tabs[0].id)
         _ = await vm.ensureSessionReady(tabID: tabs[0].id)
         for tab in tabs {
-            let session = vm.session(for: tab.id)
-            _ = vm.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session, updateWorkspaceMetadata: true)
-            session.hasLoadedPersistedState = true
-            // Each pinned row is an existing restored conversation, as in the hosted menu fixture.
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.items = [AgentChatItem(kind: .user, text: "Pinned fixture message")]
+            let session = await vm.session(for: tab.id)
+            _ = await vm.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session, updateWorkspaceMetadata: true)
+            await AgentSessionActor.run {
+                session.hasLoadedPersistedState = true
+                // Each pinned row is an existing restored conversation, as in the hosted menu fixture.
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.items = [AgentChatItem(kind: .user, text: "Pinned fixture message")]
+            }
         }
+        let runtimeHost = vm.runtimeHost
+        let refreshedSnapshots = await AgentSessionActor.run {
+            runtimeHost.w25_refreshAllSnapshotCaches()
+        }
+        vm.w25_applyAllTabSessionSnapshots(refreshedSnapshots)
         WindowStatesManager.shared.registerWindowState(state)
         addTeardownBlock {
             await MainActor.run {
@@ -1827,13 +1839,18 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
                 sessionListCacheReady: fixture.vm.ownerValidatedSessionListCacheReady
             )
         }
-        func flushPendingSaves() async -> Bool {
-            let pending = fixture.tabs.filter { fixture.vm.sessions[$0.id]?.saveDebounceTask != nil }
-            for tab in pending {
-                await fixture.vm.persistenceRuntime.flushSave(for: tab.id)
-                fixture.vm.sessions[tab.id]?.saveDebounceTask = nil
+        @AgentSessionActor
+        func flushPendingSavesOnSessionActor(vm: AgentModeViewModel, tabIDs: [UUID]) async -> Bool {
+            let pending = tabIDs.filter { vm.test_session(for: $0)?.saveDebounceTask != nil }
+            for tabID in pending {
+                await vm.test_persistence.flushSave(for: tabID)
+                vm.test_session(for: tabID)?.saveDebounceTask = nil
             }
             return !pending.isEmpty
+        }
+        func flushPendingSaves() async -> Bool {
+            let tabIDs = fixture.tabs.map(\.id)
+            return await flushPendingSavesOnSessionActor(vm: fixture.vm, tabIDs: tabIDs)
         }
         var previous: SettleSignature?
         for _ in 0 ..< 300 {
@@ -1857,13 +1874,21 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         let candidate = fixture.vm.agentSessionLinkCandidate(
             tabID: probe.id, sessionID: probeSessionID, tabName: probe.name, isWindowClosing: false
         )
-        let session = fixture.vm.session(for: probe.id)
+        let session = await fixture.vm.session(for: probe.id)
+        let probeState = await AgentSessionActor.run {
+            (
+                loaded: session.hasLoadedPersistedState,
+                hasLoadTask: session.persistedLoadTask != nil,
+                inTransition: session.bindingTransitionInProgress,
+                activeMatches: session.activeAgentSessionID == probeSessionID
+            )
+        }
         XCTFail("""
         Fixture never settled: \((previous?.rows ?? []).count { $0 == "pending" }) rows pending; \
         probe endpoint=\(endpoint != nil) candidate=\(candidate != nil) \
         failure=\(String(describing: candidate.flatMap { AgentSessionLinkEndpointEligibility.targetResolveFailure(for: $0) })) \
-        loaded=\(session.hasLoadedPersistedState) loadTask=\(session.persistedLoadTask != nil) \
-        transition=\(session.bindingTransitionInProgress) active=\(String(describing: session.activeAgentSessionID == probeSessionID))
+        loaded=\(probeState.loaded) loadTask=\(probeState.hasLoadTask) \
+        transition=\(probeState.inTransition) active=\(String(describing: probeState.activeMatches))
         """)
     }
 

@@ -144,6 +144,7 @@ scratch	Sources/RepoPromptFileSystem/FileSystemService+PathUtilities.swift	1	rel
 scratch	Sources/RepoPromptFileSystem/WorkspaceRootNamespaceManifestStore.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-namespace-manifests
 scratch	Sources/RepoPromptSettingsCore/GlobalSettingsFileStore.swift	1	.appendingPathComponent(	RepoPromptCE-unit-settings-
 scratch	Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift	1	UserDefaults(suiteName:	RepoPromptCE.unit-settings.
+scratch	Sources/RepoPromptShared/AppProfileLocations.swift	1	.appendingPathComponent(	RepoPrompt-DomainRuntime-XCTest-
 scratch	Sources/RepoPromptVCS/GitRawOutputSpool.swift	1	.appendingPathComponent(	repoprompt-git-raw-spool-
 scratch	Sources/RepoPromptVCS/GitService+DiffsAndBranches.swift	1	.appendingPathComponent(	RepoPrompt-GitUntrackedDiff-
 scratch	Sources/RepoPromptWorkspaceContext/Git/GitPrefixControlEvidenceManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-prefix-controls

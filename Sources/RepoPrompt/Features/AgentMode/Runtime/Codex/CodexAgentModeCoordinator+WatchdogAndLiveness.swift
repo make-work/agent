@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,7 +14,7 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     func logCodex(_ message: @autoclosure () -> String) {
         CodexNativeSessionController.logCodexDebug(message())
@@ -287,7 +288,10 @@ extension CodexAgentModeCoordinator {
     }
 
     func isCodexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
-        codexHookApprovalSettings.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+        if let store = codexHookApprovalSettings as? GlobalSettingsStore {
+            return store.sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+        }
+        return codexHookApprovalSettings.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
     }
 
     func isCodexHookApprovalStrictModeEnabled(for session: AgentTabSession) -> Bool {

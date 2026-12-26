@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -78,10 +79,10 @@ final class CodexHookReviewCardStateTests: XCTestCase {
     }
 }
 
+@AgentSessionActor
 final class CodexHookReviewRuntimeTests: XCTestCase {
     /// Characterize the shared admission helpers through this pilot's real hook-command fixture.
-    @MainActor
-    func testAdmissionKeepsResolutionOwnershipAndCommandRefusalsDistinct() throws {
+    func testAdmissionKeepsResolutionOwnershipAndCommandRefusalsDistinct() async throws {
         let fixture = try Fixture(strict: true)
         defer { fixture.cleanup() }
         let foreign = fixture.store.makeScope()
@@ -123,8 +124,7 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testBindingTransitionIsAResolutionFailureNotACommandRefusal() throws {
+    func testBindingTransitionIsAResolutionFailureNotACommandRefusal() async throws {
         let fixture = try Fixture(strict: true)
         defer { fixture.cleanup() }
         let generation = fixture.session.beginPersistentBindingTransition()
@@ -143,8 +143,7 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testCleanupPredicateDistinguishesDetachmentFromSameObjectReacquisition() throws {
+    func testCleanupPredicateDistinguishesDetachmentFromSameObjectReacquisition() async throws {
         let fixture = try Fixture(strict: true)
         defer { fixture.cleanup() }
         let command = fixture.command
@@ -164,8 +163,7 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         XCTAssertEqual(successor.rejection, .staleWriter)
     }
 
-    @MainActor
-    func testCommandRejectionRetainsCreationRequirement() throws {
+    func testCommandRejectionRetainsCreationRequirement() async throws {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
         let workspaceID = UUID()
@@ -190,7 +188,6 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         XCTAssertThrowsError(try command.requireCurrent())
     }
 
-    @MainActor
     func testExactGateConsentAndDuplicateResponse() async throws {
         for strict in [false, true] {
             let fixture = try Fixture(strict: strict)
@@ -239,7 +236,6 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
     func testTrustCompletionCannotPublishToLostWriterOrSuccessorGate() async throws {
         for drift in ["detached", "reacquired", "rebound", "newRun", "newGate", "conflicting"] {
             let fixture = try Fixture(strict: true)
@@ -335,7 +331,6 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
     func testInitialDiscoveryAndStaleAdmissionHaveNoSuccessorPublication() async throws {
         let fixture = try Fixture(strict: true)
         let entered = expectation(description: "discovery entered")
@@ -364,7 +359,6 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         fixture.cleanup()
     }
 
-    @MainActor
     func testCoalescedGateWaitsForDispatchAndStopJoinsAdmittedTrust() async throws {
         for stop in [false, true] {
             let fixture = try Fixture(strict: true)
@@ -429,7 +423,6 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
     func testDiscoveryRetryAndInventoryDriftRemainBoundToOriginalGate() async throws {
         for retry in [false, true] {
             let fixture = try Fixture(strict: true)
@@ -480,7 +473,7 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Fixture {
         let store = AgentSessionRuntimeStore()
         let scope: AgentSessionRuntimeStore.Scope
@@ -563,15 +556,15 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
     }
 
     private final class Controller: CodexSessionControllerPassiveStubDefaults {
-        let list: @MainActor () async throws -> CodexHookInventory
-        let trust: @MainActor ([CodexHookTrustCandidate], String) async throws -> CodexHookInventory
+        let list: @AgentSessionActor () async throws -> CodexHookInventory
+        let trust: @AgentSessionActor ([CodexHookTrustCandidate], String) async throws -> CodexHookInventory
         var events: AsyncStream<CodexNativeSessionController.Event> {
             AsyncStream { $0.finish() }
         }
 
         init(
-            list: @escaping @MainActor () async throws -> CodexHookInventory,
-            trust: @escaping @MainActor ([CodexHookTrustCandidate], String) async throws -> CodexHookInventory
+            list: @escaping @AgentSessionActor () async throws -> CodexHookInventory,
+            trust: @escaping @AgentSessionActor ([CodexHookTrustCandidate], String) async throws -> CodexHookInventory
         ) {
             self.list = list
             self.trust = trust

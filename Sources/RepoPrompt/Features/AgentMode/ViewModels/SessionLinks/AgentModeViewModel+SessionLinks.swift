@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 import MCP
-import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -30,6 +30,11 @@ struct AgentSessionLinkLocationProjection: Equatable {
     let label: String
 }
 
+typealias W25TeardownMCPControlHandler = @AgentSessionActor (AgentTabSession, Bool) async -> Void
+typealias W25CreationCheck = @AgentSessionActor (AgentSessionCreationHandle) -> Bool
+typealias W25CreationRequirement = @AgentSessionActor (AgentSessionCreationHandle) throws -> Void
+typealias W25CommandAdmitter = @AgentSessionActor (UUID, AgentSessionRuntimeStore.CommandRequirement) throws -> AgentSessionRuntimeStore.Command?
+
 // MARK: - Candidates, snapshots, and observation
 
 extension AgentModeViewModel {
@@ -56,7 +61,7 @@ extension AgentModeViewModel {
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard endpoint.windowID == windowID,
+        guard endpoint.windowID == runtimeHost.route.identity.routeID,
               let candidate = agentSessionLinkCandidate(
                   workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
                   sessionID: endpoint.sessionID, isWindowClosing: false,
@@ -91,12 +96,121 @@ extension AgentModeViewModel {
     ) -> AgentSessionLinkEndpointCandidate? {
         guard let identity = agentSessionLinkModelIdentity(
             workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
-        ), let session = sessions[tabID],
-        let name = tabName ?? workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)?.name else { return nil }
-        return agentSessionLinkCandidate(
-            session: session, identity: identity, tabName: name,
-            providerDisplayName: session.selectedAgent.displayName,
-            isWindowClosing: isWindowClosing, includeLocation: includeLocation
+        ), let name = tabName ?? workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)?.name
+        else { return nil }
+        return agentSessionLinkCandidateFromSnapshot(
+            tabID: tabID,
+            identity: identity,
+            tabName: name,
+            isWindowClosing: isWindowClosing,
+            includeLocation: includeLocation
+        )
+    }
+
+    func w25_liveTabSnapshot(for tabID: UUID, session: TabSession? = nil) -> W25TabSessionSnapshot? {
+        runtimeHost.w25_liveTabSnapshot(
+            for: tabID,
+            fallback: w25_tabSessionSnapshotsByTabID[tabID],
+            explicitSession: session ?? w25_cachedSessionsByTabID[tabID]
+        )
+    }
+
+    private func overlayLiveAutoWakePolicy(
+        _ props: AgentMonitorPillProps,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        tabID: UUID
+    ) -> AgentMonitorPillProps {
+        guard let session = w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID),
+              let mirror = session.liveProjectionMirror(),
+              mirror.activeAgentSessionID == endpoint.sessionID
+        else { return props }
+        var overlaid = props
+        overlaid.autoWakeOnUpdatesEnabled = mirror.autoWakeOnUpdates
+        overlaid.autoWakeTargetSessionIDs = mirror.autoWakeTargetSessionIDs
+        overlaid.routineWakeIntervalEnabled = mirror.routineWakeIntervalEnabled
+        overlaid.routineWakeIntervalSeconds = mirror.routineWakeIntervalSeconds
+        overlaid.periodicIdleWakeEnabled = mirror.periodicIdleWakeEnabled
+        overlaid.periodicIdleWakeIntervalSeconds = mirror.periodicIdleWakeIntervalSeconds
+        guard !props.outbound.isEmpty else { return overlaid }
+        let now = mirror.snoozeClock.now()
+        let wallNow = mirror.snoozeClock.wallNow()
+        let outbound = props.outbound.map { row in
+            let reference = DomainAgentSessionLinkReference(linkID: row.linkID, generation: row.generation)
+            let key = AgentSessionLinkAutoWakeSnoozeKey(observerEndpoint: endpoint, reference: reference)
+            let snoozeState: AgentMonitorAutoWakeSnoozeState? = {
+                guard let record = mirror.autoWakeSnoozes[key],
+                      let projection = AgentSessionLinkAutoWakeSnoozeProjection.make(
+                          record: record,
+                          now: now,
+                          wallNow: wallNow
+                      )
+                else { return nil }
+                return AgentMonitorAutoWakeSnoozeState(
+                    expiresAt: Date(timeIntervalSince1970: projection.expiresAt.timeIntervalSince1970.rounded()),
+                    origin: projection.origin
+                )
+            }()
+            return row.withAutoWakeState(
+                snooze: snoozeState,
+                isEffectivelySelected: mirror.isLaneEffectivelySelected(targetSessionID: row.targetSessionID)
+            )
+        }
+        guard outbound != props.outbound else { return overlaid }
+        var rebuilt = AgentMonitorPillProps(
+            sessionID: overlaid.sessionID,
+            endpoint: overlaid.endpoint,
+            outbound: outbound,
+            inbound: overlaid.inbound,
+            recentNotices: overlaid.recentNotices,
+            canAddReason: overlaid.canAddReason,
+            autoWakeOnUpdatesEnabled: overlaid.autoWakeOnUpdatesEnabled,
+            autoWakeTargetSessionIDs: overlaid.autoWakeTargetSessionIDs,
+            autoWakeUnavailableReason: overlaid.autoWakeUnavailableReason,
+            routineWakeIntervalEnabled: overlaid.routineWakeIntervalEnabled,
+            routineWakeIntervalSeconds: overlaid.routineWakeIntervalSeconds,
+            periodicIdleWakeEnabled: overlaid.periodicIdleWakeEnabled,
+            periodicIdleWakeIntervalSeconds: overlaid.periodicIdleWakeIntervalSeconds,
+            pendingUpdates: overlaid.pendingUpdates,
+            overseerBootstrapState: overlaid.overseerBootstrapState,
+            persistence: overlaid.persistence
+        )
+        rebuilt.readOnlyAutoApprovalEnabled = overlaid.readOnlyAutoApprovalEnabled
+        rebuilt.selfDisplayName = overlaid.selfDisplayName
+        rebuilt.messagesPeers = overlaid.messagesPeers
+        return rebuilt
+    }
+
+    private func agentSessionLinkCandidateFromSnapshot(
+        tabID: UUID,
+        identity: AgentSessionLifecycleAuthority.Identity,
+        tabName: String,
+        isWindowClosing: Bool,
+        includeLocation: Bool
+    ) -> AgentSessionLinkEndpointCandidate? {
+        guard let snapshot = w25_liveTabSnapshot(for: tabID),
+              let sessionID = identity.sessionID
+        else { return nil }
+        let locationLabel: String? = if includeLocation {
+            snapshot.oversightLocationLabel ?? AgentMonitorLocationLabelFormatter.label(
+                worktreeLabel: primaryExecutionWorktreeIndicator(forTabID: tabID)?.label,
+                workspaceName: workspaceManager?.workspace(withID: identity.workspaceID)?.name
+            )
+        } else {
+            nil
+        }
+        return AgentSessionLinkEndpointCandidate(
+            windowID: runtimeHost.route.identity.routeID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
+            persistentBindingGeneration: identity.persistentBindingGeneration,
+            bindingTransitionGeneration: identity.bindingTransitionGeneration,
+            isTopLevel: snapshot.parentSessionID == nil, hasLoadedPersistedState: snapshot.hasLoadedPersistedState,
+            bindingTransitionInProgress: snapshot.bindingTransitionInProgress,
+            isClosing: isWindowClosing || AgentSessionDeletionRegistry.isPermanentlyDeletedSnapshot(sessionID: sessionID),
+            isMCPControlled: snapshot.isMCPControlled, isMCPOriginated: snapshot.isMCPOriginated,
+            roleAllowsOutboundMonitoring: snapshot.roleAllowsOutboundMonitoring,
+            displayName: tabName, providerDisplayName: snapshot.selectedAgent.displayName,
+            locationLabel: locationLabel, restorationReadiness: snapshot.restorationReadiness,
+            isDeletionInProgress: AgentSessionDeletionRegistry.isDeletionInProgressSnapshot(sessionID: sessionID),
+            parentSessionID: snapshot.parentSessionID, createdByOverseerSessionID: snapshot.createdByOverseerSessionID
         )
     }
 
@@ -183,7 +297,7 @@ extension AgentModeViewModel {
         #endif
         // Settling the current level is one of the barriers automatic restoration waits on, so it has
         // to wake reconciliation. The event carries nothing; the coordinator rereads every level.
-        AgentSessionLinkCandidateReadinessSignal.didChange()
+        Task { await AgentSessionRuntimeHost.w25SignalCandidateReadinessChangedSync() }
     }
 
     var agentSessionLinkDiscoveryState: AgentSessionLinkDiscoveryState {
@@ -236,18 +350,17 @@ extension AgentModeViewModel {
             && discovery.epoch.workspaceID == descriptor.workspaceID
         {
             let tabID = descriptor.tabID
-            if let existing = sessions[tabID],
-               existing.hasLoadedPersistedState || existing.persistedLoadTask != nil
-            {
+            if sidebarLiveSessionSnapshot(for: tabID)?.hasLoadedPersistedState == true {
                 continue
             }
-            Task { @MainActor [weak self] in
+            let host = runtimeHost
+            Task { [weak self] in
+                guard let self, await host.w25NeedsPersistedHydration(tabID: tabID) else { return }
                 #if DEBUG
-                    await self?.test_beforeRestorationHydrationAdmission?()
-                    defer { self?.test_restorationHydrationTaskDidFinish?() }
+                    await test_beforeRestorationHydrationAdmission?()
+                    defer { test_restorationHydrationTaskDidFinish?() }
                 #endif
-                guard let self,
-                      agentSessionLinkDiscoveryState == discovery,
+                guard agentSessionLinkDiscoveryState == discovery,
                       agentSessionLinkComposeTabDescriptors().contains(descriptor)
                 else { return }
                 _ = await ensureSessionReady(tabID: tabID)
@@ -262,16 +375,17 @@ extension AgentModeViewModel {
         isWindowClosing: Bool,
         includeLocation: Bool = true
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard let session = sessions[tabID],
-              let identity = agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID),
+        guard let identity = agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID),
               identity.sessionID == sessionID
         else {
             return nil
         }
-        return agentSessionLinkCandidate(
-            session: session, identity: identity, tabName: tabName,
-            providerDisplayName: session.selectedAgent.displayName,
-            isWindowClosing: isWindowClosing, includeLocation: includeLocation
+        return agentSessionLinkCandidateFromSnapshot(
+            tabID: tabID,
+            identity: identity,
+            tabName: tabName,
+            isWindowClosing: isWindowClosing,
+            includeLocation: includeLocation
         )
     }
 
@@ -282,42 +396,19 @@ extension AgentModeViewModel {
         providerDisplayName: String,
         isWindowClosing: Bool,
         includeLocation: Bool
-    ) -> AgentSessionLinkEndpointCandidate? {
-        guard let sessionID = identity.sessionID else { return nil }
-        return AgentSessionLinkEndpointCandidate(
+    ) async -> AgentSessionLinkEndpointCandidate? {
+        let fallbackWorktree = primaryExecutionWorktreeIndicator(forTabID: identity.tabID)?.label
+        let fallbackWorkspace = workspaceManager?.workspace(withID: identity.workspaceID)?.name
+        return await runtimeHost.w25SessionLinkCandidateSync(
+            session: session,
             windowID: windowID,
-            workspaceID: identity.workspaceID,
-            tabID: identity.tabID,
-            sessionID: sessionID,
-            persistentBindingGeneration: identity.persistentBindingGeneration,
-            bindingTransitionGeneration: identity.bindingTransitionGeneration,
-            isTopLevel: session.parentSessionID == nil,
-            hasLoadedPersistedState: session.hasLoadedPersistedState,
-            bindingTransitionInProgress: session.bindingTransitionInProgress,
-            // Only a *committed* deletion is closing. The view-model teardown that finally removes
-            // this candidate runs several awaits after the file is gone, so the tombstone has to keep
-            // standing in for it — but an attempt that is merely running travels as
-            // `isDeletionInProgress` instead, because it can still fail and `isClosing` is permanent.
-            isClosing: isWindowClosing
-                || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
-            isMCPControlled: session.mcpControlContext != nil,
-            isMCPOriginated: session.isMCPOriginated,
-            roleAllowsOutboundMonitoring: AgentSessionLinkToolPolicy.allowsOutboundMonitoring(
-                taskLabelKind: session.mcpControlContext?.taskLabelKind
-            ),
-            displayName: tabName,
+            identity: identity,
+            tabName: tabName,
             providerDisplayName: providerDisplayName,
-            // The independent writer owns this label when present; the legacy window adapter
-            // supplies it otherwise. UI only; never enters an agent-facing payload.
-            locationLabel: includeLocation ? oversightLocationLabel(for: session, workspaceID: identity.workspaceID) : nil,
-            // Qualified here, in the endpoint's own window, against the binding state read in this
-            // same MainActor pass. A proof left over from a superseded binding degrades to pending
-            // rather than travelling on the candidate as authoritative.
-            restorationReadiness: session.qualifiedRestorationReadiness,
-            isDeletionInProgress: AgentSessionDeletionRegistry.shared
-                .isDeletionInProgress(sessionID: sessionID),
-            parentSessionID: session.parentSessionID,
-            createdByOverseerSessionID: session.createdByOverseerSessionID
+            isWindowClosing: isWindowClosing,
+            includeLocation: includeLocation,
+            fallbackWorktreeLabel: { _ in fallbackWorktree },
+            fallbackWorkspaceName: { _ in fallbackWorkspace }
         )
     }
 
@@ -327,16 +418,14 @@ extension AgentModeViewModel {
     /// answers "would any Oversee row render differently?" rather than "did some worktree field
     /// change?". A color, icon, or head-only edit therefore compares equal and repaints nothing.
     func agentSessionLinkLocationProjection(forTabID tabID: UUID) -> AgentSessionLinkLocationProjection? {
-        guard let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
-              let session = sessions[tabID] else { return nil }
-        return AgentSessionLinkLocationProjection(endpoint: endpoint, label: oversightLocationLabel(for: session, workspaceID: endpoint.workspaceID))
-    }
-
-    private func oversightLocationLabel(for session: TabSession, workspaceID: UUID) -> String {
-        linkExecutionRuntime.canonicalOversightLocationLabel(for: session) ?? AgentMonitorLocationLabelFormatter.label(
-            worktreeLabel: primaryExecutionWorktreeIndicator(forTabID: session.tabID)?.label,
-            workspaceName: workspaceManager?.workspace(withID: workspaceID)?.name
+        guard let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+              let endpoint = snapshot.observerEndpoint
+        else { return nil }
+        let label = snapshot.oversightLocationLabel ?? AgentMonitorLocationLabelFormatter.label(
+            worktreeLabel: primaryExecutionWorktreeIndicator(forTabID: tabID)?.label,
+            workspaceName: workspaceManager?.workspace(withID: endpoint.workspaceID)?.name
         )
+        return AgentSessionLinkLocationProjection(endpoint: endpoint, label: label)
     }
 
     /// Repaints the observers of one tab when its effective location label actually changed.
@@ -356,9 +445,8 @@ extension AgentModeViewModel {
         else {
             return
         }
-        AgentSessionLinkLocationInvalidationSink.locationChanged(
-            forExactTargetEndpoints: [current.endpoint]
-        )
+        let endpoint = current.endpoint
+        Task { await AgentSessionRuntimeHost.w25NotifyLocationChangedSync(endpoint: endpoint) }
     }
 
     /// Sanitized status projection for one live endpoint.
@@ -368,35 +456,15 @@ extension AgentModeViewModel {
     /// normalizes and byte-caps every textual field it accepts.
     func agentSessionLinkObservationSnapshot(
         for candidate: AgentSessionLinkEndpointCandidate
-    ) -> DomainAgentSessionObservationSnapshot {
-        guard let session = sessions[candidate.tabID] else {
-            return DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: DomainAgentSessionLaneBoard(
-                    runOutcome: .none,
-                    failureReason: nil,
-                    sendBlockers: [SendBlocker.sessionUnavailable.rawValue],
-                    subagentRunning: 0,
-                    subagentFinished: 0
-                ),
-                idleForSend: false,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: nil,
-                visibleRowCount: 0,
-                lastActivityAt: Date()
-            )
-        }
+    ) async -> DomainAgentSessionObservationSnapshot {
         let counts = agentSessionLinkCensusWorkspaceID == candidate.workspaceID
             ? agentSessionLinkSubagentCensus.counts(for: candidate.sessionID)
             : nil
-        return Self.observationSnapshot(
-            for: session,
-            candidate: candidate,
+        let children = counts == nil ? [] : agentSessionLinkSubagentCensus.childrenByParent[candidate.sessionID] ?? []
+        return await runtimeHost.w25ObservationSnapshotSync(
+            for: candidate,
             subagentCounts: counts.map { (running: $0.running, finished: $0.finished) },
-            children: counts == nil ? [] : agentSessionLinkSubagentCensus.childrenByParent[candidate.sessionID] ?? []
+            children: children
         )
     }
 
@@ -430,45 +498,47 @@ extension AgentModeViewModel {
     }
 
     func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
-        // Independent production hosts share the workspace partition installed by WindowStatesManager.
-        guard !runtimeHost.isCanonicalIndependentHost else { return }
         guard let workspaceManager, let workspace = workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
             agentSessionLinkCensusWorkspaceID = nil
             agentSessionLinkChildRunSubscriptions.removeAll()
+            Task { [runtimeHost] in await runtimeHost.w25ClearSubagentCensusSubscriptions() }
             return
         }
         let activeWorkspaceID = workspace.id
-        let live = runtimeSessionStore.store.censusSessions(workspaceID: activeWorkspaceID) { session in
-            // Runtime-only bindings can lack a carrier or have conflicting claims. Only the former are local.
-            sessions[session.tabID] === session && workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: [session.tabID]).isEmpty
-        }
-        if reconcileLiveObservers {
-            agentSessionLinkChildRunSubscriptions.removeAll()
-            for session in live {
-                agentSessionLinkChildRunSubscriptions[session.tabID] = session.runStateDidChangeSignal
-                    .sink { [weak self] _ in
-                        Task { @MainActor [weak self] in
-                            self?.rebuildAgentSessionLinkSubagentCensus()
-                        }
-                    }
-            }
-        }
-
-        let updated = AgentSessionLinkSubagentCensus(
-            metadata: agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID ? agentSessionLinkPersistedSubagentMeta : [],
-            entries: ownerValidatedSessionIndex,
-            sessions: live,
-            tabs: .init(workspace.composeTabs.map {
+        let tabs = AgentSessionLinkSubagentCensus.TabMembership(
+            workspace.composeTabs.map {
                 .init(tabID: $0.id, location: .composed, activeAgentSessionID: $0.activeAgentSessionID, isPinned: $0.isPinned)
             } + workspace.stashedTabs.map {
                 .init(tabID: $0.tab.id, location: .stashed, activeAgentSessionID: $0.tab.activeAgentSessionID, isPinned: $0.tab.isPinned)
-            })
+            }
         )
-        let changedParents = updated.changedParents(comparedTo: agentSessionLinkSubagentCensus)
-        agentSessionLinkSubagentCensus = updated
-        agentSessionLinkCensusWorkspaceID = activeWorkspaceID
-        if !changedParents.isEmpty {
-            agentSessionLinkSubagentCensusChanged.send(changedParents)
+        let persistedMeta = agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID ? agentSessionLinkPersistedSubagentMeta : []
+        let indexEntries = ownerValidatedSessionIndex
+        let candidateTabIDs = Set(w25_tabSessionSnapshotsByTabID.keys)
+        let carrierTabIDs: Set<UUID> = candidateTabIDs.isEmpty
+            ? []
+            : Set(workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: candidateTabIDs).map(\.tab.id))
+        Task { [weak self, runtimeHost] in
+            guard let updated = await runtimeHost.w25RebuildSubagentCensusSync(
+                activeWorkspaceID: activeWorkspaceID,
+                persistedMeta: persistedMeta,
+                ownerValidatedSessionIndex: indexEntries,
+                tabs: tabs,
+                reconcileLiveObservers: reconcileLiveObservers,
+                carrierTabIDs: carrierTabIDs,
+                onRunStateChanged: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.rebuildAgentSessionLinkSubagentCensus()
+                    }
+                }
+            ) else { return }
+            guard let self, self.workspaceManager?.activeWorkspace?.id == activeWorkspaceID else { return }
+            let changedParents = updated.changedParents(comparedTo: agentSessionLinkSubagentCensus)
+            agentSessionLinkSubagentCensus = updated
+            agentSessionLinkCensusWorkspaceID = activeWorkspaceID
+            if !changedParents.isEmpty {
+                agentSessionLinkSubagentCensusChanged.send(changedParents)
+            }
         }
     }
 
@@ -481,39 +551,49 @@ extension AgentModeViewModel {
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Bool {
-        guard let session = sessions[candidate.tabID],
-              session.activeAgentSessionID == candidate.sessionID
-        else {
-            return false
-        }
-        return session.oversight.autoWakeOnUpdates
+        guard let snapshot = w25_tabSessionSnapshotsByTabID[candidate.tabID],
+              snapshot.activeAgentSessionID == candidate.sessionID
+        else { return false }
+        return snapshot.autoWakeOnUpdates
     }
 
     func agentSessionLinkAutoWakeTargetSessionIDs(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Set<UUID> {
-        guard let session = sessions[candidate.tabID],
-              session.activeAgentSessionID == candidate.sessionID
+        guard let snapshot = w25_liveTabSnapshot(for: candidate.tabID),
+              snapshot.activeAgentSessionID == candidate.sessionID
         else { return [] }
-        return session.oversight.autoWakeTargetSessionIDs
+        return snapshot.autoWakeTargetSessionIDs
     }
 
     @discardableResult
     func agentSessionLinkSetAutoWakeOnUpdatesEnabled(
         _ enabled: Bool,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        _ = persistenceRuntime
-        return linkExecutionRuntime.setWakePolicy(.automaticUpdates(enabled), for: endpoint)
+    ) async -> Bool {
+        let changed = await runtimeHost.w25SetWakePolicySync(.automaticUpdates(enabled), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     @discardableResult
     func agentSessionLinkSetAutoWakeTargetSessionIDs(
         _ targetSessionIDs: Set<UUID>,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        _ = persistenceRuntime
-        return linkExecutionRuntime.setWakePolicy(.selectedTargets(targetSessionIDs), for: endpoint)
+    ) async -> Bool {
+        let changed = await runtimeHost.w25SetWakePolicySync(.selectedTargets(targetSessionIDs), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     @discardableResult
@@ -521,24 +601,41 @@ extension AgentModeViewModel {
         enabled: Bool,
         seconds: Int,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        _ = persistenceRuntime
-        return linkExecutionRuntime.setWakePolicy(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
+    ) async -> Bool {
+        let changed = await runtimeHost.w25SetWakePolicySync(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     @discardableResult
     func agentSessionLinkSetPeriodicIdleWake(
         _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        _ = persistenceRuntime
-        return linkExecutionRuntime.setWakePolicy(.periodicIdle(change), for: endpoint)
+    ) async -> Bool {
+        let changed = await runtimeHost.w25SetWakePolicySync(.periodicIdle(change), for: endpoint)
+        if changed {
+            if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: endpoint.tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
+            syncStatusPillsUIStateIfMonitorStale()
+        }
+        return changed
     }
 
     func agentSessionLinkWakePolicyDidChange(_ session: AgentTabSession) {
-        guard sessions[session.tabID] === session, let id = session.activeAgentSessionID else { return }
-        if var entry = ownerValidatedSessionIndex[id] {
-            let policy = session.oversight
+        Task { [weak self, runtimeHost] in
+            guard let policy = await runtimeHost.w25OversightPolicySnapshotSync(for: session) else { return }
+            self?.applyAgentSessionLinkWakePolicySnapshot(policy)
+        }
+    }
+
+    func applyAgentSessionLinkWakePolicySnapshot(_ policy: AgentSessionRuntimeHost.W25OversightPolicySnapshot) {
+        if var entry = ownerValidatedSessionIndex[policy.sessionID] {
             entry.autoWakeOnOversightUpdates = policy.autoWakeOnUpdates
             entry.agentSessionLinkAutoWakeTargetSessionIDs = policy.autoWakeTargetSessionIDs
             entry.routineWakeIntervalEnabled = policy.routineWakeIntervalEnabled
@@ -554,106 +651,62 @@ extension AgentModeViewModel {
     func agentSessionLinkSetWaitingOn(
         _ waitingOn: DomainAgentSessionWaitingOn?,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = sessions[endpoint.tabID]
-        else { return false }
-        guard session.oversight.waitingOn != waitingOn else { return true }
-        session.oversight.waitingOn = waitingOn
-        session.monitorObservationSignal.send(())
-        return true
+    ) async -> Bool {
+        await runtimeHost.w25SetWaitingOnSync(waitingOn, for: endpoint)
     }
 
     func agentSessionLinkStatusProjection(
         for candidate: AgentSessionLinkEndpointCandidate
-    ) -> AgentSessionLinkStatusProjection? {
-        guard let session = sessions[candidate.tabID] else { return nil }
-        return Self.statusProjection(for: session)
+    ) async -> AgentSessionLinkStatusProjection? {
+        await runtimeHost.w25StatusProjectionSync(for: candidate)
     }
 
     /// Single source of truth for observed status.
     ///
     /// Both the narrow UI projection and the full agent-facing snapshot derive from this, so the two
     /// surfaces cannot report different states for the same session.
+    @AgentSessionActor
     static func statusProjection(for session: TabSession) -> AgentSessionLinkStatusProjection {
-        let pendingInteraction = pendingInteractionKind(for: session)
-        return AgentSessionLinkStatusProjection(
-            status: linkStatus(for: session, pendingInteraction: pendingInteraction),
-            pendingInteractionKind: pendingInteraction,
-            lastActivityAt: session.lastActivityAt
-        )
+        AgentSessionRuntimeHost.w25StatusProjection(for: session)
     }
 
     /// Full agent-facing snapshot, including the redacted assistant preview.
     ///
     /// Reserved for target publication and `poll`; UI rendering must use `statusProjection` instead.
+    @AgentSessionActor
     static func observationSnapshot(
         for session: TabSession,
         candidate: AgentSessionLinkEndpointCandidate,
         subagentCounts: (running: Int, finished: Int)?,
         children: [DomainAgentSessionLaneBoard.Child] = []
     ) -> DomainAgentSessionObservationSnapshot {
-        let projection = statusProjection(for: session)
-        let blockers = sendBlockers(sendReadinessInputs(
-            session: session,
+        AgentSessionRuntimeHost.w25ObservationSnapshot(
+            for: session,
             candidate: candidate,
-            status: projection.status
-        ))
-        return DomainAgentSessionObservationSnapshot(
-            sessionID: candidate.sessionID,
-            displayName: candidate.displayName,
-            providerDisplayName: candidate.providerDisplayName,
-            status: projection.status,
-            board: laneBoard(
-                for: session,
-                blockers: blockers,
-                subagentCounts: subagentCounts, children: children
-            ),
-            idleForSend: blockers.isEmpty,
-            waitingOn: session.oversight.waitingOn,
-            pendingInteractionKind: projection.pendingInteractionKind,
-            pendingApprovalID: session.pendingApproval?.id,
-            latestVisibleAssistantPreview: latestVisibleAssistantPreview(for: session),
-            visibleRowCount: session.transcriptCanonicalVisibleRowCount,
-            lastActivityAt: session.lastActivityAt,
-            context: observationContextLoad(for: session)
+            subagentCounts: subagentCounts,
+            children: children
         )
     }
 
     /// Passive board state from the target's own run, before `linkStatus` flattens terminal runs.
     /// Subagent counts are supplied by the caller so this projection remains independent of the
     /// view model's session collection; the caller reads them from `agentSessionLinkSubagentCensus`.
+    @AgentSessionActor
     static func laneBoard(
         for session: TabSession,
         blockers: [SendBlocker],
         subagentCounts: (running: Int, finished: Int)?,
         children: [DomainAgentSessionLaneBoard.Child] = []
     ) -> DomainAgentSessionLaneBoard {
-        let runOutcome: DomainAgentSessionLaneBoard.RunOutcome = switch session.runState {
-        case .idle: .none
-        case .running: .running
-        case .waitingForUser, .waitingForQuestion, .waitingForApproval: .awaitingUser
-        case .completed: .completed
-        case .cancelled: .cancelled
-        case .failed: .failed
-        }
-        let revision = session.lastTerminalCommitRevision
-        let stampedReason = revision.flatMap { revision -> DomainAgentRunSnapshot.FailureReason? in
-            guard revision.terminalState == session.runState else { return nil }
-            return revision.failureReason
-        }
-        let failureReason = laneFailureReason(for: session.runState, stamped: stampedReason)
-        return DomainAgentSessionLaneBoard(
-            runOutcome: runOutcome,
-            failureReason: failureReason,
-            sendBlockers: blockers.map(\.rawValue),
-            subagentRunning: subagentCounts?.running ?? 0,
-            subagentFinished: subagentCounts?.finished ?? 0,
-            subagentCountsKnown: subagentCounts != nil, children: children
+        AgentSessionRuntimeHost.w25LaneBoard(
+            for: session,
+            blockers: blockers,
+            subagentCounts: subagentCounts,
+            children: children
         )
     }
 
-    static func laneFailureReason(
+    nonisolated static func laneFailureReason(
         for runState: AgentSessionRunState,
         stamped: DomainAgentRunSnapshot.FailureReason?
     ) -> DomainAgentSessionLaneBoard.FailureReason? {
@@ -670,77 +723,39 @@ extension AgentModeViewModel {
     /// The context load the target's context ring already shows, as recorded by its provider's usage
     /// estimator: Claude-family stream usage, Codex native token usage, or ACP `usage_update`
     /// occupancy.
-    ///
-    /// Usage written before the current provider was selected is not reported: a count or window is
-    /// reported only while it still equals the value the current provider's own live usage report
-    /// produced, since the last provider change, compaction (count only), or relaunch. The UI's
-    /// fallback windows and tool-derived estimates are never exported. An ACP count taken from
-    /// prompt-response billing stays in the ring only: it can be a per-turn total rather than
-    /// occupancy, just as Claude's billed aggregate is never used as a count. The confidence label is
-    /// the one the count was vouched with, and is `nil` whenever no count is exported.
+    @AgentSessionActor
     static func observationContextLoad(for session: TabSession) -> DomainAgentSessionContextLoad? {
-        session.observationContextLoad
+        AgentSessionRuntimeHost.w25ObservationContextLoad(for: session)
     }
 
     /// Installs the tab-scoped observation for one overseen target.
-    ///
-    /// The merged input set is explicit and includes both review publishers. Non-`@Published`
-    /// readiness inputs reach the merge through `monitorObservationSignal`, which is the only way
-    /// terminal-commit, follow-up/steering/composer-queue, binding-transition, and hydration changes
-    /// can wake an observer.
     func agentSessionLinkInstallObservation(
         for candidate: AgentSessionLinkEndpointCandidate,
-        onChange: @escaping @MainActor () -> Void
-    ) -> AgentSessionLinkObservationToken? {
-        guard let session = sessions[candidate.tabID],
-              session.activeAgentSessionID == candidate.sessionID
-        else {
-            return nil
-        }
-
-        let invalidated = OSAllocatedUnfairLock(initialState: false)
-        let publishers: [AnyPublisher<Void, Never>] = [
-            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
-            session.itemsDidChangeSignal.eraseToAnyPublisher()
-        ] + session.interactionStatePublishers(includeHookGate: false) + [
-            session.monitorObservationSignal.eraseToAnyPublisher(),
-            agentSessionLinkSubagentCensusChanged
-                .filter { $0.contains(candidate.sessionID) }
-                .map { _ in () }
-                .eraseToAnyPublisher()
-        ]
-
-        let cancellable = Publishers.MergeMany(publishers)
-            .prepend(())
-            .sink { _ in
-                Task { @MainActor in
-                    guard !invalidated.withLock({ $0 }) else { return }
-                    onChange()
-                }
-            }
-        return AgentSessionLinkObservationToken {
-            invalidated.withLock { $0 = true }
-            cancellable.cancel()
-        }
+        onChange: @escaping AgentTabSession.VoidCallback
+    ) async -> AgentSessionLinkObservationToken? {
+        await runtimeHost.w25InstallLinkObservationSync(
+            for: candidate,
+            subagentCensusChanged: agentSessionLinkSubagentCensusChanged,
+            onChange: onChange
+        )
     }
 
     /// Stores an Oversee projection for one **exact incarnation** and republishes the status-pill
     /// snapshot when it belongs to the tab currently on screen.
-    ///
-    /// Keyed by endpoint rather than by session UUID: an in-place rebind keeps the UUID while
-    /// advancing the binding generations, so a UUID-keyed cache would let a fresh incarnation inherit
-    /// — or overwrite — another incarnation's outbound rows, inbound names, and notices until the
-    /// next refresh happened to correct it.
     func agentSessionLinkPublishProjection(
         _ props: AgentMonitorPillProps,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
-        // The key is authoritative: stamping it onto the value too keeps the dismissal action the
-        // view performs from ever addressing a different incarnation than the rows it is showing.
-        var props = agentSessionLinkOverlayingAutoWakePolicy(props, endpoint: endpoint)
+        var props = overlayLiveAutoWakePolicy(props, endpoint: endpoint, tabID: endpoint.tabID)
         props.endpoint = endpoint
-        if runtimeSessionStore.presentation.storeMonitorProjection(props, for: endpoint) {
-            agentSessionLinkProjectionDidChange()
+        agentSessionLinkMutateProjectionStorage { stored in
+            for stale in stored.keys where stale.tabID == endpoint.tabID && stale != endpoint {
+                stored.removeValue(forKey: stale)
+            }
+            stored[endpoint] = props
+        }
+        Task { [runtimeHost] in
+            _ = await runtimeHost.w25StoreMonitorProjectionSync(props, for: endpoint)
         }
     }
 
@@ -806,7 +821,7 @@ extension AgentModeViewModel {
     }
 
     func monitorPillProps(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps? {
-        runtimeSessionStore.presentation.monitorProps(for: endpoint)
+        monitorPillPropsByEndpoint[endpoint]
     }
 
     /// Whether the tab's exact current incarnation is presently overseeing at least one target.
@@ -820,11 +835,10 @@ extension AgentModeViewModel {
     /// Presentation-only roles for the exact current incarnation. Neither a durable
     /// session UUID nor a cached map key alone proves that this projection is current.
     func agentSessionLinkOversightRole(tabID: UUID, expectedSessionID: UUID) -> (overseeingCount: Int, isOverseen: Bool) {
-        agentSessionLinkOversightRole(
-            tabID: tabID,
-            expectedSessionID: expectedSessionID,
-            endpoint: linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
-        )
+        guard let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID),
+              let props = monitorPillPropsByEndpoint[endpoint], props.endpoint == endpoint
+        else { return (0, false) }
+        return (props.outbound.count, props.hasInbound)
     }
 
     /// Bulk equivalent of the scalar accessor for the sidebar. Resolve the first exact
@@ -846,45 +860,17 @@ extension AgentModeViewModel {
             for tab in workspace.composeTabs {
                 guard let expectedSessionID = expectedSessionIDs[tab.id],
                       tab.activeAgentSessionID == expectedSessionID,
-                      resolvedTabIDs.insert(tab.id).inserted,
-                      let session = sessions[tab.id],
-                      session.activeAgentSessionID == expectedSessionID
+                      resolvedTabIDs.insert(tab.id).inserted
                 else { continue }
-                let identity = AgentSessionLifecycleAuthority.Identity(
-                    workspaceID: workspace.id,
-                    tabID: tab.id,
-                    sessionID: expectedSessionID,
-                    persistentBindingGeneration: session.persistentSessionBindingIdentity?.generation,
-                    bindingTransitionGeneration: session.bindingTransitionGeneration
-                )
-                roles[tab.id] = agentSessionLinkOversightRole(
-                    tabID: tab.id,
-                    expectedSessionID: expectedSessionID,
-                    endpoint: identity.monitorEndpoint(windowID: linkExecutionRuntime.routeID)
-                )
+                roles[tab.id] = agentSessionLinkOversightRole(tabID: tab.id, expectedSessionID: expectedSessionID)
             }
         }
         return roles
     }
 
-    private func agentSessionLinkOversightRole(
-        tabID: UUID,
-        expectedSessionID: UUID,
-        endpoint: DomainAgentSessionLinkEndpointIdentity?
-    ) -> (overseeingCount: Int, isOverseen: Bool) {
-        guard sessions[tabID]?.activeAgentSessionID == expectedSessionID,
-              let endpoint,
-              let props = monitorPillProps(for: endpoint),
-              props.endpoint == endpoint
-        else {
-            return (0, false)
-        }
-        return (props.outbound.count, props.hasInbound)
-    }
-
     /// Convenience for callers that already hold a live tab identity.
     func agentSessionLinkIsOverseer(tabID: UUID) -> Bool {
-        guard let sessionID = sessions[tabID]?.activeAgentSessionID else { return false }
+        guard let sessionID = sidebarLiveSessionSnapshot(for: tabID)?.activeAgentSessionID else { return false }
         return agentSessionLinkIsOverseer(tabID: tabID, expectedSessionID: sessionID)
     }
 
@@ -955,7 +941,7 @@ extension AgentModeViewModel {
     ) -> AgentSidebarOversightMenuProps? {
         guard let expectedSessionID,
               let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID),
-              var menu = AgentSessionLinkRuntimeBridge.shared.presentation.sidebarOversightMenu(for: endpoint),
+              var menu = AgentSessionLinkRuntimeBridge.sharedPresentation.sidebarOversightMenu(for: endpoint),
               menu.targetEndpoint == endpoint, menu.targetSessionID == expectedSessionID
         else { return nil }
         let creatorID = agentSessionLinkLaneCreatorSessionID(tabID: endpoint.tabID, expectedSessionID: endpoint.sessionID)
@@ -970,7 +956,7 @@ extension AgentModeViewModel {
     func agentSidebarOversightSummary(tabID: UUID, expectedSessionID: UUID?) -> AgentSidebarOversightSummary? {
         guard let expectedSessionID,
               let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID),
-              var summary = AgentSessionLinkRuntimeBridge.shared.presentation.sidebarOversightSummary(for: endpoint)
+              var summary = AgentSessionLinkRuntimeBridge.sharedPresentation.sidebarOversightSummary(for: endpoint)
         else { return nil }
         summary.observerIneligibleReason = agentSessionLinkPersistencePresentation.addBlockerMessage ?? summary.observerIneligibleReason
         return summary
@@ -983,8 +969,13 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> DomainAgentSessionLinkEndpointIdentity? {
-        guard sessions[tabID]?.activeAgentSessionID == expectedSessionID else { return nil }
-        return linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
+        guard let snapshot = w25_liveTabSnapshot(for: tabID),
+              snapshot.activeAgentSessionID == expectedSessionID,
+              !snapshot.bindingTransitionInProgress
+        else { return nil }
+        return snapshot.observerEndpoint
+            ?? agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: expectedSessionID)?
+            .monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
     }
 
     /// Adds one exact current overseer to one exact target through the shared establishment core.
@@ -1063,124 +1054,17 @@ extension AgentModeViewModel {
         }
     }
 
-    /// Overlays this observer's own Auto-wake policy onto the authoritative link rows.
-    ///
-    /// Projection only, and deliberately applied here rather than inside the link projection itself:
-    /// snooze and effective selection live on the exact observer session, not in the link authority,
-    /// and the two change on different schedules. Nothing in this method mutates policy, removes an
-    /// elapsed record, arms a deadline, or re-enters the wake pipeline — the snooze read it uses is
-    /// the coordinator's pure projection, which answers "no snooze" for a record whose monotonic
-    /// deadline has passed whether or not bookkeeping has caught up.
-    private func agentSessionLinkOverlayingAutoWakePolicy(
-        _ props: AgentMonitorPillProps,
-        endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentMonitorPillProps {
-        guard let session = sessions[endpoint.tabID],
-              session.activeAgentSessionID == endpoint.sessionID
-        else {
-            return props
-        }
-        // The same rule the coordinator admits lanes by. Read live from the session rather than from
-        // the props being published, so a selection written in this same pass cannot render a frame
-        // late.
-        let oversight = session.oversight
-        // Saved preferences remain live even before the bridge republishes link rows, including
-        // while this observer has no links. A cached projection must not roll a setting back.
-        var overlaid = props
-        overlaid.autoWakeOnUpdatesEnabled = oversight.autoWakeOnUpdates
-        overlaid.autoWakeTargetSessionIDs = oversight.autoWakeTargetSessionIDs
-        overlaid.routineWakeIntervalEnabled = oversight.routineWakeIntervalEnabled
-        overlaid.routineWakeIntervalSeconds = oversight.normalizedRoutineWakeIntervalSeconds
-        overlaid.periodicIdleWakeEnabled = oversight.periodicIdleWakeEnabled
-        overlaid.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(
-            oversight.periodicIdleWakeIntervalSeconds
-        )
-        guard !props.outbound.isEmpty else { return overlaid }
-        let outbound = props.outbound.map { row in
-            let reference = DomainAgentSessionLinkReference(
-                linkID: row.linkID,
-                generation: row.generation
-            )
-            let projection: AgentSessionLinkAutoWakeSnoozeProjection? = switch linkExecutionRuntime.agentSessionLinkAutoWakeSnoozeProjection(
-                endpoint: endpoint,
-                targetSessionID: row.targetSessionID,
-                expectedReference: reference
-            ) {
-            case let .success(value):
-                value
-            case .failure:
-                // A row whose exact pairing no longer resolves renders as unsnoozed rather than
-                // inheriting a predecessor's suppression.
-                nil
-            }
-            return row.withAutoWakeState(
-                snooze: projection.map {
-                    AgentMonitorAutoWakeSnoozeState(
-                        // Quantized to a whole second because the projection derives it from wall time
-                        // at read: two publications a few milliseconds apart would otherwise produce
-                        // unequal props and repaint the dashboard for nothing.
-                        expiresAt: Date(
-                            timeIntervalSince1970: $0.expiresAt.timeIntervalSince1970.rounded()
-                        ),
-                        origin: $0.origin
-                    )
-                },
-                isEffectivelySelected: oversight.isLaneEffectivelySelected(
-                    targetSessionID: row.targetSessionID
-                )
-            )
-        }
-        guard outbound != props.outbound else { return overlaid }
-        var rebuilt = AgentMonitorPillProps(
-            sessionID: overlaid.sessionID,
-            endpoint: overlaid.endpoint,
-            outbound: outbound,
-            inbound: overlaid.inbound,
-            recentNotices: overlaid.recentNotices,
-            canAddReason: overlaid.canAddReason,
-            autoWakeOnUpdatesEnabled: overlaid.autoWakeOnUpdatesEnabled,
-            autoWakeTargetSessionIDs: overlaid.autoWakeTargetSessionIDs,
-            autoWakeUnavailableReason: overlaid.autoWakeUnavailableReason,
-            routineWakeIntervalEnabled: overlaid.routineWakeIntervalEnabled,
-            routineWakeIntervalSeconds: overlaid.routineWakeIntervalSeconds,
-            periodicIdleWakeEnabled: overlaid.periodicIdleWakeEnabled,
-            periodicIdleWakeIntervalSeconds: overlaid.periodicIdleWakeIntervalSeconds,
-            pendingUpdates: overlaid.pendingUpdates,
-            overseerBootstrapState: overlaid.overseerBootstrapState,
-            persistence: overlaid.persistence
-        )
-        rebuilt.readOnlyAutoApprovalEnabled = overlaid.readOnlyAutoApprovalEnabled
-        rebuilt.selfDisplayName = overlaid.selfDisplayName
-        rebuilt.messagesPeers = overlaid.messagesPeers
-        return rebuilt
-    }
-
     /// Eagerly revokes links for tabs whose live binding just disappeared, and drops their stale
     /// Oversee projections.
-    ///
-    /// Called from the `sessions` `didSet`, so it covers tab close, stash, delete, and MCP control
-    /// teardown with one hook. Operation-time identity revalidation still backstops a missed removal.
-    ///
-    /// Invalidation is `(window, tab)`-scoped, never session-UUID-scoped. One session UUID can be
-    /// live in more than one window at once — the resolver models that explicitly — so escalating a
-    /// single removed tab to a UUID-wide invalidation would revoke every other window's still-valid
-    /// grants for that UUID. The bridge intersects this hint with the live candidate set, so a tab
-    /// whose binding merely moved is a no-op.
     func notifyAgentSessionLinkBindingsChanged(previous: [UUID: TabSession]) {
-        let closedTabIDs = previous
-            .filter { tabID, session in sessions[tabID] == nil && session.activeAgentSessionID != nil }
-            .map(\.key)
-        guard !closedTabIDs.isEmpty else { return }
-        // sessions.removeValue/removeAll have already committed in this didSet. Retire the
-        // presentation census before pruning can repaint rows or bindingEnded can suspend.
-        AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
         agentSessionLinkPruneProjections()
-        for tabID in closedTabIDs {
-            AgentSessionLinkInvalidationSink.bindingEnded(
-                windowID: runtimeHost.routeID,
-                tabID: tabID,
-                reason: .tabClosed
-            )
+        let removed = previous.filter { sessions[$0.key] == nil }
+        guard !removed.isEmpty else { return }
+        Task { @AgentSessionActor [runtimeHost] in
+            let closedTabIDs = runtimeHost.w25ClosedBindingTabIDsSync(previous: removed)
+            guard !closedTabIDs.isEmpty else { return }
+            AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+            runtimeHost.w25NotifyBindingEndedSync(tabIDs: closedTabIDs)
         }
     }
 
@@ -1189,7 +1073,12 @@ extension AgentModeViewModel {
     /// Resolved through the lifecycle identity rather than assembled from `sessions` alone, so it is
     /// the same value space the bridge publishes against.
     func agentSessionLinkLiveEndpoints() -> Set<DomainAgentSessionLinkEndpointIdentity> {
-        Set(sessions.keys.compactMap { linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: $0) })
+        Set(w25_tabSessionSnapshotsByTabID.values.compactMap { snapshot -> DomainAgentSessionLinkEndpointIdentity? in
+            if let endpoint = snapshot.observerEndpoint { return endpoint }
+            guard let sessionID = snapshot.activeAgentSessionID else { return nil }
+            return agentSessionLifecycleIdentity(tabID: snapshot.tabID, expectedSessionID: sessionID)?
+                .monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
+        })
     }
 
     /// Drops projections whose exact incarnation is no longer live in this window.
@@ -1199,55 +1088,34 @@ extension AgentModeViewModel {
     /// projection the new incarnation was never granted.
     func agentSessionLinkPruneProjections() {
         let liveEndpoints = agentSessionLinkLiveEndpoints()
-        // Prompt state is pruned unconditionally: an observer can lose its binding without ever
-        // having had a published pill projection, and a stale acknowledgement would otherwise silence
-        // the supplement for a later incarnation reusing the same session UUID.
-        linkExecutionRuntime.agentSessionLinkPrunePromptState(
-            liveSessionIDs: Set(sessions.values.compactMap(\.activeAgentSessionID))
-        )
         let stale = monitorPillPropsByEndpoint.keys.filter { !liveEndpoints.contains($0) }
         agentSessionLinkMutateProjectionStorage { stored in
             for endpoint in stale {
                 stored.removeValue(forKey: endpoint)
             }
         }
+        Task { [runtimeHost] in
+            _ = await runtimeHost.w25PrunePromptStateAndReturnLiveEndpointsSync()
+        }
     }
 
     /// Live Add-eligibility inputs for one tab, read synchronously from current session state.
-    ///
-    /// `hasDurableBinding` is read from the resolved lifecycle identity's
-    /// `persistentBindingGeneration`, which is the same predicate the candidate
-    /// (`AgentSessionLinkEndpointCandidate.eligibilityInput`), the resolver, and the authority all
-    /// use. Deriving it from `activeAgentSessionID` alone was weaker, so Add could enable for a few
-    /// frames on a binding the resolver then rejected as `bindingUnresolved`.
     func agentSessionLinkEligibilityInput(
         for session: TabSession,
         tabID: UUID
-    ) -> AgentSessionLinkEndpointEligibility.Input {
-        let identity = session.activeAgentSessionID.flatMap {
-            agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: $0)
-        }
-        return AgentSessionLinkEndpointEligibility.Input(
-            hasDurableBinding: identity?.persistentBindingGeneration != nil,
-            // Eligibility is earned restoration/consent provenance, not permission to admit new
-            // input during a transient adoption fence. Do not revoke links merely for being busy.
-            hasLoadedPersistedState: session.hasLoadedPersistedState && !session.bindingTransitionInProgress
-                && session.qualifiedRestorationReadiness.permitsBoundOperationAndSave,
-            isChildSession: session.parentSessionID != nil,
-            isMCPControlled: session.mcpControlContext != nil,
-            isMCPOriginated: session.isMCPOriginated,
-            bindingTransitionInProgress: session.bindingTransitionInProgress,
-            // The owning window's `isClosing` is not readable here, but the deletion fence is — and
-            // it is the half that matters for this projection: a deletion transition repaints the
-            // pill without changing any authority state, so without it the popover would keep
-            // offering Add for a transcript that is already being destroyed and rely on the bridge
-            // to refuse the action afterwards. Split by permanence, exactly as the candidate is.
-            isClosing: session.activeAgentSessionID.map {
-                AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0)
-            } ?? false,
-            isDeletionInProgress: session.activeAgentSessionID.map {
-                AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: $0)
-            } ?? false
+    ) async -> AgentSessionLinkEndpointEligibility.Input {
+        let identities: [UUID: AgentSessionLifecycleAuthority.Identity] = Dictionary(
+            uniqueKeysWithValues: w25_tabSessionSnapshotsByTabID.compactMap { id, snap -> (UUID, AgentSessionLifecycleAuthority.Identity)? in
+                guard let sessionID = snap.activeAgentSessionID,
+                      let identity = agentSessionLifecycleIdentity(tabID: id, expectedSessionID: sessionID)
+                else { return nil }
+                return (id, identity)
+            }
+        )
+        return await runtimeHost.w25EligibilityInputSync(
+            for: session,
+            tabID: tabID,
+            identityProvider: { tabID, _ in identities[tabID] }
         )
     }
 
@@ -1267,40 +1135,76 @@ extension AgentModeViewModel {
     /// tab has no durable top-level binding yet.
     func currentMonitorPillProps(tabID: UUID? = nil) -> AgentMonitorPillProps {
         guard let tabID = tabID ?? currentTabID,
-              let session = sessions[tabID],
-              let sessionID = session.activeAgentSessionID
+              let snapshot = w25_liveTabSnapshot(for: tabID),
+              let sessionID = snapshot.activeAgentSessionID
         else {
             return AgentMonitorPillProps.empty.withPersistence(
                 agentSessionLinkPersistencePresentation,
                 eligibilityReason: AgentMonitorPillProps.empty.canAddReason
             )
         }
-        // Read by the tab's *current* incarnation, resolved synchronously here rather than trusted
-        // from whatever was last cached under this session UUID. A rebind that has not yet been
-        // republished therefore renders eligibility-only props instead of the previous incarnation's
-        // links and notices.
-        let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
-        let published = endpoint.flatMap { monitorPillProps(for: $0) }
+        let identity = agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID)
+        let endpoint = snapshot.observerEndpoint ?? identity?.monitorEndpoint(windowID: runtimeHost.route.identity.routeID)
+        let published = endpoint.flatMap { monitorPillPropsByEndpoint[$0] }
+        let eligibility = AgentSessionLinkEndpointEligibility.Input(
+            hasDurableBinding: identity?.persistentBindingGeneration != nil
+                || snapshot.observerEndpoint?.persistentBindingGeneration != nil,
+            hasLoadedPersistedState: snapshot.hasLoadedPersistedState && !snapshot.bindingTransitionInProgress
+                && snapshot.restorationReadiness.permitsBoundOperationAndSave,
+            isChildSession: snapshot.parentSessionID != nil,
+            isMCPControlled: snapshot.isMCPControlled,
+            isMCPOriginated: snapshot.isMCPOriginated,
+            bindingTransitionInProgress: snapshot.bindingTransitionInProgress,
+            isClosing: AgentSessionDeletionRegistry.isPermanentlyDeletedSnapshot(sessionID: sessionID),
+            isDeletionInProgress: AgentSessionDeletionRegistry.isDeletionInProgressSnapshot(sessionID: sessionID)
+        )
         var props = Self.monitorPillProps(
             sessionID: sessionID,
             published: published,
             currentEndpoint: endpoint,
-            eligibility: agentSessionLinkEligibilityInput(for: session, tabID: tabID),
-            roleAllowsOutboundMonitoring: AgentSessionLinkToolPolicy.allowsOutboundMonitoring(
-                taskLabelKind: session.mcpControlContext?.taskLabelKind
-            ),
+            eligibility: eligibility,
+            roleAllowsOutboundMonitoring: snapshot.roleAllowsOutboundMonitoring,
             persistence: agentSessionLinkPersistencePresentation
         )
-        // Overlaid here rather than baked into the stored projection: queue depth, Wake now
-        // availability, and the countdown change on receipts and busy/idle transitions that move no
-        // link. Every read below is pure.
         if let endpoint {
-            props = agentSessionLinkOverlayingAutoWakePolicy(props, endpoint: endpoint)
-            props.pendingUpdates = linkExecutionRuntime.agentSessionLinkPendingUpdatesProjection(
-                for: endpoint,
-                outbound: props.outbound
-            )
-            props.overseerBootstrapState = linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)
+            props = overlayLiveAutoWakePolicy(props, endpoint: endpoint, tabID: tabID)
+            if let cachedPending = runtimeHost.w25_cachedPendingUpdates(for: endpoint) {
+                props.pendingUpdates = cachedPending
+            } else {
+                let passive = runtimeHost.w25_cachedPassiveNotices(for: sessionID)
+                let matchingPassive = passive?.observerEndpoint == endpoint ? passive : nil
+                props.pendingUpdates = AgentMonitorPendingUpdates.make(
+                    snapshot: matchingPassive,
+                    outbound: props.outbound,
+                    wakeNowRefusal: matchingPassive == nil ? .noPendingUpdates : nil,
+                    routineWakeDeferredUntil: nil
+                )
+            }
+            if let mirror = (w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID))?.liveProjectionMirror(),
+               mirror.createdByOverseerSessionID == nil,
+               AgentSessionLinkEndpointEligibility.addDisabledReason(
+                   eligibility,
+                   roleAllowsOutboundMonitoring: snapshot.roleAllowsOutboundMonitoring
+               ) == nil
+            {
+                let activation = mirror.overseerActivation
+                if activation == nil || activation?.endpoint == endpoint {
+                    props.overseerBootstrapState = AgentSessionOverseerBootstrapState(
+                        sessionIdentity: snapshot.sessionObjectID,
+                        provider: mirror.selectedAgent,
+                        activation: activation
+                    )
+                }
+            } else if snapshot.overseerBootstrapState != nil {
+                props.overseerBootstrapState = snapshot.overseerBootstrapState
+            }
+        } else {
+            props.autoWakeOnUpdatesEnabled = snapshot.autoWakeOnUpdates
+            props.autoWakeTargetSessionIDs = snapshot.autoWakeTargetSessionIDs
+            props.routineWakeIntervalEnabled = snapshot.routineWakeIntervalEnabled
+            props.routineWakeIntervalSeconds = snapshot.routineWakeIntervalSeconds
+            props.periodicIdleWakeEnabled = snapshot.periodicIdleWakeEnabled
+            props.periodicIdleWakeIntervalSeconds = snapshot.periodicIdleWakeIntervalSeconds
         }
         return props
     }
@@ -1388,38 +1292,19 @@ extension AgentModeViewModel {
 
     // MARK: - Pure projections
 
+    @AgentSessionActor
     static func pendingInteractionKind(
         for session: TabSession
     ) -> DomainAgentSessionLinkPendingInteractionKind? {
-        // Ordered most-blocking first so a session with several queued interactions reports the one
-        // the user must resolve next.
-        if session.pendingApproval != nil { return .approval }
-        if session.pendingPermissionsRequest != nil { return .permission }
-        if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil {
-            return .review
-        }
-        if session.pendingAskUser != nil { return .question }
-        if session.pendingUserInputRequest != nil || session.pendingMCPElicitationRequest != nil {
-            return .input
-        }
-        return nil
+        AgentSessionRuntimeHost.w25PendingInteractionKind(for: session)
     }
 
+    @AgentSessionActor
     static func linkStatus(
         for session: TabSession,
         pendingInteraction: DomainAgentSessionLinkPendingInteractionKind?
     ) -> DomainAgentSessionLinkStatus {
-        if pendingInteraction != nil || session.waitingPrompt != nil { return .awaitingUser }
-        switch session.runState {
-        case .running:
-            return .running
-        case .waitingForUser, .waitingForQuestion, .waitingForApproval:
-            return .awaitingUser
-        case .idle, .completed, .cancelled, .failed:
-            // A completed/cancelled/failed run in a still-live session is idle, not ended. Endpoint
-            // closure revokes the link instead of publishing a terminal pollable state.
-            return .idle
-        }
+        AgentSessionRuntimeHost.w25LinkStatus(for: session, pendingInteraction: pendingInteraction)
     }
 
     /// Conservative send-readiness for the published snapshot.
@@ -1481,36 +1366,20 @@ extension AgentModeViewModel {
         var providerHandoverNeedsReview = false
     }
 
+    @AgentSessionActor
     static func sendReadinessInputs(
         session: TabSession,
         candidate: AgentSessionLinkEndpointCandidate,
         status: DomainAgentSessionLinkStatus
     ) -> SendReadinessInputs {
-        SendReadinessInputs(
-            status: status,
-            runStateIsActive: session.runState.isActive || AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session),
-            hasLoadedPersistedState: session.hasLoadedPersistedState,
-            bindingTransitionInProgress: session.bindingTransitionInProgress,
-            terminalCommitInProgress: session.terminalCommitInProgress,
-            mcpFollowUpRunPending: session.mcpFollowUpRunPending,
-            isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
-            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
-            isChangingExecutionLocation: session.isChangingExecutionLocation,
-            hasPendingInstructions: !session.pendingInstructions.isEmpty,
-            hasPendingACPSteeringInstructions: !session.pendingACPSteeringInstructions.isEmpty,
-            hasPendingClaudeSteeringInstructions: !session.pendingClaudeSteeringInstructions.isEmpty,
-            hasPendingAutoWake: session.oversight.pendingAutoWake != nil,
-            hasPendingSelfCompact: session.selfCompactState.blocksOverseerDelivery,
-            stopInProgress: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
-            backgroundCompactionSettling: session.isSettlingACPBackgroundCompaction,
-            isCandidateClosing: candidate.isClosing,
-            subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations,
-            providerSwitchUnconfirmed: AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session),
-            providerHandoverNeedsReview: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session)
+        AgentSessionRuntimeHost.w25SendReadinessInputs(
+            session: session,
+            candidate: candidate,
+            status: status
         )
     }
 
-    static func sendBlockers(_ input: SendReadinessInputs) -> [SendBlocker] {
+    nonisolated static func sendBlockers(_ input: SendReadinessInputs) -> [SendBlocker] {
         var blockers: [SendBlocker] = []
         if input.status != .idle { blockers.append(.statusNotIdle) }
         if input.runStateIsActive { blockers.append(.runStateActive) }
@@ -1535,8 +1404,9 @@ extension AgentModeViewModel {
         return blockers.sorted { $0.rawValue < $1.rawValue }
     }
 
+    @AgentSessionActor
     static func latestVisibleAssistantPreview(for session: TabSession) -> String? {
-        session.latestPeerAssistantText.flatMap { redactedPeerPreview($0, homeDirectory: NSHomeDirectory()) }
+        AgentSessionRuntimeHost.w25LatestVisibleAssistantPreview(for: session)
     }
 
     /// Redacted preview of the newest finished assistant message.
@@ -1566,14 +1436,16 @@ extension AgentModeViewModel {
     /// Never overlays a captured endpoint onto a replacement: recomputes only the live current
     /// owner, with its current generation, eligibility and activation.
     func agentSessionLinkRepaintCurrentPillIfOwned(_ session: AgentTabSession) {
-        guard sessions[session.tabID] === session, currentTabID == session.tabID else { return }
+        guard let currentTabID,
+              w25_tabSessionSnapshotsByTabID[currentTabID]?.sessionObjectID == ObjectIdentifier(session)
+        else { return }
         syncStatusPillsUIStateIfMonitorStale()
     }
 
     func agentSessionLinkActivateOverseer(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
-    ) -> Bool {
-        guard linkExecutionRuntime.agentSessionLinkActivateOverseer(for: endpoint, expected: expected) else { return false }
+    ) async -> Bool {
+        guard await runtimeHost.w25ActivateOverseerSync(for: endpoint, expected: expected) else { return false }
         syncStatusPillsUIStateIfMonitorStale()
         return true
     }

@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// A request can abort only an uncommitted handoff. Session Stop can cancel either side.
@@ -90,15 +91,15 @@ package final class OracleBackgroundHandoff: Sendable {
 }
 
 /// Process-local execution/discovery references only. Answers and terminal outcomes stay canonical.
-@MainActor
+@AgentSessionActor
 package final class OracleBackgroundInvocationRegistry {
     package struct DeletionFence {
-        package let isDeletionInProgress: @MainActor (UUID) -> Bool
-        package let isPermanentlyDeleted: @MainActor (UUID) -> Bool
+        package let isDeletionInProgress: @AgentSessionActor (UUID) -> Bool
+        package let isPermanentlyDeleted: @AgentSessionActor (UUID) -> Bool
 
         package init(
-            isDeletionInProgress: @escaping @MainActor (UUID) -> Bool = { _ in false },
-            isPermanentlyDeleted: @escaping @MainActor (UUID) -> Bool = { _ in false }
+            isDeletionInProgress: @escaping @AgentSessionActor (UUID) -> Bool = { _ in false },
+            isPermanentlyDeleted: @escaping @AgentSessionActor (UUID) -> Bool = { _ in false }
         ) {
             self.isDeletionInProgress = isDeletionInProgress
             self.isPermanentlyDeleted = isPermanentlyDeleted
@@ -269,7 +270,7 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     package final class Job {
         package let owner: Owner
         package let provenance: OracleBackgroundExecution
@@ -295,7 +296,7 @@ package final class OracleBackgroundInvocationRegistry {
             try await handoff.waitForCommit()
         }
 
-        package func reserveSingle(_ handle: SingleHandle, mode: String, drainSaves: @escaping @MainActor () async -> Void = {}) throws {
+        package func reserveSingle(_ handle: SingleHandle, mode: String, drainSaves: @escaping @AgentSessionActor () async -> Void = {}) throws {
             guard let registry, let entry = registry.entry(for: self) else { throw RegistryError.invalidExecution }
             try registry.reserveSingle(self, handle: handle, mode: mode)
             entry.drainSaves = drainSaves
@@ -320,8 +321,8 @@ package final class OracleBackgroundInvocationRegistry {
         package func registerQuery(
             laneIndex: Int,
             identity: QueryIdentity,
-            isCurrent: @escaping @MainActor (QueryIdentity) -> Bool,
-            cancel: @escaping @MainActor (QueryIdentity) async -> Void
+            isCurrent: @escaping @AgentSessionActor (QueryIdentity) -> Bool,
+            cancel: @escaping @AgentSessionActor (QueryIdentity) async -> Void
         ) throws {
             guard let registry else { throw RegistryError.invalidExecution }
             try registry.registerQuery(self, slot: .lane(laneIndex), identity: identity, isCurrent: isCurrent, cancel: cancel)
@@ -329,8 +330,8 @@ package final class OracleBackgroundInvocationRegistry {
 
         package func registerSingleQuery(
             identity: QueryIdentity,
-            isCurrent: @escaping @MainActor (QueryIdentity) -> Bool,
-            cancel: @escaping @MainActor (QueryIdentity) async -> Void
+            isCurrent: @escaping @AgentSessionActor (QueryIdentity) -> Bool,
+            cancel: @escaping @AgentSessionActor (QueryIdentity) async -> Void
         ) throws {
             guard let registry else { throw RegistryError.invalidExecution }
             try registry.registerQuery(self, slot: .single, identity: identity, isCurrent: isCurrent, cancel: cancel)
@@ -405,22 +406,22 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Query {
         let identity: QueryIdentity
-        let isCurrent: @MainActor (QueryIdentity) -> Bool
-        let cancel: @MainActor (QueryIdentity) async -> Void
+        let isCurrent: @AgentSessionActor (QueryIdentity) -> Bool
+        let cancel: @AgentSessionActor (QueryIdentity) async -> Void
         var cleanup: Task<Void, Never>?
         var work: [Task<Void, Never>] = []
         var producer: Task<Void, Never>?
-        init(identity: QueryIdentity, isCurrent: @escaping @MainActor (QueryIdentity) -> Bool, cancel: @escaping @MainActor (QueryIdentity) async -> Void) {
+        init(identity: QueryIdentity, isCurrent: @escaping @AgentSessionActor (QueryIdentity) -> Bool, cancel: @escaping @AgentSessionActor (QueryIdentity) async -> Void) {
             self.identity = identity
             self.isCurrent = isCurrent
             self.cancel = cancel
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Entry {
         let job: Job
         let createdAt: Date
@@ -435,14 +436,14 @@ package final class OracleBackgroundInvocationRegistry {
         var published = false
         var groupStatus: OracleGroupStatus?
         var singleOutcome: SingleOutcome?
-        var drainSaves: (@MainActor () async -> Void)?
+        var drainSaves: (@AgentSessionActor () async -> Void)?
         init(job: Job, createdAt: Date) {
             self.job = job
             self.createdAt = createdAt
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class OwnerState {
         var epoch = UUID()
         var closed = false
@@ -458,10 +459,37 @@ package final class OracleBackgroundInvocationRegistry {
         var truncated = false
     }
 
+    private struct OwnerReadState: Sendable {
+        var liveOwners: Set<Owner> = []
+        var closedOwners: Set<Owner> = []
+        var awarenessByOwner: [Owner: (epoch: UUID?, generation: UInt64)] = [:]
+    }
+
+    private nonisolated let ownerReadStateLock = OSAllocatedUnfairLock(initialState: OwnerReadState())
+
+    private func syncOwnerReadStateSnapshot() {
+        let liveOwners = Set(entries.values.compactMap { $0.phase.isLive ? $0.job.owner : nil })
+        var closedOwners: Set<Owner> = []
+        var awareness: [Owner: (epoch: UUID?, generation: UInt64)] = [:]
+        awareness.reserveCapacity(owners.count)
+        for (owner, state) in owners {
+            if state.closed { closedOwners.insert(owner) }
+            awareness[owner] = (state.epoch, state.generation)
+        }
+        let nextState = OwnerReadState(liveOwners: liveOwners, closedOwners: closedOwners, awarenessByOwner: awareness)
+        ownerReadStateLock.withLock {
+            $0 = nextState
+        }
+    }
+
     package private(set) var isShuttingDown = false
     private var shutdownDrain: Task<Void, Never>?
-    private var entries: [UUID: Entry] = [:]
-    private var owners: [Owner: OwnerState] = [:]
+    private var entries: [UUID: Entry] = [:] {
+        didSet { syncOwnerReadStateSnapshot() }
+    }
+    private var owners: [Owner: OwnerState] = [:] {
+        didSet { syncOwnerReadStateSnapshot() }
+    }
     private var discovery: [SessionKey: SessionDiscovery] = [:]
     private var activeSingles: [UUID: UUID] = [:]
     private var singleInvocations: [SingleHandle: UUID] = [:]
@@ -471,7 +499,7 @@ package final class OracleBackgroundInvocationRegistry {
     private let deletionFence: DeletionFence?
 
     package init(
-        now: @escaping @Sendable () -> Date = Date.init,
+        now: @escaping @Sendable () -> Date = { Date() },
         deletionFence: DeletionFence? = nil
     ) {
         self.now = now
@@ -563,12 +591,12 @@ package final class OracleBackgroundInvocationRegistry {
         owner: Owner,
         runID: UUID,
         invocationID: UUID,
-        admissionIsCurrent: @escaping @MainActor @Sendable () -> Bool,
-        settled: @escaping @MainActor @Sendable () -> Void = {},
+        admissionIsCurrent: @escaping @AgentSessionActor @Sendable () -> Bool,
+        settled: @escaping @AgentSessionActor @Sendable () -> Void = {},
         publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
-        operation: @escaping @MainActor @Sendable (Job) async throws -> Void
+        operation: @escaping @AgentSessionActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
-        let mayStart: @MainActor @Sendable () -> Bool = { [self] in
+        let mayStart: @AgentSessionActor @Sendable () -> Bool = { [self] in
             let deletion = activeDeletionFence
             return !isShuttingDown && admissionIsCurrent()
                 && !deletion.isDeletionInProgress(owner.binding.sessionID)
@@ -588,7 +616,7 @@ package final class OracleBackgroundInvocationRegistry {
         discovery[owner.sessionKey, default: SessionDiscovery()].invocationIDs.insert(invocationID)
         state.liveInvocationIDs.insert(invocationID)
         // No inherited MCP task-local authority or request cancellation lifetime.
-        let worker = Task.detached { @MainActor in
+        let worker = Task.detached { @AgentSessionActor in
             defer { settled() }
             do {
                 try await operation(job)
@@ -604,7 +632,7 @@ package final class OracleBackgroundInvocationRegistry {
         return try await withTaskCancellationHandler {
             do {
                 let reference = try await withCheckedThrowingContinuation { entry.ready = $0 }
-                let commit: @MainActor @Sendable () throws -> Void = {
+                let commit: @AgentSessionActor @Sendable () throws -> Void = {
                     guard !Task.isCancelled, mayStart(), self.owners[owner] === state, !state.closed,
                           job.handoff.commit() else { throw CancellationError() }
                     entry.phase = .running
@@ -643,11 +671,13 @@ package final class OracleBackgroundInvocationRegistry {
         // Synchronous binders can replace an already-settled owner on this actor turn.
         // Live workers remain fenced until their retained drain actually exits.
         state.drained = tasks.isEmpty
-        let drain = Task.detached { @MainActor in
+        let drain = Task.detached {
             for task in tasks {
                 await task.value
             }
-            state.drained = true
+            await AgentSessionActor.run {
+                state.drained = true
+            }
         }
         state.drain = drain
         return drain
@@ -679,18 +709,22 @@ package final class OracleBackgroundInvocationRegistry {
                 && (sessionID == nil || $0.binding.sessionID == sessionID)
         }
         let drains = selected.map { close($0) }
-        return Task.detached { @MainActor in for drain in drains {
-            await drain.value
-        } }
+        return Task.detached {
+            for drain in drains {
+                await drain.value
+            }
+        }
     }
 
     package func drainGroup(_ groupID: OracleGroupID) -> Task<Void, Never> {
         let selected = entries.values.filter { $0.reference?.groupID == groupID && $0.phase.isLive }
         selected.forEach { cancel($0) }
         let tasks = selected.compactMap(\.task)
-        return Task.detached { @MainActor in for task in tasks {
-            await task.value
-        } }
+        return Task.detached {
+            for task in tasks {
+                await task.value
+            }
+        }
     }
 
     package func beginShutdown() -> Task<Void, Never> {
@@ -705,11 +739,11 @@ package final class OracleBackgroundInvocationRegistry {
     /// registry ownership of the worker, exact-query cleanup and composition remains intact.
     package static func awaitDrain(_ drain: Task<Void, Never>, timeout: TimeInterval) async -> Bool {
         let signal = AgentSessionLinkStopSignal<Bool>()
-        let timer = Task { @MainActor in
+        let timer = Task { @AgentSessionActor in
             do { try await Task.sleep(for: .seconds(max(0, timeout))) } catch { return }
             signal.finish(false)
         }
-        Task { @MainActor in await drain.value
+        Task { @AgentSessionActor in await drain.value
             signal.finish(true)
         }
         let result = await signal.value()
@@ -718,7 +752,7 @@ package final class OracleBackgroundInvocationRegistry {
     }
 
     /// Only an explicit new start may reopen a stopped epoch, after its drain completed.
-    package func reopen(_ owner: Owner, admissionIsCurrent: @MainActor () -> Bool) throws {
+    package func reopen(_ owner: Owner, admissionIsCurrent: @AgentSessionActor () -> Bool) throws {
         guard !isShuttingDown, admissionIsCurrent() else { throw RegistryError.staleOwner }
         guard let prior = owners[owner], prior.closed, prior.drained else { throw RegistryError.busy }
         let next = OwnerState()
@@ -740,6 +774,18 @@ package final class OracleBackgroundInvocationRegistry {
         guard entry.job.owner == owner else { throw RegistryError.notFound }
         cancel(entry)
         return true
+    }
+
+    package nonisolated func hasLiveOwnerSnapshot(_ owner: Owner) -> Bool {
+        ownerReadStateLock.withLock { $0.liveOwners.contains(owner) }
+    }
+
+    package nonisolated func awarenessVersionSnapshot(for owner: Owner) -> (epoch: UUID?, generation: UInt64) {
+        ownerReadStateLock.withLock { $0.awarenessByOwner[owner] ?? (nil, 0) }
+    }
+
+    package nonisolated func admissionIsClosedSnapshot(for owner: Owner) -> Bool {
+        ownerReadStateLock.withLock { $0.closedOwners.contains(owner) }
     }
 
     /// Constant-time version check for a future cached next-input supplement; no list or I/O.
@@ -813,6 +859,7 @@ package final class OracleBackgroundInvocationRegistry {
 
     private func changed(_ owner: Owner) {
         owners[owner]?.generation &+= 1
+        syncOwnerReadStateSnapshot()
     }
 
     private func entry(for job: Job) -> Entry? {
@@ -844,11 +891,12 @@ package final class OracleBackgroundInvocationRegistry {
     private func offerReceipt(_ entry: Entry, reference: Reference) {
         entry.reference = reference
         entry.phase = entry.job.isCancellationRequested ? .cancelling : .awaitingHandoff
+        syncOwnerReadStateSnapshot()
         entry.ready?.resume(returning: reference)
         entry.ready = nil
     }
 
-    private func registerQuery(_ job: Job, slot: QuerySlot, identity: QueryIdentity, isCurrent: @escaping @MainActor (QueryIdentity) -> Bool, cancel: @escaping @MainActor (QueryIdentity) async -> Void) throws {
+    private func registerQuery(_ job: Job, slot: QuerySlot, identity: QueryIdentity, isCurrent: @escaping @AgentSessionActor (QueryIdentity) -> Bool, cancel: @escaping @AgentSessionActor (QueryIdentity) async -> Void) throws {
         guard let entry = entry(for: job), !entry.finishing, job.handoff.isCommitted,
               let reference = entry.reference else { throw RegistryError.invalidExecution }
         switch (reference.target, slot) {
@@ -870,7 +918,7 @@ package final class OracleBackgroundInvocationRegistry {
     private func scheduleCleanup(_ query: Query) {
         guard query.cleanup == nil else { return }
         query.producer?.cancel()
-        query.cleanup = Task.detached { @MainActor in
+        query.cleanup = Task.detached { @AgentSessionActor in
             if query.isCurrent(query.identity) { await query.cancel(query.identity) }
         }
     }

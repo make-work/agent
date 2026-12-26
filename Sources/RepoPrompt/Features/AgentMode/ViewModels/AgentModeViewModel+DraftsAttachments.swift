@@ -1,9 +1,8 @@
-import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
-@MainActor
 extension AgentModeViewModel {
     // MARK: - Draft Text Management
 
@@ -14,12 +13,39 @@ extension AgentModeViewModel {
         strategy: AgentModeRunService.DraftRestorationStrategy,
         operation: AgentComposerDraftRestorationOperation? = nil
     ) {
-        let hadRuntime = sessions[tabID] != nil
-        let previousText = draftRuntime.text(for: tabID)
-        let event = draftRuntime.restore(tabID: tabID, text: text, message: message, strategy: strategy, operation: operation)
-        if !hadRuntime {
-            publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
-            publishDraftRestoration(event)
+        let host = runtimeHost
+        let onPublish: @Sendable (UUID, String, AgentComposerDraftRestorationEvent) -> Void = { [weak self] tabID, previousText, event in
+            Task { @MainActor [weak self] in
+                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
+                self?.publishDraftRestoration(event)
+            }
+        }
+        host.w25EnqueueDraftOp { host in
+            host.w25RestoreComposerDraft(
+                tabID: tabID,
+                text: text,
+                message: message,
+                strategy: strategy,
+                operation: operation,
+                publish: onPublish
+            )
+        }
+    }
+
+    func restoreComposerDraftAsync(
+        tabID: UUID,
+        text: String,
+        message: String,
+        strategy: AgentModeRunService.DraftRestorationStrategy,
+        operation: AgentComposerDraftRestorationOperation? = nil
+    ) async {
+        let host = runtimeHost
+        await host.w25DrainPendingDraftOps()
+        await host.w25RestoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy, operation: operation) { tabID, previousText, event in
+            Task { @MainActor [weak self] in
+                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
+                self?.publishDraftRestoration(event)
+            }
         }
     }
 
@@ -45,27 +71,36 @@ extension AgentModeViewModel {
         selectedWorkflowMutationGeneration: UInt64?,
         message: String,
         scope: AgentSessionRuntimeStore.Scope? = nil
-    ) -> Bool {
-        let scope = scope ?? runtimeSessionStore
-        guard tabID == session.tabID,
-              scope.drafts.restoreRejectedSubmission(
-                  session: session, draftText: draftText, attachments: attachments, taggedFiles: taggedFiles,
-                  workflow: workflow, workflowMutationGeneration: selectedWorkflowMutationGeneration, message: message
-              ) else { return false }
-        guard runtimeSessionStore === scope else { return true }
-        if tabID == currentTabID { selectedWorkflow = session.selectedWorkflow }
-        return true
+    ) async -> Bool {
+        let host = runtimeHost
+        return await host.w25RestoreRejectedManualSubmissionComposerState(
+            tabID: tabID, session: session, draftText: draftText, attachments: attachments, taggedFiles: taggedFiles,
+            workflow: workflow, workflowMutationGeneration: selectedWorkflowMutationGeneration, message: message, originalScope: scope
+        ) { [weak self] workflow in
+            Task { @MainActor [weak self] in
+                if let self, runtimeHost === host, tabID == currentTabID { selectedWorkflow = workflow }
+            }
+        }
     }
 
     /// Store an editor draft. Only the caller's applied sequence is acknowledged;
     /// still-pending fragments are composed into storage so a tab switch cannot
     /// overwrite a recovery that has not reached the editor yet.
     func storeDraftText(for tabID: UUID, _ text: String, acknowledgingThrough sequence: UInt64 = 0) {
-        let hadRuntime = sessions[tabID] != nil
-        let previousText = draftRuntime.text(for: tabID)
-        draftRuntime.store(tabID: tabID, text: text, acknowledgingThrough: sequence)
-        if !hadRuntime {
-            publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
+        let host = runtimeHost
+        host.w25SetOptimisticDraftText(text, for: tabID)
+        let onDraftTextChange: @Sendable (UUID, String) -> Void = { [weak self] tabID, previousText in
+            Task { @MainActor [weak self] in
+                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
+            }
+        }
+        host.w25EnqueueDraftOp { host in
+            host.w25StoreDraftText(
+                tabID: tabID,
+                text: text,
+                acknowledgingThrough: sequence,
+                publish: onDraftTextChange
+            )
         }
     }
 
@@ -73,21 +108,16 @@ extension AgentModeViewModel {
     @discardableResult
     func openUnsentText(for owner: SessionIndexOwner) -> Task<Void, Never>? {
         guard sessionIndexStore.isOwnerCurrent(owner) else { return nil }
-        _ = persistenceRuntime
-        let opened = draftRuntime.openUnsentText(
-            in: owner.workspaceID,
-            workflow: { [workflowStore] id in workflowStore.allWorkflows.first { $0.id == id } },
-            locate: { @MainActor [weak scope = runtimeSessionStore] in
-                guard let composition = scope?.persistence.composition, !composition.isSuppressed(), let id = owner.workspaceID,
-                      let workspace = await composition.readWorkspace(withID: id), !workspace.isEphemeral else { return nil }
-                return WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
-            }
-        )
+        let host = runtimeHost
+        let workflowsByID = Dictionary(uniqueKeysWithValues: workflowStore.allWorkflows.map { ($0.id, $0) })
         return Task { [weak self] in
-            await opened?.value
-            // The tab on screen was selected before its text was read. One that was never sent has no session yet.
-            guard let self, sessionIndexStore.isOwnerCurrent(owner), let tabID = currentTabID,
-                  explicitActiveSessionID(for: tabID) == nil, draftRuntime.hasUnshownText(for: tabID) else { return }
+            guard self?.sessionIndexStore.isOwnerCurrent(owner) == true, self?.runtimeHost === host else { return }
+            await host.w25OpenUnsentText(workspaceID: owner.workspaceID, workflowsByID: workflowsByID)
+            // The selected tab may need a session to show restored text.
+            guard let self, sessionIndexStore.isOwnerCurrent(owner), runtimeHost === host, let tabID = currentTabID,
+                  explicitActiveSessionID(for: tabID) == nil, await host.w25HasUnshownDraftText(for: tabID),
+                  sessionIndexStore.isOwnerCurrent(owner), runtimeHost === host, currentTabID == tabID,
+                  explicitActiveSessionID(for: tabID) == nil else { return }
             onTabChanged(tabID)
         }
     }
@@ -98,7 +128,7 @@ extension AgentModeViewModel {
     }
 
     func publishDraftTextChange(tabID: UUID, previousText: String, session: TabSession?) {
-        let text = draftRuntime.text(for: tabID)
+        let text = runtimeHost.w25CachedDraftText(for: tabID)
         // Live writes already preserve equal Strings; pending storage can replace the bytes.
         let unchanged = session == nil ? previousText.utf8.elementsEqual(text.utf8) : previousText == text
         guard !unchanged else { return }
@@ -107,6 +137,9 @@ extension AgentModeViewModel {
         if tabID == currentTabID, previousStagedSlashCommand != nextStagedSlashCommand {
             syncComposerUIState(tabID: tabID)
             ui.statusPills.update(makeStatusPillsSnapshot())
+        }
+        if let resolved = session ?? sessions[tabID] {
+            providerSwitchPreviewDidChange(resolved)
         }
     }
 
@@ -121,18 +154,21 @@ extension AgentModeViewModel {
               CodexGoalSupport.isEnabled
         else { return nil }
         // Presentation reads must not recreate a runtime while its saved carrier is retiring.
-        let session = sessions[tabID]
-        let targetAgent = session?.selectedAgent ?? (tabID == currentTabID ? selectedAgent : nil)
+        let entry = sessionDirectory.entry(scopeID: runtimeSessionStore.id, tabID: tabID)
+        // The directory batches provider changes and does not yet carry workflow selection.
+        let liveSnapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID)
+        let targetAgent = liveSnapshot?.selectedAgent ?? entry.flatMap { AgentProviderKind(rawValue: $0.agentKindRaw) }
+            ?? (tabID == currentTabID ? selectedAgent : nil)
         guard targetAgent == .codexExec else { return nil }
-        let draftText = draftTextOverride ?? session?.draftText ?? tabDraftText[tabID]?.text ?? ""
+        let draftText = draftTextOverride ?? runtimeHost.w25CachedDraftText(for: tabID)
         guard let token = AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: draftText).first else { return nil }
         let normalizedName = token.name.lowercased()
-        guard normalizedName == CodexAgentModeCoordinator.NativeSlashCommand.goal.rawValue else { return nil }
+        guard normalizedName == CodexNativeSlashCommand.goal.rawValue else { return nil }
         let argumentsText = (draftText as NSString)
             .substring(with: token.argumentsRange)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let action = CodexAgentModeCoordinator.goalSlashAction(from: argumentsText)
-        let selectedWorkflow = session?.selectedWorkflow ?? (tabID == currentTabID ? selectedWorkflow : nil)
+        let action = CodexGoalSlashPolicy.goalSlashAction(from: argumentsText)
+        let selectedWorkflow = liveSnapshot?.pendingUserTurnState.workflow ?? (tabID == currentTabID ? selectedWorkflow : nil)
         let goalAction: AgentStagedSlashCommandProps.GoalAction = switch action {
         case .show:
             .show
@@ -173,98 +209,112 @@ extension AgentModeViewModel {
         completion: (@MainActor (Bool) -> Void)? = nil,
         admission: @escaping @MainActor () -> Bool = { true }
     ) -> Task<Void, Never> {
-        guard admission() else { completion?(false)
-            return Task {}
-        }
-        let failureMessages = failures.map(Self.attachmentFailureMessage)
-        guard !urls.isEmpty else {
-            reportAttachmentFailures(tabID: tabID, messages: failureMessages)
+        startAttachmentIntake(tabID: tabID, urls: urls, failures: failures, completion: completion, admission: admission)
+    }
+
+    private func startAttachmentIntake(
+        tabID: UUID, urls: [URL], failures: [AgentAttachmentFailure],
+        completion: (@MainActor (Bool) -> Void)? = nil,
+        admission: @escaping @MainActor () -> Bool,
+        preparedFence: AgentSessionRuntimeHost.W25AttachmentIntakeFence? = nil
+    ) -> Task<Void, Never> {
+        guard admission() else {
             completion?(false)
             return Task {}
+        }
+        let failureMessages = failures.map(AgentSessionRuntimeHost.w25AttachmentFailureMessage)
+        guard !urls.isEmpty else {
+            let reportTask = reportAttachmentFailures(tabID: tabID, messages: failureMessages)
+            return Task {
+                await reportTask.value
+                completion?(false)
+            }
         }
         guard let workspaceDirectory = attachmentWorkspaceDirectoryURL() else {
-            reportAttachmentFailures(
-                tabID: tabID,
-                messages: failureMessages + ["Attachments require an active workspace."]
-            )
-            completion?(false)
-            return Task {}
+            let reportTask = reportAttachmentFailures(tabID: tabID, messages: failureMessages + ["Attachments require an active workspace."])
+            return Task {
+                await reportTask.value
+                completion?(false)
+            }
         }
 
+        let host = runtimeHost
         let previousIntake = Self.attachmentIntakeTail
         let store = attachmentStore
-        let session = session(for: tabID)
-        let binding = session.persistentSessionBindingIdentity
-        let bindingGeneration = session.bindingTransitionGeneration
-        let hold = session.beginDraftAttachmentIntake()
-        // Holds the session until the import ends: a file added while its chat is deleted goes to the tab.
-        let intake = Task { @MainActor [weak self] in
-            defer { hold.cancel() }
-            var succeeded = false
-            defer { completion?(succeeded) }
-            await previousIntake?.value
-            guard let self, admission(), acceptsAttachments(session, binding, bindingGeneration),
-                  attachmentWorkspaceDirectoryURL() == workspaceDirectory else { return }
-            let pending = (sessions[tabID] ?? session).pendingFileAttachments + (tabDraftText[tabID]?.attachments ?? [])
-            let outcome = await Task.detached(priority: .userInitiated) {
-                Self.importAttachments(urls: urls, pending: pending, store: store, workspaceDirectory: workspaceDirectory)
-            }.value
-            #if DEBUG
-                await Self.attachmentIntakeDidImportForTesting?(tabID)
-            #endif
-            guard admission(), acceptsAttachments(session, binding, bindingGeneration),
-                  attachmentWorkspaceDirectoryURL() == workspaceDirectory
-            else {
-                store.clearConsumedLocalFiles(outcome.imported, workspaceDirectory: workspaceDirectory)
+        // Protect the tab immediately, including the gap before the runtime acquires its hold.
+        let original = sessions[tabID]
+        pendingFileIntakesByTabID[tabID, default: 0] += 1
+        let intake = Task { [weak self] in
+            defer {
+                if let self, let count = pendingFileIntakesByTabID[tabID] {
+                    pendingFileIntakesByTabID[tabID] = count > 1 ? count - 1 : nil
+                }
+            }
+            if original == nil, preparedFence == nil, let self, runtimeHost === host {
+                _ = await session(for: tabID)
+            }
+            guard let hold = await host.w25AcquireAttachmentIntakeHold(tabID: tabID, original: original, preparedFence: preparedFence) else {
+                completion?(false)
                 return
             }
-            commitAttachmentIntake(outcome, loaderMessages: failureMessages, to: session)
-            succeeded = failureMessages.isEmpty && outcome.failures.isEmpty
+            let succeeded = await host.w25BeginAttachmentIntake(
+                tabID: tabID, hold: hold, requiresImages: preparedFence != nil,
+                previousIntake: previousIntake, store: store, workspaceDirectory: workspaceDirectory, failures: failures,
+                admission: { [weak self] in
+                    await self?.w25AttachmentIntakeAdmission(
+                        host: host, tabID: tabID, workspaceDirectory: workspaceDirectory, admission: admission
+                    ) ?? (false, false, .claudeCode)
+                },
+                importFiles: { pending in
+                    let outcome = await Task.detached(priority: .userInitiated) {
+                        Self.importAttachments(urls: urls, pending: pending, store: store, workspaceDirectory: workspaceDirectory)
+                    }.value
+                    #if DEBUG
+                        await Self.attachmentIntakeDidImportForTesting?(tabID)
+                    #endif
+                    return outcome
+                },
+                refreshNotice: { [weak self] tabID in await self?.refreshAttachmentNotice(tabID: tabID) }
+            )
+            completion?(succeeded)
         }
         Self.attachmentIntakeTail = intake
         return intake
     }
 
-    func reportAttachmentFailures(tabID: UUID, _ failures: [AgentAttachmentFailure]) {
-        reportAttachmentFailures(
-            tabID: tabID,
-            messages: failures.map(Self.attachmentFailureMessage)
+    private func w25AttachmentIntakeAdmission(
+        host: AgentSessionRuntimeHost, tabID: UUID, workspaceDirectory: URL, admission: () -> Bool
+    ) -> (allowed: Bool, composeTabExists: Bool, fallbackAgent: AgentProviderKind) {
+        (
+            runtimeHost === host && admission() && attachmentWorkspaceDirectoryURL() == workspaceDirectory,
+            workspaceManager?.composeTab(with: tabID) != nil,
+            selectedAgent
         )
     }
 
-    private static func attachmentFailureMessage(_ failure: AgentAttachmentFailure) -> String {
-        "Failed to attach \(failure.fileName): \(failure.reason)"
+    func reportAttachmentFailures(tabID: UUID, _ failures: [AgentAttachmentFailure]) {
+        _ = reportAttachmentFailures(tabID: tabID, messages: failures.map(AgentSessionRuntimeHost.w25AttachmentFailureMessage))
     }
 
-    private func reportAttachmentFailures(tabID: UUID, messages: [String]) {
-        guard !messages.isEmpty else { return }
-        publishAttachmentFailures(messages, to: session(for: tabID))
-    }
-
-    private func publishAttachmentFailures(_ messages: [String], to session: TabSession) {
-        guard !messages.isEmpty else { return }
-        if AgentSessionAttachmentRuntime.presentAttachmentFailures(messages, to: session) {
-            if session.tabID == currentTabID { syncComposerUIState(tabID: session.tabID) }
-            return
+    @discardableResult
+    private func reportAttachmentFailures(tabID: UUID, messages: [String]) -> Task<Void, Never> {
+        let host = runtimeHost
+        return Task { @MainActor [weak self] in
+            guard let self, runtimeHost === host else { return }
+            let liveSession = await session(for: tabID)
+            await host.w25PublishAttachmentFailures(messages, session: liveSession) {
+                Task { @MainActor [weak self] in
+                    self?.refreshAttachmentNotice(tabID: tabID)
+                }
+            }
+            if !messages.isEmpty {
+                refreshAttachmentNotice(tabID: tabID)
+            }
         }
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: session)
     }
 
-    /// The composer a file was added in is still there. While its chat is deleted, the tab is enough.
-    private func acceptsAttachments(
-        _ session: TabSession, _ binding: AgentPersistentSessionBindingIdentity?, _ generation: UInt64
-    ) -> Bool {
-        if draftRuntime.isLeaving(session) { return workspaceManager?.composeTab(with: session.tabID) != nil }
-        return sessions[session.tabID] === session && session.persistentSessionBindingIdentity == binding
-            && session.bindingTransitionGeneration == generation
-    }
-
-    /// Follows the admission fence without a wait, so it cannot create or reach a replacement runtime.
-    private func commitAttachmentIntake(_ outcome: AgentAttachmentIntakeOutcome, loaderMessages: [String], to session: TabSession) {
-        publishAttachmentFailures(loaderMessages + outcome.failures.map(Self.attachmentFailureMessage), to: sessions[session.tabID] ?? session)
-        guard !outcome.imported.isEmpty else { return }
-        draftRuntime.attach(outcome.imported, tabID: session.tabID)
+    private func refreshAttachmentNotice(tabID: UUID) {
+        if tabID == currentTabID { syncComposerUIState(tabID: tabID) }
     }
 
     private nonisolated static func importAttachments(
@@ -316,12 +366,10 @@ extension AgentModeViewModel {
 
     /// The rule shared by the attach button, paste, and drop for `tabID`'s session.
     func imageAttachmentBlockReason(tabID: UUID?) -> AgentImageAttachmentBlockReason? {
-        let agent = tabID.flatMap { sessions[$0]?.selectedAgent } ?? selectedAgent
-        return AgentImageAttachmentGuard.blockReason(
-            hasTab: tabID != nil,
-            providerSupportsImages: agent.acceptsFileAttachments,
-            providerName: agent.displayName
-        )
+        let entry = tabID.flatMap { sessionDirectory.entry(scopeID: runtimeSessionStore.id, tabID: $0) }
+        let agent = tabID.flatMap { runtimeHost.w25_cachedTabSnapshot(for: $0)?.selectedAgent }
+            ?? entry.flatMap { AgentProviderKind(rawValue: $0.agentKindRaw) } ?? selectedAgent
+        return AgentSessionRuntimeHost.w25ImageAttachmentBlockReason(tabID: tabID, agent: agent)
     }
 
     /// Capture the drop's live owner before asynchronous item providers load. Switching tabs is
@@ -338,37 +386,52 @@ extension AgentModeViewModel {
         guard admission() else { return nil }
         let workspaceID = workspaceManager?.activeWorkspaceID
         let workspaceDirectory = attachmentWorkspaceDirectoryURL()
-        guard let session = sessions[tabID] else {
+        let preparation: AgentSessionRuntimeHost.W25AttachmentIntakePreparation = if let snap = runtimeHost.w25_cachedTabSnapshot(for: tabID) {
+            if !snap.bindingTransitionInProgress && snap.activeComposerSubmitAttemptID == nil {
+                .ready(.init(
+                    identity: snap.sessionObjectID,
+                    tabID: snap.tabID,
+                    sessionID: snap.persistentBinding?.sessionID,
+                    workspaceID: snap.persistentBinding?.workspaceID,
+                    bindingGeneration: snap.persistentBinding?.generation,
+                    generation: snap.bindingTransitionGeneration
+                ))
+            } else {
+                .blocked
+            }
+        } else {
+            .missing
+        }
+        switch preparation {
+        case .missing:
             guard allowCreatingSession, tabID == currentTabID else { return nil }
             return { [weak self] urls, failures in
-                guard let self, !urls.isEmpty, admission(), tabID == currentTabID,
-                      sessions[tabID] == nil, workspaceManager?.activeWorkspaceID == workspaceID,
-                      attachmentWorkspaceDirectoryURL() == workspaceDirectory
-                else { return }
-                _ = session(for: tabID)
-                let intake = prepareAttachmentIntake(tabID: tabID, allowCreatingSession: false, admission: admission)
-                await intake?(urls, failures)
+                guard let self, !urls.isEmpty, admission(), tabID == currentTabID else { return }
+                let host = runtimeHost
+                guard case .missing = await host.w25AllowsAttachmentIntake(tabID: tabID),
+                      runtimeHost === host, tabID == currentTabID, admission(),
+                      workspaceManager?.activeWorkspaceID == workspaceID,
+                      attachmentWorkspaceDirectoryURL() == workspaceDirectory else { return }
+                _ = await session(for: tabID)
+                await attachImagesIfAllowed(tabID: tabID, urls: urls, failures: failures, admission: admission)
             }
-        }
-        guard allowsAttachmentIntake(session) else { return nil }
-        let binding = session.persistentSessionBindingIdentity
-        let generation = session.bindingTransitionGeneration
-        let isCurrent: @MainActor () -> Bool = { [weak self] in
-            guard let self else { return false }
-            return acceptsAttachments(session, binding, generation)
-                && workspaceManager?.activeWorkspaceID == workspaceID
-                && attachmentWorkspaceDirectoryURL() == workspaceDirectory
-                && allowsAttachmentIntake(session)
-                && admission()
-        }
-        return { [weak self] urls, failures in
-            _ = await self?.attachImagesIfAllowed(tabID: tabID, urls: urls, failures: failures, admission: isCurrent)
+        case .blocked:
+            return nil
+        case let .ready(fence):
+            let host = runtimeHost
+            return { [weak self] urls, failures in
+                guard let self, runtimeHost === host else { return }
+                _ = await attachPreparedImages(tabID: tabID, urls: urls, failures: failures, fence: fence, admission: { [weak self] in
+                    guard let self else { return false }
+                    return runtimeHost === host && workspaceManager?.activeWorkspaceID == workspaceID
+                        && attachmentWorkspaceDirectoryURL() == workspaceDirectory && admission()
+                })
+            }
         }
     }
 
-    func allowsAttachmentIntake(_ session: TabSession) -> Bool {
-        !session.bindingTransitionInProgress
-            && session.activeComposerSubmitAttempt == nil
+    func allowsAttachmentIntake(_ session: TabSession) async -> Bool {
+        await runtimeHost.w25AllowsAttachmentIntake(session)
     }
 
     /// Paste and drop entry point: attaches when the guard allows it, otherwise explains why not.
@@ -379,105 +442,130 @@ extension AgentModeViewModel {
         failures: [AgentAttachmentFailure] = [],
         admission: @escaping @MainActor () -> Bool = { true }
     ) async -> Bool {
-        // A delayed intake must not recreate a tab removed while its files loaded.
-        guard !urls.isEmpty || !failures.isEmpty, admission(),
-              let session = sessions[tabID] ?? workspaceManager?.composeTab(with: tabID).map({ _ in self.session(for: tabID) }),
-              allowsAttachmentIntake(session)
-        else { return false }
-        if let reason = imageAttachmentBlockReason(tabID: tabID) {
-            reportImageAttachmentBlocked(reason, tabID: tabID)
+        guard !urls.isEmpty || !failures.isEmpty, admission() else { return false }
+        let host = runtimeHost
+        var preparation = await host.w25AllowsAttachmentIntake(tabID: tabID)
+        if case .missing = preparation {
+            // A delayed intake must not recreate a tab removed while its files loaded.
+            guard runtimeHost === host, admission(), workspaceManager?.composeTab(with: tabID) != nil else { return false }
+            _ = await session(for: tabID)
+            preparation = await host.w25AllowsAttachmentIntake(tabID: tabID)
+        }
+        guard runtimeHost === host, case let .ready(fence) = preparation else { return false }
+        return await attachPreparedImages(tabID: tabID, urls: urls, failures: failures, fence: fence, admission: admission)
+    }
+
+    private func attachPreparedImages(
+        tabID: UUID, urls: [URL], failures: [AgentAttachmentFailure], fence: AgentSessionRuntimeHost.W25AttachmentIntakeFence,
+        admission: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        guard !urls.isEmpty || !failures.isEmpty, admission() else { return false }
+        let host = runtimeHost
+        let reason = await host.w25ImageAttachmentBlockReason(tabID: tabID, fallbackAgent: selectedAgent)
+        guard await host.w25AcceptsAttachments(tabID: tabID, fence: fence, composeTabExists: workspaceManager?.composeTab(with: tabID) != nil),
+              runtimeHost === host, admission() else { return false }
+        if let reason {
+            if await host.w25PublishAttachmentBlockReason(tabID: tabID, fence: fence, reason: reason) {
+                refreshAttachmentNotice(tabID: tabID)
+            }
             return false
         }
-        await attachFiles(tabID: tabID, urls: urls, failures: failures, admission: { [weak self] in
-            guard let self else { return false }
-            return allowsAttachmentIntake(session)
-                && admission()
-                && imageAttachmentBlockReason(tabID: tabID) == nil
-        }).value
+        await startAttachmentIntake(tabID: tabID, urls: urls, failures: failures, admission: admission, preparedFence: fence).value
         return true
     }
 
     func acknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: TabSession) {
-        guard sessions[notice.tabID] === session,
-              AgentSessionAttachmentRuntime.acknowledgeAttachmentNotice(notice.id, for: session) else { return }
-        if notice.tabID == currentTabID { syncComposerUIState(tabID: notice.tabID) }
-    }
-
-    private func reportImageAttachmentBlocked(_ reason: AgentImageAttachmentBlockReason, tabID: UUID) {
-        guard let session = sessions[tabID] else { return }
-        publishAttachmentFailures([reason.message], to: session)
+        let host = runtimeHost
+        Task { [weak self] in
+            await host.w25AcknowledgeAttachmentNotice(notice, session: session) {
+                Task { @MainActor [weak self] in
+                    self?.refreshAttachmentNotice(tabID: notice.tabID)
+                }
+            }
+        }
     }
 
     func removePendingFileAttachment(tabID: UUID, attachmentID: UUID) {
-        let session = session(for: tabID)
-        guard AgentSessionAttachmentRuntime.removePendingFileAttachments(for: session, where: { $0.id == attachmentID }) else { return }
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self, runtimeHost === host else { return }
+            let liveSession = await session(for: tabID)
+            await host.w25RemovePendingFileAttachment(tabID: tabID, attachmentID: attachmentID, session: liveSession)
+        }
     }
 
     func clearPendingFileAttachments(tabID: UUID) {
-        let session = session(for: tabID)
-        guard AgentSessionAttachmentRuntime.removePendingFileAttachments(for: session, where: { _ in true }) else { return }
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self, runtimeHost === host else { return }
+            let liveSession = await session(for: tabID)
+            await host.w25ClearPendingFileAttachments(tabID: tabID, session: liveSession)
+        }
     }
 
     func addPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
-        let trimmedPath = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPath.isEmpty else { return }
-        let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(trimmedPath)
-        let session = session(for: tabID)
-        let name = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? normalizedPath
-        draftRuntime.addPendingTaggedFile(.init(relativePath: normalizedPath, displayName: name), to: session)
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self, runtimeHost === host else { return }
+            let liveSession = await session(for: tabID)
+            await host.w25AddPendingTaggedFile(relativePath: relativePath, displayName: displayName, session: liveSession)
+        }
     }
 
-    @MainActor
     func commitPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
         let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(relativePath)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedPath.isEmpty else { return }
         addPendingTaggedFile(tabID: tabID, relativePath: normalizedPath, displayName: displayName)
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             await self?.promoteSelectionPathsToFullContext(tabID: tabID, rawPaths: [normalizedPath])
         }
     }
 
     func removePendingTaggedFile(tabID: UUID, attachmentID: UUID) {
-        let session = session(for: tabID)
-        guard AgentSessionAttachmentRuntime.removePendingTaggedFiles(for: session, where: { $0.id == attachmentID }) else { return }
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self, runtimeHost === host else { return }
+            let liveSession = await session(for: tabID)
+            await host.w25RemovePendingTaggedFile(tabID: tabID, attachmentID: attachmentID, session: liveSession)
+        }
     }
 
     func syncPendingTaggedFilesFromDraft(tabID: UUID, text: String) {
-        let session = session(for: tabID)
-        guard AgentSessionAttachmentRuntime.syncPendingTaggedFiles(for: session, withDraft: text) else { return }
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self, runtimeHost === host else { return }
+            let liveSession = await session(for: tabID)
+            await host.w25SyncPendingTaggedFilesFromDraft(tabID: tabID, text: text, session: liveSession)
+        }
     }
 
     private func attachmentWorkspaceDirectoryURL() -> URL? {
         attachmentWorkspaceDirectoryProvider()?.standardizedFileURL
     }
 
-    func attachmentLocation(for session: TabSession) -> AgentSessionAttachmentLocation? {
-        guard let directory = attachmentWorkspaceDirectoryURL() else { return nil }
-        if let sessionAttachmentsRootOverride {
-            return .init(workspaceDirectory: directory, retainedRoot: sessionAttachmentsRootOverride()?.standardizedFileURL)
-        }
-        let workspace: WorkspaceModel?
-        if let workspaceID = session.persistentSessionBindingIdentity?.workspaceID {
-            guard let bound = workspaceManager?.workspace(withID: workspaceID) else {
-                return .init(workspaceDirectory: directory, retainedRoot: nil)
+    func attachmentLocation(for session: TabSession) async -> AgentSessionAttachmentLocation? {
+        let workspaceDirectory = attachmentWorkspaceDirectoryURL()
+        let rootOverride = sessionAttachmentsRootOverride
+        return await runtimeHost.w25AttachmentLocation(
+            session: session, workspaceDirectory: workspaceDirectory, retainedRootOverride: rootOverride,
+            workspaceLocation: { [weak self] workspaceID in
+                await MainActor.run { self?.attachmentWorkspaceLocation(workspaceID: workspaceID) ?? (nil, nil) }
             }
+        )
+    }
+
+    private func attachmentWorkspaceLocation(workspaceID: UUID?) -> (URL?, WorkspaceSessionLocation?) {
+        let workspace: WorkspaceModel?
+        if let workspaceID {
+            guard let bound = workspaceManager?.workspace(withID: workspaceID) else { return (nil, nil) }
             workspace = bound
         } else {
             workspace = workspaceManager?.activeWorkspace
         }
-        return .init(
-            workspaceDirectory: directory, retainedRoot: sessionAttachmentsRootURL(for: workspace),
-            sessionLocation: workspace.map { WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL()) }
+        return (
+            sessionAttachmentsRootURL(for: workspace),
+            workspace.map { WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL()) }
         )
     }
 
@@ -506,14 +594,12 @@ extension AgentModeViewModel {
         let agentSessionsFolder = root.deletingLastPathComponent()
         let temporaryRoot = attachmentWorkspaceDirectoryURL().map { AgentAttachmentStore.managedStorageRootURL(for: $0) }
         let delayNanoseconds = sessionAttachmentSweepDelayNanoseconds
-        sessionAttachmentSweepTask = Task { @MainActor [weak self] in
+        sessionAttachmentSweepTask = Task { [weak self] in
             if delayNanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: delayNanoseconds)
             }
             guard let self else { return nil }
-            let protection = withExtendedLifetime(self) {
-                AgentSessionRuntimeStore.shared.attachmentSweepProtection()
-            }
+            let protection = await runtimeHost.w25AttachmentSweepProtection()
             return await Task.detached(priority: .background) {
                 AgentSessionAttachmentStore.sweep(
                     agentSessionsFolder: agentSessionsFolder,
@@ -529,56 +615,28 @@ extension AgentModeViewModel {
     /// earlier user turns whose copies still exist — restricted to the app-managed attachment
     /// store. Used as exact-file Oracle image authority; returns nothing unless the tab is still
     /// bound to `agentSessionID`, so another session's attachments are never authorized.
-    func oracleAuthorizedAttachmentPaths(tabID: UUID, agentSessionID: UUID?) -> [String] {
-        guard let agentSessionID,
-              let session = session(for: tabID, createIfNeeded: false),
-              session.activeAgentSessionID == agentSessionID,
-              let workspaceDirectory = attachmentWorkspaceDirectoryURL()
-        else { return [] }
-        return Self.oracleAuthorizedAttachmentPaths(session: session, agentSessionID: agentSessionID, location: .init(
-            workspaceDirectory: workspaceDirectory, retainedRoot: sessionAttachmentsRootURL()
-        ))
+    func oracleAuthorizedAttachmentPaths(tabID: UUID, agentSessionID: UUID?) async -> [String] {
+        let location = attachmentWorkspaceDirectoryURL().map {
+            AgentSessionAttachmentLocation(workspaceDirectory: $0, retainedRoot: sessionAttachmentsRootURL())
+        }
+        return await runtimeHost.w25OracleAuthorizedAttachmentPaths(
+            tabID: tabID, agentSessionID: agentSessionID,
+            location: location
+        )
     }
 
+    @AgentSessionActor
     static func oracleAuthorizedAttachmentPaths(session: AgentTabSession, agentSessionID: UUID, location: AgentSessionAttachmentLocation) -> [String] {
-        let storagePrefix = AgentAttachmentStore.managedStorageRootURL(for: location.workspaceDirectory).path + "/"
-        let retainedStore = location.retainedRoot.map { AgentSessionAttachmentStore(rootURL: $0) }
-
-        var candidates: [AgentFileAttachment] = []
-        switch session.attachmentTurnState {
-        case .idle:
-            break
-        case let .reserved(_, attachments), let .consumed(_, attachments):
-            candidates.append(contentsOf: attachments)
-        }
-        candidates.append(contentsOf: session.attachmentsPendingProviderConsumptionCleanup)
-        for item in session.items where item.kind == .user {
-            candidates.append(contentsOf: item.attachments)
-        }
-
-        var seen: Set<String> = []
-        var paths: [String] = []
-        for attachment in candidates {
-            guard case let .localFile(path) = attachment.source else { continue }
-            let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-            let isManagedTemporaryFile = standardized.hasPrefix(storagePrefix)
-                && !standardized.dropFirst(storagePrefix.count).contains("/")
-            let isRetainedSessionFile = retainedStore?.isRetainedPath(standardized, sessionID: agentSessionID) == true
-            guard isManagedTemporaryFile || isRetainedSessionFile,
-                  seen.insert(standardized).inserted
-            else { continue }
-            paths.append(standardized)
-        }
-        return paths
+        AgentSessionRuntimeHost.w25OracleAuthorizedAttachmentPaths(session: session, agentSessionID: agentSessionID, location: location)
     }
 }
 
-struct AgentAttachmentFailure: Equatable {
+struct AgentAttachmentFailure: Equatable, Sendable {
     let fileName: String
     let reason: String
 }
 
-struct AgentAttachmentIntakeOutcome {
+struct AgentAttachmentIntakeOutcome: Sendable {
     var imported: [AgentFileAttachment]
     var failures: [AgentAttachmentFailure]
 }

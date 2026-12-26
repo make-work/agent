@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 package struct AgentTurnUserAnchorRollbackState {
     package struct CompletedFooter {
@@ -15,7 +16,7 @@ package struct AgentTurnUserAnchorRollbackState {
 }
 
 /// Shared turn timing and conditional rollback; presentation only observes mutations.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionTurnTimingRuntime {
     package typealias TabSession = AgentTabSession
     package let presentation: AgentSessionPresentationRuntime

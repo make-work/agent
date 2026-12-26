@@ -16,7 +16,7 @@ extension AgentManageMCPToolService {
         }
         let agentModeVM = targetWindow.agentModeViewModel
         let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
+        try await agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
         let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
         if sourceTabID != nil, spawnParentSessionID == nil {
             throw MCPError.invalidParams(
@@ -33,25 +33,31 @@ extension AgentManageMCPToolService {
         )
         let resolved = Self.resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
         // Scope-only: guardrails of every scope the creator belongs to, and auto-join stamping.
-        let spawnAdmission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: spawnParentSessionID)
-        defer { DelegationSpawnAdmission.finish(spawnAdmission) }
-        let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
-            tabID: nil,
-            sessionID: nil,
-            createIfNeeded: true,
-            sessionName: normalizedString(args["session_name"]),
-            parentSessionID: spawnParentSessionID,
-            inheritWorktreeBindings: false,
-            expectedWorkspaceID: workspace.id
-        )
-        if target.origin == .createdNewTab, let createdSessionID = target.sessionID {
-            await DelegationSpawnAdmission.stamp(
-                spawnAdmission, newSessionID: createdSessionID, viewModel: agentModeVM,
-                creationHandle: target.creationHandle
+        let spawnAdmission = try await AgentSessionMCPBridge.delegationSpawnAdmit(creatorSessionID: spawnParentSessionID)
+        let target: AgentModeViewModel.MCPSessionTarget
+        do {
+            let resolvedTarget = try await agentModeVM.mcpResolveOrCreateSessionTarget(
+                tabID: nil,
+                sessionID: nil,
+                createIfNeeded: true,
+                sessionName: normalizedString(args["session_name"]),
+                parentSessionID: spawnParentSessionID,
+                inheritWorktreeBindings: false,
+                expectedWorkspaceID: workspace.id
             )
+            if resolvedTarget.origin == .createdNewTab, let createdSessionID = resolvedTarget.sessionID {
+                await DelegationSpawnAdmission.stamp(
+                    spawnAdmission, newSessionID: createdSessionID, viewModel: agentModeVM,
+                    creationHandle: resolvedTarget.creationHandle
+                )
+            }
+            // The new member is visible to the projector now; the reservation is not held any longer.
+            await AgentSessionMCPBridge.delegationSpawnFinish(spawnAdmission)
+            target = resolvedTarget
+        } catch {
+            await AgentSessionMCPBridge.delegationSpawnFinish(spawnAdmission)
+            throw error
         }
-        // The new member is visible to the projector now; the reservation is not held any longer.
-        DelegationSpawnAdmission.finish(spawnAdmission)
         do {
             #if DEBUG
                 await testAfterTargetResolution?(target)
@@ -67,7 +73,7 @@ extension AgentManageMCPToolService {
             // binding falls back.
             let createParameterWorkspacePath: String?
             do {
-                createParameterWorkspacePath = try agentModeVM.session(for: target.tabID, createIfNeeded: false)
+                createParameterWorkspacePath = try await agentModeVM.session(for: target.tabID, createIfNeeded: false)
                     .flatMap { try agentModeVM.effectiveWorkspacePath(for: $0) }
                     ?? workspace.repoPaths.first
             } catch is CancellationError {
@@ -93,7 +99,7 @@ extension AgentManageMCPToolService {
                 inherited: selection.modelParameterSelections,
                 explicit: explicitModelParameterSelections
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -109,17 +115,17 @@ extension AgentManageMCPToolService {
                 ),
                 creationHandle: target.creationHandle
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
-            try agentModeVM.mcpApplyModelParameterSelections(
+            try await agentModeVM.mcpApplyModelParameterSelections(
                 tabID: target.tabID,
                 selections: modelParameterSelections,
                 creationHandle: target.creationHandle
             )
             try await bindCurrentRequestToTab(target.tabID, metadata)
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -134,7 +140,7 @@ extension AgentManageMCPToolService {
                 startPending: false,
                 creationHandle: target.creationHandle
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -151,13 +157,13 @@ extension AgentManageMCPToolService {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw error
         }
-        guard let session = agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
+        guard let session = await agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw MCPError.internalError("Failed to create agent session state.")
         }
         agentModeVM.mcpAcceptSessionTarget(target)
         let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        return .object(Self.summary(session, id: session.activeAgentSessionID, name: sessionName, parentSessionID: session.parentSessionID))
+        return await .object(AgentSessionMCPBridge.sessionSummaryObject(session, id: nil, name: sessionName))
     }
 
     func executeResumeSession(args: [String: Value]) async throws -> Value {
@@ -169,7 +175,7 @@ extension AgentManageMCPToolService {
         let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
         let agentModeVM = targetWindow.agentModeViewModel
         let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
+        try await agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
         let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
         if sourceTabID != nil, spawnParentSessionID == nil {
             throw MCPError.invalidParams(
@@ -203,29 +209,34 @@ extension AgentManageMCPToolService {
             inheritWorktreeBindings: false,
             expectedWorkspaceID: workspace.id
         )
-        let hadMatchingMCPControl = agentModeVM.session(for: target.tabID, createIfNeeded: false)?.mcpControlContext?.sessionID == sessionID
-        let expectedConfigurationTarget = agentModeVM.session(for: target.tabID, createIfNeeded: false)?.persistentBindingTransitionToken()
+        let precheck = await AgentSessionMCPBridge.sessionResumePrecheck(
+            await agentModeVM.session(for: target.tabID, createIfNeeded: false),
+            sessionID: sessionID
+        )
+        let hadMatchingMCPControl = precheck.hadMatchingMCPControl
+        let expectedConfigurationTarget = precheck.transitionToken
         var ownedActivation: AgentModeViewModel.AgentMCPControlContext?
         do {
             #if DEBUG
                 await testAfterTargetResolution?(target)
             #endif
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id,
                 allowMatchingControlledSession: hadMatchingMCPControl
             )
             let hydratedSession = await agentModeVM.ensureSessionReady(tabID: target.tabID)
+            let hydratedInfo = await AgentSessionMCPBridge.sessionResumeHydratedInfo(hydratedSession)
             let hasExplicitConfigurationChange = normalizedString(args["model_id"]) != nil
                 || normalizedString(args["reasoning_effort"]) != nil
                 || args["model_parameters"] != nil
-            if hydratedSession.runState.isActive, hasExplicitConfigurationChange {
+            if hydratedInfo.isActive, hasExplicitConfigurationChange {
                 throw MCPError.invalidParams(
                     "Cannot change model settings while this session is actively running. Retry resume_session after the current run completes."
                 )
             }
-            let parameterAgentRaw = resolved.agent ?? hydratedSession.selectedAgent.rawValue
-            let parameterModelRaw = resolved.model ?? hydratedSession.selectedModelRaw
+            let parameterAgentRaw = resolved.agent ?? hydratedInfo.selectedAgentRaw
+            let parameterModelRaw = resolved.model ?? hydratedInfo.selectedModelRaw
             // Acquire metadata for the session's effective workspace (the composer's source),
             // not the repo root — a worktree-bound session may resolve a different OpenCode
             // config. A genuine resolution failure or cancellation propagates: silently falling
@@ -273,7 +284,7 @@ extension AgentManageMCPToolService {
                     markSessionAsMCPOriginated: false,
                     requireInactiveRunState: hasExplicitConfigurationChange
                 )
-                try agentModeVM.requireCurrentMCPWorkspaceTarget(
+                try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                     target,
                     expectedWorkspaceID: workspace.id
                 )
@@ -295,13 +306,13 @@ extension AgentManageMCPToolService {
                     allowMatchingControlledSession: hadMatchingMCPControl
                 )
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id,
                 allowMatchingControlledSession: hadMatchingMCPControl
             )
             try await bindCurrentRequestToTab(target.tabID, metadata)
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id,
                 allowMatchingControlledSession: hadMatchingMCPControl
@@ -309,9 +320,11 @@ extension AgentManageMCPToolService {
         } catch {
             // A run admitted during awaited setup owns its live context and tab.
             // Settle this request's captured target without tearing down that newer owner.
-            if let current = agentModeVM.session(for: target.tabID, createIfNeeded: false),
-               current.runState.isActive || current.persistentBindingTransitionToken() != expectedConfigurationTarget
-            {
+            let catchState = await AgentSessionMCPBridge.sessionResumeCatchState(
+                await agentModeVM.session(for: target.tabID, createIfNeeded: false),
+                expectedToken: expectedConfigurationTarget
+            )
+            if catchState.isActiveOrChanged {
                 if target.recoveryClaim != nil {
                     do {
                         try agentModeVM.requireCurrentAgentSessionLifecycleAdmission(target)
@@ -330,7 +343,7 @@ extension AgentManageMCPToolService {
                         sessionID: sessionID,
                         expectedContext: ownedActivation
                     ) else { throw error }
-                } else if agentModeVM.session(for: target.tabID, createIfNeeded: false)?.mcpControlContext != nil {
+                } else if catchState.hasControlContext {
                     // Failed activation cleaned its own registration. A current
                     // context belongs to another attempt and must survive.
                     throw error
@@ -339,13 +352,13 @@ extension AgentManageMCPToolService {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw error
         }
-        guard let session = agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
+        guard let session = await agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw MCPError.internalError("Failed to hydrate resumed session.")
         }
         agentModeVM.mcpAcceptSessionTarget(target)
         let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        return .object(Self.summary(session, id: sessionID, name: sessionName, parentSessionID: session.parentSessionID))
+        return await .object(AgentSessionMCPBridge.sessionSummaryObject(session, id: sessionID, name: sessionName))
     }
 
     func executeStopSession(args: [String: Value]) async throws -> Value {
@@ -355,8 +368,8 @@ extension AgentManageMCPToolService {
         let agentModeVM = targetWindow.agentModeViewModel
         let trimmedReference = sessionReference.trimmingCharacters(in: .whitespacesAndNewlines)
         if let rawUUID = UUID(uuidString: trimmedReference),
-           let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
-               sessionID: rawUUID, agentModeVM: agentModeVM
+           let (writer, host) = await AgentSessionMCPBridge.detachedCanonicalWriter(
+               sessionID: rawUUID, localScope: agentModeVM.runtimeSessionStore
            )
         {
             try await AgentSessionTargetOperationGuard.require(
@@ -367,14 +380,10 @@ extension AgentManageMCPToolService {
                 agentModeVM: agentModeVM,
                 workspace: targetWindow.workspaceManager.activeWorkspace
             )
-            guard AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
-                  writer.scope.executableHost === host,
-                  let command = try? writer.admitCommand().get(),
-                  let session = writer.scope.mcp.settledSession(for: command.writer)
-            else {
+            guard let reply = await AgentSessionMCPBridge.stopDetachedSession(writer: writer, host: host) else {
                 throw Self.notLive(sessionReference)
             }
-            return await Self.stop(writer, session: session)
+            return reply
         }
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.stop_session.")
@@ -391,17 +400,22 @@ extension AgentManageMCPToolService {
             workspace: workspace
         )
 
-        guard let session = try agentModeVM.mcpSettledLiveSessionForStop(sessionID: sessionID) else {
+        guard let session = try await agentModeVM.mcpSettledLiveSessionForStop(sessionID: sessionID) else {
             throw Self.notLive(sessionReference)
         }
-        let wasActive = session.runState.isActive
-        if wasActive {
-            await agentModeVM.cancelAgentRun(tabID: session.tabID, completion: .terminalPublished)
+        let stopState = await AgentSessionMCPBridge.sessionStopState(session)
+        if stopState.wasActive {
+            await agentModeVM.cancelAgentRun(tabID: stopState.tabID, completion: .terminalPublished)
             await Task.yield()
         }
 
-        let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name ?? "Agent Session"
-        return Self.stopReply(session, id: sessionID, name: tabName, wasActive: wasActive)
+        let tabName = targetWindow.workspaceManager.composeTab(with: stopState.tabID)?.name ?? "Agent Session"
+        return await AgentSessionMCPBridge.stopReplyAsync(
+            session,
+            id: sessionID,
+            name: tabName,
+            wasActive: stopState.wasActive
+        )
     }
 
     func executeCleanupSessions(args: [String: Value]) async throws -> Value {
@@ -438,7 +452,7 @@ extension AgentManageMCPToolService {
                 throw CleanupAuthorityFailure(subreason: "caller_routing_unresolved")
             case let .agentSession(callerID):
                 guard sessionID != callerID else { throw CleanupAuthorityFailure(subreason: "self_target") }
-                guard OverseerAuthorizationEngine.current.authorizesAgentCleanup(
+                guard await AgentSessionMCPBridge.authorizesAgentCleanup(
                     caller: currentCaller, targetSessionID: sessionID
                 ) else {
                     throw CleanupAuthorityFailure(subreason: "human_only_operation")
@@ -460,38 +474,27 @@ extension AgentManageMCPToolService {
                 }
             }
         }
-        /// Synchronous target fence AFTER the final authority hop. In particular, the tab named
+        /// Target fence AFTER the final authority hop. In particular, the tab named
         /// before that hop must not have rebound to another session (possibly the caller itself).
-        func requireInactiveCleanupTarget(_ sessionID: UUID, openTabID: UUID? = nil) throws {
+        func requireInactiveCleanupTarget(_ sessionID: UUID, openTabID: UUID? = nil) async throws {
+            let openTabSession: AgentTabSession?
             if let openTabID {
-                guard targetWindow.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: openTabID)?.activeAgentSessionID == sessionID,
-                      agentModeVM.sessions[openTabID].map({ $0.activeAgentSessionID == sessionID }) ?? true
+                guard targetWindow.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: openTabID)?.activeAgentSessionID == sessionID
                 else { throw CleanupAuthorityFailure(subreason: "target_binding_changed") }
-            }
-            let canonicalWriter: AgentSessionRuntimeStore.Writer?
-            do { canonicalWriter = try Self.cleanupWriter(sessionID, workspaceID: workspace.id) }
-            catch { throw CleanupAuthorityFailure(subreason: "target_state_unresolved") }
-            if let canonicalWriter {
-                if canonicalWriter.scope !== agentModeVM.runtimeSessionStore {
-                    let active = Self.writerBlocksCleanup(canonicalWriter)
-                        || canonicalWriter.scope.mcp.mcpSnapshot(for: canonicalWriter.session).map { !$0.status.isTerminal } == true
-                        || canonicalWriter.session.runState.isActive
-                        || canonicalWriter.session.mcpFollowUpRunPending
-                        || canonicalWriter.session.pendingSupersedingTurnCompletions > 0
-                    throw CleanupAuthorityFailure(subreason: active ? "skipped_active" : "target_state_unresolved")
-                }
-                if Self.writerBlocksCleanup(canonicalWriter) {
-                    throw CleanupAuthorityFailure(subreason: "skipped_active")
-                }
+                openTabSession = agentModeVM.sessions[openTabID]
+            } else {
+                openTabSession = nil
             }
             let live: AgentModeViewModel.TabSession?
             do { live = try agentModeVM.authoritativeLiveSession(for: sessionID) }
             catch { throw CleanupAuthorityFailure(subreason: "target_state_unresolved") }
-            if let live {
-                let active = agentModeVM.mcpRuntime.mcpSnapshot(for: live).map { !$0.status.isTerminal }
-                    ?? (live.runState.isActive || live.mcpFollowUpRunPending || live.pendingSupersedingTurnCompletions > 0)
-                guard !active else { throw CleanupAuthorityFailure(subreason: "skipped_active") }
-            }
+            try await AgentSessionMCPBridge.requireInactiveCleanupTargetSession(
+                sessionID: sessionID,
+                workspaceID: workspace.id,
+                localScope: agentModeVM.runtimeSessionStore,
+                openTabSession: openTabSession,
+                localLiveSession: live
+            )
         }
         var cancelledBeforeLookup = false
         do {
@@ -536,45 +539,26 @@ extension AgentManageMCPToolService {
 
             let candidate: CleanupSessionCandidate?
             do {
-                if let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) {
-                    let snapshotStatus = agentModeVM.mcpRuntime.mcpSnapshot(for: liveSession)?.status
-                    let isEffectivelyActive = snapshotStatus.map { !$0.isTerminal }
-                        ?? (
-                            liveSession.runState.isActive
-                                || liveSession.mcpFollowUpRunPending
-                                || liveSession.pendingSupersedingTurnCompletions > 0
-                        )
+                let localLiveSession = try agentModeVM.authoritativeLiveSession(for: sessionID)
+                if let liveInfo = try await AgentSessionMCPBridge.cleanupLiveCandidateInfo(
+                    sessionID: sessionID,
+                    workspaceID: workspace.id,
+                    localScope: agentModeVM.runtimeSessionStore,
+                    localLiveSession: localLiveSession
+                ) {
+                    let name: String = if liveInfo.isLocalLive {
+                        liveInfo.tabID.flatMap { targetWindow.workspaceManager.composeTab(with: $0)?.name } ?? "Agent Session"
+                    } else {
+                        liveInfo.canonicalDisplayName ?? "Agent Session"
+                    }
                     candidate = CleanupSessionCandidate(
                         sessionID: sessionID,
-                        name: targetWindow.workspaceManager.composeTab(with: liveSession.tabID)?.name ?? "Agent Session",
-                        tabID: liveSession.tabID,
+                        name: name,
+                        tabID: liveInfo.tabID,
                         isLive: true,
-                        isMCPOriginated: liveSession.isMCPOriginated,
-                        runStateRaw: liveSession.runState.rawValue,
-                        isEffectivelyActive: isEffectivelyActive
-                    )
-                } else if let canonicalWriter = try Self.cleanupWriter(sessionID, workspaceID: workspace.id) {
-                    let liveSession = canonicalWriter.session
-                    let snapshotStatus = canonicalWriter.scope.mcp.mcpSnapshot(for: liveSession)?.status
-                    let runActive = await Self.cleanupRunIsActive(sessionID: sessionID)
-                    let isEffectivelyActive = runActive
-                        || Self.writerBlocksCleanup(canonicalWriter)
-                        || (
-                            snapshotStatus.map { !$0.isTerminal }
-                                ?? (
-                                    liveSession.runState.isActive
-                                        || liveSession.mcpFollowUpRunPending
-                                        || liveSession.pendingSupersedingTurnCompletions > 0
-                                )
-                        )
-                    candidate = CleanupSessionCandidate(
-                        sessionID: sessionID,
-                        name: AgentMCPCanonicalSessionResolver.displayName(for: canonicalWriter),
-                        tabID: nil,
-                        isLive: true,
-                        isMCPOriginated: liveSession.isMCPOriginated,
-                        runStateRaw: liveSession.runState.rawValue,
-                        isEffectivelyActive: isEffectivelyActive
+                        isMCPOriginated: liveInfo.isMCPOriginated,
+                        runStateRaw: liveInfo.runStateRaw,
+                        isEffectivelyActive: liveInfo.isEffectivelyActive
                     )
                 } else {
                     #if DEBUG
@@ -669,7 +653,12 @@ extension AgentManageMCPToolService {
                 continue
             }
 
-            guard candidate.isMCPOriginated || OverseerAuthorizationEngine.current.permitsAgentDeletingUnoriginatedSessions(caller: cleanupCaller) else {
+            let permitsUnoriginatedDelete: Bool = if candidate.isMCPOriginated {
+                true
+            } else {
+                await AgentSessionMCPBridge.permitsAgentDeletingUnoriginatedSessions(caller: cleanupCaller)
+            }
+            guard permitsUnoriginatedDelete else {
                 skippedSessions.append([
                     "session_id": .string(sessionID.uuidString),
                     "name": .string(candidate.name),
@@ -694,22 +683,25 @@ extension AgentManageMCPToolService {
             // Bracket injectable deletion dependencies too; duplicate commit cannot reopen a tombstone.
             var deletionAttempt: AgentSessionDeletionRegistry.AttemptToken?
             do {
-                let isLoaded = try Self.cleanupWriter(sessionID, workspaceID: workspace.id)?.session.hasLoadedPersistedState == true
+                let isLoaded = try await AgentSessionMCPBridge.cleanupWriterIsLoaded(sessionID: sessionID, workspaceID: workspace.id)
                 var persistedSession = isLoaded ? nil : try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
                 let attempt = try await Self.beginCleanup(sessionID, in: workspace, saved: persistedSession, origin: deletionOrigin)
                 deletionAttempt = attempt
-                let openTabID = candidate.tabID.flatMap { tabID -> UUID? in
-                    guard targetWindow.workspaceManager.activeWorkspace?.id == workspace.id,
-                          workspace.composeTabs.contains(where: { $0.id == tabID })
-                    else { return nil }
-                    let liveSessionID = agentModeVM.sessions[tabID]?.activeAgentSessionID
+                let openTabID: UUID?
+                if let tabID = candidate.tabID,
+                   targetWindow.workspaceManager.activeWorkspace?.id == workspace.id,
+                   workspace.composeTabs.contains(where: { $0.id == tabID })
+                {
+                    let liveSessionID = await AgentSessionMCPBridge.sessionActiveAgentSessionID(agentModeVM.sessions[tabID])
                     let liveBindingMatches = liveSessionID == sessionID
                     let hasDifferentLiveBinding = liveSessionID != nil && liveSessionID != sessionID
                     let workspaceBindingMatches = targetWindow.workspaceManager.activeAgentSessionID(
                         forTabID: tabID,
                         inWorkspaceID: workspace.id
                     ) == sessionID
-                    return !hasDifferentLiveBinding && (liveBindingMatches || workspaceBindingMatches) ? tabID : nil
+                    openTabID = !hasDifferentLiveBinding && (liveBindingMatches || workspaceBindingMatches) ? tabID : nil
+                } else {
+                    openTabID = nil
                 }
                 if let openTabID {
                     usedOpenTabAuthority = true
@@ -717,7 +709,7 @@ extension AgentManageMCPToolService {
                         let deleteOpenStartMS = perfRecorder.timestampMSIfEnabled()
                     #endif
                     try await requireCurrentCleanupAuthority(for: sessionID)
-                    try requireInactiveCleanupTarget(sessionID, openTabID: openTabID)
+                    try await requireInactiveCleanupTarget(sessionID, openTabID: openTabID)
                     mutationStarted = true
                     providerCleanupOutcome = try await AgentSessionDataService.destructiveCommitFence.withValue(destructiveCommitFence(for: sessionID)) {
                         try await AgentSessionDeletionOrigin.currentTaskLocal.withValue(deletionOrigin) {
@@ -747,7 +739,7 @@ extension AgentManageMCPToolService {
                         let deletePersistedStartMS = perfRecorder.timestampMSIfEnabled()
                     #endif
                     try await requireCurrentCleanupAuthority(for: sessionID)
-                    try requireInactiveCleanupTarget(sessionID)
+                    try await requireInactiveCleanupTarget(sessionID)
                     if await Self.cleanupRunIsActive(sessionID: sessionID) {
                         throw CleanupAuthorityFailure(subreason: "skipped_active")
                     }
@@ -966,35 +958,6 @@ extension AgentManageMCPToolService {
         let subreason: String
     }
 
-    static func listWorkflows(
-        _ catalog: [AgentWorkflowDefinition],
-        routeToolSupport: MCPRouteToolSupport = MCPIndependentHostCapabilities.independentRouteToolSupport,
-        sessionPolicy: AgentWorkflowAvailability.SessionPolicy = .init(),
-        disabledToolNames: Set<String>
-    ) -> Value {
-        let enabled = ServerNetworkManager.shared.toolsGloballyEnabled
-        let workflows = catalog.filter {
-            AgentWorkflowAvailability.evaluate(
-                $0.builtInWorkflow,
-                routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
-                disabledToolNames: disabledToolNames,
-                isMCPEnabled: enabled
-            ) == .available
-        }.map { workflow in
-            Value.object([
-                "id": .string(workflow.id),
-                "name": .string(workflow.displayName),
-                "source": .string(workflow.isBuiltIn ? "built_in" : "custom"),
-                "icon": .string(workflow.iconName),
-                "description": workflow.descriptionText.map(Value.string) ?? .null,
-                "tooltip": workflow.tooltipText.map(Value.string) ?? .null
-            ])
-        }
-        return .object([
-            "workflows": .array(workflows)
-        ])
-    }
-
     /// Shared by get_log and extract_handoff, after authorization. An ended load task
     /// can also mean missing, interrupted or failed. Only the original ready writer can export.
     func resolveTranscript(
@@ -1008,26 +971,29 @@ extension AgentManageMCPToolService {
             throw Self.notFound(reference)
         }
         let manager = targetWindow.workspaceManager
-        func currentWriter() throws -> AgentSessionRuntimeStore.Writer? {
+        func currentWriter() async throws -> AgentSessionMCPBridge.TranscriptWriterResolution {
             guard manager.activeWorkspaceID == workspace.id else {
                 throw MCPError.invalidParams("The active workspace changed while resolving the session.")
             }
             let local = try agentModeVM.authoritativeLiveSession(for: referenceUUID)
-            let writer: AgentSessionRuntimeStore.Writer?
-            switch AgentMCPCanonicalSessionResolver.resolveLiveTarget(sessionID: referenceUUID, agentModeVM: agentModeVM) {
-            case let .local(current):
-                guard current.session === local, current.identity.workspaceID == workspace.id else {
-                    throw agentModeVM.ambiguousAgentSessionError()
-                }
-                writer = current
-            case let .detachedCanonical(current, _):
-                // A retained host owns its original workspace even after the window switches.
-                guard local == nil else { throw agentModeVM.ambiguousAgentSessionError() }
-                writer = current
-            case .unavailable(.absent):
-                guard local == nil else { throw agentModeVM.ambiguousAgentSessionError() }
-                writer = nil
-            case .otherWindowPresented, .conflicting, .unavailable:
+            let resolved = await AgentSessionMCPBridge.resolveTranscriptWriter(
+                sessionID: referenceUUID,
+                workspaceID: workspace.id,
+                localScope: agentModeVM.runtimeSessionStore,
+                localSession: local
+            )
+            let expectedWorkspaceID: UUID
+            let writerTabID: UUID?
+            switch resolved {
+            case let .local(_, identity, tabID, _), let .detached(_, identity, tabID, _, _):
+                expectedWorkspaceID = identity.workspaceID
+                writerTabID = tabID
+            case .none:
+                expectedWorkspaceID = workspace.id
+                writerTabID = nil
+            case .ambiguous:
+                throw agentModeVM.ambiguousAgentSessionError()
+            case .unavailable:
                 throw MCPError.invalidParams("The session has no available writer in this window.")
             }
 
@@ -1035,77 +1001,75 @@ extension AgentManageMCPToolService {
             // including duplicate copies of the same tab/session pair and stashed tabs.
             let claims = manager.sessionCarriers(sessionIDs: [referenceUUID])
             if let owner = claims.first {
-                guard claims.count == 1, owner.workspaceID == (writer?.identity.workspaceID ?? workspace.id),
+                guard claims.count == 1, owner.workspaceID == expectedWorkspaceID,
                       manager.composeTabCarrierWorkspace(workspaceID: owner.workspaceID) != nil,
                       manager.uniqueSessionCarrier(tabID: owner.tab.id) != nil,
-                      writer == nil || writer?.session.tabID == owner.tab.id
+                      writerTabID == nil || writerTabID == owner.tab.id
                 else { throw agentModeVM.ambiguousAgentSessionError() }
             } else if local != nil {
                 throw MCPError.invalidParams("The session no longer owns its tab.")
             }
-            return writer
+            return resolved
         }
 
-        if let writer = try currentWriter() {
-            let session = writer.session
-            let isLocal = writer.scope === agentModeVM.runtimeSessionStore
-            let liveName: String
-            if isLocal {
-                let hydrated = await agentModeVM.ensureSessionReady(tabID: session.tabID, expectedWorkspaceID: workspace.id)
-                guard hydrated === session, writer.scope === agentModeVM.runtimeSessionStore,
-                      try currentWriter()?.identity == writer.identity
-                else {
-                    throw MCPError.invalidParams("The session changed while loading its transcript.")
-                }
-                liveName = manager.modelRoutingTab(workspaceID: workspace.id, tabID: session.tabID)?.name
-                    ?? agentModeVM.sessionIndex[referenceUUID]?.name
-                    ?? "Agent Session"
-            } else {
-                liveName = AgentMCPCanonicalSessionResolver.displayName(for: writer)
+        switch try await currentWriter() {
+        case let .local(writer, identity, tabID, session):
+            let hydrated = await agentModeVM.ensureSessionReady(tabID: tabID, expectedWorkspaceID: workspace.id)
+            guard hydrated === session,
+                  case let .local(_, currentIdentity, _, _) = try await currentWriter(),
+                  currentIdentity == identity
+            else {
+                throw MCPError.invalidParams("The session changed while loading its transcript.")
             }
-            guard session.permitsBoundOperationAndSave else {
-                throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
-            }
-            writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+            let liveName = manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID)?.name
+                ?? agentModeVM.sessionIndex[referenceUUID]?.name
+                ?? "Agent Session"
+            let exported = try await AgentSessionMCPBridge.extractLiveTranscript(writer: writer)
             return HandoffSessionInfo(
                 sessionID: referenceUUID,
-                parentSessionID: session.parentSessionID,
+                parentSessionID: exported.parentSessionID,
                 name: liveName,
-                transcript: session.transcript,
-                sourceTabID: isLocal ? session.tabID : nil,
+                transcript: exported.transcript,
+                sourceTabID: exported.tabID,
                 sourceTabName: liveName,
-                sourceAgentName: session.selectedAgent.displayName,
+                sourceAgentName: exported.selectedAgent.displayName,
                 sourceModelName: agentModeVM.modelDisplayName(
-                    rawModel: session.selectedModelRaw,
-                    agentKind: session.selectedAgent
+                    rawModel: exported.selectedModelRaw,
+                    agentKind: exported.selectedAgent
                 ),
                 isLive: true
             )
+        case let .detached(writer, _, _, _, displayName):
+            let exported = try await AgentSessionMCPBridge.extractLiveTranscript(writer: writer)
+            return HandoffSessionInfo(
+                sessionID: referenceUUID,
+                parentSessionID: exported.parentSessionID,
+                name: displayName,
+                transcript: exported.transcript,
+                sourceTabID: nil,
+                sourceTabName: displayName,
+                sourceAgentName: exported.selectedAgent.displayName,
+                sourceModelName: agentModeVM.modelDisplayName(
+                    rawModel: exported.selectedModelRaw,
+                    agentKind: exported.selectedAgent
+                ),
+                isLive: true
+            )
+        case .none:
+            break
+        case .ambiguous, .unavailable:
+            throw MCPError.invalidParams("The session has no available writer in this window.")
         }
 
         guard let persisted = try await AgentSessionDataService.shared.readSavedConversationProjection(id: referenceUUID, for: workspace) else {
             throw Self.notFound(reference)
         }
-        guard try currentWriter() == nil else {
+        guard case .none = try await currentWriter() else {
             throw MCPError.invalidParams("The session became live while loading its saved transcript.")
         }
         return Self.savedChat(
             persisted, tabName: persisted.composeTabID.flatMap { manager.modelRoutingTab(workspaceID: workspace.id, tabID: $0)?.name }
         ) { agentModeVM.modelDisplayName(rawModel: $0, agentKind: $1) }
-    }
-
-    /// Resolves agent, model, and reasoning effort from pre-resolved selection + raw args.
-    static func resolvedModelAndEffort(
-        agentRaw: String?,
-        modelRaw: String?,
-        args: [String: Value]
-    ) -> (agent: String?, model: String?, effort: String?) {
-        let explicitEffort = AgentMCPToolHelpers.normalizedString(args["reasoning_effort"])
-        if let explicitEffort {
-            return (agentRaw, modelRaw, explicitEffort)
-        }
-        let extracted = AgentExternalMCPRunStarter.extractReasoningEffort(from: modelRaw)
-        return (agentRaw, extracted.model, extracted.effort)
     }
 
     // MARK: - Delegated helpers (via AgentMCPToolHelpers)

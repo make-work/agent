@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
 
@@ -438,12 +439,12 @@ package final class AgentSessionLinkTurnBudgetWriter: @unchecked Sendable {
 }
 
 /// Process-local sink invoked synchronously when a one-use retained local-composer submission settles.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionLinkTurnBudgetLocalResetSink {
-    private static var handler: (@MainActor (UUID, UUID) -> Void)?
+    private static var handler: (@AgentSessionActor (UUID, UUID) -> Void)?
 
     @discardableResult
-    package static func setHandler(_ newHandler: (@MainActor (UUID, UUID) -> Void)?) -> (@MainActor (UUID, UUID) -> Void)? {
+    package static func setHandler(_ newHandler: (@AgentSessionActor (UUID, UUID) -> Void)?) -> (@AgentSessionActor (UUID, UUID) -> Void)? {
         let previous = handler
         handler = newHandler
         return previous

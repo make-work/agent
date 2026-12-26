@@ -39,7 +39,7 @@ extension AgentModeViewModel {
         }
         let activation = sessionIndexStore.latestSessionIndexOwner
         let host = runtimeHost
-        let selector = try normalizeMCPSessionSelector(
+        let selector = try await normalizeMCPSessionSelector(
             tabID: tabID,
             sessionID: sessionID,
             createIfNeeded: createIfNeeded,
@@ -66,13 +66,13 @@ extension AgentModeViewModel {
                 reservedSessionID = intendedSessionID
                 // A published replica is not another payload owner. Preserve the provisional
                 // reservation refusal above, then reject before local hydration can create a copy.
-                try requireLocalMCPRuntimeWriter(sessionID: intendedSessionID, expectedWorkspaceID: reservationWorkspaceID)
+                try await requireLocalMCPRuntimeWriter(sessionID: intendedSessionID, expectedWorkspaceID: reservationWorkspaceID)
             }
             triggerPendingMCPSessionTargetDiscardRetries()
             guard sessionIndexStore.latestSessionIndexOwner == activation, runtimeHost === host else {
                 throw workspaceAdoptionMCPError(expectedWorkspaceID: expectedWorkspaceID)
             }
-            try revalidateNormalizedMCPSessionSelector(
+            try await revalidateNormalizedMCPSessionSelector(
                 selector,
                 expectedWorkspaceID: expectedWorkspaceID
             )
@@ -133,12 +133,10 @@ extension AgentModeViewModel {
                 propagatedError = error
             }
             if let reservedSessionID {
-                let recoveryRetainsAuthority = mcpRuntime.outstandingProvisionalTargets.values.contains { target in
-                    target.sessionID == reservedSessionID
-                        && target.discardAuthorityID == discardAuthorityID
-                        && target.recoveryClaim?.state != .accepted
-                        && target.recoveryClaim?.state != .complete
-                }
+                let recoveryRetainsAuthority = await host.w25_hasRetainedProvisionalRecoveryAuthority(
+                    sessionID: reservedSessionID,
+                    discardAuthorityID: discardAuthorityID
+                )
                 if !recoveryRetainsAuthority {
                     releaseMCPSessionTargetDiscardAuthority(
                         discardAuthorityID,
@@ -155,7 +153,7 @@ extension AgentModeViewModel {
         sessionID: UUID?,
         createIfNeeded: Bool,
         expectedWorkspaceID: UUID?
-    ) throws -> NormalizedMCPSessionSelector {
+    ) async throws -> NormalizedMCPSessionSelector {
         if let expectedWorkspaceID,
            workspaceManager?.activeWorkspaceID != expectedWorkspaceID
         {
@@ -171,7 +169,7 @@ extension AgentModeViewModel {
             else {
                 throw MCPError.invalidParams("Tab '\(tabID.uuidString)' was not found in the expected workspace.")
             }
-            let liveSessionID = sessions[tabID]?.activeAgentSessionID
+            let liveSessionID = await runtimeHost.w25_activeAgentSessionID(forTabID: tabID)
             if let liveSessionID,
                let durableSessionID = tab.activeAgentSessionID,
                liveSessionID != durableSessionID
@@ -190,7 +188,7 @@ extension AgentModeViewModel {
             if let boundSessionID {
                 return .tab(tabID: tabID, sessionID: boundSessionID, creation: nil)
             }
-            let creation = createIfNeeded ? AgentSessionCreationClaim(workspaceID: workspaceID) : nil
+            let creation = createIfNeeded ? await runtimeHost.w25_makeCreationClaim(workspaceID: workspaceID) : nil
             return .tab(tabID: tabID, sessionID: creation?.sessionID, creation: creation)
         }
         if let sessionID {
@@ -202,13 +200,13 @@ extension AgentModeViewModel {
         guard let workspaceID = expectedWorkspaceID ?? workspaceManager?.activeWorkspaceID else {
             throw MCPError.invalidParams("Workspace unavailable during Agent session creation.")
         }
-        return .fresh(AgentSessionCreationClaim(workspaceID: workspaceID))
+        return .fresh(await runtimeHost.w25_makeCreationClaim(workspaceID: workspaceID))
     }
 
     private func revalidateNormalizedMCPSessionSelector(
         _ selector: NormalizedMCPSessionSelector,
         expectedWorkspaceID: UUID?
-    ) throws {
+    ) async throws {
         if let expectedWorkspaceID,
            workspaceManager?.activeWorkspaceID != expectedWorkspaceID
         {
@@ -218,7 +216,7 @@ extension AgentModeViewModel {
         }
         switch selector {
         case let .exact(tabID, sessionID), let .tab(tabID, sessionID?, nil):
-            try requireFrozenMCPSessionBinding(
+            try await requireFrozenMCPSessionBinding(
                 tabID: tabID,
                 sessionID: sessionID,
                 expectedWorkspaceID: expectedWorkspaceID,
@@ -229,7 +227,7 @@ extension AgentModeViewModel {
                   let workspaceID = expectedWorkspaceID ?? workspaceManager.activeWorkspaceID,
                   workspaceManager.workspaces.first(where: { $0.id == workspaceID })?
                   .composeTabs.first(where: { $0.id == tabID })?.activeAgentSessionID == nil,
-                  sessions[tabID]?.activeAgentSessionID == nil
+                  await runtimeHost.w25_activeAgentSessionID(forTabID: tabID) == nil
             else {
                 throw MCPError.invalidParams(
                     "The target tab changed after the Agent session selector was frozen."
@@ -245,7 +243,7 @@ extension AgentModeViewModel {
         sessionID: UUID,
         expectedWorkspaceID: UUID?,
         requiresHydratedRuntime: Bool
-    ) throws {
+    ) async throws {
         guard let workspaceManager,
               let workspaceID = workspaceManager.agentSessionLifecycleWorkspaceID(tabID: tabID, sessionID: sessionID),
               expectedWorkspaceID.map({ $0 == workspaceID }) ?? true
@@ -264,17 +262,11 @@ extension AgentModeViewModel {
                 "The requested tab and Agent session binding changed after its selector was frozen."
             )
         }
-        if let liveSession = sessions[tabID] {
-            guard liveSession.activeAgentSessionID == sessionID else {
-                throw MCPError.invalidParams(
-                    "The requested tab and Agent session runtime changed after its selector was frozen."
-                )
-            }
-        } else if requiresHydratedRuntime {
-            throw MCPError.invalidParams(
-                "The requested Agent session runtime disappeared while its target was prepared."
-            )
-        }
+        try await runtimeHost.w25_requireFrozenMCPSessionRuntime(
+            tabID: tabID,
+            sessionID: sessionID,
+            requiresHydratedRuntime: requiresHydratedRuntime
+        )
     }
 
     private func mcpResolveOrCreateSessionTargetWithoutDiscardFence(
@@ -363,18 +355,17 @@ extension AgentModeViewModel {
                 #endif
                 let hydrated = await ensureSessionReady(tabID: createdTabID)
                 await loadSessionFromDisk(for: hydrated)
-                guard sessions[createdTabID] === hydrated, hydrated.activeAgentSessionID == sessionID else {
-                    throw MCPError.invalidParams("The resumed Agent session changed during restoration.")
-                }
-                if let message = hydrated.operationAdmissionFailureMessage {
-                    throw MCPError.invalidParams(message)
-                }
+                try await runtimeHost.w25_verifyHydratedResumedSession(
+                    tabID: createdTabID,
+                    expectedSessionObjectID: ObjectIdentifier(hydrated),
+                    expectedSessionID: sessionID
+                )
                 provisionalTarget = MCPSessionTarget(
-                    tabID: hydrated.tabID,
+                    tabID: createdTabID,
                     sessionID: sessionID,
                     origin: .createdForSessionResume,
                     lifecycleIdentity: agentSessionLifecycleIdentity(
-                        tabID: hydrated.tabID,
+                        tabID: createdTabID,
                         expectedSessionID: sessionID
                     ),
                     recoveryClaim: creation.recoveryClaim,
@@ -390,9 +381,9 @@ extension AgentModeViewModel {
                 )
                 try requireCurrentAgentSessionLifecycleAdmission(provisionalTarget)
                 if purpose == .controlActivation {
-                    applySpawnParentSessionID(
+                    await applySpawnParentSessionID(
                         effectiveParentSessionID,
-                        to: hydrated,
+                        tabID: createdTabID,
                         inheritWorktreeBindings: inheritWorktreeBindings
                     )
                 }
@@ -432,7 +423,10 @@ extension AgentModeViewModel {
                     forTabID: tabID,
                     inWorkspaceID: expectedWorkspaceID
                 ) == nil,
-                    hydrated.activeAgentSessionID == nil
+                    await runtimeHost.w25_verifyExplicitTabUnbound(
+                        tabID: tabID,
+                        expectedSessionObjectID: ObjectIdentifier(hydrated)
+                    )
                 else {
                     throw MCPError.invalidParams(
                         "The target tab acquired an Agent session while its selector was being resolved."
@@ -448,15 +442,16 @@ extension AgentModeViewModel {
                 replacementTabID: UUID()
             )
             let claim = AgentProvisionalAdmissionClaim(identity: identity)
+            let initialCreationHandle = await runtimeHost.w25_creationHandle(for: creation)
             var provisionalTarget = MCPSessionTarget(
                 tabID: tabID,
                 sessionID: intendedSessionID,
                 origin: .existingTab,
                 recoveryClaim: claim,
                 discardAuthorityID: discardAuthorityID,
-                creationHandle: creation?.creationHandle
+                creationHandle: initialCreationHandle
             )
-            claim.retainExistingTabBinding()
+            await runtimeHost.w25_retainExistingTabBinding(claim: claim)
             registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
             do {
                 let hydrated = await ensureSessionReady(tabID: tabID)
@@ -465,17 +460,22 @@ extension AgentModeViewModel {
                 #endif
                 try Task.checkCancellation()
                 let boundSessionID = try await durablyEnsureSessionBoundToTab(
-                    hydrated, recoveryClaim: claim,
+                    tabID: tabID,
+                    session: hydrated,
+                    recoveryClaim: claim,
                     intendedSessionID: intendedSessionID,
                     expectedWorkspaceID: expectedWorkspaceID,
                     freshCreation: creation
                 )
-                guard boundSessionID == intendedSessionID, sessions[tabID] === hydrated,
-                      hydrated.activeAgentSessionID == intendedSessionID,
-                      creation?.creationHandle.map({ hydrated.creationHandleIsCurrent($0) }) == true
-                else {
+                guard boundSessionID == intendedSessionID else {
                     throw MCPError.invalidParams("The target tab could not be bound to the intended Agent session.")
                 }
+                let boundCreationHandle = try await runtimeHost.w25_verifyExplicitTabBound(
+                    tabID: tabID,
+                    expectedSessionObjectID: ObjectIdentifier(hydrated),
+                    intendedSessionID: intendedSessionID,
+                    creation: creation
+                )
                 provisionalTarget = MCPSessionTarget(
                     tabID: tabID,
                     sessionID: intendedSessionID,
@@ -486,7 +486,7 @@ extension AgentModeViewModel {
                     ),
                     recoveryClaim: claim,
                     discardAuthorityID: discardAuthorityID,
-                    creationHandle: creation?.creationHandle
+                    creationHandle: boundCreationHandle
                 )
                 registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
                 #if DEBUG
@@ -502,20 +502,30 @@ extension AgentModeViewModel {
                    tab.activeAgentSessionID == intendedSessionID, tab.hasDefaultName
                 {
                     let name = AgentSession.validatedName(trimmedSessionName)
-                    claim.retainProvisionalRename(applied: name, original: tab.name)
+                    await runtimeHost.w25_retainProvisionalRename(
+                        claim: claim,
+                        applied: name,
+                        original: tab.name
+                    )
                     promptManager.renameComposeTab(tabID, to: name)
                 }
                 if parentSessionID != nil {
-                    applySpawnParentSessionID(
+                    await applySpawnParentSessionID(
                         parentSessionID,
-                        to: hydrated,
+                        tabID: tabID,
                         inheritWorktreeBindings: inheritWorktreeBindings,
                         creationHandle: provisionalTarget.creationHandle
                     )
                 }
                 return provisionalTarget
             } catch {
-                failSessionCreation(provisionalTarget.creationHandle ?? creation?.creationHandle, message: "Session creation did not finish: \(error.localizedDescription)")
+                let handleToFail: AgentSessionCreationHandle?
+                if let existing = provisionalTarget.creationHandle {
+                    handleToFail = existing
+                } else {
+                    handleToFail = await runtimeHost.w25_creationHandle(for: creation)
+                }
+                failSessionCreation(handleToFail, message: "Session creation did not finish: \(error.localizedDescription)")
                 _ = await mcpDiscardSessionTarget(provisionalTarget)
                 throw error
             }
@@ -568,21 +578,18 @@ extension AgentModeViewModel {
                 guard hydrated === publishedFreshSession.session,
                       freshSessionCreationIsCurrent(publishedFreshSession)
                 else { throw MCPError.invalidParams("The fresh Agent session binding changed during hydration.") }
-                switch creationKind {
-                case let .oversightLane(creatorSessionID, _):
-                    // Set provenance before configuration can dirty or save this fresh session.
-                    AgentSessionComposerSubmitRuntime.recordOverseerCreator(creatorSessionID, for: hydrated)
-                case .mcpControlled:
-                    AgentSessionComposerSubmitRuntime.recordSubagentOwner(parentSessionID, for: hydrated)
-                case .human:
-                    break
-                }
+                await runtimeHost.w25_recordFreshCreationProvenance(
+                    tabID: createdTabID,
+                    expectedSessionObjectID: ObjectIdentifier(hydrated),
+                    creationKind: creationKind,
+                    parentSessionID: parentSessionID
+                )
                 provisionalTarget = MCPSessionTarget(
-                    tabID: hydrated.tabID,
+                    tabID: createdTabID,
                     sessionID: intendedSessionID,
                     origin: .createdNewTab,
                     lifecycleIdentity: agentSessionLifecycleIdentity(
-                        tabID: hydrated.tabID,
+                        tabID: createdTabID,
                         expectedSessionID: intendedSessionID
                     ),
                     recoveryClaim: creation.recoveryClaim,
@@ -596,13 +603,16 @@ extension AgentModeViewModel {
                     parentSessionID: parentSessionID,
                     parentWasLocallyRepresentedAtAdmissionStart: parentWasLocallyRepresentedAtAdmissionStart
                 )
-                guard hydrated.activeAgentSessionID == intendedSessionID else {
-                    throw MCPError.invalidParams("The new tab could not be bound to an agent session.")
-                }
+                try await runtimeHost.w25_verifyLiveSessionID(
+                    tabID: createdTabID,
+                    expectedSessionObjectID: ObjectIdentifier(hydrated),
+                    expectedSessionID: intendedSessionID,
+                    failureMessage: "The new tab could not be bound to an agent session."
+                )
                 try requireCurrentAgentSessionLifecycleAdmission(provisionalTarget)
-                applySpawnParentSessionID(
+                await applySpawnParentSessionID(
                     parentSessionID,
-                    to: hydrated,
+                    tabID: createdTabID,
                     inheritWorktreeBindings: inheritWorktreeBindings,
                     creationHandle: provisionalTarget.creationHandle
                 )
@@ -633,7 +643,7 @@ extension AgentModeViewModel {
         discardAuthorityID: UUID,
         purpose: MCPSessionTargetPurpose
     ) async throws -> MCPSessionTarget {
-        try requireFrozenMCPSessionBinding(
+        try await requireFrozenMCPSessionBinding(
             tabID: tabID,
             sessionID: sessionID,
             expectedWorkspaceID: expectedWorkspaceID,
@@ -646,41 +656,39 @@ extension AgentModeViewModel {
         } else {
             nil
         }
-        try requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
+        try await requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
         let hydrated = await ensureSessionReady(tabID: tabID)
         #if DEBUG
             await test_afterExplicitTabSessionReady?()
         #endif
         try Task.checkCancellation()
-        try requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
-        try requireFrozenMCPSessionBinding(
+        try await requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
+        try await requireFrozenMCPSessionBinding(
             tabID: tabID,
             sessionID: sessionID,
             expectedWorkspaceID: expectedWorkspaceID,
             requiresHydratedRuntime: true
         )
-        guard sessions[tabID] === hydrated,
-              hydrated.activeAgentSessionID == sessionID
-        else {
-            throw MCPError.invalidParams(
-                "The requested Agent session runtime changed while its target was prepared."
-            )
-        }
+        let liveParentSessionID = try await runtimeHost.w25_verifyExistingSessionRuntime(
+            tabID: tabID,
+            expectedSessionObjectID: ObjectIdentifier(hydrated),
+            expectedSessionID: sessionID
+        )
         if purpose == .controlActivation {
             let hydratedActivationTarget: MCPResidentTarget? = if let residentActivationTarget {
                 residentActivationTarget
             } else {
                 try await mcpPreflightResidentActivation(sessionID: sessionID, admittedWindow: admittedWindow)
             }
-            try mcpRequireActivationOwnerFence(hydratedActivationTarget, session: hydrated)
+            try await mcpRequireActivationOwnerFence(hydratedActivationTarget, session: hydrated)
         }
         let resolvedSessionID = sessionID
         let target = MCPSessionTarget(
-            tabID: hydrated.tabID,
+            tabID: tabID,
             sessionID: resolvedSessionID,
             origin: .existingSession,
             lifecycleIdentity: agentSessionLifecycleIdentity(
-                tabID: hydrated.tabID,
+                tabID: tabID,
                 expectedSessionID: resolvedSessionID
             )
         )
@@ -698,9 +706,9 @@ extension AgentModeViewModel {
         )
         if purpose == .controlActivation {
             let indexedParentSessionID = ownerValidatedSessionIndex[resolvedSessionID]?.parentSessionID
-            applySpawnParentSessionID(
-                hydrated.parentSessionID ?? indexedParentSessionID ?? parentSessionID,
-                to: hydrated,
+            await applySpawnParentSessionID(
+                liveParentSessionID ?? indexedParentSessionID ?? parentSessionID,
+                tabID: tabID,
                 inheritWorktreeBindings: inheritWorktreeBindings
             )
         }
@@ -757,6 +765,25 @@ extension AgentModeViewModel {
         }
     }
 
+    private func retireUnpublishedFreshSessionIfOrphaned(_ creation: FreshSessionCreation?) async {
+        guard let creation,
+              let info = await runtimeHost.w25_freshCreationTabIDIfCurrent(creation),
+              let workspace = workspaceManager?.workspace(withID: info.workspaceID),
+              !workspace.composeTabs.contains(where: { $0.id == info.tabID }),
+              !workspace.stashedTabs.contains(where: { $0.tab.id == info.tabID })
+        else { return }
+        if let liveSession = sessions[info.tabID] {
+            cancelPersistedLoad(for: liveSession)
+        }
+        guard await runtimeHost.w25_retireUnpublishedCreation(
+            tabID: info.tabID,
+            creation: creation,
+            transcriptRestoration: transcriptRestoration
+        ) else { return }
+        removeRuntimeSession(tabID: info.tabID)
+        removePendingUIRefresh(for: info.tabID)
+    }
+
     private func createBackgroundSessionTab(
         name: String?,
         sessionID: UUID,
@@ -771,122 +798,120 @@ extension AgentModeViewModel {
             throw MCPError.internalError("Workspace unavailable during Agent session admission.")
         }
         let tentativeIdentity: AgentSessionLifecycleAuthority.Identity? = nil
-        sessionLifecycleAuthority.record(.init(
-            caller: .agentRunStart,
-            intent: .createOrContinue,
-            phase: .beforeBinding,
-            decision: .unchanged,
-            identity: tentativeIdentity,
-            previousSessionID: nil,
-            currentSessionID: sessionID,
-            isPinned: false,
-            isLive: false,
-            isActive: false,
-            isProtected: false,
-            workspaceSaveResult: "pending",
-            reason: "admission_requested"
-        ))
-
-        var capturedFreshSession: FreshSessionCreation?
-        defer {
-            // Tab admission can roll its projection back before it returns or throws. Retire
-            // only the matching unpublished runtime; a successor or retained recovery tab owns
-            // its own lifecycle and must survive this failed creation attempt.
-            if let creation = capturedFreshSession,
-               sessions[creation.session.tabID] === creation.session,
-               creation.session.creationHandleIsCurrent(creation),
-               let workspace = workspaceManager?.workspace(withID: creation.workspaceID),
-               !workspace.composeTabs.contains(where: { $0.id == creation.session.tabID }),
-               !workspace.stashedTabs.contains(where: { $0.tab.id == creation.session.tabID })
-            {
-                cancelPersistedLoad(for: creation.session)
-                AgentSessionComposerSubmitRuntime.retireUnpublishedCreation(creation.session)
-                removeRuntimeSession(tabID: creation.session.tabID)
-                transcriptRestoration.removeTab(creation.session.tabID)
-                removePendingUIRefresh(for: creation.session.tabID)
-            }
-        }
-        if case let .oversightLane(_, workflow) = creationKind {
-            try AgentWorkflowAvailability.require(workflow, routeToolSupport: runtimeHost.effectiveWorkflowRouteToolSupport)
-        }
-        let admissionResult = try await promptManager.createDurableBackgroundAgentSessionTab(
-            name: name,
-            sessionID: sessionID,
-            expectedWorkspaceID: expectedWorkspaceID,
-            lifecycleAuthority: sessionLifecycleAuthority,
-            onCreated: { [self] tab in
-                if let freshCreation {
-                    capturedFreshSession = captureFreshSessionCreation(tab: tab, claim: freshCreation)
-                    return capturedFreshSession != nil
-                }
-                return true
-            }
-        )
-        switch admissionResult {
-        case let .created(createdTab, receipt, recoveryClaim):
-            let identity = receipt.outcome.workspaceID.map {
-                AgentSessionLifecycleAuthority.Identity(
-                    workspaceID: $0,
-                    tabID: createdTab.id,
-                    sessionID: sessionID,
-                    persistentBindingGeneration: nil,
-                    bindingTransitionGeneration: 0
-                )
-            }
-            sessionLifecycleAuthority.record(.init(
+        await runtimeHost.w25_recordLifecycleEvent(
+            authority: sessionLifecycleAuthority,
+            event: .init(
                 caller: .agentRunStart,
                 intent: .createOrContinue,
-                phase: .bindingPersisted,
-                decision: .admitted,
-                identity: identity,
-                previousSessionID: nil,
-                currentSessionID: sessionID,
-                isPinned: createdTab.isPinned,
-                isLive: false,
-                isActive: false,
-                isProtected: true,
-                workspaceSaveResult: receipt.outcome.diagnosticCategory,
-                reason: "binding_persisted_before_provider"
-            ))
-            return BackgroundSessionTabCreation(
-                tabID: createdTab.id,
-                recoveryClaim: recoveryClaim,
-                freshSession: capturedFreshSession
-            )
-        case let .rejected(receipt, reason), let .recoveryRequired(_, receipt, reason, _):
-            let failure = AgentSessionLaneAdmissionFailure(result: admissionResult)
-            let retainedAdmission = failure?.retainedAdmission
-            let retainedLifecycleIdentity = retainedAdmission.map {
-                AgentSessionLifecycleAuthority.Identity(
-                    workspaceID: $0.identity.workspaceID,
-                    tabID: $0.identity.tabID,
-                    sessionID: $0.identity.sessionID,
-                    persistentBindingGeneration: nil,
-                    bindingTransitionGeneration: 0
-                )
-            }
-            sessionLifecycleAuthority.record(.init(
-                caller: .agentRunStart,
-                intent: .createOrContinue,
-                phase: .beforeProviderStart,
-                decision: .rejected,
-                identity: retainedLifecycleIdentity ?? tentativeIdentity,
+                phase: .beforeBinding,
+                decision: .unchanged,
+                identity: tentativeIdentity,
                 previousSessionID: nil,
                 currentSessionID: sessionID,
                 isPinned: false,
                 isLive: false,
                 isActive: false,
-                isProtected: retainedAdmission != nil,
-                workspaceSaveResult: receipt.outcome.diagnosticCategory,
-                reason: reason.rawValue
-            ))
-            if creationKind.retainsPublishedSession, let failure { throw failure }
-            if retainedAdmission != nil, Task.isCancelled {
-                throw CancellationError()
-            }
-            throw MCPError.internalError(
-                "The Agent session could not be started because its workspace binding was not durably accepted (reason=\(reason.rawValue), save=\(receipt.outcome.diagnosticCategory), category=\(receipt.outcome.normalizedFailureCategory?.rawValue ?? "none")). No provider was started; inspect manage_workspaces {action:\"list\"}, resolve the reported workspace admission failure, and retry only after it changes."
+                isProtected: false,
+                workspaceSaveResult: "pending",
+                reason: "admission_requested"
             )
+        )
+
+        var capturedFreshSession: FreshSessionCreation?
+        do {
+            if case let .oversightLane(_, workflow) = creationKind {
+                let routeToolSupport = await runtimeHost.w25_effectiveWorkflowRouteToolSupport()
+                try AgentWorkflowAvailability.require(workflow, routeToolSupport: routeToolSupport)
+            }
+            let admissionResult = try await promptManager.createDurableBackgroundAgentSessionTab(
+                name: name,
+                sessionID: sessionID,
+                expectedWorkspaceID: expectedWorkspaceID,
+                lifecycleAuthority: sessionLifecycleAuthority,
+                onCreated: { [self] tab in
+                    if let freshCreation {
+                        capturedFreshSession = await captureFreshSessionCreation(tab: tab, claim: freshCreation)
+                        return capturedFreshSession != nil
+                    }
+                    return true
+                }
+            )
+            switch admissionResult {
+            case let .created(createdTab, receipt, recoveryClaim):
+                let identity = receipt.outcome.workspaceID.map {
+                    AgentSessionLifecycleAuthority.Identity(
+                        workspaceID: $0,
+                        tabID: createdTab.id,
+                        sessionID: sessionID,
+                        persistentBindingGeneration: nil,
+                        bindingTransitionGeneration: 0
+                    )
+                }
+                await runtimeHost.w25_recordLifecycleEvent(
+                    authority: sessionLifecycleAuthority,
+                    event: .init(
+                        caller: .agentRunStart,
+                        intent: .createOrContinue,
+                        phase: .bindingPersisted,
+                        decision: .admitted,
+                        identity: identity,
+                        previousSessionID: nil,
+                        currentSessionID: sessionID,
+                        isPinned: createdTab.isPinned,
+                        isLive: false,
+                        isActive: false,
+                        isProtected: true,
+                        workspaceSaveResult: receipt.outcome.diagnosticCategory,
+                        reason: "binding_persisted_before_provider"
+                    )
+                )
+                await retireUnpublishedFreshSessionIfOrphaned(capturedFreshSession)
+                return BackgroundSessionTabCreation(
+                    tabID: createdTab.id,
+                    recoveryClaim: recoveryClaim,
+                    freshSession: capturedFreshSession
+                )
+            case let .rejected(receipt, reason), let .recoveryRequired(_, receipt, reason, _):
+                let failure = await runtimeHost.w25_makeLaneAdmissionFailure(result: admissionResult)
+                let retainedAdmission = failure?.retainedAdmission
+                let retainedLifecycleIdentity = retainedAdmission.map {
+                    AgentSessionLifecycleAuthority.Identity(
+                        workspaceID: $0.identity.workspaceID,
+                        tabID: $0.identity.tabID,
+                        sessionID: $0.identity.sessionID,
+                        persistentBindingGeneration: nil,
+                        bindingTransitionGeneration: 0
+                    )
+                }
+                await runtimeHost.w25_recordLifecycleEvent(
+                    authority: sessionLifecycleAuthority,
+                    event: .init(
+                        caller: .agentRunStart,
+                        intent: .createOrContinue,
+                        phase: .beforeProviderStart,
+                        decision: .rejected,
+                        identity: retainedLifecycleIdentity ?? tentativeIdentity,
+                        previousSessionID: nil,
+                        currentSessionID: sessionID,
+                        isPinned: false,
+                        isLive: false,
+                        isActive: false,
+                        isProtected: retainedAdmission != nil,
+                        workspaceSaveResult: receipt.outcome.diagnosticCategory,
+                        reason: reason.rawValue
+                    )
+                )
+                if creationKind.retainsPublishedSession, let failure { throw failure }
+                if retainedAdmission != nil, Task.isCancelled {
+                    throw CancellationError()
+                }
+                throw MCPError.internalError(
+                    "The Agent session could not be started because its workspace binding was not durably accepted (reason=\(reason.rawValue), save=\(receipt.outcome.diagnosticCategory), category=\(receipt.outcome.normalizedFailureCategory?.rawValue ?? "none")). No provider was started; inspect manage_workspaces {action:\"list\"}, resolve the reported workspace admission failure, and retry only after it changes."
+                )
+            }
+        } catch {
+            await retireUnpublishedFreshSessionIfOrphaned(capturedFreshSession)
+            throw error
         }
     }
 
@@ -903,12 +928,18 @@ extension AgentModeViewModel {
     }
 
     private func durablyEnsureSessionBoundToTab(
-        _ session: TabSession, recoveryClaim: AgentProvisionalAdmissionClaim,
+        tabID: UUID,
+        session: TabSession,
+        recoveryClaim: AgentProvisionalAdmissionClaim,
         intendedSessionID: UUID,
         expectedWorkspaceID: UUID,
         freshCreation: AgentSessionCreationClaim? = nil
     ) async throws -> UUID {
-        if let existingSessionID = session.activeAgentSessionID {
+        let sessionObjectID = ObjectIdentifier(session)
+        if let existingSessionID = await runtimeHost.w25_activeAgentSessionID(
+            forTabID: tabID,
+            expectedSessionObjectID: sessionObjectID
+        ) {
             guard freshCreation == nil else {
                 throw MCPError.invalidParams("The unbound target acquired an Agent session before creation.")
             }
@@ -919,16 +950,20 @@ extension AgentModeViewModel {
         }
         /// The canonical refresh and save can each replace the carrier set. Match the
         /// physical row, including conflicting stash and same-ID copies, on both sides.
-        func ownsTarget(boundTo sessionID: UUID?) -> Bool {
-            let claims = workspaceManager.sessionCarriers(sessionIDs: [intendedSessionID], tabIDs: [session.tabID])
+        func ownsTarget(boundTo sessionID: UUID?) async -> Bool {
+            let claims = workspaceManager.sessionCarriers(sessionIDs: [intendedSessionID], tabIDs: [tabID])
             guard claims.count == 1, let owner = claims.first,
                   owner.workspaceID == expectedWorkspaceID, owner.stashedTabID == nil,
-                  owner.tab.id == session.tabID, owner.tab.activeAgentSessionID == sessionID,
-                  workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: session.tabID) != nil
+                  owner.tab.id == tabID, owner.tab.activeAgentSessionID == sessionID,
+                  workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: tabID) != nil
             else { return false }
-            return sessions[session.tabID] === session && session.activeAgentSessionID == sessionID
+            return await runtimeHost.w25_sessionMatchesActiveID(
+                tabID: tabID,
+                expectedSessionObjectID: sessionObjectID,
+                expectedSessionID: sessionID
+            )
         }
-        guard ownsTarget(boundTo: nil) else {
+        guard await ownsTarget(boundTo: nil) else {
             throw MCPError.invalidParams(
                 "The target tab is not owned by the expected workspace."
             )
@@ -943,23 +978,30 @@ extension AgentModeViewModel {
             classifyError: { $0 is MCPError ? .rejected : .threw },
             timing: timing
         ) {
-            guard ownsTarget(boundTo: nil),
-                  let original = workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: session.tabID)
+            guard await ownsTarget(boundTo: nil),
+                  let original = workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: tabID)
             else {
                 throw MCPError.invalidParams(
                     "The target tab changed before Agent session admission completed."
                 )
             }
             // Capture the refreshed carrier before binding clears its foreground draft marker.
-            recoveryClaim.retainExistingTabBinding(wasForegroundDraft: original.isForegroundAgentDraft)
+            await runtimeHost.w25_retainExistingTabBinding(
+                claim: recoveryClaim,
+                wasForegroundDraft: original.isForegroundAgentDraft
+            )
             guard let freshCreation, freshCreation.sessionID == intendedSessionID,
                   freshCreation.workspaceID == expectedWorkspaceID,
-                  let installedBinding = installPersistentSessionBinding(
+                  let installedBinding = await installPersistentSessionBinding(
                       sessionID: intendedSessionID,
                       on: session,
                       mutationTarget: .compareAndSet(workspaceID: expectedWorkspaceID),
                       invalidateAsyncWork: true,
                       freshCreation: freshCreation
+                  ),
+                  let installedTransitionGeneration = await runtimeHost.w25_bindingTransitionGeneration(
+                      tabID: tabID,
+                      expectedSessionObjectID: sessionObjectID
                   )
             else {
                 throw MCPError.invalidParams(
@@ -967,67 +1009,77 @@ extension AgentModeViewModel {
                 )
             }
 
-            let installedTransitionGeneration = session.bindingTransitionGeneration
             var shouldRollback = true
-            defer {
+            do {
+                try Task.checkCancellation()
+                timing.begin(.save)
+                timing.recordSaveAttempt()
+                let persistence = await workspaceManager.pollAndSaveStateWithOutcomeAsync(
+                    workspaceID: expectedWorkspaceID,
+                    source: WorkspaceSaveSource("agentSessionLifecycleExistingTabAdmission"),
+                    allowRetainedAgentAdmissionRecoveryRetry: false,
+                    publishWorkingCapture: false
+                )
+                timing.end()
+                #if DEBUG
+                    await test_afterProvisionalExistingTabBindingInstalled?()
+                #endif
+                try Task.checkCancellation()
+                let ownsBoundTarget = await ownsTarget(boundTo: installedBinding.sessionID)
+                let runtimeBindingCurrent = await runtimeHost.w25_verifyProvisionalBindingStillCurrent(
+                    tabID: tabID,
+                    expectedSessionObjectID: sessionObjectID,
+                    installedBinding: installedBinding,
+                    transitionGeneration: installedTransitionGeneration,
+                    freshCreation: freshCreation
+                )
+                let bindingStillCurrent = ownsBoundTarget && runtimeBindingCurrent
+                let admissionDecision = await runtimeHost.w25_decideLifecycleAdmission(
+                    authority: sessionLifecycleAuthority,
+                    persistence: persistence,
+                    targetWorkspaceID: expectedWorkspaceID,
+                    bindingStillCurrent: bindingStillCurrent
+                )
+                switch admissionDecision {
+                case .commit:
+                    shouldRollback = false
+                    return installedBinding.sessionID
+                case let .rollback(reason):
+                    await runtimeHost.w25_recordLifecycleEvent(
+                        authority: sessionLifecycleAuthority,
+                        event: .init(
+                            caller: .agentRunStart,
+                            intent: .createOrContinue,
+                            phase: .beforeProviderStart,
+                            decision: .rejected,
+                            identity: nil,
+                            previousSessionID: nil,
+                            currentSessionID: installedBinding.sessionID,
+                            isPinned: workspaceManager.composeTab(with: tabID)?.isPinned ?? false,
+                            isLive: true,
+                            isActive: workspaceManager.activeWorkspace?.activeComposeTabID == tabID,
+                            isProtected: false,
+                            workspaceSaveResult: persistence.diagnosticCategory,
+                            reason: reason.rawValue
+                        )
+                    )
+                    throw MCPError.internalError(
+                        "The Agent session binding was rejected by workspace persistence. No provider was started."
+                    )
+                }
+            } catch {
                 if shouldRollback {
-                    rollbackProvisionalSessionBinding(
+                    await rollbackProvisionalSessionBinding(
                         installedBinding,
                         transitionGeneration: installedTransitionGeneration,
                         restoreForegroundDraft: original.isForegroundAgentDraft,
+                        tabID: tabID,
                         session: session,
                         workspaceID: expectedWorkspaceID,
                         workspaceManager: workspaceManager
                     )
                 }
-            }
-
-            try Task.checkCancellation()
-            timing.begin(.save)
-            timing.recordSaveAttempt()
-            let persistence = await workspaceManager.pollAndSaveStateWithOutcomeAsync(
-                workspaceID: expectedWorkspaceID,
-                source: WorkspaceSaveSource("agentSessionLifecycleExistingTabAdmission"),
-                allowRetainedAgentAdmissionRecoveryRetry: false,
-                publishWorkingCapture: false
-            )
-            timing.end()
-            #if DEBUG
-                await test_afterProvisionalExistingTabBindingInstalled?()
-            #endif
-            try Task.checkCancellation()
-            let bindingStillCurrent = ownsTarget(boundTo: installedBinding.sessionID)
-                && session.persistentSessionBindingIdentity == installedBinding
-                && session.bindingTransitionGeneration == installedTransitionGeneration
-                && freshCreation.creationHandle.map { session.creationHandleIsCurrent($0) } == true
-            let admissionDecision = sessionLifecycleAuthority.decideAdmission(
-                persistence: persistence,
-                targetWorkspaceID: expectedWorkspaceID,
-                bindingStillCurrent: bindingStillCurrent
-            )
-            switch admissionDecision {
-            case .commit:
-                shouldRollback = false
-                return installedBinding.sessionID
-            case let .rollback(reason):
-                sessionLifecycleAuthority.record(.init(
-                    caller: .agentRunStart,
-                    intent: .createOrContinue,
-                    phase: .beforeProviderStart,
-                    decision: .rejected,
-                    identity: nil,
-                    previousSessionID: nil,
-                    currentSessionID: installedBinding.sessionID,
-                    isPinned: workspaceManager.composeTab(with: session.tabID)?.isPinned ?? false,
-                    isLive: true,
-                    isActive: workspaceManager.activeWorkspace?.activeComposeTabID == session.tabID,
-                    isProtected: false,
-                    workspaceSaveResult: persistence.diagnosticCategory,
-                    reason: reason.rawValue
-                ))
-                throw MCPError.internalError(
-                    "The Agent session binding was rejected by workspace persistence. No provider was started."
-                )
+                throw error
             }
         }
     }
@@ -1036,26 +1088,30 @@ extension AgentModeViewModel {
         _ installedBinding: AgentPersistentSessionBindingIdentity,
         transitionGeneration: UInt64,
         restoreForegroundDraft: Bool,
+        tabID: UUID,
         session: TabSession,
         workspaceID: UUID,
         workspaceManager: WorkspaceManagerViewModel
-    ) {
-        guard sessions[session.tabID] === session,
-              session.persistentSessionBindingIdentity == installedBinding,
-              session.bindingTransitionGeneration == transitionGeneration,
-              workspaceManager.composeTabCarrierWorkspace(workspaceID: workspaceID) != nil,
-              let owner = workspaceManager.uniqueSessionCarrier(tabID: session.tabID, workspaceID: workspaceID),
-              owner.tab.activeAgentSessionID == installedBinding.sessionID,
-              workspaceManager.compareAndSetActiveAgentSessionID(
-                  expected: installedBinding.sessionID,
-                  replacement: nil,
-                  forTabID: session.tabID,
-                  inWorkspaceID: workspaceID,
-                  restoreForegroundDraft: restoreForegroundDraft
-              )
+    ) async {
+        guard await runtimeHost.w25_sessionMatchesBindingAndGeneration(
+            tabID: tabID,
+            expectedSessionObjectID: ObjectIdentifier(session),
+            installedBinding: installedBinding,
+            transitionGeneration: transitionGeneration
+        ),
+            workspaceManager.composeTabCarrierWorkspace(workspaceID: workspaceID) != nil,
+            let owner = workspaceManager.uniqueSessionCarrier(tabID: tabID, workspaceID: workspaceID),
+            owner.tab.activeAgentSessionID == installedBinding.sessionID,
+            workspaceManager.compareAndSetActiveAgentSessionID(
+                expected: installedBinding.sessionID,
+                replacement: nil,
+                forTabID: tabID,
+                inWorkspaceID: workspaceID,
+                restoreForegroundDraft: restoreForegroundDraft
+            )
         else { return }
 
-        _ = installPersistentSessionBinding(
+        _ = await installPersistentSessionBinding(
             sessionID: nil,
             on: session,
             mutationTarget: .runtimeOnly,
@@ -1065,7 +1121,28 @@ extension AgentModeViewModel {
 
     /// Closes the provisional recovery claim once a target becomes externally real.
     func mcpAcceptSessionTarget(_ target: MCPSessionTarget) {
-        target.recoveryClaim?.markAccepted()
+        let host = runtimeHost
+        let claim = target.recoveryClaim
+        _ = claim?.markAcceptedSync()
+        if let recoveryID = claim?.identity.recoveryID {
+            host.w25SnapshotCache.withLock { cache in
+                cache.provisionalClaimStateByRecoveryID[recoveryID] = claim?.liveState
+                if let sessionID = target.sessionID {
+                    let hasOtherUnsettled = cache.provisionalTargetsByRecoveryID.values.contains { entry in
+                        entry.sessionID == sessionID
+                            && entry.recoveryClaim?.identity.recoveryID != recoveryID
+                            && entry.recoveryClaim?.liveState != .accepted
+                            && entry.recoveryClaim?.liveState != .complete
+                    }
+                    if !hasOtherUnsettled {
+                        cache.unsettledProvisionalSessionIDs.remove(sessionID)
+                    }
+                }
+            }
+        }
+        Task {
+            await host.w25_markProvisionalClaimAccepted(claim)
+        }
         releaseOutstandingProvisionalMCPSessionTarget(target)
     }
 
@@ -1084,7 +1161,8 @@ extension AgentModeViewModel {
             await mcpDiscardClaimlessSessionTarget(target)
             return .complete
         }
-        switch claim.state {
+        let initialState = await runtimeHost.w25_provisionalClaimState(claim)
+        switch initialState {
         case .accepted, .complete:
             releaseOutstandingProvisionalMCPSessionTarget(target)
             return .complete
@@ -1092,10 +1170,10 @@ extension AgentModeViewModel {
             break
         }
         guard mcpSessionTargetDiscardAuthorityIsCurrent(target) else {
-            if case .blockedManual = claim.state {
+            if case .blockedManual = initialState {
                 return .retainedForRetry
             }
-            claim.markComplete()
+            await runtimeHost.w25_markProvisionalClaimComplete(claim)
             workspaceManager?.finishProvisionalAgentAdmissionRecovery(claim.identity)
             releaseOutstandingProvisionalMCPSessionTarget(target)
             return .complete
@@ -1108,7 +1186,7 @@ extension AgentModeViewModel {
             )
         }
         guard let task = launchPendingMCPSessionTargetDiscardAttempt(recoveryID: recoveryID) else {
-            return claim.state == .complete ? .complete : .retainedForRetry
+            return await runtimeHost.w25_provisionalClaimState(claim) == .complete ? .complete : .retainedForRetry
         }
         return await task.value
     }
@@ -1176,12 +1254,12 @@ extension AgentModeViewModel {
         else { return .complete }
         let target = pending.target
         let identity = claim.identity
-        guard pendingMCPSessionTargetDiscardIsCurrent(
+        guard await pendingMCPSessionTargetDiscardIsCurrent(
             recoveryID: recoveryID,
             target: target,
             claim: claim
         ) else {
-            claim.markComplete()
+            await runtimeHost.w25_markProvisionalClaimComplete(claim)
             return .complete
         }
         do {
@@ -1193,24 +1271,26 @@ extension AgentModeViewModel {
                     result == .complete ? .committed : .rejected
                 }
             ) {
-                switch claim.state {
+                switch await runtimeHost.w25_provisionalClaimState(claim) {
                 case .accepted, .complete:
                     return .complete
                 case .provisional:
-                    guard provisionalTargetStillOwnsCanonicalRecovery(target, claim: claim) else {
-                        claim.markComplete()
+                    guard await provisionalTargetStillOwnsCanonicalRecovery(target, claim: claim) else {
+                        await runtimeHost.w25_markProvisionalClaimComplete(claim)
                         return .complete
                     }
                     await capturePendingMCPSessionTargetDiscardArtifacts(recoveryID: recoveryID)
                     guard pendingMCPSessionTargetDiscards[recoveryID] != nil,
-                          provisionalTargetStillOwnsCanonicalRecovery(target, claim: claim)
+                          await provisionalTargetStillOwnsCanonicalRecovery(target, claim: claim)
                     else {
-                        claim.markComplete()
+                        await runtimeHost.w25_markProvisionalClaimComplete(claim)
                         return .complete
                     }
-                    guard claim.beginWorkspaceRecovery() else { return .retainedForRetry }
+                    guard await runtimeHost.w25_beginProvisionalWorkspaceRecovery(claim) else {
+                        return .retainedForRetry
+                    }
                     await detachProvisionalMCPSessionTarget(target)
-                    guard pendingMCPSessionTargetDiscardIsCurrent(
+                    guard await pendingMCPSessionTargetDiscardIsCurrent(
                         recoveryID: recoveryID,
                         target: target,
                         claim: claim
@@ -1219,7 +1299,7 @@ extension AgentModeViewModel {
                     break
                 case .workspaceRecovered:
                     await detachProvisionalMCPSessionTarget(target)
-                    guard pendingMCPSessionTargetDiscardIsCurrent(
+                    guard await pendingMCPSessionTargetDiscardIsCurrent(
                         recoveryID: recoveryID,
                         target: target,
                         claim: claim
@@ -1230,35 +1310,37 @@ extension AgentModeViewModel {
                         claim: claim
                     )
                 case .blockedManual:
-                    guard claim.resumeBlockedWorkspaceRecovery() else {
+                    guard await runtimeHost.w25_resumeBlockedProvisionalWorkspaceRecovery(claim) else {
                         return .retainedForRetry
                     }
                 }
 
+                let recoveryMutation = await runtimeHost.w25_provisionalClaimRecoveryMutation(claim)
                 let outcome = await workspaceManager.recoverProvisionalAgentAdmission(
-                    identity, mutation: claim.recoveryMutation
+                    identity, mutation: recoveryMutation
                 )
-                guard pendingMCPSessionTargetDiscardIsCurrent(
+                guard await pendingMCPSessionTargetDiscardIsCurrent(
                     recoveryID: recoveryID,
                     target: target,
                     claim: claim
                 ) else { return .complete }
                 switch outcome {
                 case .recovered, .alreadyRecovered, .localOnly:
-                    guard claim.markWorkspaceRecovered() else {
-                        return claim.state == .complete ? .complete : .retainedForRetry
+                    guard await runtimeHost.w25_markProvisionalWorkspaceRecovered(claim) else {
+                        return await runtimeHost.w25_provisionalClaimState(claim) == .complete
+                            ? .complete : .retainedForRetry
                     }
                 case .ownershipChanged:
-                    claim.markComplete()
+                    await runtimeHost.w25_markProvisionalClaimComplete(claim)
                     return .complete
                 case let .blockedManual(category):
-                    claim.markBlockedForManualRecovery(category)
+                    await runtimeHost.w25_markProvisionalBlockedForManualRecovery(claim, category: category)
                     return .retainedForRetry
                 case .retryablePartial, .failed:
                     return .retainedForRetry
                 }
                 await detachProvisionalMCPSessionTarget(target)
-                guard pendingMCPSessionTargetDiscardIsCurrent(
+                guard await pendingMCPSessionTargetDiscardIsCurrent(
                     recoveryID: recoveryID,
                     target: target,
                     claim: claim
@@ -1315,15 +1397,11 @@ extension AgentModeViewModel {
                 "The previous Agent session target is still retiring. Retry after cleanup settles."
             )
         }
-        let outstandingRecoveryIDs: [UUID] = mcpRuntime.outstandingProvisionalTargets.compactMap { recoveryID, target in
-            guard target.sessionID == sessionID,
-                  target.discardAuthorityID != discardAuthorityID,
-                  target.recoveryClaim?.state != .accepted,
-                  target.recoveryClaim?.state != .complete
-            else { return nil }
-            return recoveryID
-        }
-        guard outstandingRecoveryIDs.isEmpty,
+        let hasOtherOutstandingTargets = await runtimeHost.w25_hasOtherOutstandingProvisionalTargets(
+            sessionID: sessionID,
+            excludingDiscardAuthorityID: discardAuthorityID
+        )
+        guard !hasOtherOutstandingTargets,
               mcpSessionTargetDiscardAuthorityBySessionID[sessionID] == nil
         else {
             throw MCPError.internalError(
@@ -1356,7 +1434,11 @@ extension AgentModeViewModel {
 
     func registerOutstandingProvisionalMCPSessionTarget(_ target: MCPSessionTarget) {
         guard let recoveryID = target.recoveryClaim?.identity.recoveryID else { return }
-        mcpRuntime.outstandingProvisionalTargets[recoveryID] = target
+        let host = runtimeHost
+        host.w25SnapshotCache.withLock { $0.provisionalTargetsByRecoveryID[recoveryID] = target }
+        Task {
+            await host.w25_registerOutstandingProvisionalTarget(target, recoveryID: recoveryID)
+        }
         if let lifecycleIdentity = target.lifecycleIdentity,
            let sessionID = target.sessionID,
            let session = sessions[target.tabID],
@@ -1373,17 +1455,7 @@ extension AgentModeViewModel {
     }
 
     func outstandingProvisionalMCPSessionTargetMatches(_ target: MCPSessionTarget) -> Bool {
-        guard let claim = target.recoveryClaim,
-              claim.identity.tabID == target.tabID,
-              claim.identity.sessionID == target.sessionID,
-              let registered = mcpRuntime.outstandingProvisionalTargets[claim.identity.recoveryID]
-        else { return false }
-        return registered.tabID == target.tabID
-            && registered.sessionID == target.sessionID
-            && registered.origin == target.origin
-            && registered.lifecycleIdentity == target.lifecycleIdentity
-            && registered.discardAuthorityID == target.discardAuthorityID
-            && registered.recoveryClaim === claim
+        runtimeHost.w25_outstandingProvisionalTargetMatchesSnapshot(target)
     }
 
     func requireSettledClaimlessMCPSessionTarget(
@@ -1400,29 +1472,27 @@ extension AgentModeViewModel {
                 throw MCPError.invalidParams("The Agent session target is still provisional.")
             }
         }
-        guard !mcpRuntime.outstandingProvisionalTargets.values.contains(where: {
-            $0.sessionID == sessionID
-                && $0.recoveryClaim?.state != .accepted
-                && $0.recoveryClaim?.state != .complete
-        }),
-            !pendingMCPSessionTargetDiscards.values.contains(where: { $0.target.sessionID == sessionID }),
-            !retiringMCPSessionTargetDiscardSessionIDByRecoveryID.values.contains(sessionID)
+        guard !runtimeHost.w25_hasUnsettledProvisionalTargetSnapshot(sessionID: sessionID),
+              !pendingMCPSessionTargetDiscards.values.contains(where: { $0.target.sessionID == sessionID }),
+              !retiringMCPSessionTargetDiscardSessionIDByRecoveryID.values.contains(sessionID)
         else {
             throw MCPError.invalidParams("The Agent session target is still provisional.")
         }
     }
 
     /// Stop is a control read, so it must not mutate a session whose recovery owner has not settled.
-    func mcpSettledLiveSessionForStop(sessionID: UUID) throws -> TabSession? {
-        guard let writer = try runtimeWriter(sessionID: sessionID), writer.scope === runtimeSessionStore else { return nil }
-        let command = try writer.admitCommand().get()
-        return mcpRuntime.settledSession(for: command.writer)
+    func mcpSettledLiveSessionForStop(sessionID: UUID) async throws -> TabSession? {
+        try await runtimeHost.w25_mcpSettledLiveSessionForStop(sessionID: sessionID)
     }
 
     private func releaseOutstandingProvisionalMCPSessionTarget(_ target: MCPSessionTarget) {
         guard let recoveryID = target.recoveryClaim?.identity.recoveryID else { return }
         if outstandingProvisionalMCPSessionTargetMatches(target) {
-            mcpRuntime.outstandingProvisionalTargets.removeValue(forKey: recoveryID)
+            let host = runtimeHost
+            host.w25SnapshotCache.withLock { _ = $0.provisionalTargetsByRecoveryID.removeValue(forKey: recoveryID) }
+            Task {
+                await host.w25_removeOutstandingProvisionalTarget(recoveryID: recoveryID)
+            }
             provisionalRuntimeTargetIdentityByRecoveryID.removeValue(forKey: recoveryID)
         }
         guard let sessionID = target.sessionID,
@@ -1458,13 +1528,14 @@ extension AgentModeViewModel {
         recoveryID: UUID,
         target: MCPSessionTarget,
         claim: AgentProvisionalAdmissionClaim
-    ) -> Bool {
+    ) async -> Bool {
         let ownsMutationBoundary = mcpSessionTargetDiscardAuthorityIsCurrent(target)
             || retiringMCPSessionTargetDiscardSessionIDByRecoveryID[recoveryID] == target.sessionID
+        let state = await runtimeHost.w25_provisionalClaimState(claim)
         return pendingMCPSessionTargetDiscards[recoveryID]?.target.discardAuthorityID == target.discardAuthorityID
             && ownsMutationBoundary
-            && claim.state != .complete
-            && claim.state != .accepted
+            && state != .complete
+            && state != .accepted
     }
 
     private func capturePendingMCPSessionTargetDiscardArtifacts(recoveryID: UUID) async {
@@ -1480,13 +1551,15 @@ extension AgentModeViewModel {
     private func provisionalTargetStillOwnsCanonicalRecovery(
         _ target: MCPSessionTarget,
         claim: AgentProvisionalAdmissionClaim
-    ) -> Bool {
+    ) async -> Bool {
         let identity = claim.identity
-        return claim.state == .provisional
-            && identity.tabID == target.tabID
-            && identity.sessionID == target.sessionID
-            && mcpSessionTargetDiscardAuthorityIsCurrent(target)
-            && outstandingProvisionalMCPSessionTargetMatches(target)
+        let state = await runtimeHost.w25_provisionalClaimState(claim)
+        guard state == .provisional,
+              identity.tabID == target.tabID,
+              identity.sessionID == target.sessionID,
+              mcpSessionTargetDiscardAuthorityIsCurrent(target)
+        else { return false }
+        return await runtimeHost.w25_outstandingProvisionalTargetMatchesAsync(target)
     }
 
     private func detachProvisionalMCPSessionTarget(_ target: MCPSessionTarget) async {
@@ -1503,42 +1576,52 @@ extension AgentModeViewModel {
                   expectedSessionID: sessionID
               ) == runtimeIdentity.lifecycleIdentity
         else { return }
-        let originatingScope = runtimeSessionStore
-        let originatingMCP = mcpRuntime
-        let runAttempt = session.activeRunOwnership
-        func stillOwnsRuntime() -> Bool {
-            runtimeSessionStore === originatingScope && sessions[target.tabID] === session
-                && agentSessionLifecycleIdentity(tabID: target.tabID, expectedSessionID: sessionID) == runtimeIdentity.lifecycleIdentity
-                && (session.activeRunOwnership == nil || session.activeRunOwnership == runAttempt)
+        let originatingHost = runtimeHost
+        let sessionObjectID = ObjectIdentifier(session)
+        func stillOwnsMainActorIdentity() -> Bool {
+            guard runtimeHost === originatingHost,
+                  let live = sessions[target.tabID],
+                  ObjectIdentifier(live) == sessionObjectID,
+                  agentSessionLifecycleIdentity(
+                      tabID: target.tabID,
+                      expectedSessionID: sessionID
+                  ) == runtimeIdentity.lifecycleIdentity
+            else { return false }
+            return true
         }
-        originatingMCP.mcpRemoveAgentRunOracleReviewContexts(sessionID: sessionID)
-        if session.runState.isActive {
-            await runService.cancelRun(
-                tabID: target.tabID,
-                session: session,
-                intent: .runtimeShutdown,
-                completion: .terminalTeardownCompleted
-            )
-            guard stillOwnsRuntime() else { return }
-        }
-        cancelPersistedLoad(for: session)
-        AgentSessionComposerSubmitRuntime.detachProvisionalTarget(session)
-        guard stillOwnsRuntime() else { return }
-        if let context = session.mcpControlContext, context.sessionID == sessionID {
-            _ = await originatingMCP.deactivateControlContext(
-                session: session, expectedContext: context,
-                approvalStore: applyEditsApprovalStore, cleanupRegistration: true
-            )
-            guard stillOwnsRuntime() else { return }
-        }
+        let detached = await originatingHost.w25_detachProvisionalMCPSessionTarget(
+            tabID: target.tabID,
+            sessionID: sessionID,
+            expectedSessionObjectID: sessionObjectID,
+            approvalStore: applyEditsApprovalStore,
+            ensureRunService: { [weak self] in
+                _ = await self?.w25_ensureRunService()
+            },
+            stillOwnsMainActorIdentity: { [weak self] in
+                self?.runtimeHost === originatingHost
+                    && self?.sessions[target.tabID].map(ObjectIdentifier.init) == sessionObjectID
+                    && self?.agentSessionLifecycleIdentity(
+                        tabID: target.tabID,
+                        expectedSessionID: sessionID
+                    ) == runtimeIdentity.lifecycleIdentity
+            },
+            cancelPersistedLoadOnMain: { [weak self] in
+                if let live = self?.sessions[target.tabID],
+                   ObjectIdentifier(live) == sessionObjectID
+                {
+                    self?.cancelPersistedLoad(for: live)
+                }
+            }
+        )
+        guard detached else { return }
         await cleanupLegacyMCPRunRoutingIfPresent(
             boundSessionID: sessionID,
             liveSession: session,
             reason: "provisional_admission_recovery"
         )
-        guard stillOwnsRuntime() else { return }
+        guard stillOwnsMainActorIdentity() else { return }
         removeRuntimeSession(tabID: target.tabID)
-        guard runtimeSessionStore === originatingScope, sessions[target.tabID] == nil else { return }
+        guard runtimeHost === originatingHost, sessions[target.tabID] == nil else { return }
         if pendingTabIDForLoad == target.tabID {
             pendingTabIDForLoad = nil
         }
@@ -1558,33 +1641,35 @@ extension AgentModeViewModel {
         target: MCPSessionTarget,
         claim: AgentProvisionalAdmissionClaim
     ) async -> MCPSessionTargetDiscardResult {
-        guard claim.state == .workspaceRecovered,
+        let initialState = await runtimeHost.w25_provisionalClaimState(claim)
+        guard initialState == .workspaceRecovered,
               let sessionID = target.sessionID,
               let workspaceManager,
               let workspace = workspaceManager.workspace(withID: claim.identity.workspaceID),
               let pending = pendingMCPSessionTargetDiscards[recoveryID]
-        else { return claim.state == .complete ? .complete : .retainedForRetry }
+        else { return initialState == .complete ? .complete : .retainedForRetry }
 
-        guard !provisionalArtifactsHaveSuccessor(pending, sessionID: sessionID) else {
-            claim.markComplete()
+        guard await !provisionalArtifactsHaveSuccessor(pending, sessionID: sessionID) else {
+            await runtimeHost.w25_markProvisionalClaimComplete(claim)
             return .complete
         }
 
-        @MainActor func recoveryStillOwnsArtifacts() -> Bool {
-            guard pendingMCPSessionTargetDiscardIsCurrent(
+        @MainActor func recoveryStillOwnsArtifacts() async -> Bool {
+            guard await pendingMCPSessionTargetDiscardIsCurrent(
                 recoveryID: recoveryID,
                 target: target,
                 claim: claim
             ), let current = pendingMCPSessionTargetDiscards[recoveryID],
-            !provisionalArtifactsHaveSuccessor(current, sessionID: sessionID)
+            await !provisionalArtifactsHaveSuccessor(current, sessionID: sessionID)
             else {
-                claim.markComplete()
+                await runtimeHost.w25_markProvisionalClaimComplete(claim)
                 return false
             }
             return true
         }
 
-        if claim.recoveryMutation.isClearBinding {
+        let recoveryMutation = await runtimeHost.w25_provisionalClaimRecoveryMutation(claim)
+        if recoveryMutation.isClearBinding {
             do {
                 try await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.automaticDiscard) {
                     try await agentSessionDeleter(sessionID, workspace)
@@ -1592,20 +1677,20 @@ extension AgentModeViewModel {
             } catch {
                 return .retainedForRetry
             }
-            guard recoveryStillOwnsArtifacts() else { return .complete }
+            guard await recoveryStillOwnsArtifacts() else { return .complete }
         } else if target.origin == .createdNewTab {
             let failures = await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.automaticDiscard) {
                 await agentSessionsBatchDeleter([target.tabID], workspace)
             }
             guard failures[target.tabID] == nil else { return .retainedForRetry }
-            guard recoveryStillOwnsArtifacts() else { return .complete }
+            guard await recoveryStillOwnsArtifacts() else { return .complete }
         }
 
         if let token = pending.worktreeOwnershipToken,
            let store = workspaceFileContextStore
         {
             _ = await store.releaseSessionWorktreeOwnership(ifOwnedBy: token)
-            guard recoveryStillOwnsArtifacts() else { return .complete }
+            guard await recoveryStillOwnsArtifacts() else { return .complete }
         }
 
         if sessionIndexStore.sessionIndexOwner?.workspaceID == claim.identity.workspaceID,
@@ -1620,7 +1705,7 @@ extension AgentModeViewModel {
                 removeSessionIndex(sessionID: sessionID)
             }
         }
-        claim.markComplete()
+        await runtimeHost.w25_markProvisionalClaimComplete(claim)
         if let discardAuthorityID = target.discardAuthorityID {
             releaseMCPSessionTargetDiscardAuthority(
                 discardAuthorityID,
@@ -1633,8 +1718,8 @@ extension AgentModeViewModel {
     private func provisionalArtifactsHaveSuccessor(
         _ pending: PendingMCPSessionTargetDiscard,
         sessionID: UUID
-    ) -> Bool {
-        if sessions.values.contains(where: { $0.activeAgentSessionID == sessionID }) {
+    ) async -> Bool {
+        if await runtimeHost.w25_hasAnyLiveSession(sessionID: sessionID) {
             return true
         }
         let workspaces = workspaceManager?.workspaces
@@ -1655,7 +1740,7 @@ extension AgentModeViewModel {
     private func mcpDiscardClaimlessSessionTarget(_ target: MCPSessionTarget) async {
         if let sessionID = target.sessionID {
             await releaseSessionWorktreeOwnership(sessionID: sessionID)
-            mcpRuntime.mcpRemoveAgentRunOracleReviewContexts(sessionID: sessionID)
+            await runtimeHost.w25_removeOracleReviewContexts(sessionID: sessionID)
             await mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
             if let entry = ownerValidatedSessionIndex[sessionID], entry.tabID == target.tabID {
                 if target.origin == .createdForSessionResume,

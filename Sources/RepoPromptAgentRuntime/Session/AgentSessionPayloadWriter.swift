@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// The exact source revision whose immutable payload is offered to storage. Presentation
@@ -41,7 +42,7 @@ package struct AgentSessionSaveCommitToken: Equatable {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionSaveCommitToken {
     /// Verifies session object, tab, binding incarnation, and save readiness without checking
     /// content or save-request generations.
@@ -81,11 +82,11 @@ package enum AgentSessionRequiredSavePhase: Equatable {
 /// Performs the durable effect for an admitted runtime writer, without a view model, window,
 /// selected tab, or provider factory. Transcript preparation and configured-creation readiness
 /// stay with their existing authorities. A returned URL alone is never a durable acknowledgment.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionPayloadWriter {
-    package typealias Saver = @MainActor (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
-    package typealias StorageCurrencyCheck = @MainActor () async -> Bool
-    package typealias PhaseObserver = @MainActor (AgentSessionRequiredSavePhase) -> Void
+    package typealias Saver = @AgentSessionActor (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
+    package typealias StorageCurrencyCheck = @AgentSessionActor () async -> Bool
+    package typealias PhaseObserver = @AgentSessionActor (AgentSessionRequiredSavePhase) -> Void
 
     package enum Outcome: Sendable {
         case rejectedBeforeWrite

@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -15,7 +16,7 @@ import RepoPromptSettingsCore
 /// - Debits, resets, resumes, and table creation serialize synchronously into one FIFO off-main
 ///   writer before yielding, so `reset X, reset Y, debit, late X` linearize in submission order.
 /// - Stale callbacks never overwrite newer revisions and never reinstate a hold once disabled.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkTurnBudgetCoordinator {
     enum SpendOutcome: Equatable {
         case unlimited
@@ -44,7 +45,10 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     static let resetFailedWarningMessage =
         "Your message was sent, but RepoPrompt could not reset automatic turn usage on disk. The last committed counts remain in effect."
 
-    private let settings: GlobalSettingsStore
+    private let customSettings: GlobalSettingsStore?
+    private func currentAutomaticLinkTurnLimit() -> Int {
+        (customSettings?.sessionSettings() ?? GlobalSettingsStore.sharedSessionSettings()).automaticLinkTurnLimit
+    }
     private let writer: AgentSessionLinkTurnBudgetWriter
     private var settingsCancellable: AnyCancellable?
     private weak var bridge: AgentSessionLinkRuntimeBridge?
@@ -58,9 +62,9 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     private(set) var storageUnavailableDiagnostic: String?
 
     #if DEBUG
-        var test_beforeSpend: (@MainActor (DomainAgentSessionLinkPairKey) async -> Void)?
-        var test_afterSpendBeforeReturn: (@MainActor (DomainAgentSessionLinkPairKey) async -> Void)?
-        var test_onStorageRecovered: (@MainActor () -> Void)?
+        var test_beforeSpend: (@AgentSessionActor (DomainAgentSessionLinkPairKey) async -> Void)?
+        var test_afterSpendBeforeReturn: (@AgentSessionActor (DomainAgentSessionLinkPairKey) async -> Void)?
+        var test_onStorageRecovered: (@AgentSessionActor () -> Void)?
     #endif
 
     init(
@@ -69,22 +73,39 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         backing: (any AgentSessionLinkTurnBudgetBacking)? = nil
     ) {
         self.bridge = bridge
-        let resolvedSettings = settings ?? .shared
-        self.settings = resolvedSettings
+        self.customSettings = settings
         let initialBacking: any AgentSessionLinkTurnBudgetBacking = backing ?? InMemoryAgentSessionLinkTurnBudgetBacking()
         writer = AgentSessionLinkTurnBudgetWriter(backing: initialBacking)
-        let initialLimit = resolvedSettings.automaticLinkTurnLimit()
+        let initialLimit = (settings?.sessionSettings() ?? GlobalSettingsStore.sharedSessionSettings()).automaticLinkTurnLimit
         previousEffectiveLimit = initialLimit
         cachedEffectiveLimitLock = OSAllocatedUnfairLock(initialState: initialLimit)
-        settingsCancellable = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
-            self?.handlePolicyChanged(newLimit: newLimit)
+        let coordinator = self
+        Task { [weak coordinator] in
+            let tokenID = await MainActor.run { [weak coordinator] () -> UUID in
+                let resolvedSettings = settings ?? .shared
+                let sub = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak coordinator] newLimit in
+                    guard let coordinator else { return }
+                    coordinator.cachedEffectiveLimitLock.withLock { $0 = newLimit }
+                    Task { @AgentSessionActor [weak coordinator] in
+                        coordinator?.handlePolicyChanged(newLimit: newLimit)
+                    }
+                }
+                return W25MainActorCancellables.retain(sub)
+            }
+            guard let coordinator else {
+                W25MainActorCancellables.cancel(tokenID)
+                return
+            }
+            coordinator.settingsCancellable = AnyCancellable { W25MainActorCancellables.cancel(tokenID) }
         }
     }
 
     func bind(bridge: AgentSessionLinkRuntimeBridge) {
         self.bridge = bridge
         AgentSessionLinkTurnBudgetLocalResetSink.setHandler { [weak self] sessionID, token in
-            self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
+            Task { @AgentSessionActor [weak self] in
+                self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
+            }
         }
     }
 
@@ -111,7 +132,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         guard limit > 0 else { return }
         let capturedGeneration = policyGeneration
         writer.submitEnsureTable { [weak self] result in
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 guard let self, policyGeneration == capturedGeneration, effectiveLimit() > 0 else { return }
                 switch result {
                 case .success:
@@ -132,8 +153,11 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     }
 
     func effectiveLimit() -> Int {
-        let limit = settings.automaticLinkTurnLimit()
+        let limit = currentAutomaticLinkTurnLimit()
         cachedEffectiveLimitLock.withLock { $0 = limit }
+        if limit != previousEffectiveLimit {
+            handlePolicyChanged(newLimit: limit)
+        }
         return limit
     }
 
@@ -262,7 +286,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         pair: DomainAgentSessionLinkPairKey,
         logicalDispatchID: String,
         cause: AgentSessionLinkTurnBudgetCause,
-        onDebitedBeforeRecovery: (@MainActor (AgentSessionLinkTurnBudgetDebit) -> Void)? = nil
+        onDebitedBeforeRecovery: (@AgentSessionActor (AgentSessionLinkTurnBudgetDebit) -> Void)? = nil
     ) async -> SpendOutcome {
         let limit = effectiveLimit()
         guard limit > 0 else { return .unlimited }
@@ -358,7 +382,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             consumedLocalResetTokens.insert(token)
         }
         writer.submitResetSession(sessionID) { [weak self] result in
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 guard let self else { return }
                 switch result {
                 case let .success(updatedRecords):
@@ -454,6 +478,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
 
     func handlePolicyChanged(newLimit: Int) {
         cachedEffectiveLimitLock.withLock { $0 = newLimit }
+        guard newLimit != previousEffectiveLimit else { return }
         let previous = previousEffectiveLimit
         previousEffectiveLimit = newLimit
         policyGeneration &+= 1
@@ -471,7 +496,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         if previous == 0 {
             loadedPairs.removeAll()
             writer.submitEnsureTable { [weak self] result in
-                Task { @MainActor [weak self] in
+                Task { @AgentSessionActor [weak self] in
                     guard let self, policyGeneration == capturedGeneration, effectiveLimit() > 0 else { return }
                     switch result {
                     case .success:
@@ -507,7 +532,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             reevaluateLiveSessionsAfterPolicyChange(newLimit: newLimit, previousLimit: previousLimit)
             return
         }
-        Task { @MainActor [weak self] in
+        Task { @AgentSessionActor [weak self] in
             guard let self else { return }
             let pendingRead = writer.submitReadUsage(pairs: Array(missing))
             let result = await pendingRead.value()
@@ -608,7 +633,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             loadedPairs.removeAll()
             consumedLocalResetTokens.removeAll()
             storageUnavailableDiagnostic = nil
-            previousEffectiveLimit = settings.automaticLinkTurnLimit()
+            previousEffectiveLimit = currentAutomaticLinkTurnLimit()
         }
 
         func test_seedCachedUsage(_ record: OverseerTurnUsageRecord) {

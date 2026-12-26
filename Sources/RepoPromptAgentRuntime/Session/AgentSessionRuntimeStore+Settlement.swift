@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 package extension AgentSessionRuntimeStore.Scope {
     /// Subscribe before checking settlement. Buffered invalidations cannot be lost between a
@@ -120,7 +121,7 @@ package extension AgentSessionRuntimeStore.Scope {
     /// tracks its join, even when the session is no longer in the live map.
     @discardableResult
     func retainMessageEffect<Outcome: Sendable>(
-        for session: AgentTabSession, operation: @escaping @MainActor () async -> Outcome
+        for session: AgentTabSession, operation: @escaping @AgentSessionActor () async -> Outcome
     ) -> Task<Outcome, Never> {
         messageDelivery.retain(for: ObjectIdentifier(session), onSettled: { [self, session] in
             noteSettlementChanged()

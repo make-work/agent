@@ -1,4 +1,5 @@
 import MCP
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptApp
 import XCTest
 
@@ -8,9 +9,9 @@ import XCTest
 /// no schema validation runs between the transport and these services, so a literal like `1e300`
 /// reaches the argument parsers directly. `Int(someDouble)` traps on those values; every numeric
 /// parser must saturate and let the surrounding clamp decide instead.
-@MainActor
+@AgentSessionActor
 final class AgentMCPNumericArgumentParsingTests: XCTestCase {
-    func testSessionLinkParseIntSaturatesOutOfRangeDoublesInsteadOfTrapping() {
+    func testSessionLinkParseIntSaturatesOutOfRangeDoublesInsteadOfTrapping() async {
         XCTAssertEqual(AgentSessionLinkMCPToolService.parseInt(.double(1e300)), Int.max)
         XCTAssertEqual(AgentSessionLinkMCPToolService.parseInt(.double(-1e300)), Int.min)
         XCTAssertNil(AgentSessionLinkMCPToolService.parseInt(.double(.nan)))
@@ -27,7 +28,7 @@ final class AgentMCPNumericArgumentParsingTests: XCTestCase {
         )
     }
 
-    func testAgentManageClampedIntSaturatesOutOfRangeDoublesInsteadOfTrapping() throws {
+    func testAgentManageClampedIntSaturatesOutOfRangeDoublesInsteadOfTrapping() async throws {
         func clamped(_ value: Value) throws -> Int {
             try AgentManageMCPToolService.clampedInt(
                 value,

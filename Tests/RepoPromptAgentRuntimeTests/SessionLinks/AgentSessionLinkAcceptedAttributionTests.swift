@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -11,7 +12,7 @@ import XCTest
 /// selected, one a later snooze will suppress. An optional UI location joins by exact reference at
 /// claim construction; both inputs are then frozen before a rename, unlink, or rebind can rewrite
 /// what the delivered turn claimed to have delivered.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
     private let observerSessionID = UUID(uuidString: "00000000-0000-0000-0000-0000000000AA")!
 
@@ -134,7 +135,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
     /// Order and count come from the rendered array, and the labels come from the *entry* names the
     /// envelope actually carried — never from the membership inventory, which is a different
     /// projection that can disagree with the batch.
-    func testClaimCapturesLabelsFromRenderedEntriesInRenderedOrder() throws {
+    func testClaimCapturesLabelsFromRenderedEntriesInRenderedOrder() async throws {
         let claimed = try claim(entries: [
             entry(0, name: "Build API"),
             entry(1, name: "Docs"),
@@ -151,7 +152,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         )
     }
 
-    func testClaimPrefixesLocationsOnlyForExactRenderedReferences() throws {
+    func testClaimPrefixesLocationsOnlyForExactRenderedReferences() async throws {
         let claimed = try claim(
             entries: [
                 entry(0, name: "Build API"),
@@ -171,7 +172,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         XCTAssertEqual(attribution.attributedLaneCount, 2)
     }
 
-    func testOversizedLocationPrefixesCannotCollapseDistinctClaimedTasks() throws {
+    func testOversizedLocationPrefixesCannotCollapseDistinctClaimedTasks() async throws {
         let location = String(repeating: "L", count: 100)
         let firstTask = String(repeating: "T", count: 99) + "A"
         let secondTask = String(repeating: "T", count: 99) + "B"
@@ -191,7 +192,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         XCTAssertEqual(attribution.attributedLaneCount, 2)
     }
 
-    func testMissingAndGenerationMismatchedLocationsFallBackWithoutSuppressingTasks() throws {
+    func testMissingAndGenerationMismatchedLocationsFallBackWithoutSuppressingTasks() async throws {
         let claimed = try claim(
             entries: [
                 entry(0, name: "Build API"),
@@ -211,7 +212,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
     /// unselected hitchhiker — and every one of them is still attributed, because attribution
     /// describes what was delivered rather than what caused admission. A snoozed lane reaches this
     /// same path for the same reason: the canonical batch is never filtered.
-    func testUnselectedHitchhikersAreAttributedBecauseTheyWereRendered() throws {
+    func testUnselectedHitchhikersAreAttributedBecauseTheyWereRendered() async throws {
         let claimed = try claim(entries: [
             entry(0, name: "Build API"),
             entry(1, name: "Docs")
@@ -226,7 +227,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         XCTAssertEqual(attribution.labels, ["Build API", "Docs"])
     }
 
-    func testUnnamedAndDuplicateNamedLanesAreCountedWithoutBeingNamed() throws {
+    func testUnnamedAndDuplicateNamedLanesAreCountedWithoutBeingNamed() async throws {
         let claimed = try claim(entries: [
             entry(0, name: "Build API"),
             entry(1, name: "Build API"),
@@ -250,7 +251,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
 
     /// An overflow-only envelope has no lane to name, so the metadata records the omission and the
     /// row still renders its generic raw text.
-    func testOverflowOnlyClaimRecordsTheOmissionAndKeepsTheGenericRow() throws {
+    func testOverflowOnlyClaimRecordsTheOmissionAndKeepsTheGenericRow() async throws {
         let claimed = try claim(
             entries: [],
             overflow: 2,
@@ -268,7 +269,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         ))
     }
 
-    func testMixedOverflowClaimAppendsTheDisclosureSentence() throws {
+    func testMixedOverflowClaimAppendsTheDisclosureSentence() async throws {
         let claimed = try claim(
             entries: [entry(0, name: "Build API")],
             overflow: 3,
@@ -292,7 +293,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
     /// The disclosure flag and the receipt watermark answer different questions, and this is the
     /// case that separates them: overflow was produced long ago and already acknowledged, so the
     /// watermark is nonzero while *this* envelope disclosed nothing.
-    func testAcknowledgedOverflowIsNotDisclosedEvenThoughTheWatermarkIsNonzero() throws {
+    func testAcknowledgedOverflowIsNotDisclosedEvenThoughTheWatermarkIsNonzero() async throws {
         let rendered = AgentSessionLinkPrompts.rendered(
             AgentSessionLinkPromptRenderRequest(
                 membershipKind: nil,
@@ -319,7 +320,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         XCTAssertFalse(attribution.includesUnattributedOverflow)
     }
 
-    func testRenderedBatchReportsDisclosedOverflow() throws {
+    func testRenderedBatchReportsDisclosedOverflow() async throws {
         let rendered = AgentSessionLinkPrompts.rendered(
             AgentSessionLinkPromptRenderRequest(
                 membershipKind: nil,
@@ -342,7 +343,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
 
     /// The claim is a value captured at construction. Nothing that happens to the queue, the
     /// inventory, or the target afterwards can reach back into it.
-    func testLaterRenamesAndQueueChangesCannotRewriteACapturedClaim() throws {
+    func testLaterRenamesAndQueueChangesCannotRewriteACapturedClaim() async throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let dispatchID = AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID())
         let live = inventory(targetCount: 2)
@@ -377,7 +378,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
         XCTAssertEqual(captured.labels, ["Build API", "Docs"])
     }
 
-    func testRetryKeepsItsLocationWhileANewDispatchUsesTheCurrentClaimTimeSnapshot() throws {
+    func testRetryKeepsItsLocationWhileANewDispatchUsesTheCurrentClaimTimeSnapshot() async throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let dispatchID = AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID())
         let live = inventory(targetCount: 1)
@@ -425,7 +426,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
 
     /// Display data must not migrate into the queue receipt: the receipt is authority the reducer
     /// settles against, and it stays exactly the delivered statuses plus the absolute watermark.
-    func testReceiptCarriesNoDisplayDataAndIsUnchangedByAttribution() throws {
+    func testReceiptCarriesNoDisplayDataAndIsUnchangedByAttribution() async throws {
         let claimed = try claim(
             entries: [entry(0, name: "Build API")],
             overflow: 2,
@@ -451,7 +452,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
 
     /// A crowded inventory now yields rows to the passive batch rather than crowding it out. UI
     /// attribution follows exactly the subset that was rendered and receipted.
-    func testCrowdedInventoryStillAttributesTheRenderedPassiveSubset() throws {
+    func testCrowdedInventoryStillAttributesTheRenderedPassiveSubset() async throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let crowded = AgentSessionLinkPromptInventory(
             observerSessionID: observerSessionID,
@@ -485,7 +486,7 @@ final class AgentSessionLinkAcceptedAttributionTests: XCTestCase {
 
     /// The seam the acceptance path consumes: `claim.passive?.displayAttribution` straight into the
     /// transcript factory, with the raw text still generic.
-    func testAcceptedRowBuiltFromTheClaimNamesTheDeliveredLanes() throws {
+    func testAcceptedRowBuiltFromTheClaimNamesTheDeliveredLanes() async throws {
         let claimed = try claim(
             entries: [
                 entry(0, name: "Build API"),

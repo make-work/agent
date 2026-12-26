@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionPayloadWriterTests: XCTestCase {
     func testPayloadPersistsWithoutPresentationAndDoesNotInventAcknowledgment() async throws {
         let fixture = try Fixture()
@@ -56,7 +57,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
             var release: CheckedContinuation<Void, Never>?
             var storageCurrent = true
             var phases: [AgentSessionRequiredSavePhase] = []
-            let task = Task { @MainActor in
+            let task = Task { @AgentSessionActor in
                 try await fixture.write(storageIsCurrent: { storageCurrent }, observingPhase: { phases.append($0) }) { payload, workspace, count in
                     let url = try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
                     await withCheckedContinuation { release = $0
@@ -104,7 +105,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
             var checks = 0
             var writes = 0
             var phases: [AgentSessionRequiredSavePhase] = []
-            let task = Task { @MainActor in
+            let task = Task { @AgentSessionActor in
                 try await fixture.write(storageIsCurrent: {
                     checks += 1
                     if checks == heldCheck {
@@ -159,7 +160,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         XCTAssertTrue(fixture.session.isDirty)
     }
 
-    @MainActor
+    @AgentSessionActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9PayloadWriter-\(UUID().uuidString)")
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })

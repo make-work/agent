@@ -1,4 +1,5 @@
 import Combine
+import os
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -281,10 +282,22 @@ public class APISettingsViewModel: ObservableObject {
     /// initialize correctly, and duplicate emissions are filtered by value with
     /// `removeDuplicates()` rather than by guessing on the producer side whether a
     /// notification is "needed".
-    @Published private(set) var agentAvailability: AgentModelCatalog.AvailabilityContext = .none
+    private nonisolated let agentAvailabilityLock = OSAllocatedUnfairLock<AgentModelCatalog.AvailabilityContext>(initialState: .none)
+
+    nonisolated var agentAvailabilitySnapshot: AgentModelCatalog.AvailabilityContext {
+        agentAvailabilityLock.withLock { $0 }
+    }
+
+    @Published private(set) var agentAvailability: AgentModelCatalog.AvailabilityContext = .none {
+        didSet {
+            let latest = agentAvailability
+            agentAvailabilityLock.withLock { $0 = latest }
+        }
+    }
 
     func refreshAgentAvailability() {
         let next = agentModeAvailabilityContext
+        agentAvailabilityLock.withLock { $0 = next }
         guard next != agentAvailability else { return }
         agentAvailability = next
     }

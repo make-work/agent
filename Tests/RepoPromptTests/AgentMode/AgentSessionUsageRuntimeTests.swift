@@ -1,11 +1,12 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionUsageRuntimeTests: XCTestCase {
-    func testRunHooksRetainAccountingWithoutPresentationAndSaveOnlyAppendedTurn() throws {
+    func testRunHooksRetainAccountingWithoutPresentationAndSaveOnlyAppendedTurn() async throws {
         var runtime: AgentSessionUsageRuntime? = AgentSessionUsageRuntime()
         weak let retained = runtime
         let session = AgentTabSession(tabID: UUID())
@@ -26,7 +27,7 @@ final class AgentSessionUsageRuntimeTests: XCTestCase {
         XCTAssertEqual(savedObjects.count, 1, "No new report must not schedule another save")
     }
 
-    func testDirectClaudeStartUsesPreparedMessageAndPreservesQueuedEstimate() {
+    func testDirectClaudeStartUsesPreparedMessageAndPreservesQueuedEstimate() async {
         let runtime = AgentSessionUsageRuntime()
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
@@ -37,7 +38,7 @@ final class AgentSessionUsageRuntimeTests: XCTestCase {
         XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [queued])
     }
 
-    func testOccupancyAndBilledUsageRemainDistinctWithoutViewModel() {
+    func testOccupancyAndBilledUsageRemainDistinctWithoutViewModel() async {
         let runtime = AgentSessionUsageRuntime()
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .devin
@@ -62,9 +63,9 @@ final class AgentSessionUsageRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class ClaudeWakeContextPressureTests: XCTestCase {
-    func testUsesTheReportedWindowAndReservesWakePlusOutput() {
+    func testUsesTheReportedWindowAndReservesWakePlusOutput() async {
         func load(_ used: Int, _ capacity: Int, effectiveWindow: Int? = nil) -> ClaudeWakeContextPressure {
             .init(used: used, capacity: capacity, effectiveWindow: effectiveWindow ?? capacity)
         }
@@ -78,7 +79,7 @@ final class ClaudeWakeContextPressureTests: XCTestCase {
         XCTAssertTrue(load(500_000, 900_000).hasRearmHeadroom)
     }
 
-    func testBilledOrRestoredUseAndUnreportedWindowAreNotPolicyEvidence() {
+    func testBilledOrRestoredUseAndUnreportedWindowAreNotPolicyEvidence() async {
         let session = makeSession()
         let usage = AgentSessionUsageRuntime()
         _ = usage.ingestNonCodexUsageReport(
@@ -99,7 +100,7 @@ final class ClaudeWakeContextPressureTests: XCTestCase {
         XCTAssertEqual(ClaudeWakeContextPressure.current(for: session)?.used, 800_000)
     }
 
-    func testControllerConversationAndModelChangeInvalidateLiveEvidenceButNotTheBudget() {
+    func testControllerConversationAndModelChangeInvalidateLiveEvidenceButNotTheBudget() async {
         let session = makeSession()
         let usage = AgentSessionUsageRuntime()
         func measure() {
@@ -123,7 +124,7 @@ final class ClaudeWakeContextPressureTests: XCTestCase {
         XCTAssertNotEqual(session.claudeWakeCompactionSpentConversation, session.providerSessionID)
     }
 
-    func testOnlyMeasuredHeadroomRearmsAfterNativeCompaction() {
+    func testOnlyMeasuredHeadroomRearmsAfterNativeCompaction() async {
         let session = makeSession()
         let usage = AgentSessionUsageRuntime()
         let estimator = ClaudeContextUsageEstimator(tokenEstimator: { _ in 0 }, contextUsageBuilder: { _, _ in nil })

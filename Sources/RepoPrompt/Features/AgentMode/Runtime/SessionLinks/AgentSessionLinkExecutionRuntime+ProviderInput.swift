@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
@@ -6,8 +7,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// Host composition supplies concrete resource snapshots and labels, not an implementation of
     /// augmentation or recovery. The returned hooks retain this scope's existing input/handoff owners.
     func makeProviderInputHooks(
-        environmentForSession: @escaping @MainActor (AgentTabSession) -> ManagedInputEnvironment,
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String
+        environmentForSession: @escaping @AgentSessionActor (AgentTabSession) -> ManagedInputEnvironment,
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String
     ) -> AgentModeRunService.ProviderInputAssemblyHooks {
         .init(
             buildHeadlessAgentMessage: { [self] session, text, _, attachments in
@@ -47,17 +48,17 @@ extension AgentSessionLinkExecutionRuntime {
     func prepareProviderMessage(
         _ text: String, session: AgentTabSession, attachments: [AgentFileAttachment],
         taggedFiles: [AgentTaggedFileAttachment], skipsSlashExpansion: Bool,
-        environment: ManagedInputEnvironment, isCurrent: @escaping @MainActor () -> Bool
+        environment: ManagedInputEnvironment, isCurrent: @escaping @AgentSessionActor () -> Bool
     ) async -> AgentSessionProviderInputRuntime.ProviderMessage {
         guard commands.isAvailable(), let owner = scope, let command = try? owner.admit(session: session) else {
             return .init(text: text, dispatchIsCurrent: { false })
         }
         var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-        let resources: @MainActor () -> Bool = {
+        let resources: @AgentSessionActor () -> Bool = {
             self.commands.isAvailable() && command.isCurrent && environment.workspaceID == command.identity.workspaceID
                 && environment.resourcesAreCurrent() && (capturedWorkspace?.isCurrent() ?? true) && !Task.isCancelled
         }
-        let admission: @MainActor () -> Bool = { resources() && isCurrent() }
+        let admission: @AgentSessionActor () -> Bool = { resources() && isCurrent() }
         guard admission() else { return .init(text: text, dispatchIsCurrent: { false }) }
         var failures: [AgentSessionProviderInputRuntime.ExplicitFileFailure] = []
         let prepared: String
@@ -130,7 +131,7 @@ extension AgentSessionLinkExecutionRuntime {
             for: session, sourceTabName: AgentSessionRestoreSupport.normalizedSessionTitle(sourceTitle),
             transcriptXML: AgentTranscriptIO.buildForkTranscriptXML(from: valid ? transcript : .empty, upToRowID: valid ? cutoff : nil)
         ) else { return .refused }
-        let recoveryIsCurrent: @MainActor () -> Bool = {
+        let recoveryIsCurrent: @AgentSessionActor () -> Bool = {
             self.commands.isAvailable() && !Task.isCancelled && (command?.isCurrent ?? membership.permitsBindingPreparation)
                 && environment.resourcesAreCurrent()
         }

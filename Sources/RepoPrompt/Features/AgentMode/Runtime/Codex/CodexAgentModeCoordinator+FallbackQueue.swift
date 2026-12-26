@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,7 +14,7 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     func enqueueCodexFallback(
         session: AgentTabSession,
@@ -1166,7 +1167,7 @@ extension CodexAgentModeCoordinator {
 
     /// A completed turn can be waiting for its own start receipt. Only that event may
     /// settle the run if the receipt is lost. Other hook waiters still fail closed.
-    @MainActor
+    @AgentSessionActor
     final class EarlyCompletion {
         let owner: UUID
         let turn: AgentTabSession.CodexAuthoritativeTurnIdentity
@@ -1298,7 +1299,7 @@ extension CodexAgentModeCoordinator {
                     return false
                 }
                 session.codexFallbackSuccessorDispatchTask?.cancel()
-                session.codexFallbackSuccessorDispatchTask = Task { @MainActor [weak self, weak session, claimedHead] in
+                session.codexFallbackSuccessorDispatchTask = Task { @AgentSessionActor [weak self, weak session, claimedHead] in
                     defer {
                         if !Task.isCancelled {
                             session?.codexFallbackSuccessorDispatchTask = nil

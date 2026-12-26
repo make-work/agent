@@ -2,10 +2,10 @@ import Foundation
 import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
-    func agentSessionLinkLocalInputSnapshot(
+    func agentSessionLinkLocalInputSnapshotAsync(
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         includeRecords: Bool
-    ) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
-        linkExecutionRuntime.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
+    ) async -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
+        await runtimeHost.w25LocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
     }
 }

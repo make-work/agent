@@ -3,68 +3,91 @@ import RepoPromptAgentRuntime
 
 extension AgentWindowSessionActions {
     static func live(_ identity: AgentSessionRuntimeStore.WriterIdentity, tabID: UUID) -> Self? {
-        let evidence = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.allWindows, sessionIDs: [identity.sessionID], includeRuntimeOwners: true
-        )
-        guard evidence.agrees(sessionID: identity.sessionID, workspaceID: identity.workspaceID),
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: identity.sessionID)
+        let directory = AgentSessionRuntimeStore.shared.directory
+        directory.flushPendingBatch()
+        guard let entry = directory.snapshot.uniqueEntry(
+            forSessionID: identity.sessionID,
+            workspaceID: identity.workspaceID
+        ),
+            entry.writerIdentity == identity,
+            (entry.bindingTabID ?? entry.tabID) == tabID
         else { return nil }
-        if let owner = evidence.presenter(
-            sessionID: identity.sessionID, workspaceID: identity.workspaceID, tabID: tabID
-        ), owner.writer.identity == identity {
+
+        var seenWindows: Set<ObjectIdentifier> = []
+        var presentingWindow: WindowState?
+        for window in WindowStatesManager.shared.allWindows where !window.isClosing && seenWindows.insert(ObjectIdentifier(window)).inserted {
+            let vm = window.agentModeViewModel
+            let manager = window.workspaceManager
+            if vm.ownerValidatedSessionIndex[identity.sessionID] != nil,
+               let activeWorkspaceID = manager.activeWorkspaceID,
+               activeWorkspaceID != identity.workspaceID
+            {
+                return nil
+            }
+            let carriers = manager.sessionCarriers(sessionIDs: [identity.sessionID])
+            if carriers.count > 1 || carriers.contains(where: { $0.workspaceID != identity.workspaceID }) {
+                return nil
+            }
+            if vm.runtimeSessionStore.id == identity.scopeID {
+                guard manager.activeWorkspaceID == identity.workspaceID,
+                      !vm.isAwaitingWorkspaceAdoption,
+                      carriers.contains(where: {
+                          $0.stashedTabID == nil
+                              && $0.workspaceID == identity.workspaceID
+                              && $0.tab.id == tabID
+                              && $0.tab.activeAgentSessionID == identity.sessionID
+                      }),
+                      presentingWindow == nil
+                else { return nil }
+                presentingWindow = window
+            }
+        }
+
+        if let window = presentingWindow {
+            let windowID = window.windowID
             return Self(
                 submit: { text, peerInput in
-                    guard peerInput?.isCurrent(for: owner.session) != false else { return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage) }
-                    return await owner.submitHumanTurn(text, draftOrigin: .peerWindow, peerInput: peerInput)
+                    await AgentMCPCanonicalSessionResolver.submitPresentedWindowTurn(
+                        window: window,
+                        identity: identity,
+                        tabID: tabID,
+                        text: text,
+                        peerInput: peerInput
+                    )
                 },
                 stop: { target in
-                    await owner.cancelHumanRun(target: target)
+                    await AgentMCPCanonicalSessionResolver.cancelPresentedWindowRun(
+                        window: window,
+                        identity: identity,
+                        tabID: tabID,
+                        target: target
+                    )
                 },
                 reveal: {
                     _ = await AppDeepLinkRouter.shared.route(agentSession: .init(
-                        windowID: owner.location.window.windowID, workspaceID: identity.workspaceID,
+                        windowID: windowID, workspaceID: identity.workspaceID,
                         tabID: tabID, sessionID: identity.sessionID
                     ))
                 }
             )
         }
-        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-            sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID
-        ),
-            writer.identity == identity,
-            writer.binding.tabID == tabID, writer.hasDetachedCanonicalHost,
-            let host = writer.currentCanonicalHost,
-            host.workspaceActivation?.retainedCarrierSessionID == identity.sessionID
-        else { return nil }
+
+        guard entry.isRetainedChild else { return nil }
         return Self(
             submit: { text, peerInput in
-                guard case let .unique(current) = AgentSessionRuntimeStore.shared.resolveWriter(
-                    sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID
-                ),
-                    current.identity == identity,
-                    let currentHost = current.currentCanonicalHost,
-                    currentHost === host
-                else {
-                    return .blocked(message: "Session ownership changed. Reopen the chat before sending.")
-                }
-                switch await AgentHeadlessHumanTurnRunner.submit(
-                    text: text, writer: current, host: currentHost, peerInput: peerInput
-                ) {
-                case .submitted:
-                    return .submitted
-                case let .blocked(message):
-                    return .blocked(message: message)
-                }
+                await AgentMCPCanonicalSessionResolver.submitRetainedHeadlessTurn(
+                    identity: identity,
+                    tabID: tabID,
+                    text: text,
+                    peerInput: peerInput
+                )
             },
             stop: { target in
-                guard case let .unique(current) = AgentSessionRuntimeStore.shared.resolveWriter(
-                    sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID
-                ),
-                    current.identity == identity,
-                    let currentHost = current.currentCanonicalHost,
-                    currentHost === host
-                else { return false }
-                return await AgentHeadlessHumanTurnRunner.cancelRun(target: target, writer: current, host: currentHost)
+                await AgentMCPCanonicalSessionResolver.cancelRetainedHeadlessRun(
+                    identity: identity,
+                    tabID: tabID,
+                    target: target
+                )
             },
             reveal: nil
         )
@@ -149,6 +172,12 @@ enum AgentSharedSessionRouter {
                 } else if vm.ui.sharedSession.current?.sessionID != sessionID || vm.ui.sharedSession.current?.isCurrent() != true {
                     _ = vm.presentSharedSessionIfNeeded(tabID: route.tabID)
                 }
+                if let projection = vm.ui.sharedSession.current,
+                   projection.tabID == route.tabID,
+                   projection.sessionID == sessionID
+                {
+                    await projection.transcript.awaitInitialRefreshIfNeeded()
+                }
                 if !Task.isCancelled, canNavigate(), window.workspaceManager.activeWorkspaceID == route.workspaceID,
                    window.promptManager.activeComposeTabID == route.tabID,
                    let projection = vm.ui.sharedSession.current, projection.tabID == route.tabID,
@@ -162,8 +191,15 @@ enum AgentSharedSessionRouter {
             }
         }
         if canReadRunningTranscript, route.interactionID == nil,
-           vm.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace)
+           vm.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace),
+           let transcript = vm.ui.runningSessionTranscript.transcript
         {
+            await transcript.awaitInitialRefreshIfNeeded()
+            guard vm.ui.runningSessionTranscript.transcript === transcript else { return .tabUnavailable }
+            guard !Task.isCancelled, canNavigate(), transcript.snapshot != nil else {
+                vm.ui.runningSessionTranscript.transcript = nil
+                return .tabUnavailable
+            }
             window.focusWindowIfPossible()
             return .routed
         }
@@ -177,22 +213,25 @@ extension AgentSessionCarrierResolver.RuntimeOwner {
     func submitHumanTurn(
         _ text: String, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin, peerInput: (any AgentPeerComposerInput)? = nil
     ) async -> AgentModeViewModel.UserTurnSubmissionResult {
-        let vm = location.window.agentModeViewModel
-        guard !Task.isCancelled, SessionAdminWindows.isCurrent(self),
-              let target = vm.makeComposerSubmitTarget(tabID: session.tabID, session: session),
-              target.route == .existingAgentSession
-        else {
+        guard !Task.isCancelled, SessionAdminWindows.isCurrent(self) else {
             return .blocked(message: "The session changed before Send.")
         }
-        return await vm.submitUserTurnCreatingSessionIfNeeded(
-            text: text, target: target, draftOrigin: draftOrigin, peerInput: peerInput, createAndActivateSessionTab: { nil }
+        return await W25AppHostMainActorBridge.submitHumanTurnOnViewModel(
+            window: location.window,
+            tabID: session.tabID,
+            session: session,
+            text: text,
+            draftOrigin: draftOrigin,
+            peerInput: peerInput
         )
     }
 
     func cancelHumanRun(target: AgentRunCancelTarget) async -> Bool {
-        let vm = location.window.agentModeViewModel
         guard !Task.isCancelled, SessionAdminWindows.isCurrent(self) else { return false }
         guard target == AgentSharedTurnTarget(session).cancellation else { return false }
-        return await vm.cancelAgentRun(target: target, completion: .terminalPublished)
+        return await W25AppHostMainActorBridge.cancelHumanRunOnViewModel(
+            window: location.window,
+            target: target
+        )
     }
 }

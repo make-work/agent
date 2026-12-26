@@ -2,7 +2,7 @@ import Foundation
 
 /// Immutable value snapshot of live session identity/sequence fields read by run-interaction UI.
 /// Ready to be supplied directly by `AgentSessionDirectory`.
-struct AgentRunInteractionSessionSnapshot: Equatable {
+struct AgentRunInteractionSessionSnapshot: Equatable, Sendable {
     let activeRunID: UUID?
     let activeAgentSessionID: UUID?
     let activeRunAttemptID: UUID?
@@ -12,12 +12,12 @@ struct AgentRunInteractionSessionSnapshot: Equatable {
 @MainActor
 extension AgentModeViewModel {
     func runInteractionSessionSnapshot(for tabID: UUID?) -> AgentRunInteractionSessionSnapshot? {
-        guard let session = tabID.flatMap({ sessions[$0] }) else { return nil }
+        guard let snapshot = tabID.flatMap({ w25_tabSessionSnapshotsByTabID[$0] }) else { return nil }
         return AgentRunInteractionSessionSnapshot(
-            activeRunID: session.runID,
-            activeAgentSessionID: session.activeAgentSessionID,
-            activeRunAttemptID: session.activeRunAttemptID,
-            latestUserSequenceIndex: session.items.last(where: { $0.kind == .user })?.sequenceIndex
+            activeRunID: snapshot.activeRunID,
+            activeAgentSessionID: snapshot.activeAgentSessionID,
+            activeRunAttemptID: snapshot.activeRunAttemptID,
+            latestUserSequenceIndex: snapshot.latestUserSequenceIndex
         )
     }
 
@@ -29,18 +29,19 @@ extension AgentModeViewModel {
         sessionSnapshot: AgentRunInteractionSessionSnapshot?
     ) -> AgentRunInteractionUISnapshot {
         let tabID = currentTabID
+        let live = tabID.flatMap { sessions[$0]?.liveProjectionMirror() }
         return AgentRunInteractionUISnapshot(
             currentTabID: tabID,
             runState: runState,
             runningStatusText: runningStatusText,
             activeAgentRunStartedAt: activeAgentRunStartedAt,
             waitingPrompt: waitingPrompt,
-            pendingAskUser: pendingAskUser(for: tabID),
-            pendingUserInputRequest: pendingUserInputRequest(for: tabID),
+            pendingAskUser: live.map(\.pendingAskUser) ?? pendingAskUser(for: tabID),
+            pendingUserInputRequest: live.map(\.pendingUserInputRequest) ?? pendingUserInputRequest(for: tabID),
             pendingApproval: pendingApproval(for: tabID),
             pendingCodexHookReview: pendingCodexHookReview(for: tabID),
             pendingPermissionsRequest: pendingPermissionsRequest(for: tabID),
-            pendingMCPElicitationRequest: pendingMCPElicitationRequest(for: tabID),
+            pendingMCPElicitationRequest: live.map(\.pendingMCPElicitationRequest) ?? pendingMCPElicitationRequest(for: tabID),
             pendingApplyEditsReview: pendingApplyEditsReview(for: tabID),
             pendingWorktreeMergeReview: pendingWorktreeMergeReview(for: tabID),
             activeWorktreeMergeConflict: activeWorktreeMergeConflictOperation(for: tabID),
@@ -52,12 +53,6 @@ extension AgentModeViewModel {
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw
         )
-    }
-
-    /// Whether activating `tabID` should focus its pending question instead of the composer.
-    func hasPendingQuestionForFocus(tabID: UUID) -> Bool {
-        let snapshot = makeRunInteractionUISnapshot()
-        return snapshot.currentTabID == tabID && snapshot.pendingQuestionFocusKey != nil
     }
 
     func syncRunInteractionUIState() {

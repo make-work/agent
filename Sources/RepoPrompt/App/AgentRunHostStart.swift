@@ -1,10 +1,11 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentRunHostAdmission {
-    @MainActor
+    @AgentSessionActor
     private final class BoundStart {
         var admitted: (command: AgentSessionRuntimeStore.Command, host: AgentSessionRuntimeHost)?
         var control: AgentMCPControlContext?
@@ -12,10 +13,10 @@ extension AgentRunHostAdmission {
 
     /// Resolve the explicit target under the existing setup budget, never via a presenter.
     func executeCanonicalStart(_ args: [String: Value]) async throws -> Value {
-        let tools = makeHostToolService()
+        let tools = await makeHostToolService()
         let request = try tools.parseStartRequest(args)
         let preparation = BoundStart()
-        return try await tools.executeResolvedStart(request, operation: { expiry in
+        return try await tools.executeResolvedStart(request, operation: { @AgentSessionActor expiry in
             #if DEBUG
                 if let rawToken = AgentMCPToolHelpers.normalizedString(args["_worktree_startup_benchmark_token"]) {
                     guard UUID(uuidString: rawToken) != nil else {
@@ -26,7 +27,7 @@ extension AgentRunHostAdmission {
                 }
             #endif
             let workspace = try await writableWorkspace()
-            let requestedTab = try MCPServerViewModel.resolveExplicitTabIDForAgentMode(
+            let requestedTab = try Self.resolveExplicitTabID(
                 rawTabID: AgentMCPToolHelpers.normalizedString(args["_tabID"]),
                 availableTabIDs: Set(workspace.composeTabs.map(\.id))
             )
@@ -80,7 +81,7 @@ extension AgentRunHostAdmission {
     private func performCanonicalNewChild(
         _ args: [String: Value], request: AgentRunMCPToolService.StartRequest,
         bindingEmptyTabID: UUID?, expiry: AgentRunStartExpiry, didPublish: (AgentHostSessionCreation) -> Void,
-        didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
+        didActivate: @escaping @AgentSessionActor (AgentMCPControlContext) -> Void
     ) async throws -> AgentRunMCPToolService.StartResult {
         try expiry.throwIfExpired()
         try requireSpawnSource()
@@ -126,7 +127,7 @@ extension AgentRunHostAdmission {
                 workflow: request.workflow, reviewSource: review, expiry: expiry, didActivate: didActivate
             )
             return .init(
-                value: makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
+                value: await makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
                 sessionID: outcome.snapshot.sessionID, metadata: invocation.metadata, delivery: outcome.delivery,
                 running: outcome.snapshot.status == .running
             )
@@ -134,6 +135,21 @@ extension AgentRunHostAdmission {
             await child.discardIfProvisional()
             throw error
         }
+    }
+
+    private static func resolveExplicitTabID(
+        rawTabID: String?,
+        availableTabIDs: Set<UUID>
+    ) throws -> UUID? {
+        let trimmed = rawTabID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return nil }
+        guard let tabID = UUID(uuidString: trimmed) else {
+            throw MCPError.invalidParams("Invalid _tabID '\(trimmed)'. Expected a UUID.")
+        }
+        guard availableTabIDs.contains(tabID) else {
+            throw MCPError.invalidParams("Tab not found for _tabID '\(tabID.uuidString)'.")
+        }
+        return tabID
     }
 
     /// A parentless target can accept its first bound start. An existing child belongs to its spawn parent.
@@ -144,7 +160,7 @@ extension AgentRunHostAdmission {
     private func performCanonicalBoundStart(
         _ args: [String: Value], request: AgentRunMCPToolService.StartRequest, tabID: UUID, sessionID: UUID,
         expiry: AgentRunStartExpiry, didAdmit: (AgentSessionRuntimeStore.Command, AgentSessionRuntimeHost) -> Void,
-        didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
+        didActivate: @escaping @AgentSessionActor (AgentMCPControlContext) -> Void
     ) async throws -> AgentRunMCPToolService.StartResult {
         try expiry.throwIfExpired()
         try requireSpawnSource()
@@ -170,9 +186,9 @@ extension AgentRunHostAdmission {
         guard admissions.reserveProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: reservation)
         else { throw MCPError.internalError("The Agent session target is still provisional. Retry after it settles.") }
         defer { admissions.releaseProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: reservation) }
-        let manager = WindowStatesManager.shared
-        manager.beginPreparedOversightPreparation(sessionID)
-        defer { manager.endPreparedOversightPreparation(sessionID) }
+        let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+        coordinator.beginPreparedOversightPreparation(sessionID)
+        defer { coordinator.endPreparedOversightPreparation(sessionID) }
         let writer: AgentSessionRuntimeStore.Writer
         do {
             writer = try await loadedWriter(sessionID, allowsParent: allowsParent)
@@ -193,7 +209,7 @@ extension AgentRunHostAdmission {
 
         let stopFence = AgentRunStartStopFence(session: session)
         var expectedParent = session.parentSessionID
-        let wasResident = AgentModeViewModel.isMCPResidentAppOwned(session)
+        let wasResident = AgentSessionMCPRuntime.isMCPResidentAppOwned(session)
         func requireOwner() throws {
             try target.requireCurrent()
             guard sourceIsCurrent, stopFence.permitsStart(of: session),
@@ -256,7 +272,7 @@ extension AgentRunHostAdmission {
                let lease = admission?.stampLease, AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease)
             {
                 let commit = try target.commitDelegationPlacement(organizationalParentID: creator, delegationScopeID: scopeID) { writer in
-                    manager.projectDelegationPlacement(writer)
+                    coordinator.projectDelegationPlacement(writer)
                 }
                 try await commit.persisted()
             } else if adoptedParent, case let .failure(failure) = await writer.scope.persistence.flushSaveRequired(writer: writer) {
@@ -284,7 +300,7 @@ extension AgentRunHostAdmission {
             }
         )
         return .init(
-            value: makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
+            value: await makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
             sessionID: sessionID, metadata: invocation.metadata, delivery: outcome.delivery, running: outcome.snapshot.status == .running
         )
     }

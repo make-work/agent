@@ -1306,7 +1306,8 @@ import RepoPromptSettingsCore
             let livePreferred = await network.debugPreferredWindowIDForTesting(clientName: clientName, sessionKey: token)
             XCTAssertEqual(livePreferred, w2.windowID)
             // Same order as applicationShouldTerminate: fence first, then the final immediate write.
-            windows.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            let oracleInvocations = await OracleBackgroundInvocationRegistry()
+            windows.signalTermination(oracleInvocations: oracleInvocations)
             await windows.persistWindowSessionImmediately(reason: "appShouldTerminate")
             let encoded = try Data(contentsOf: sessionURL)
             let final = try JSONDecoder().decode(WindowSessionSnapshot.self, from: encoded)

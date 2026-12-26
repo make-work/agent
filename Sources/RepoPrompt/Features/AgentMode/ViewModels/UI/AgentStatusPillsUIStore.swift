@@ -1,9 +1,184 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptShared
+
+// MARK: - Immutable Cross-Actor Value Snapshots (W25-6)
+
+struct AgentW25TranscriptSessionFacts {
+    let tabID: UUID
+    let sessionIdentity: ObjectIdentifier
+    let activeAgentSessionID: UUID?
+    let persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
+    let bindingTransitionGeneration: UInt64
+    let restorationBindingToken: AgentSessionRestorationBindingToken?
+    let hasLoadedPersistedState: Bool
+    let bindingTransitionInProgress: Bool
+    let sourceItemsRevision: Int
+    let isItemsEmpty: Bool
+    let isArchivedBlocksEmpty: Bool
+    let archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot
+    let qualifiedRestorationReadiness: AgentSessionRestorationReadiness
+    let localConversationOrigin: AgentTabSession.LocalConversationOrigin?
+    let hasSentFirstMessage: Bool
+    let isComposerStartPending: Bool
+    let runState: AgentSessionRunState
+    let hasBindingBlockingInteraction: Bool
+    let displayMaskRevision: UInt64
+    let hiddenSourceIDs: Set<UUID>
+    let terminalCommitInProgress: Bool
+    let shouldDeferQuietDisplayForTerminalCommit: Bool
+    let archivedTranscriptSnapshotRevision: UInt64
+    let quietDisplayCacheInvalidationRevision: UInt64
+    let transcriptAutoFollowArmingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState
+    let restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
+}
+
+struct AgentW25DebugBindingsSummary {
+    let itemsCount: Int
+    let workingRowsCount: Int
+    let visibleRowsCount: Int
+    let archivedHidden: Bool
+    let hasPendingApproval: Bool
+    let liveBashCount: Int
+    let runtimeFootersCount: Int
+    let sourceTailDebug: String
+    let workingRowTailDebug: String
+    let workingBlockTailDebug: String
+}
+
+struct AgentW25SessionBindingsSnapshot {
+    let tabID: UUID
+    let sessionIdentity: ObjectIdentifier
+    let isInstalledInScope: Bool
+    let canSynchronizeDerivedTranscript: Bool
+    let canSynchronizeDerivedTranscriptUnloaded: Bool
+    let persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
+    let bindingTransitionGeneration: UInt64
+    let authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
+    let authoritativeHydratedBindingTransitionGeneration: UInt64?
+    let hasLoadedPersistedState: Bool
+    let bindingTransitionInProgress: Bool
+    let sourceItemsRevision: Int
+    let assistantDeltaFlushGeneration: UInt64
+    let transcriptPresentation: AgentTranscriptPresentationSnapshot
+    let transcriptCanonicalVisibleRowCount: Int
+    let followArmingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState
+    let bashLiveExecutionByTranscriptItemID: [UUID: AgentModeViewModel.BashLiveExecutionState]
+    let runtimeFootersByItemID: [UUID: AgentMessageRuntimeFooter]
+    let runState: AgentSessionRunState
+    let uiWaitingPrompt: String?
+    let runningStatusText: String?
+    let activeAgentRunStartedAt: Date?
+    let uiPendingAskUser: AgentAskUserPendingState?
+    let uiPendingUserInputRequest: AgentRequestUserInputRequest?
+    let uiPendingApproval: AgentApprovalRequest?
+    let uiPendingPermissionsRequest: AgentPermissionsRequest?
+    let uiPendingMCPElicitationRequest: AgentMCPElicitationRequest?
+    let uiPendingApplyEditsReview: PendingApplyEditsReview?
+    let uiPendingWorktreeMergeReview: PendingWorktreeMergeReview?
+    let runID: UUID?
+    let latestUserSequenceIndex: Int?
+    let autoEditEnabled: Bool
+    let permissionProfile: AgentProviderPermissionProfile
+    let isMCPControlled: Bool
+    let usesSubagentPolicy: Bool
+    let claudeEffortLevel: ClaudeCodeEffortLevel?
+    let codexContextUsage: AgentContextUsage?
+    let contextUsageSnapshot: ContextUsageSnapshot?
+    let pendingFileAttachments: [AgentFileAttachment]
+    let pendingTaggedFileAttachments: [AgentTaggedFileAttachment]
+    let selectedAgent: AgentProviderKind
+    let selectedModelRaw: String
+    let selectedReasoningEffortRaw: String?
+    let selectedWorkflow: AgentWorkflowDefinition?
+    let transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot
+    let claudeWakePressure: ClaudeWakeContextPressure.Presentation?
+    let statusPillsSnapshot: AgentStatusPillsSessionSnapshot
+    let transcriptFacts: AgentW25TranscriptSessionFacts
+    let draftReplacementSequence: UInt64
+    let restorationRecord: AgentSessionPresentationRecord?
+    let debugSummary: AgentW25DebugBindingsSummary?
+}
+
+struct AgentW25ScopedRefreshResult {
+    let tabID: UUID
+    let bashLiveExecutionByItemID: [UUID: AgentModeViewModel.BashLiveExecutionState]?
+    let codexContextUsage: AgentContextUsage?
+    let contextUsageSnapshot: ContextUsageSnapshot?
+    let includesRuntimeMetrics: Bool
+    let includesTranscriptRuntime: Bool
+    let bindingsSnapshot: AgentW25SessionBindingsSnapshot
+}
+
+struct AgentW25HydratedBindingResult {
+    let tabID: UUID
+    let hydratedPersistentBinding: AgentPersistentSessionBindingIdentity?
+    let hydratedBindingTransitionGeneration: UInt64?
+}
+
+struct AgentW25ClaudeReconnectOutcome {
+    let recoveredFailure: Bool
+    let tabID: UUID
+    let bindingsSnapshot: AgentW25SessionBindingsSnapshot?
+}
+
+struct AgentW25PersistedLoadResult {
+    enum Outcome {
+        case settled(exit: AgentPersistedLoadExit, missingOrigin: AgentMissingPayloadOrigin?, shouldApplyBindings: Bool)
+        case earlyExitUnreplaced
+        case ignored
+    }
+
+    let outcome: Outcome
+    let bindingsSnapshot: AgentW25SessionBindingsSnapshot?
+}
+
+enum AgentW25PreparedVisitOutcome {
+    case noPreparedRuntime
+    case claimRejected
+    case released
+    case queuedForRetry
+}
+
+enum AgentW25RouteExistingSessionCheck {
+    case finishWorkspaceLink(ready: Bool)
+    case ensureExistingReady
+    case blockedByActiveRun
+    case proceedToRebind
+}
+
+struct AgentW25RouteTransitionBeginResult {
+    enum Status {
+        case flushSaveFailed
+        case started(
+            previousReadiness: AgentSessionRestorationReadiness?,
+            transitionGeneration: UInt64,
+            transitionToken: AgentPersistentBindingTransitionToken,
+            membership: AgentSessionRuntimeStore.MembershipIdentity?,
+            hasPendingQuestionUI: Bool,
+            isCompressedHistoryRevealed: Bool,
+            initialPerformanceSnapshot: AgentTranscriptPerformanceSnapshot
+        )
+    }
+
+    let status: Status
+}
+
+struct AgentW25RouteHydrationCommitResult {
+    enum Status {
+        case blockedByPreparedRuntime
+        case failed
+        case committed(attempt: AgentPersistedLoadAttempt, finishWorkspaceLinkReady: Bool)
+    }
+
+    let status: Status
+    let bindingsSnapshot: AgentW25SessionBindingsSnapshot?
+}
 
 struct AgentExecutionLocationProps: Equatable {
     let tabID: UUID
@@ -111,6 +286,25 @@ struct AgentStatusPillsSessionSnapshot: Equatable {
         self.parentSessionID = parentSessionID
         self.hasEmptyIdleExecutionLocation = hasEmptyIdleExecutionLocation
     }
+
+    init(directoryEntry entry: AgentSessionDirectory.Entry, sessionIdentity: ObjectIdentifier) {
+        self.init(
+            tabID: entry.tabID,
+            sessionIdentity: sessionIdentity,
+            activeAgentSessionID: entry.sessionID,
+            selectedAgent: entry.selectedAgent ?? .claudeCode,
+            runState: entry.runState,
+            hasLoadedPersistedState: entry.hasLoadedPersistedState,
+            permitsBoundOperationAndSave: entry.isUniqueLiveWriter && entry.hasLoadedPersistedState && !entry.isRetiring,
+            hasSentFirstMessage: entry.hasConversationContent,
+            hasWorktreeBindings: !entry.worktreeBindingSummaries.isEmpty,
+            isMCPControlledOrOriginated: entry.isMCPControlled,
+            parentSessionID: entry.parentSessionID,
+            hasEmptyIdleExecutionLocation: !entry.hasConversationContent
+                && entry.worktreeBindingSummaries.isEmpty
+                && !entry.runState.isActive
+        )
+    }
 }
 
 struct AgentCodexWindowProps: Equatable {
@@ -126,11 +320,6 @@ struct AgentCodexWindowProps: Equatable {
         binding = snapshot.persistentSessionBindingIdentity
         selection = snapshot.codexContextWindowSelection
         isBusy = snapshot.runState.isActive
-    }
-
-    @MainActor
-    init?(_ session: AgentTabSession) {
-        self.init(snapshot: AgentStatusPillsUIStore.sessionSnapshot(for: session))
     }
 }
 
@@ -177,40 +366,183 @@ final class AgentStatusPillsUIStore: ObservableObject {
     @Published private(set) var snapshot: AgentStatusPillsSnapshot
     @Published private(set) var revision: UInt64 = 0
 
+    // MARK: - Main-Actor Value Caches (W25-6)
+
+    private var cachedSessionSnapshotsByTabID: [UUID: AgentStatusPillsSessionSnapshot] = [:]
+    private var cachedBindingsSnapshotsByTabID: [UUID: AgentW25SessionBindingsSnapshot] = [:]
+    private var cachedTranscriptFactsByTabID: [UUID: AgentW25TranscriptSessionFacts] = [:]
+    private var cachedQuietDisplayByTabID: [UUID: AgentQuietTranscriptDisplayCache] = [:]
+    private var cachedQuietArchiveDisplayByTabID: [UUID: AgentQuietTranscriptDisplayCache.Archive] = [:]
+    private var cachedRestorationRecordsByTabID: [UUID: AgentSessionPresentationRecord] = [:]
+    private var cachedWakePressureByTabID: [UUID: ClaudeWakeContextPressure.Presentation] = [:]
+    private var cachedDraftReplacementSequenceByTabID: [UUID: UInt64] = [:]
+    private var cachedScopeIDByHostObjectID: [ObjectIdentifier: UUID] = [:]
+    private var cachedWorkspaceActivationByHostObjectID: [ObjectIdentifier: (hasActivation: Bool, workspaceID: UUID?)] = [:]
+    private var cachedAwaitingAdoptionHostObjectIDs: Set<ObjectIdentifier> = []
+    private var cachedActivePersistedLoadTabIDs: Set<UUID> = []
+    private var cachedUnwindingAttemptTabIDs: Set<UUID> = []
+
     init(snapshot: AgentStatusPillsSnapshot = .empty) {
         self.snapshot = snapshot
     }
 
-    static func sessionSnapshot(for session: AgentTabSession) -> AgentStatusPillsSessionSnapshot {
-        AgentStatusPillsSessionSnapshot(
-            tabID: session.tabID,
-            sessionIdentity: ObjectIdentifier(session),
-            activeAgentSessionID: session.activeAgentSessionID,
-            activeRunID: session.runID,
-            persistentSessionBindingIdentity: session.persistentSessionBindingIdentity,
-            selectedWorkflow: session.selectedWorkflow,
-            selectedAgent: session.selectedAgent,
-            runState: session.runState,
-            autoEditEnabled: session.autoEditEnabled,
-            hasLoadedPersistedState: session.hasLoadedPersistedState,
-            operationAdmissionFailureMessage: session.operationAdmissionFailureMessage,
-            codexContextWindowSelection: session.codexContextWindowSelection,
-            permitsBoundOperationAndSave: session.permitsBoundOperationAndSave,
-            periodicIdleWakeEnabled: session.oversight.periodicIdleWakeEnabled,
-            periodicIdleWakeRequiresOversight: session.oversight.periodicIdleWakeRequiresOversight,
-            periodicIdleWakeIntervalSeconds: session.oversight.periodicIdleWakeIntervalSeconds,
-            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
-            pendingInitialStartLocation: session.pendingInitialStartLocation,
-            executionLocationFailure: session.pendingHandoff.executionLocationFailure,
-            defersProviderLockUntilSend: session.pendingHandoff.defersProviderLockUntilSend,
-            hasPendingHandoffPayload: session.pendingHandoff.hasPayload,
-            hasSentFirstMessage: session.hasSentFirstMessage,
-            hasWorktreeBindings: !session.worktreeBindings.isEmpty,
-            isChangingExecutionLocation: session.isChangingExecutionLocation,
-            isMCPControlledOrOriginated: session.mcpControlContext != nil || session.isMCPOriginated,
-            parentSessionID: session.parentSessionID,
-            hasEmptyIdleExecutionLocation: session.hasEmptyIdleExecutionLocation
-        )
+    func cacheBindingsSnapshot(_ snapshot: AgentW25SessionBindingsSnapshot) {
+        let tabID = snapshot.tabID
+        cachedBindingsSnapshotsByTabID[tabID] = snapshot
+        cachedSessionSnapshotsByTabID[tabID] = snapshot.statusPillsSnapshot
+        cachedTranscriptFactsByTabID[tabID] = snapshot.transcriptFacts
+        cachedDraftReplacementSequenceByTabID[tabID] = snapshot.draftReplacementSequence
+        cachedWakePressureByTabID[tabID] = snapshot.claudeWakePressure
+        if let record = snapshot.restorationRecord {
+            cachedRestorationRecordsByTabID[tabID] = record
+        } else {
+            cachedRestorationRecordsByTabID.removeValue(forKey: tabID)
+        }
+    }
+
+    func cachedBindingsSnapshot(for tabID: UUID) -> AgentW25SessionBindingsSnapshot? {
+        cachedBindingsSnapshotsByTabID[tabID]
+    }
+
+    func cacheSessionSnapshot(_ snapshot: AgentStatusPillsSessionSnapshot, for tabID: UUID) {
+        cachedSessionSnapshotsByTabID[tabID] = snapshot
+    }
+
+    func cachedSessionSnapshot(for tabID: UUID) -> AgentStatusPillsSessionSnapshot? {
+        cachedSessionSnapshotsByTabID[tabID]
+    }
+
+    func cacheTranscriptFacts(_ facts: AgentW25TranscriptSessionFacts, for tabID: UUID) {
+        cachedTranscriptFactsByTabID[tabID] = facts
+    }
+
+    func cachedTranscriptFacts(for tabID: UUID) -> AgentW25TranscriptSessionFacts? {
+        cachedTranscriptFactsByTabID[tabID]
+    }
+
+    func cachedQuietDisplay(for tabID: UUID) -> AgentQuietTranscriptDisplayCache? {
+        guard let cached = cachedQuietDisplayByTabID[tabID] else { return nil }
+        if let mirror = cached.validationSession?.liveProjectionMirror(),
+           mirror.quietDisplayCacheInvalidationRevision != cached.key.cacheInvalidationRevision
+        {
+            cachedQuietDisplayByTabID.removeValue(forKey: tabID)
+            return nil
+        }
+        return cached
+    }
+
+    func setCachedQuietDisplay(_ cache: AgentQuietTranscriptDisplayCache?, for tabID: UUID) {
+        cachedQuietDisplayByTabID[tabID] = cache
+    }
+
+    func cachedQuietArchiveDisplay(for tabID: UUID) -> AgentQuietTranscriptDisplayCache.Archive? {
+        cachedQuietArchiveDisplayByTabID[tabID]
+    }
+
+    func setCachedQuietArchiveDisplay(_ archive: AgentQuietTranscriptDisplayCache.Archive?, for tabID: UUID) {
+        cachedQuietArchiveDisplayByTabID[tabID] = archive
+    }
+
+    func cachedRestorationRecord(for tabID: UUID) -> AgentSessionPresentationRecord? {
+        cachedRestorationRecordsByTabID[tabID]
+    }
+
+    func cacheRestorationRecord(_ record: AgentSessionPresentationRecord?, for tabID: UUID) {
+        cachedRestorationRecordsByTabID[tabID] = record
+    }
+
+    func cachedWakePressure(for tabID: UUID) -> ClaudeWakeContextPressure.Presentation? {
+        cachedWakePressureByTabID[tabID]
+    }
+
+    func cacheWakePressure(_ presentation: ClaudeWakeContextPressure.Presentation?, for tabID: UUID) {
+        cachedWakePressureByTabID[tabID] = presentation
+    }
+
+    func cachedDraftReplacementSequence(for tabID: UUID) -> UInt64 {
+        cachedDraftReplacementSequenceByTabID[tabID] ?? 0
+    }
+
+    func cacheDraftReplacementSequence(_ sequence: UInt64, for tabID: UUID) {
+        cachedDraftReplacementSequenceByTabID[tabID] = sequence
+    }
+
+    func cachedScopeID(forHost hostID: ObjectIdentifier) -> UUID? {
+        cachedScopeIDByHostObjectID[hostID]
+    }
+
+    func cacheScopeID(_ scopeID: UUID, forHost hostID: ObjectIdentifier) {
+        cachedScopeIDByHostObjectID[hostID] = scopeID
+    }
+
+    func cachedWorkspaceActivation(forHost hostID: ObjectIdentifier) -> (hasActivation: Bool, workspaceID: UUID?)? {
+        cachedWorkspaceActivationByHostObjectID[hostID]
+    }
+
+    func cacheWorkspaceActivation(hasActivation: Bool, workspaceID: UUID?, forHost hostID: ObjectIdentifier) {
+        cachedWorkspaceActivationByHostObjectID[hostID] = (hasActivation, workspaceID)
+    }
+
+    func isHostAwaitingAdoption(_ hostID: ObjectIdentifier) -> Bool {
+        cachedAwaitingAdoptionHostObjectIDs.contains(hostID)
+    }
+
+    func setHostAwaitingAdoption(_ pending: Bool, forHost hostID: ObjectIdentifier) {
+        if pending {
+            cachedAwaitingAdoptionHostObjectIDs.insert(hostID)
+        } else {
+            cachedAwaitingAdoptionHostObjectIDs.remove(hostID)
+        }
+    }
+
+    func isPersistedLoadActive(for tabID: UUID) -> Bool {
+        cachedActivePersistedLoadTabIDs.contains(tabID)
+    }
+
+    func setPersistedLoadActive(_ active: Bool, for tabID: UUID) {
+        if active {
+            cachedActivePersistedLoadTabIDs.insert(tabID)
+        } else {
+            cachedActivePersistedLoadTabIDs.remove(tabID)
+        }
+    }
+
+    func isAttemptProducerUnwinding(for tabID: UUID) -> Bool {
+        cachedUnwindingAttemptTabIDs.contains(tabID)
+    }
+
+    func setAttemptProducerUnwinding(_ unwinding: Bool, for tabID: UUID) {
+        if unwinding {
+            cachedUnwindingAttemptTabIDs.insert(tabID)
+        } else {
+            cachedUnwindingAttemptTabIDs.remove(tabID)
+        }
+    }
+
+    func clearTabCaches() {
+        cachedSessionSnapshotsByTabID.removeAll()
+        cachedBindingsSnapshotsByTabID.removeAll()
+        cachedTranscriptFactsByTabID.removeAll()
+        cachedQuietDisplayByTabID.removeAll()
+        cachedQuietArchiveDisplayByTabID.removeAll()
+        cachedRestorationRecordsByTabID.removeAll()
+        cachedWakePressureByTabID.removeAll()
+        cachedDraftReplacementSequenceByTabID.removeAll()
+        cachedActivePersistedLoadTabIDs.removeAll()
+        cachedUnwindingAttemptTabIDs.removeAll()
+    }
+
+    func clearTabCaches(for tabID: UUID) {
+        cachedSessionSnapshotsByTabID.removeValue(forKey: tabID)
+        cachedBindingsSnapshotsByTabID.removeValue(forKey: tabID)
+        cachedTranscriptFactsByTabID.removeValue(forKey: tabID)
+        cachedQuietDisplayByTabID.removeValue(forKey: tabID)
+        cachedQuietArchiveDisplayByTabID.removeValue(forKey: tabID)
+        cachedRestorationRecordsByTabID.removeValue(forKey: tabID)
+        cachedWakePressureByTabID.removeValue(forKey: tabID)
+        cachedDraftReplacementSequenceByTabID.removeValue(forKey: tabID)
+        cachedActivePersistedLoadTabIDs.remove(tabID)
+        cachedUnwindingAttemptTabIDs.remove(tabID)
     }
 
     func update(_ nextSnapshot: AgentStatusPillsSnapshot) {

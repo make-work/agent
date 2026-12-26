@@ -577,12 +577,16 @@ final class WorkspaceFilesViewModel: ObservableObject {
             _ = await flight.task.value
         }
         guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
-            isLoading = false
+            if currentFolderLoadingTaskID == nil {
+                isLoading = false
+            }
             throw CancellationError()
         }
 
         if workspaceFileContextRootsByRootKey[key] != nil {
-            isLoading = false
+            if currentFolderLoadingTaskID == nil {
+                isLoading = false
+            }
             return
         }
 
@@ -838,8 +842,16 @@ final class WorkspaceFilesViewModel: ObservableObject {
             return .superseded
         }
 
-        rootLoadGenerationByRootKey[rootKey] = (rootLoadGenerationByRootKey[rootKey] ?? 0) &+ 1
         let hasMatchingShell = rootFolders.contains { $0.standardizedFullPath == rootKey && $0.id == expected.id }
+        if admitted == nil,
+           !hasMatchingShell,
+           workspaceFileContextRootsByRootKey[rootKey]?.id != expected.id,
+           preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id != expected.id
+        {
+            return .alreadyAbsent
+        }
+
+        rootLoadGenerationByRootKey[rootKey] = (rootLoadGenerationByRootKey[rootKey] ?? 0) &+ 1
         if hasMatchingShell {
             detachRootShell(id: expected.id, dropSelections: true)
         } else {

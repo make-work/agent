@@ -1,11 +1,12 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
     private func makeOwnership() -> AgentRunOwnership {
         AgentTabSession(tabID: UUID()).beginRunAttempt(source: "ledger-test")

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -8,7 +9,7 @@ import XCTest
 /// A grant is created against an eligible observer, but eligibility is not frozen at creation. These
 /// tests pin the two ways that can go wrong: a session that keeps its endpoint identity while losing
 /// the capability, and a status snapshot that carries model-generated prose straight to an observer.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
     // MARK: - Redacted status preview
 

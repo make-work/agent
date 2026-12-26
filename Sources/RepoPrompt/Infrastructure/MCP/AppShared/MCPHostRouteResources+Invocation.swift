@@ -1,12 +1,13 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
 extension MCPHostRouteResources {
-    typealias IndependentOriginCapture = @MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?
-    typealias IndependentWaitInputCapture = @MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput
+    typealias IndependentOriginCapture = @AgentSessionActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?
+    typealias IndependentWaitInputCapture = @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput
 
     /// The existing catalog consumes this binder for both route kinds. Only explicitly migrated
     /// capabilities may execute independently; unmigrated tools remain physical-window only.

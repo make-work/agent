@@ -1,5 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptProcess
@@ -110,7 +112,7 @@ final class DevinPermissionLevelTests: XCTestCase {
 
     // MARK: - Snapshot store
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeBindingCarriesTheLaunchPermissionModeForEachProfile() throws {
         let (store, _) = try makeStore()
 
@@ -144,7 +146,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testPermissionLevelPersistsSecurelyAndIgnoresDefaultsEscalation() throws {
         let secureStrings = FakeSecurePlainStringStore()
         let secureStore = AgentPermissionSecureStore(
@@ -163,7 +165,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertNotNil(secureStrings.plainValues[AgentPermissionSecureDomain.devin.storageKey])
     }
 
-    @MainActor
+    @AgentSessionActor
     func testSecurePermissionReadFailureFailsClosedToNormal() throws {
         let secureStore = AgentPermissionSecureStore(
             secureStrings: FakeSecurePlainStringStore.failing(),
@@ -179,7 +181,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertEqual(secureStore.diagnostic(for: .devin)?.kind, .keychainInteractionNotAllowed)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testChromeBindingRendersFiveEnabledRowsWithTheStoredSelection() throws {
         let (store, _) = try makeStore()
         store.setPermissionLevel(.devin(.smart))
@@ -195,7 +197,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertNil(binding.claudeTools)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testChromeBindingUnderSafeManagedShowsThePinnedFloor() throws {
         let (store, _) = try makeStore()
         store.setPermissionLevel(.devin(.fullApproval))
@@ -212,7 +214,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertEqual(binding.runtimePermission.acpLaunchPermissionMode, "auto")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testExternallyManagedReasonDisablesEveryDevinOption() throws {
         let (store, _) = try makeStore()
         let binding = store.controlsBinding(
@@ -225,7 +227,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertTrue(binding.permission.options.allSatisfy { !$0.isEnabled })
     }
 
-    @MainActor
+    @AgentSessionActor
     func testProductionRequestBuilderPropagatesLaunchPermissionModeForNewAndFollowUpRuns() throws {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .devin
@@ -547,14 +549,14 @@ final class DevinPermissionLevelTests: XCTestCase {
 
     // MARK: - Helpers
 
-    @MainActor
+    @AgentSessionActor
     private func makeStore(
         securePermissions: AgentPermissionSecureStore? = nil
     ) throws -> (AgentProviderPreferenceSnapshotStore, UserDefaults) {
         let suiteName = "DevinPermissionLevelTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
-        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let store = AgentProviderPreferenceSnapshotStore(
             defaults: defaults,
             securePermissions: securePermissions,

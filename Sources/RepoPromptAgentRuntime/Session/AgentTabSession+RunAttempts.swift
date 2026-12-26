@@ -1,13 +1,14 @@
 import Foundation
 import OSLog
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 private let quietWakeLogger = Logger(subsystem: "com.repoprompt.agents", category: "QuietWake")
 
-@MainActor
+@AgentSessionActor
 package extension AgentTabSession {
     /// Claude can signal the next turn while the previous one is still publishing.
     /// The barrier already marks the session busy. Writing true again would revoke its dequeue.

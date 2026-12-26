@@ -1,12 +1,13 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension ACPIntegratedAgentModeRunner {
     func runPromptTurn(
         session: AgentTabSession,
@@ -125,10 +126,10 @@ extension ACPIntegratedAgentModeRunner {
                 return .cancelled
             }
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
-            let targetIsCurrent = if announcing { await providerLaunchInput?.dispatchFence?.revalidate?() ?? true } else { true }
             #if DEBUG
                 testAtStartupBoundary?(.providerInputProved)
             #endif
+            let targetIsCurrent = await providerLaunchInput?.dispatchFence?.revalidate?() ?? true
             let disposition = receipt.disposition(for: session)
             guard disposition != .claimLost else { return .superseded }
             guard !Task.isCancelled, session.runID == runID,
@@ -238,7 +239,7 @@ extension ACPIntegratedAgentModeRunner {
                 []
             }
             let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
-                Task { @MainActor in
+                Task { @AgentSessionActor in
                     // Confirm dispatch once the complete prompt frame is written, not at turn completion.
                     dispatchObservation?.confirmDispatch()
                     delivery?.finish()
@@ -596,7 +597,7 @@ extension ACPIntegratedAgentModeRunner {
         runAttemptID: UUID,
         controller: ACPAgentSessionController,
         runRequest: ACPRunRequest,
-        admission: @escaping @MainActor @Sendable () -> Bool
+        admission: @escaping @AgentSessionActor @Sendable () -> Bool
     ) async throws -> Bool {
         try await Self.performConfigurationSequenceIfCurrent(
             isCurrent: admission,
@@ -629,7 +630,7 @@ extension ACPIntegratedAgentModeRunner {
                         let permission = antigravityPermission(profile)
                         let mode = permission.acpSessionModeID ?? capturedMode
                         let yolo = permission.autoApproveAllACPToolPermissions
-                        let isCurrent: @MainActor @Sendable () -> Bool = { [self] in
+                        let isCurrent: @AgentSessionActor @Sendable () -> Bool = { [self] in
                             admission() && session.permissionProfile == profile && antigravityPermission(profile) == permission
                         }
                         try await controller.applyAntigravityPermissionMode(
@@ -742,7 +743,7 @@ extension ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?,
         claim: AgentSessionLinkOutboundPromptClaim?
-    ) -> (@MainActor @Sendable () -> Void)? {
+    ) -> (@AgentSessionActor @Sendable () -> Void)? {
         guard var context = monitoring?.dispatchContext, !context.isPeriodic,
               let claim, claim.passive != nil, let wakeID = claim.dispatchID.autoWakeID,
               let owner = session.activeRunOwnership,
@@ -826,7 +827,7 @@ extension ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID
     ) -> Task<TransientOperationResult, Never> {
-        Task { @MainActor [weak self, weak session] in
+        Task { @AgentSessionActor [weak self, weak session] in
             guard let self, let session else {
                 return TransientOperationResult.failed(errorText: "ACP event consumer deallocated.")
             }
@@ -1025,7 +1026,7 @@ extension ACPIntegratedAgentModeRunner {
         // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
         // current so retiring the tracker at terminal commit does not drop final tool results.
         let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
-        let ownsInput: @MainActor () -> Bool = { [weak self, weak session] in
+        let ownsInput: @AgentSessionActor () -> Bool = { [weak self, weak session] in
             guard !Task.isCancelled, let self, let session, let controller, let tracker,
                   session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
                   session.acpController === controller, session.selectedAgent == .antigravity,

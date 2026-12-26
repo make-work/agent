@@ -8,8 +8,7 @@ import RepoPromptShared
 
 // MARK: - Codex Hook Approval Settings
 
-@MainActor
-package protocol CodexHookApprovalSettingsProviding {
+package protocol CodexHookApprovalSettingsProviding: Sendable {
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool
 }
 
@@ -295,7 +294,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package static let shared: GlobalSettingsStore = {
         let store = GlobalSettingsStore(
             optionalFeaturesLock: sharedOptionalFeaturesLock,
-            sessionSettingsLock: sharedSessionSettingsLock
+            sessionSettingsLock: sharedSessionSettingsLock,
+            useSharedAutomaticWakeObservers: true
         )
         if SettingsProcessEnvironment.isUnitTestProcess {
             // A test process always has a new profile, but most suites expect every provider.
@@ -368,6 +368,26 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
+    private struct AutomaticWakeObservers: Sendable {
+        var pause: [UUID: @Sendable (Bool) -> Void] = [:]
+        var turnLimit: [UUID: @Sendable (Int) -> Void] = [:]
+    }
+
+    private nonisolated static let sharedAutomaticWakeObserversLock = OSAllocatedUnfairLock(initialState: AutomaticWakeObservers())
+    private nonisolated let automaticWakeObserversLock: OSAllocatedUnfairLock<AutomaticWakeObservers>
+
+    package nonisolated static func addSharedAutomaticWakePauseObserver(_ handler: @escaping @Sendable (Bool) -> Void) -> AnyCancellable {
+        let id = UUID()
+        sharedAutomaticWakeObserversLock.withLock { $0.pause[id] = handler }
+        return AnyCancellable { sharedAutomaticWakeObserversLock.withLock { _ = $0.pause.removeValue(forKey: id) } }
+    }
+
+    package nonisolated static func addSharedAutomaticLinkTurnLimitObserver(_ handler: @escaping @Sendable (Int) -> Void) -> AnyCancellable {
+        let id = UUID()
+        sharedAutomaticWakeObserversLock.withLock { $0.turnLimit[id] = handler }
+        return AnyCancellable { sharedAutomaticWakeObserversLock.withLock { _ = $0.turnLimit.removeValue(forKey: id) } }
+    }
+
     private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
     package var automaticWakePauseChanges: AnyPublisher<Bool, Never> {
         automaticWakePauseSubject.eraseToAnyPublisher()
@@ -394,10 +414,14 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
+                let observers = automaticWakeObserversLock.withLock { Array($0.pause.values) }
+                for observer in observers { observer(paused) }
             }
             let turnLimit = automaticLinkTurnLimit()
             if turnLimit != Self.normalizedAutomaticLinkTurnLimit(oldValue.agentMode?.automaticLinkTurnLimit) {
                 automaticLinkTurnLimitSubject.send(turnLimit)
+                let observers = automaticWakeObserversLock.withLock { Array($0.turnLimit.values) }
+                for observer in observers { observer(turnLimit) }
             }
             guard scalarPreferences.ui != oldValue.ui else { return }
             let shown = shownOptionalToolbarButtons
@@ -421,11 +445,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         fileStore: GlobalSettingsFileStoring = GlobalSettingsFileStore(),
         optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot> = .init(initialState: .init()),
         sessionSettingsLock: OSAllocatedUnfairLock<AgentSessionSettingsSnapshot> = .init(initialState: .init()),
-        invalidAgentModelsProfileAssertion: @escaping @Sendable (String) -> Void = { assertionFailure($0) }
+        invalidAgentModelsProfileAssertion: @escaping @Sendable (String) -> Void = { assertionFailure($0) },
+        useSharedAutomaticWakeObservers: Bool = false
     ) {
         self.defaults = defaults ?? Self.defaultUserDefaults
         self.optionalFeaturesLock = optionalFeaturesLock
         self.sessionSettingsLock = sessionSettingsLock
+        automaticWakeObserversLock = useSharedAutomaticWakeObservers
+            ? Self.sharedAutomaticWakeObserversLock
+            : .init(initialState: .init())
         persistence = GlobalSettingsPersistence(fileStore: fileStore)
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
         load()
@@ -1477,13 +1505,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences.agentMode?.codexHookApprovalStrictModeWorkspaceOverrides?[workspaceID.uuidString]
     }
 
-    package func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
-        if let workspaceID,
-           let workspaceOverride = codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID)
-        {
-            return workspaceOverride
-        }
-        return globalCodexHookApprovalStrictModeEnabled()
+    package nonisolated func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
     }
 
     package func setGlobalCodexHookApprovalStrictModeEnabled(_ enabled: Bool, commit: Bool = true) {
@@ -2209,7 +2232,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return trimmed
     }
 
-    package static func isValidWorktreeColorHex(_ value: String) -> Bool {
+    package nonisolated static func isValidWorktreeColorHex(_ value: String) -> Bool {
         let scalars = Array(value.unicodeScalars)
         guard scalars.count == 7, scalars.first == "#" else { return false }
         return scalars.dropFirst().allSatisfy { scalar in

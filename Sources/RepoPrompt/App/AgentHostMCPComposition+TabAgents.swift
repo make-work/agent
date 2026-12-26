@@ -16,8 +16,9 @@ extension MCPBoundTab {
         case "list_agents":
             return try await listAgents(args, resources: resources)
         case "list_workflows":
+            let disabledTools = await ToolAvailability.disabledTools()
             return await AgentReplies.listWorkflows(
-                AgentWorkflowStore.shared.allWorkflows, disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools
+                AgentWorkflowStore.shared.allWorkflows, disabledToolNames: disabledTools
             )
         case "list_sessions":
             return try await listChats(args, resources: resources)
@@ -87,63 +88,24 @@ extension MCPBoundTab {
             rows[meta.id] = row
         }
         let parents = Dictionary(saved.compactMap { meta in meta.parentSessionID.map { (meta.id, $0) } }, uniquingKeysWith: { first, _ in first })
-        await rows.merge(openChats(parents: parents)) { _, open in open }
+        await rows.merge(AgentRunHostAdmission.openTabChats(workspaceID: workspaceID, parents: parents)) { _, open in open }
         let matching = AgentReplies.matching(Array(rows.values), args: args)
         return await AgentInspectionPresence.project(.object(["sessions": .array(matching.prefix(limit).map(Value.object))]))
-    }
-
-    @MainActor
-    private func openChats(parents: [UUID: UUID]) -> [UUID: [String: Value]] {
-        let store = AgentSessionRuntimeStore.shared
-        var rows: [UUID: [String: Value]] = [:]
-        for session in store.censusSessions(workspaceID: workspaceID) {
-            guard let id = session.activeAgentSessionID,
-                  case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: id) else { continue }
-            rows[id] = AgentReplies.summary(writer, savedParentID: parents[id])
-        }
-        return rows
     }
 
     // MARK: Transcripts
 
     private func chat(_ id: UUID, reference: String, resources: MCPTabClientResources) async throws -> AgentReplies.HandoffSessionInfo {
-        if let open = try await openChat(id) { return open }
+        if let open = try await AgentRunHostAdmission.openTabChat(id, workspaceID: workspaceID) { return open }
         let workspace = try await content(resources).workspace()
         guard let saved = try await AgentSessionDataService.shared.readSavedConversationProjection(id: id, for: workspace) else {
             throw AgentReplies.notFound(reference)
         }
         try await requireCurrent()
         // It may have been opened, and continued, while its file was read.
-        if let open = try await openChat(id) { return open }
+        if let open = try await AgentRunHostAdmission.openTabChat(id, workspaceID: workspaceID) { return open }
         return AgentReplies.savedChat(saved, tabName: workspace.composeTabs.first { $0.id == saved.composeTabID }?.name) {
             AgentModelCatalog.displayName(for: $0, agentKind: $1)
-        }
-    }
-
-    /// Nil when the saved file holds everything there is to know.
-    @MainActor
-    private func openChat(_ id: UUID) throws -> AgentReplies.HandoffSessionInfo? {
-        guard let writer = try openWriter(id) else { return nil }
-        let session = writer.session
-        guard session.permitsBoundOperationAndSave else {
-            throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
-        }
-        writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
-        let name = AgentMCPCanonicalSessionResolver.displayName(for: writer)
-        return .init(
-            sessionID: id, parentSessionID: session.parentSessionID, name: name, transcript: session.transcript,
-            sourceTabID: session.tabID, sourceTabName: name, sourceAgentName: session.selectedAgent.displayName,
-            sourceModelName: AgentModelCatalog.displayName(for: session.selectedModelRaw, agentKind: session.selectedAgent),
-            isLive: true
-        )
-    }
-
-    @MainActor
-    private func openWriter(_ id: UUID) throws -> AgentSessionRuntimeStore.Writer? {
-        switch AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: workspaceID, sessionID: id) {
-        case let .unique(writer): writer.session.hasLoadedPersistedState ? writer : nil
-        case .unavailable(.absent): nil
-        case .conflicting, .unavailable: throw MCPError.invalidParams("The session is not available right now. Retry the request.")
         }
     }
 
@@ -169,7 +131,7 @@ extension MCPBoundTab {
     private func stopChat(_ args: [String: Value], resources: MCPTabClientResources) async throws -> Value {
         let (id, reference) = try await Self.chatReference(args)
         try await requireCurrent()
-        if let stopped = try await stopOpenChat(id) { return stopped }
+        if let stopped = try await AgentRunHostAdmission.stopOpenTabChat(id, workspaceID: workspaceID) { return stopped }
         let workspace = try await content(resources).workspace()
         guard try await AgentSessionDataService.shared.metadataRecordForSessionID(id, for: workspace) != nil else {
             throw AgentReplies.notFound(reference)
@@ -177,18 +139,11 @@ extension MCPBoundTab {
         throw AgentReplies.notLive(reference)
     }
 
-    @MainActor
-    private func stopOpenChat(_ id: UUID) async throws -> Value? {
-        guard let writer = try openWriter(id), let command = try? writer.admitCommand().get(),
-              let session = writer.scope.mcp.settledSession(for: command.writer) else { return nil }
-        return await AgentReplies.stop(writer, session: session)
-    }
-
     // MARK: Deleting
 
     private typealias Refusal = AgentReplies.CleanupAuthorityFailure
 
-    private struct ChatToDelete {
+    struct ChatToDelete: Sendable {
         let name: String
         let isMCPOriginated: Bool
         let isBusy: Bool
@@ -230,15 +185,9 @@ extension MCPBoundTab {
             if let control = chat.control {
                 // An idle chat created on a retained saved host still holds its control registration,
                 // which would block host drain unless released before retiring the host.
-                let idleRetainedControl: AgentRunSessionStore.Registration? = try await MainActor.run {
-                    guard let writer = try AgentReplies.cleanupWriter(id, workspaceID: workspace.id),
-                          writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == id
-                    else { return nil }
-                    guard !Self.isBusy(writer) else { throw Refusal(subreason: "skipped_active") }
-                    guard writer.session.mcpControlContext?.registration == control else { return nil }
-                    writer.session.mcpControlContext = nil
-                    return control
-                }
+                let idleRetainedControl = try await AgentRunHostAdmission.releaseIdleRetainedControl(
+                    id, workspaceID: workspace.id, control: control
+                )
                 if let idleRetainedControl {
                     await AgentRunSessionStore.cleanup(registration: idleRetainedControl)
                 }
@@ -292,14 +241,9 @@ extension MCPBoundTab {
     }
 
     private func chatToDelete(_ id: UUID, in workspace: WorkspaceModel) async throws -> ChatToDelete? {
-        let open: ChatToDelete? = try await MainActor.run {
-            guard let writer = try AgentReplies.cleanupWriter(id, workspaceID: workspace.id) else { return nil }
-            return .init(
-                name: AgentMCPCanonicalSessionResolver.displayName(for: writer), isMCPOriginated: writer.session.isMCPOriginated,
-                isBusy: Self.isBusy(writer), control: writer.session.mcpControlContext?.registration
-            )
+        if let open = try await AgentRunHostAdmission.openTabChatToDelete(id, workspaceID: workspace.id) {
+            return open
         }
-        if let open { return open }
         guard let meta = try await AgentSessionDataService.shared.metadataRecordForSessionID(id, for: workspace)?.agentSessionMeta() else {
             return nil
         }
@@ -308,33 +252,24 @@ extension MCPBoundTab {
         return .init(name: meta.name, isMCPOriginated: meta.isMCPOriginated, isBusy: wasRunning || isRunning)
     }
 
-    @MainActor
-    private static func isBusy(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
-        AgentReplies.hasUnfinishedWork(writer) || writer.scope.mcp.mcpSnapshot(for: writer.session)?.status.isTerminal == false
-    }
-
     /// Checks again that the chat is idle, with no wait before the deletion starts. Returns the
     /// window that had it open.
     @MainActor
     private func deleteIfIdle(
         _ id: UUID, control: AgentRunSessionStore.Registration?, in workspace: WorkspaceModel
     ) async throws -> (window: WindowState, cleanup: ProviderConversationCleanupOutcome?)? {
-        if try AgentReplies.cleanupWriter(id, workspaceID: workspace.id) == nil {
-            // A chat that never ran would count as running for as long as its last controller is known.
-            if let control { await AgentRunSessionStore.cleanup(registration: control) }
-            guard await !AgentReplies.cleanupRunIsActive(sessionID: id) else { throw Refusal(subreason: "skipped_active") }
-        }
-        let writer = try AgentReplies.cleanupWriter(id, workspaceID: workspace.id)
-        if let writer, Self.isBusy(writer) { throw Refusal(subreason: "skipped_active") }
+        let writerScopeID = try await AgentRunHostAdmission.prepareTabCleanupWriterScopeID(
+            id, workspaceID: workspace.id, control: control
+        )
         for window in windows(holding: workspace.id) where window.workspaceManager.activeWorkspaceID == workspace.id {
             let agents = window.agentModeViewModel
-            guard writer == nil || writer?.scope === agents.runtimeSessionStore,
+            guard writerScopeID == nil || writerScopeID == agents.runtimeSessionStore.id,
                   let tabID = window.workspaceManager.workspace(withID: workspace.id)?.composeTabs.first(where: { $0.activeAgentSessionID == id })?.id,
                   agents.boundSessionID(for: tabID) == id else { continue }
             let ownTabID = self.tabID
             return try await (window, agents.deleteSession(tabID: tabID, workspace: workspace) { Self.closesWithItsChat($0, ownTabID: ownTabID) })
         }
-        guard writer == nil else { throw Refusal(subreason: "target_state_unresolved") }
+        guard writerScopeID == nil else { throw Refusal(subreason: "target_state_unresolved") }
         try await AgentSessionDataService.shared.deleteAgentSession(id: id, for: workspace)
         return nil
     }
@@ -495,7 +430,7 @@ extension MCPTabContent {
         }, uniquingKeysWith: { first, _ in first })
         return .init(tabs: tabs) { tabs in
             AgentModeSidebarSessionBuilder(
-                allTabs: tabs, rowTabs: tabs.filter { $0.activeAgentSessionID != nil }, sessions: [:],
+                allTabs: tabs, rowTabs: tabs.filter { $0.activeAgentSessionID != nil }, sessionSnapshots: [:],
                 authoritativeSessionIDByTabID: Dictionary(
                     tabs.compactMap { tab in tab.activeAgentSessionID.map { (tab.id, $0) } }, uniquingKeysWith: { first, _ in first }
                 ),
@@ -508,13 +443,133 @@ extension MCPTabContent {
 // MARK: New and reopened chats
 
 extension AgentRunHostAdmission {
+    static func admittedInteractiveWriterIdentity(
+        workspaceID: UUID,
+        sessionID: UUID?
+    ) async -> AgentSessionRuntimeStore.WriterIdentity? {
+        guard let sessionID,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: workspaceID, sessionID: sessionID),
+              writer.scope.installedInteractions != nil,
+              let command = try? writer.admitCommand().get()
+        else { return nil }
+        return command.identity
+    }
+
+    static func currentInteractiveCommand(
+        for identity: AgentSessionRuntimeStore.WriterIdentity?
+    ) async -> AgentSessionRuntimeStore.Command? {
+        guard let identity,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                  workspaceID: identity.workspaceID, sessionID: identity.sessionID
+              ),
+              writer.identity == identity,
+              writer.scope.installedInteractions != nil
+        else { return nil }
+        return try? writer.admitCommand().get()
+    }
+
+    static func openTabChats(workspaceID: UUID, parents: [UUID: UUID]) async -> [UUID: [String: Value]] {
+        let store = AgentSessionRuntimeStore.shared
+        var rows: [UUID: [String: Value]] = [:]
+        for session in store.censusSessions(workspaceID: workspaceID) {
+            guard let id = session.activeAgentSessionID,
+                  case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: id) else { continue }
+            rows[id] = AgentManageMCPToolService.summary(writer, savedParentID: parents[id])
+        }
+        return rows
+    }
+
+    private static func openTabWriter(_ id: UUID, workspaceID: UUID) throws -> AgentSessionRuntimeStore.Writer? {
+        switch AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: workspaceID, sessionID: id) {
+        case let .unique(writer): writer.session.hasLoadedPersistedState ? writer : nil
+        case .unavailable(.absent): nil
+        case .conflicting, .unavailable: throw MCPError.invalidParams("The session is not available right now. Retry the request.")
+        }
+    }
+
+    static func openTabChat(_ id: UUID, workspaceID: UUID) async throws -> AgentManageMCPToolService.HandoffSessionInfo? {
+        guard let writer = try openTabWriter(id, workspaceID: workspaceID) else { return nil }
+        let session = writer.session
+        guard session.permitsBoundOperationAndSave else {
+            throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
+        }
+        writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        let name = AgentMCPCanonicalSessionResolver.displayName(for: writer)
+        return .init(
+            sessionID: id, parentSessionID: session.parentSessionID, name: name, transcript: session.transcript,
+            sourceTabID: session.tabID, sourceTabName: name, sourceAgentName: session.selectedAgent.displayName,
+            sourceModelName: AgentModelCatalog.displayName(for: session.selectedModelRaw, agentKind: session.selectedAgent),
+            isLive: true
+        )
+    }
+
+    static func stopOpenTabChat(_ id: UUID, workspaceID: UUID) async throws -> Value? {
+        guard let writer = try openTabWriter(id, workspaceID: workspaceID),
+              let command = try? writer.admitCommand().get(),
+              let session = writer.scope.mcp.settledSession(for: command.writer) else { return nil }
+        return await AgentManageMCPToolService.stop(writer, session: session)
+    }
+
+    private static func isTabCleanupBusy(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
+        AgentManageMCPToolService.hasUnfinishedWork(writer)
+            || writer.scope.mcp.mcpSnapshot(for: writer.session)?.status.isTerminal == false
+    }
+
+    static func releaseIdleRetainedControl(
+        _ id: UUID,
+        workspaceID: UUID,
+        control: AgentRunSessionStore.Registration
+    ) async throws -> AgentRunSessionStore.Registration? {
+        guard let writer = try AgentManageMCPToolService.cleanupWriter(id, workspaceID: workspaceID),
+              writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == id
+        else { return nil }
+        guard !isTabCleanupBusy(writer) else {
+            throw AgentManageMCPToolService.CleanupAuthorityFailure(subreason: "skipped_active")
+        }
+        guard writer.session.mcpControlContext?.registration == control else { return nil }
+        writer.session.mcpControlContext = nil
+        return control
+    }
+
+    static func openTabChatToDelete(_ id: UUID, workspaceID: UUID) async throws -> MCPBoundTab.ChatToDelete? {
+        guard let writer = try AgentManageMCPToolService.cleanupWriter(id, workspaceID: workspaceID) else { return nil }
+        return .init(
+            name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
+            isMCPOriginated: writer.session.isMCPOriginated,
+            isBusy: isTabCleanupBusy(writer),
+            control: writer.session.mcpControlContext?.registration
+        )
+    }
+
+    static func prepareTabCleanupWriterScopeID(
+        _ id: UUID,
+        workspaceID: UUID,
+        control: AgentRunSessionStore.Registration?
+    ) async throws -> UUID? {
+        if try AgentManageMCPToolService.cleanupWriter(id, workspaceID: workspaceID) == nil {
+            // A chat that never ran would count as running for as long as its last controller is known.
+            if let control { await AgentRunSessionStore.cleanup(registration: control) }
+            guard await !AgentManageMCPToolService.cleanupRunIsActive(sessionID: id) else {
+                throw AgentManageMCPToolService.CleanupAuthorityFailure(subreason: "skipped_active")
+            }
+        }
+        let writer = try AgentManageMCPToolService.cleanupWriter(id, workspaceID: workspaceID)
+        if let writer, isTabCleanupBusy(writer) {
+            throw AgentManageMCPToolService.CleanupAuthorityFailure(subreason: "skipped_active")
+        }
+        return writer?.scope.id
+    }
+
     /// Adds a chat that waits for its first message.
     func createChat(_ args: [String: Value]) async throws -> Value {
         let workspace = try await writableWorkspace()
         // Check the model first, so a wrong one leaves no empty chat behind.
+        let availability = await W25AppHostMainActorBridge.agentModeAvailabilityContext(
+            settings: try await providerEnvironment().settings
+        )
         let selection = try await AgentMCPSelectionResolver.resolve(
             modelID: AgentMCPToolHelpers.normalizedString(args["model_id"]), defaultTaskLabel: .engineer,
-            availability: providerEnvironment().settings.agentModeAvailabilityContext, workspaceID: workspaceID
+            availability: availability, workspaceID: workspaceID
         )
         let model = AgentManageMCPToolService.resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
         let creation = try await AgentHostSessionCreation.publish(
@@ -533,7 +588,9 @@ extension AgentRunHostAdmission {
                 of: creation.command, on: creation.host, role: selection.taskLabelKind, isNew: true, requiresIdle: true, requireOwner: requireOwner
             )
             try await configure(writer.session, on: creation.host, model: model, parameters: parameters, requireOwner: requireOwner)
-            try await WindowStatesManager.shared.retainChildControl(creation.commitConfiguredCreation(), host: creation.host)
+            let committed = try await creation.commitConfiguredCreation()
+            let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+            coordinator.retainChildControl(committed, host: creation.host)
         } catch {
             await creation.discardIfProvisional()
             throw error
@@ -544,20 +601,23 @@ extension AgentRunHostAdmission {
 
     /// Opens a saved chat, or takes over an open one, without starting a run.
     func resumeChat(_ args: [String: Value]) async throws -> Value {
-        let (id, reference) = try MCPBoundTab.chatReference(args)
+        let (id, reference) = try await MCPBoundTab.chatReference(args)
         _ = try await canonicalSnapshot()
         try requireSpawnSource()
+        let availability = await W25AppHostMainActorBridge.agentModeAvailabilityContext(
+            settings: try await providerEnvironment().settings
+        )
         let selection = try await AgentMCPSelectionResolver.resolve(
             modelID: AgentMCPToolHelpers.normalizedString(args["model_id"]),
-            availability: providerEnvironment().settings.agentModeAvailabilityContext, workspaceID: workspaceID
+            availability: availability, workspaceID: workspaceID
         )
         let model = AgentManageMCPToolService.resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
         let changesModel = AgentMCPToolHelpers.normalizedString(args["model_id"]) != nil
             || AgentMCPToolHelpers.normalizedString(args["reasoning_effort"]) != nil || args["model_parameters"] != nil
 
-        let manager = WindowStatesManager.shared
-        manager.beginPreparedOversightPreparation(id)
-        defer { manager.endPreparedOversightPreparation(id) }
+        let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+        coordinator.beginPreparedOversightPreparation(id)
+        defer { coordinator.endPreparedOversightPreparation(id) }
         let writer: AgentSessionRuntimeStore.Writer
         do {
             writer = try await loadedWriter(id)
@@ -572,7 +632,7 @@ extension AgentRunHostAdmission {
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
 
         // Taking over a chat ends its oversight of other chats, so one that has any is refused.
-        let isUsersOwn = AgentModeViewModel.isMCPResidentAppOwned(session)
+        let isUsersOwn = AgentSessionMCPRuntime.isMCPResidentAppOwned(session)
         let hasLinks = isUsersOwn ? await executor.agentSessionLinkHasActiveOutboundLink(endpoint) : false
         func requireOwner() throws {
             try command.requireCurrent()
@@ -618,7 +678,7 @@ extension AgentRunHostAdmission {
             }
             throw error
         }
-        manager.retainChildControl(command, host: host)
+        coordinator.retainChildControl(command, host: host)
         await followChat(of: writer)
         return .object(AgentManageMCPToolService.summary(writer))
     }

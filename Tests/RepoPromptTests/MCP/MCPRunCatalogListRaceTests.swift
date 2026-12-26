@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -64,9 +65,11 @@ import XCTest
                     let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
                     let host = vm.runtimeHost
                     let runID = UUID()
-                    session.installRunID(runID)
-                    _ = session.beginRunAttempt(source: "catalog race origin")
-                    session.runState = .running
+                    await AgentSessionActor.run {
+                        session.installRunID(runID)
+                        _ = session.beginRunAttempt(source: "catalog race origin")
+                        session.runState = .running
+                    }
                     WindowStatesManager.shared.attachAgentSessionLinkBridge()
                     let clientName = "antigravity-client"
                     let installed = await manager.installClientConnectionPolicy(
@@ -102,16 +105,23 @@ import XCTest
 
         func testPreRouteListRejectedWhenNewerCompleteListLandedOnSameSocket() async throws {
             try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, _ in
-                let runID = try XCTUnwrap(session.runID)
-                session.runState = .completed
-                XCTAssertTrue(session.endCurrentRunAttempt(source: "newer completeList origin"))
+                let (runID, endedOrigin) = await AgentSessionActor.run { () -> (UUID?, Bool) in
+                    let runID = session.runID
+                    session.runState = .completed
+                    let ended = session.endCurrentRunAttempt(source: "newer completeList origin")
+                    return (runID, ended)
+                }
+                let runIDUnwrapped = try XCTUnwrap(runID)
+                XCTAssertTrue(endedOrigin)
                 await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
 
-                _ = session.beginRunAttempt(source: "newer completeList successor")
-                session.runState = .running
-                let lease = MCPBootstrapLease(
+                await AgentSessionActor.run {
+                    _ = session.beginRunAttempt(source: "newer completeList successor")
+                    session.runState = .running
+                }
+                let lease = await MCPBootstrapLease(
                     spec: .init(
-                        runID: runID, gateID: UUID(), windowID: host.routeID,
+                        runID: runIDUnwrapped, gateID: UUID(), windowID: host.routeID,
                         tabID: session.tabID, clientName: endpoint.clientName,
                         restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
                         purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
@@ -149,7 +159,7 @@ import XCTest
                     let freshTools = try XCTUnwrap(freshResult["tools"] as? [[String: Any]])
                     XCTAssertTrue(freshTools.contains { ($0["name"] as? String) == MCPWindowToolName.readFile })
 
-                    let resolvedFreshProjection = await manager.debugRunCatalogProjection(for: runID)
+                    let resolvedFreshProjection = await manager.debugRunCatalogProjection(for: runIDUnwrapped)
                     let freshProjection = try XCTUnwrap(resolvedFreshProjection)
                     XCTAssertTrue(freshProjection.hasUnchangedOffer)
 
@@ -162,7 +172,7 @@ import XCTest
                     let staleError = try XCTUnwrap(staleObject["error"] as? [String: Any])
                     XCTAssertTrue((staleError["message"] as? String)?.contains("Tool catalog not ready. Please retry.") == true)
 
-                    let resolvedLatestProjection = await manager.debugRunCatalogProjection(for: runID)
+                    let resolvedLatestProjection = await manager.debugRunCatalogProjection(for: runIDUnwrapped)
                     let latestProjection = try XCTUnwrap(resolvedLatestProjection)
                     XCTAssertTrue(latestProjection.hasUnchangedOffer, "A rejected pre-route list must preserve the newer one")
                     XCTAssertEqual(latestProjection.returnedCatalog?[MCPWindowToolName.readFile]?.count, 1)

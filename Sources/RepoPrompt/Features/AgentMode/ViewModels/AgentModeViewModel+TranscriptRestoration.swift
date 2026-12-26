@@ -25,21 +25,21 @@ extension AgentModeViewModel {
         _ readiness: AgentSessionRestorationReadiness, for session: TabSession,
         expectedTransition: AgentPersistentBindingTransitionToken
     ) {
-        session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
-        // A refused route restores readiness, not the old endpoint's retired timer.
-        if sessions[session.tabID] === session,
-           session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
-           let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
-        {
-            linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        let host = runtimeHost
+        Task {
+            await host.w25RestoreReadinessAfterRefusedTransition(
+                readiness,
+                session: session,
+                expectedTransition: expectedTransition
+            )
         }
     }
 
     @MainActor
     final class WorkspaceAdoptionState {
         /// Readiness stays withheld through teardown/discard after the queued owner is cleared.
-        fileprivate var destructiveOwner: SessionIndexOwner?
-        fileprivate var fencedLegacyScope: AgentSessionRuntimeStore.Scope?
+        var destructiveOwner: SessionIndexOwner?
+        fileprivate var fencedLegacyHost: AgentSessionRuntimeHost?
         fileprivate var current: WorkspaceAdoption?
     }
 
@@ -132,53 +132,53 @@ extension AgentModeViewModel {
         guard isAgentModeActive || loadsOpenChatBeforeFirstShow,
               let continuation = liveActivationContinuation,
               continuation.tabID == tabID,
-              continuation.generation == sessionActivationGeneration,
-              let session = sessions[tabID]
+              continuation.generation == sessionActivationGeneration
         else { return false }
+        guard let session = sessions[tabID] else {
+            return true
+        }
+        let facts = w25TranscriptFacts(for: tabID, session: session)
+        let record = transcriptRestoration.record(for: tabID)
+        let producer = transcriptRestoration.producer(for: tabID)
+        let hasLoaded = session.liveProjectionMirror()?.hasLoadedPersistedState
+            ?? facts?.hasLoadedPersistedState
+            ?? false
         // The current continuation has not taken its first turn yet: it will start this target's load,
         // so a resume queued ahead of it joins rather than abandoning it (§4.5).
-        guard session.persistedLoadTask != nil || session.hasLoadedPersistedState
-            || transcriptRestoration.producer(for: tabID) != nil
-        else { return true }
-        guard let liveTask = session.persistedLoadTask,
-              let producer = transcriptRestoration.producer(for: tabID),
-              producer.task == liveTask,
-              !liveTask.isCancelled,
-              transcriptRestoration.record(for: tabID)?.attempt == producer.attempt
+        guard producer != nil || hasLoaded || record?.attempt != nil else {
+            return true
+        }
+        guard let scope = facts.flatMap({ transcriptPresentationScope(for: $0) }) else {
+            return false
+        }
+        guard let producer else {
+            guard hasLoaded else { return false }
+            return record.map { $0.scope == scope } ?? true
+        }
+        guard !producer.task.isCancelled,
+              case let .loading(attempt) = record?.phase,
+              attempt == producer.attempt
         else { return false }
-        return producer.attempt.scope == transcriptPresentationScope(for: session)
+        return attempt.scope == scope
     }
 
     /// The current attempt's own producer was cancelled for this same live scope and has not
     /// finished unwinding.
     func isCurrentAttemptProducerUnwinding(_ session: TabSession) -> Bool {
-        guard let producer = transcriptRestoration.producer(for: session.tabID),
+        let tabID = session.tabID
+        guard let producer = transcriptRestoration.producer(for: tabID),
               producer.task.isCancelled,
-              sessions[session.tabID] === session,
-              transcriptRestoration.record(for: session.tabID)?.phase == .loading(producer.attempt)
+              sessions[tabID] === session,
+              transcriptRestoration.record(for: tabID)?.phase == .loading(producer.attempt)
         else { return false }
         return producer.attempt.scope == transcriptPresentationScope(for: session)
-    }
-
-    /// Existing source-superseded producer outcome: keep local items, record the existing proof and
-    /// latch, build/synchronize the current local projection, then settle presentation.
-    private func completeSourceSupersededLoad(
-        _ session: TabSession,
-        attempt: AgentPersistedLoadAttempt?,
-        hydration: AgentSessionHydrationRuntime.Attempt
-    ) {
-        guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .sourceRevisionSuperseded) else { return }
-        if sessions[session.tabID] === session, session.tabID == currentTabID {
-            applySessionToBindings(session)
-        }
-        settlePersistedLoadAttempt(attempt, exit: .sourceRevisionSuperseded)
     }
 
     /// Named async recovery command decoupled from a live session reference in window UI.
     @discardableResult
     func retrySessionInitialSave(tabID: UUID) async -> Bool {
         guard let session = sessions[tabID],
-              let handle = captureSessionCreationRetry(for: session)
+              let handle = await captureSessionCreationRetry(for: session)
         else { return false }
         return await retrySessionInitialSave(handle)
     }
@@ -191,17 +191,19 @@ extension AgentModeViewModel {
               let session = sessions[tabID],
               // The full current pane target: owner kind, tab, activation generation and scope.
               target.target == transcriptPaneInput(tabID: tabID, session: session).target,
-              let scope = transcriptPresentationScope(for: session),
-              let record = transcriptRestoration.record(for: tabID), record.scope == scope
+              let facts = w25TranscriptFacts(for: tabID, session: session),
+              let scope = transcriptPresentationScope(for: facts),
+              let record = transcriptRestoration.record(for: tabID),
+              record.scope == scope
         else { return .stale }
         // Safety is revalidated before any deduplication or admission.
-        guard session.sourceItemsRevision == target.sourceItemsRevision,
+        guard facts.sourceItemsRevision == target.sourceItemsRevision,
               !suppressesAgentSessionPersistence,
-              session.items.isEmpty,
-              session.archivedTranscriptSnapshot.blocks.isEmpty,
-              !session.runState.isActive,
-              !session.hasBindingBlockingInteraction,
-              let binding = session.persistentSessionBindingIdentity
+              facts.isItemsEmpty,
+              facts.isArchivedBlocksEmpty,
+              !facts.runState.isActive,
+              !facts.hasBindingBlockingInteraction,
+              let binding = facts.persistentSessionBindingIdentity
         else { return .notRetryable }
         switch record.phase {
         case let .loading(attempt) where attempt.retriedAttemptID == target.attemptID:
@@ -211,24 +213,55 @@ extension AgentModeViewModel {
         default:
             return .stale
         }
-        // Reset only the compatibility completion latch and interrupted readiness this admitted
-        // load needs; terminal proof retention stays untouched.
-        session.hasLoadedPersistedState = false
-        session.resetInterruptedRestorationToPending()
+        let transitionToken = AgentPersistentBindingTransitionToken(
+            tabID: tabID,
+            sessionIdentity: facts.sessionIdentity,
+            binding: binding,
+            transitionGeneration: facts.bindingTransitionGeneration,
+            sourceItemsRevision: facts.sourceItemsRevision
+        )
         let commitToken = AgentPersistedHydrationCommitToken(
-            transition: session.persistentBindingTransitionToken(),
+            transition: transitionToken,
             requestedSessionID: binding.sessionID
         )
         guard let replacement = admitSavedLoadAttempt(
             for: session,
             commitToken: commitToken,
-            sourceItemsRevision: session.sourceItemsRevision,
+            sourceItemsRevision: facts.sourceItemsRevision,
             retriedAttemptID: target.attemptID
         ) else { return .stale }
-        Task { [weak self] in
-            await self?.loadSessionFromDisk(for: session, admittedAttempt: replacement)
+        let host = runtimeHost
+        let suppresses = suppressesAgentSessionPersistence
+        Task { @AgentSessionActor [weak self] in
+            let prepared = host.w25PrepareAdmittedRetryTranscriptRestoration(
+                tabID: tabID,
+                session: session,
+                expectedTransition: transitionToken,
+                suppressesPersistence: suppresses
+            )
+            guard let self else { return }
+            await self.w25RunPreparedRetryTranscriptRestoration(
+                host: host,
+                session: session,
+                replacement: replacement,
+                prepared: prepared
+            )
         }
         return .started
+    }
+
+    private func w25RunPreparedRetryTranscriptRestoration(
+        host: AgentSessionRuntimeHost,
+        session: TabSession,
+        replacement: AgentPersistedLoadAttempt,
+        prepared: (ready: Bool, isRetiring: Bool)
+    ) async {
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if prepared.ready {
+            await loadSessionFromDisk(for: session, admittedAttempt: replacement)
+        } else if !prepared.isRetiring {
+            await settleCancelledSavedLoadAttempt(for: session, attempt: replacement)
+        }
     }
 
     /// Admits a saved persisted-load attempt for the live session's current scope (§4.1/§4.3).
@@ -238,13 +271,22 @@ extension AgentModeViewModel {
         sourceItemsRevision: Int,
         retriedAttemptID: UUID? = nil
     ) -> AgentPersistedLoadAttempt? {
-        guard sessions[session.tabID] === session, let scope = transcriptPresentationScope(for: session) else {
-            return nil
-        }
+        guard let owner = currentPaneOwner else { return nil }
+        let transition = commitToken.transition
+        let scope = AgentSessionPresentationScope(
+            owner: owner,
+            tabID: transition.tabID,
+            sessionIdentity: transition.sessionIdentity,
+            binding: transition.binding,
+            bindingTransitionGeneration: transition.transitionGeneration
+        )
         let attempt = transcriptRestoration.admit(
-            in: scope, commitToken: commitToken, sourceItemsRevision: sourceItemsRevision,
+            in: scope,
+            commitToken: commitToken,
+            sourceItemsRevision: sourceItemsRevision,
             retriedAttemptID: retriedAttemptID
         )
+        ui.statusPills.cacheRestorationRecord(.init(scope: scope, phase: .loading(attempt)), for: transition.tabID)
         syncTranscriptUIState()
         return attempt
     }
@@ -253,24 +295,42 @@ extension AgentModeViewModel {
         /// Exercises a replaced presentation attempt independently of persistent writer rotation.
         /// Uses the real admission path; no producer, readiness proof or binding is manufactured.
         func test_replacePersistedLoadPresentationAttempt(for session: TabSession) -> AgentPersistedLoadAttempt? {
-            guard let binding = session.persistentSessionBindingIdentity else { return nil }
+            guard let tabID = w25TabID(for: session),
+                  let facts = w25TranscriptFacts(for: tabID, session: session),
+                  let binding = facts.persistentSessionBindingIdentity
+            else { return nil }
+            let transitionToken = AgentPersistentBindingTransitionToken(
+                tabID: tabID,
+                sessionIdentity: facts.sessionIdentity,
+                binding: binding,
+                transitionGeneration: facts.bindingTransitionGeneration,
+                sourceItemsRevision: facts.sourceItemsRevision
+            )
             return admitSavedLoadAttempt(
                 for: session,
-                commitToken: .init(transition: session.persistentBindingTransitionToken(), requestedSessionID: binding.sessionID),
-                sourceItemsRevision: session.sourceItemsRevision
+                commitToken: .init(transition: transitionToken, requestedSessionID: binding.sessionID),
+                sourceItemsRevision: facts.sourceItemsRevision
             )
         }
     #endif
 
     /// The live session's current saved attempt settled cancelled for its full current scope.
-    private func currentCancelledSavedAttempt(_ session: TabSession) -> AgentPersistedLoadAttempt? {
-        guard sessions[session.tabID] === session,
-              !session.hasLoadedPersistedState,
-              let record = transcriptRestoration.record(for: session.tabID),
+    private func currentCancelledSavedAttempt(
+        for facts: AgentW25TranscriptSessionFacts
+    ) -> AgentPersistedLoadAttempt? {
+        guard !facts.hasLoadedPersistedState,
+              let record = transcriptRestoration.record(for: facts.tabID),
               case let .settled(attempt, .cancelled) = record.phase,
-              attempt.scope == transcriptPresentationScope(for: session)
+              attempt.scope == transcriptPresentationScope(for: facts)
         else { return nil }
         return attempt
+    }
+
+    private func currentCancelledSavedAttempt(_ session: TabSession) -> AgentPersistedLoadAttempt? {
+        guard let tabID = w25TabID(for: session),
+              let facts = w25TranscriptFacts(for: tabID, session: session)
+        else { return nil }
+        return currentCancelledSavedAttempt(for: facts)
     }
 
     func isCurrentCancelledSavedOutcome(_ session: TabSession) -> Bool {
@@ -279,8 +339,16 @@ extension AgentModeViewModel {
 
     /// A cancelled saved load whose current scope has newer local source: local items own it.
     func retainsCancelledLocalDrift(_ session: TabSession) -> Bool {
-        guard let attempt = currentCancelledSavedAttempt(session) else { return false }
-        return session.sourceItemsRevision != attempt.sourceItemsRevision
+        guard let tabID = w25TabID(for: session),
+              let facts = w25TranscriptFacts(for: tabID, session: session),
+              let attempt = currentCancelledSavedAttempt(for: facts)
+        else { return false }
+        return facts.sourceItemsRevision != attempt.sourceItemsRevision
+    }
+
+    private func retainsCancelledLocalDrift(for facts: AgentW25TranscriptSessionFacts) -> Bool {
+        guard let attempt = currentCancelledSavedAttempt(for: facts) else { return false }
+        return facts.sourceItemsRevision != attempt.sourceItemsRevision
     }
 
     /// Publishes the current local projection for a retained cancelled-drift scope, without latching
@@ -288,51 +356,30 @@ extension AgentModeViewModel {
     /// before publication. Returns whether this scope owns the local projection, including a no-op
     /// publication, so ordinary refreshes never replace its unchanged content with a loading frame.
     @discardableResult
-    func publishRetainedLocalProjection(_ session: TabSession) -> Bool {
-        guard session.tabID == currentTabID,
-              retainsCancelledLocalDrift(session),
-              canPresentDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+    func publishRetainedLocalProjection(for snapshot: AgentW25SessionBindingsSnapshot) -> Bool {
+        guard snapshot.tabID == currentTabID,
+              retainsCancelledLocalDrift(for: snapshot.transcriptFacts),
+              w25CanPresentDerivedTranscript(for: snapshot, requiringLoadedPersistedState: false)
         else { return false }
-        guard retainsCancelledLocalDrift(session) else { return false }
-        _ = publishTranscriptPresentation(from: session)
+        _ = publishTranscriptPresentation(from: snapshot)
         return true
     }
 
-    /// Cancelled current attempt whose source changed: project current local items without latching
-    /// completion, recording proof or marking the binding hydrated, then settle `.cancelled`.
-    private func synchronizeCancelledLocalProjection(_ session: TabSession, attempt: AgentPersistedLoadAttempt?) {
-        if session.tabID == currentTabID,
-           canPresentDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+    @discardableResult
+    func publishRetainedLocalProjection(_ session: TabSession) -> Bool {
+        guard let tabID = w25TabID(for: session),
+              tabID == currentTabID,
+              retainsCancelledLocalDrift(session),
+              canPresentDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+        else { return false }
+        if let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session)
         {
-            refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
-            if let attempt, attempt.scope == transcriptPresentationScope(for: session) {
-                _ = publishTranscriptPresentation(from: session)
-            }
+            _ = publishTranscriptPresentation(from: cached)
+        } else {
+            _ = publishTranscriptPresentation(from: session)
         }
-        settleCancelledSavedLoadAttempt(for: session, attempt: attempt)
-    }
-
-    private func isPersistedLoadAttemptCurrent(
-        _ attempt: AgentPersistedLoadAttempt?,
-        for session: TabSession
-    ) -> Bool {
-        guard sessions[session.tabID] === session else { return false }
-        if let attempt {
-            return transcriptRestoration.record(for: session.tabID)?.phase == .loading(attempt)
-                && attempt.scope == transcriptPresentationScope(for: session)
-        }
-        return transcriptRestoration.record(for: session.tabID)?.attempt == nil
-    }
-
-    /// A retained host keeps its own load operation when the presenter switches elsewhere.
-    /// While still presented, the matching presentation attempt also has to remain current.
-    private func isPersistedLoadOperationCurrent(
-        _ operationID: UUID,
-        for session: TabSession,
-        attempt: AgentPersistedLoadAttempt?
-    ) -> Bool {
-        guard session.activePersistedLoadID == operationID, !session.bindingTransitionInProgress else { return false }
-        return sessions[session.tabID] !== session || isPersistedLoadAttemptCurrent(attempt, for: session)
+        return true
     }
 
     /// Settles an interrupted saved load only while it remains the active attempt for the
@@ -340,131 +387,66 @@ extension AgentModeViewModel {
     func settleCancelledSavedLoadAttempt(
         for session: TabSession,
         attempt: AgentPersistedLoadAttempt?
-    ) {
-        guard !runtimeSessionStore.isRetiring,
-              isPersistedLoadAttemptCurrent(attempt, for: session),
-              !session.bindingTransitionInProgress
-        else { return }
-        session.recordRestorationInterrupted()
-        settlePersistedLoadAttempt(attempt, exit: .cancelled)
-    }
-
-    /// Settles a bound session when no `AgentSessionHydrationRuntime.Attempt` is active (e.g.
-    /// unscoped binding or conflicting/lost writer) without overriding a retiring scope or
-    /// reacquired writer incarnation.
-    private func settleTerminalWithoutHydrationAttempt(
-        for session: TabSession,
-        attempt: AgentPersistedLoadAttempt?,
-        startRevision: Int,
-        scope: AgentSessionRuntimeStore.Scope? = nil
-    ) {
-        guard !(scope ?? runtimeSessionStore).isRetiring else { return }
-        if session.sourceItemsRevision != startRevision {
-            session.recordRestorationTerminal(.sourceRevisionSuperseded)
-            session.hasLoadedPersistedState = true
-            if sessions[session.tabID] === session, session.tabID == currentTabID {
-                applySessionToBindings(session)
-            }
-            settlePersistedLoadAttempt(attempt, exit: .sourceRevisionSuperseded)
-            return
+    ) async {
+        let expectedScope = transcriptPresentationScope(for: session)
+        let host = runtimeHost
+        let restorationStore = transcriptRestoration
+        let tabID = w25TabID(for: session)
+        let settled = await host.w25SettleCancelledSavedLoadAttempt(
+            session: session,
+            attempt: attempt,
+            restorationStore: restorationStore,
+            expectedScope: expectedScope
+        )
+        guard settled, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if let tabID, let attempt,
+           transcriptRestoration.settle(attempt, exit: .cancelled, missingOrigin: nil),
+           let record = transcriptRestoration.record(for: tabID)
+        {
+            ui.statusPills.cacheRestorationRecord(record, for: tabID)
         }
-        session.recordRestorationTerminal(.loadFailed)
-        session.hasLoadedPersistedState = true
-        settlePersistedLoadAttempt(attempt, exit: .loadFailed)
+        syncTranscriptUIState()
     }
 
     func settleUnstartedPersistedLoadFailure(
         for session: TabSession,
         commitToken: AgentPersistedHydrationCommitToken,
         startRevision: Int
-    ) {
-        guard sessions[session.tabID] === session,
-              !session.bindingTransitionInProgress,
-              !runtimeSessionStore.isRetiring,
-              session.persistentSessionBindingIdentity == commitToken.transition.binding,
-              session.bindingTransitionGeneration == commitToken.transition.transitionGeneration
-        else { return }
-        if suppressesAgentSessionPersistence {
-            let attempt = admitSavedLoadAttempt(
-                for: session, commitToken: commitToken, sourceItemsRevision: startRevision
-            )
-            session.hasLoadedPersistedState = true
-            settlePersistedLoadAttempt(attempt, exit: .persistenceSuppressed)
-            return
-        }
-        guard !session.qualifiedRestorationReadiness.isCreating,
-              !session.qualifiedRestorationReadiness.isAuthoritative
-        else { return }
-        let attempt = admitSavedLoadAttempt(
-            for: session, commitToken: commitToken, sourceItemsRevision: startRevision
-        )
-        settleTerminalWithoutHydrationAttempt(for: session, attempt: attempt, startRevision: startRevision)
-    }
-
-    private func settleEarlyExitPersistedLoadIfUnreplaced(
-        for session: TabSession,
-        hydrationToken: AgentPersistedHydrationCommitToken?,
-        hydration: AgentSessionHydrationRuntime.Attempt?,
-        attempt: AgentPersistedLoadAttempt?,
-        startRevision: Int,
-        loadOperationID: UUID
-    ) {
-        guard isPersistedLoadOperationCurrent(loadOperationID, for: session, attempt: attempt),
-              hydration != nil || sessions[session.tabID] === session
-        else { return }
-        if let hydrationToken {
-            guard session.persistentSessionBindingIdentity == hydrationToken.transition.binding,
-                  session.bindingTransitionGeneration == hydrationToken.transition.transitionGeneration
-            else { return }
-        }
-        guard !session.qualifiedRestorationReadiness.isCreating,
-              !session.qualifiedRestorationReadiness.isAuthoritative
-        else { return }
-
-        let scope = hydration?.writer.scope ?? runtimeSessionStore
-        guard !scope.isRetiring else { return }
-        let ownsBinding = hydration?.ownsBinding == true
-        // A removed and reacquired session has a different writer incarnation.
-        if let hydration, !ownsBinding {
-            guard scope.holdsPresentationIncarnation(of: hydration.writer.identity, session: session) else { return }
-        }
-        if Task.isCancelled {
-            if sessions[session.tabID] === session, session.sourceItemsRevision != startRevision {
-                synchronizeCancelledLocalProjection(session, attempt: attempt)
-            } else {
-                session.recordRestorationInterrupted()
-                settlePersistedLoadAttempt(attempt, exit: .cancelled)
-            }
-            return
-        }
-        if let hydration, ownsBinding {
-            if session.sourceItemsRevision != startRevision {
-                completeSourceSupersededLoad(session, attempt: attempt, hydration: hydration)
-            } else if AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) {
-                settlePersistedLoadAttempt(attempt, exit: .loadFailed)
-            }
-            return
-        }
-
-        settleTerminalWithoutHydrationAttempt(
-            for: session,
-            attempt: attempt,
+    ) async {
+        let expectedScope = transcriptPresentationScope(for: session)
+        let host = runtimeHost
+        let restorationStore = transcriptRestoration
+        let suppresses = suppressesAgentSessionPersistence
+        let tabID = w25TabID(for: session)
+        let revision = activeTranscriptPresentation.revision
+        let outcome = await host.w25SettleUnstartedPersistedLoadFailure(
+            session: session,
+            commitToken: commitToken,
             startRevision: startRevision,
-            scope: scope
+            expectedScope: expectedScope,
+            suppressesPersistence: suppresses,
+            restorationStore: restorationStore
         )
-    }
-
-    /// Records a terminal exit for `attempt` only while it is still the tab's current attempt and its
-    /// scope still describes the live session.
-    private func settlePersistedLoadAttempt(
-        _ attempt: AgentPersistedLoadAttempt?, exit: AgentPersistedLoadExit,
-        missingOrigin: AgentMissingPayloadOrigin? = nil
-    ) {
-        guard let attempt, let liveSession = sessions[attempt.scope.tabID],
-              transcriptPresentationScope(for: liveSession) == attempt.scope,
-              transcriptRestoration.settle(attempt, exit: exit, missingOrigin: missingOrigin)
-        else { return }
-        syncTranscriptUIState()
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if let attempt = outcome.attempt, let exit = outcome.exit {
+            ui.statusPills.cacheRestorationRecord(
+                .init(scope: attempt.scope, phase: .settled(attempt, exit)),
+                for: attempt.scope.tabID
+            )
+        }
+        if outcome.shouldApplyBindings, let tabID, tabID == currentTabID, sessions[tabID] === session {
+            let snapshot = await host.w25BuildBindingsSnapshot(
+                for: session,
+                revision: revision,
+                restorationStore: restorationStore
+            )
+            if ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) {
+                w25ApplyBindingsSnapshot(snapshot)
+            }
+        }
+        if outcome.exit != nil {
+            syncTranscriptUIState()
+        }
     }
 
     /// Launch-configured session-persistence suppression; production reads the launch configuration.
@@ -488,11 +470,12 @@ extension AgentModeViewModel {
               let join = sessionIndexStore.ownerValidatedSidebarRestoreJoin,
               !join.selected.isSettled
         else { return }
+        let boundID = currentTabID.flatMap { w25TranscriptFacts(for: $0, session: activeSession)?.activeAgentSessionID }
         let side: AgentSidebarRestoreJoin.SelectedSide = if currentTabID != join.initialTabID {
             // During the switch the selection lags owner installation; afterwards a different
             // selection is an explicit change and settles the initial barrier.
             workspaceManager?.isSwitchingWorkspace == true ? .discovering : .settled(.selectionChanged)
-        } else if let boundID = activeSession?.activeAgentSessionID, boundID != join.initialBindingID,
+        } else if let boundID, boundID != join.initialBindingID,
                   join.initialBindingID != nil || agentSessionLinkDiscoveryState.isComplete
         {
             // Same-tab rebind. Only a binding arriving while an initially unbound target's discovery
@@ -551,7 +534,11 @@ extension AgentModeViewModel {
     }
 
     var refusedWorkspaceActivationOwner: SessionIndexOwner? {
-        guard canonicalWorkspaceHostPreparation != nil || runtimeHost.workspaceActivation != nil,
+        _ = w25EnsureScopeIDCached()
+        let hasCachedActivation = ui.statusPills.cachedWorkspaceActivation(
+            forHost: ObjectIdentifier(runtimeHost)
+        )?.hasActivation == true
+        guard canonicalWorkspaceHostPreparation != nil || hasCachedActivation,
               let adoption = workspaceAdoption, case .refused? = adoption.result,
               adoption.owner.workspaceID != nil, sessionIndexStore.isOwnerCurrent(adoption.owner)
         else { return nil }
@@ -584,48 +571,71 @@ extension AgentModeViewModel {
     }
 
     var isAwaitingWorkspaceAdoption: Bool {
-        if workspaceAdoptionState.destructiveOwner != nil || runtimeSessionStore.isAwaitingWorkspaceAdoption { return true }
+        let hostID = ObjectIdentifier(runtimeHost)
+        if workspaceAdoptionState.destructiveOwner != nil || ui.statusPills.isHostAwaitingAdoption(hostID) {
+            return true
+        }
+        if w25DirectoryEntriesByTabIDForCurrentScope().values.contains(where: \.isAwaitingWorkspaceAdoption) {
+            return true
+        }
         if canonicalWorkspaceHostPreparation != nil, let workspaceAdoption {
-            guard case let .ready(host) = workspaceAdoption.result, host == ObjectIdentifier(runtimeHost),
-                  sessionIndexStore.isOwnerCurrent(workspaceAdoption.owner) else { return true }
+            guard case let .ready(host) = workspaceAdoption.result, host == hostID,
+                  sessionIndexStore.isOwnerCurrent(workspaceAdoption.owner)
+            else { return true }
         }
         // A refused destination preparation leaves the last owner intact, not authorized to
         // serve the newly selected workspace through the old presenter.
-        guard let activation = runtimeHost.workspaceActivation else {
+        guard let activation = ui.statusPills.cachedWorkspaceActivation(forHost: hostID),
+              activation.hasActivation
+        else {
             return canonicalWorkspaceHostPreparation != nil && activeWorkspaceIDForSessionIndexOwnership != nil
         }
-        return activation.key.owner.workspaceID != activeWorkspaceIDForSessionIndexOwnership
+        return activation.workspaceID != activeWorkspaceIDForSessionIndexOwnership
     }
 
     func beginDestructiveWorkspaceAdoption(_ owner: SessionIndexOwner) {
+        let host = runtimeHost
+        let hostID = ObjectIdentifier(host)
+        let hasWorkspaceActivation = ui.statusPills.cachedWorkspaceActivation(forHost: hostID)?.hasActivation == true
         if workspaceAdoption?.owner != owner {
             workspaceAdoption?.refuse()
             // Legacy teardown can join a tool/provider that is itself asking for readiness.
             // Independent hosts aren't drained by presentation adoption.
-            let needsLegacyDrain = runtimeHost.workspaceActivation == nil && sessions.values.contains { session in
-                session.runState.isActive || session.oracleBackgroundOwner != nil
-            }
+            let needsLegacyDrain = !hasWorkspaceActivation
+                && w25DirectoryEntriesByTabIDForCurrentScope().values.contains { $0.runState.isActive }
             workspaceAdoptionState.current = WorkspaceAdoption(owner: owner, canJoin: !needsLegacyDrain)
         }
         workspaceAdoptionState.destructiveOwner = owner
         // Activation changes fence the presenter, not the independent owner's commands.
-        if runtimeHost.workspaceActivation == nil {
-            workspaceAdoptionState.fencedLegacyScope = runtimeSessionStore
-            runtimeSessionStore.setWorkspaceAdoptionPending(true)
+        if !hasWorkspaceActivation {
+            workspaceAdoptionState.fencedLegacyHost = host
+            ui.statusPills.setHostAwaitingAdoption(true, forHost: hostID)
+            Task { await host.w25SetWorkspaceAdoptionPending(true) }
         }
     }
 
     func finishDestructiveWorkspaceAdoption(_ owner: SessionIndexOwner) {
         guard workspaceAdoptionState.destructiveOwner == owner else { return }
         workspaceAdoptionState.destructiveOwner = nil
-        let fencedScope = workspaceAdoptionState.fencedLegacyScope
-        workspaceAdoptionState.fencedLegacyScope = nil
-        fencedScope?.setWorkspaceAdoptionPending(false)
+        let fencedHost = workspaceAdoptionState.fencedLegacyHost
+        workspaceAdoptionState.fencedLegacyHost = nil
+        if let fencedHost {
+            ui.statusPills.setHostAwaitingAdoption(false, forHost: ObjectIdentifier(fencedHost))
+            Task { await fencedHost.w25SetWorkspaceAdoptionPending(false) }
+        }
     }
 
     func completeWorkspaceAdoption(_ owner: SessionIndexOwner) {
         guard workspaceAdoption?.owner == owner, sessionIndexStore.isOwnerCurrent(owner) else { return }
-        workspaceAdoption?.finish(.ready(ObjectIdentifier(runtimeHost)))
+        let hostID = ObjectIdentifier(runtimeHost)
+        if canonicalWorkspaceHostPreparation != nil {
+            ui.statusPills.cacheWorkspaceActivation(
+                hasActivation: true,
+                workspaceID: owner.workspaceID,
+                forHost: hostID
+            )
+        }
+        workspaceAdoption?.finish(.ready(hostID))
     }
 
     /// Join one activation, never follow the window to a successor (even A → B → A).
@@ -665,15 +675,22 @@ extension AgentModeViewModel {
         return owner
     }
 
-    func transcriptPresentationScope(for session: TabSession) -> AgentSessionPresentationScope? {
+    func transcriptPresentationScope(for facts: AgentW25TranscriptSessionFacts) -> AgentSessionPresentationScope? {
         guard let owner = currentPaneOwner else { return nil }
         return AgentSessionPresentationScope(
             owner: owner,
-            tabID: session.tabID,
-            sessionIdentity: ObjectIdentifier(session),
-            binding: session.persistentSessionBindingIdentity,
-            bindingTransitionGeneration: session.bindingTransitionGeneration
+            tabID: facts.tabID,
+            sessionIdentity: facts.sessionIdentity,
+            binding: facts.persistentSessionBindingIdentity,
+            bindingTransitionGeneration: facts.bindingTransitionGeneration
         )
+    }
+
+    func transcriptPresentationScope(for session: TabSession) -> AgentSessionPresentationScope? {
+        guard let tabID = w25TabID(for: session),
+              let facts = w25TranscriptFacts(for: tabID, session: session)
+        else { return nil }
+        return transcriptPresentationScope(for: facts)
     }
 
     func sessionIndexPresentationOwner() -> AgentTranscriptPaneTarget.Owner {
@@ -710,356 +727,97 @@ extension AgentModeViewModel {
         hydration: AgentSessionHydrationRuntime.Attempt?,
         startRevision: Int,
         attempt: AgentPersistedLoadAttempt?,
-        loadOperationID: UUID
+        loadOperationID: UUID,
+        host: AgentSessionRuntimeHost,
+        workspace: WorkspaceModel?,
+        resolvedDisplayName: String,
+        unavailableDocumentURL: URL?,
+        isOpeningFromLink: Bool
     ) async {
-        let expectedSessionID = hydrationToken?.requestedSessionID
-        #if DEBUG
-            let performStartMS = restorePerfRecorder.timestampMSIfEnabled()
-            var prepareDurationMS: Double?
-            var applyDurationMS: Double?
-            func logPerform(outcome: String, currentRevision: Int? = nil, error: Error? = nil) {
-                var fields: [String: String] = [
-                    "windowID": "\(windowID)",
-                    "tabID": restorePerfRecorder.shortID(session.tabID),
-                    "sessionID": restorePerfRecorder.shortID(expectedSessionID),
-                    "outcome": outcome,
-                    "startRevision": "\(startRevision)",
-                    "currentRevision": "\(currentRevision ?? session.sourceItemsRevision)",
-                    "prepareDuration": prepareDurationMS.map(restorePerfRecorder.formatMS) ?? "notRun",
-                    "applyDuration": applyDurationMS.map(restorePerfRecorder.formatMS) ?? "notRun",
-                    "total": performStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
-                ]
-                if let error {
-                    fields["error"] = String(describing: error)
-                }
-                restorePerfRecorder.event("agentSessionHydration.perform", fields: fields)
+        let tabID = attempt?.scope.tabID ?? w25TabID(for: session)
+        let tracksActiveLoad = ObjectIdentifier(runtimeHost) == ObjectIdentifier(host)
+        if tracksActiveLoad, let tabID {
+            ui.statusPills.setPersistedLoadActive(true, for: tabID)
+        }
+        defer {
+            if tracksActiveLoad, let tabID, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) {
+                ui.statusPills.setPersistedLoadActive(false, for: tabID)
             }
-        #endif
-        if let hydration, !hydration.ownsBinding {
-            settleEarlyExitPersistedLoadIfUnreplaced(
-                for: session,
-                hydrationToken: hydrationToken,
-                hydration: hydration,
-                attempt: attempt,
-                startRevision: startRevision,
-                loadOperationID: loadOperationID
-            )
-            return
         }
-        if suppressesAgentSessionPersistence {
-            session.hasLoadedPersistedState = true
-            settlePersistedLoadAttempt(attempt, exit: .persistenceSuppressed)
-            #if DEBUG
-                logPerform(outcome: "suppressedPersistence")
-            #endif
-            return
-        }
-        guard let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot else {
-            if expectedSessionID == nil {
-                session.hasLoadedPersistedState = true
-            } else {
-                settleEarlyExitPersistedLoadIfUnreplaced(
-                    for: session,
-                    hydrationToken: hydrationToken,
-                    hydration: hydration,
-                    attempt: attempt,
-                    startRevision: startRevision,
-                    loadOperationID: loadOperationID
-                )
-            }
-            #if DEBUG
-                logPerform(outcome: "noWorkspace")
-            #endif
-            return
-        }
-        guard let sessionID = expectedSessionID, let hydrationToken else {
-            session.hasLoadedPersistedState = true
-            #if DEBUG
-                logPerform(outcome: "noExpectedSessionID")
-            #endif
-            return
-        }
-
-        guard let hydration, hydration.ownsBinding,
-              workspace.id == hydration.writer.identity.workspaceID
-        else {
-            settleEarlyExitPersistedLoadIfUnreplaced(
-                for: session,
-                hydrationToken: hydrationToken,
-                hydration: hydration,
-                attempt: attempt,
-                startRevision: startRevision,
-                loadOperationID: loadOperationID
-            )
-            return
-        }
-        let request = AgentSessionHydrationRequest(
+        let result = await host.w25PerformPersistedSessionLoad(
+            session: session,
+            hydrationToken: hydrationToken,
+            hydration: hydration,
+            startRevision: startRevision,
+            attempt: attempt,
+            loadOperationID: loadOperationID,
+            suppressesPersistence: suppressesAgentSessionPersistence,
             workspace: workspace,
-            tabID: session.tabID,
-            sessionID: sessionID,
-            resolvedDisplayName: resolvedSessionDisplayName(for: session.tabID),
-            hasPendingQuestionUI: session.hasPendingQuestionUI,
-            isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
-            initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
+            resolvedDisplayName: resolvedDisplayName,
+            unavailableDocumentURL: unavailableDocumentURL,
+            isOpeningFromLink: isOpeningFromLink,
+            availability: agentAvailabilityContext,
+            codexDynamicModels: codexDynamicModels,
+            ownerValidatedSessionIndex: ownerValidatedSessionIndex,
+            availableWorkflows: workflowStore.allWorkflows,
+            dataService: dataService,
+            restorationStore: transcriptRestoration,
+            owner: currentPaneOwner,
+            baseRevision: activeTranscriptPresentation.revision
         )
-
-        #if DEBUG
-            let prepareStartMS = restorePerfRecorder.timestampMSIfEnabled()
-        #endif
-        let missingOrigin = workspaceManager?.qualifiedUnavailableTabDocument(for: workspace).map {
-            AgentMissingPayloadOrigin(writer: hydration.writer.identity, workspace: workspace, document: $0)
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if let snapshot = result.bindingsSnapshot {
+            ui.statusPills.cacheBindingsSnapshot(snapshot)
         }
-        let outcome = await AgentSessionHydrationRuntime.read(request, attempt: hydration, dataService: dataService)
-        #if DEBUG
-            if let prepareStartMS {
-                prepareDurationMS = restorePerfRecorder.elapsedMS(since: prepareStartMS)
-            }
-        #endif
-        guard isPersistedLoadOperationCurrent(loadOperationID, for: session, attempt: attempt) else { return }
-        // Another loader can complete this writer while the presenter is reading. A
-        // same-binding refresh retains its previous proof with the completion latch cleared.
-        if session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative, hydration.ownsBinding {
-            settlePersistedLoadAttempt(attempt, exit: .payloadApplied)
-            return
-        }
-        switch outcome {
-        case .obsolete:
-            settleEarlyExitPersistedLoadIfUnreplaced(
-                for: session,
-                hydrationToken: hydrationToken,
-                hydration: hydration,
-                attempt: attempt,
-                startRevision: startRevision,
-                loadOperationID: loadOperationID
-            )
-            return
-        case .sourceSuperseded:
-            completeSourceSupersededLoad(session, attempt: attempt, hydration: hydration)
-            #if DEBUG
-                logPerform(outcome: "revisionSuperseded", currentRevision: session.sourceItemsRevision)
-            #endif
-        case let .localProjection(error):
-            guard hydration.ownsBinding, session.sourceItemsRevision != startRevision else { return }
-            if sessions[session.tabID] === session {
-                synchronizeCancelledLocalProjection(session, attempt: attempt)
-            } else {
-                session.recordRestorationInterrupted()
-            }
-            #if DEBUG
-                let label = error == nil ? "cancelledWithSourceDrift"
-                    : (error is CancellationError || Task.isCancelled ? "cancelledDuringPrepare" : "error")
-                logPerform(outcome: label, currentRevision: session.sourceItemsRevision, error: error)
-            #endif
-        case let .cancelled(error):
-            guard hydration.isCurrent else { return }
-            if error == nil {
-                Self.logCodexDebug("[AgentModeVM][PersistedLoad] cancelled before hydrate tab=\(session.tabID)")
-            }
-            session.recordRestorationInterrupted()
-            settlePersistedLoadAttempt(attempt, exit: .cancelled)
-            #if DEBUG
-                logPerform(outcome: error == nil ? "cancelledBeforeHydrate" : "cancelledDuringPrepare", error: error)
-            #endif
-        case .missing:
-            guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .missingPayload) else { return }
-            settlePersistedLoadAttempt(
-                attempt, exit: .missingPayload,
-                missingOrigin: missingOrigin
-            )
-            #if DEBUG
-                logPerform(outcome: "noPayload")
-            #endif
-        case let .failed(error):
-            guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return }
-            settlePersistedLoadAttempt(attempt, exit: .loadFailed)
-            #if DEBUG
-                logPerform(outcome: "error", error: error)
-            #endif
-        case let .payload(payload) where tabIDsOpeningFromLink.contains(session.tabID)
-            && (payload.persistedSession.composeTabID ?? session.tabID != session.tabID
-                || payload.persistedSession.workspaceID ?? workspace.id != workspace.id):
-            // The saved chat belongs to another tab or project. Refuse it before applying any content.
-            guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return }
-            settlePersistedLoadAttempt(attempt, exit: .loadFailed)
-            #if DEBUG
-                logPerform(outcome: "linkedTabMismatch")
-            #endif
-        case let .payload(payload):
-            guard !session.hasLoadedPersistedState else {
-                Self.logCodexDebug("[AgentModeVM][PersistedLoad] skip already loaded tab=\(session.tabID)")
-                #if DEBUG
-                    logPerform(outcome: "alreadyLoaded")
-                #endif
-                return
-            }
-            let mayApply = !Task.isCancelled && sessions[session.tabID] === session
-            if !mayApply, hydration.isCurrent {
-                // Applying payload repairs requires the originating presenter. The retained
-                // writer can report interruption and keep the same binding for explicit retry.
-                session.recordRestorationInterrupted()
-                settlePersistedLoadAttempt(attempt, exit: .cancelled)
-                #if DEBUG
-                    logPerform(outcome: "interruptedBeforeApply")
-                #endif
-                return
-            }
-
-            #if DEBUG
-                let applyStartMS = restorePerfRecorder.timestampMSIfEnabled()
-            #endif
-            guard mayApply,
-                  applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration)
-            else {
-                settleEarlyExitPersistedLoadIfUnreplaced(
-                    for: session,
-                    hydrationToken: hydrationToken,
-                    hydration: hydration,
-                    attempt: attempt,
-                    startRevision: startRevision,
-                    loadOperationID: loadOperationID
+        if case let .settled(exit, missingOrigin, shouldApplyBindings) = result.outcome {
+            if let attempt {
+                ui.statusPills.cacheRestorationRecord(
+                    .init(scope: attempt.scope, phase: .settled(attempt, exit), missingOrigin: missingOrigin),
+                    for: attempt.scope.tabID
                 )
-                #if DEBUG
-                    logPerform(outcome: "staleBeforeApply")
-                #endif
-                return
             }
-            settlePersistedLoadAttempt(attempt, exit: .payloadApplied)
-            #if DEBUG
-                if let applyStartMS {
-                    applyDurationMS = restorePerfRecorder.elapsedMS(since: applyStartMS)
-                }
-                logPerform(outcome: "applied")
-            #endif
+            if shouldApplyBindings,
+               let snapshot = result.bindingsSnapshot,
+               snapshot.tabID == currentTabID,
+               sessions[snapshot.tabID] === session
+            {
+                w25ApplyBindingsSnapshot(snapshot)
+            }
+            syncTranscriptUIState()
         }
-    }
-
-    @discardableResult
-    private func applyPersistedHydration(
-        _ payload: AgentSessionHydrationPayload,
-        to session: TabSession,
-        token: AgentPersistedHydrationCommitToken,
-        hydration: AgentSessionHydrationRuntime.Attempt
-    ) -> Bool {
-        guard hydration.writer.session === session, hydration.isCurrent,
-              payload.sessionID == token.requestedSessionID,
-              persistentBindingTransitionIsCurrent(token.transition)
-        else {
-            #if DEBUG
-                perfRecorder.event(
-                    "agentSessionHydration.rejected",
-                    tabID: session.tabID,
-                    fields: [
-                        "requestedSessionID": token.requestedSessionID.uuidString,
-                        "payloadSessionID": payload.sessionID.uuidString,
-                        "reason": payload.sessionID == token.requestedSessionID ? "staleBinding" : "payloadMismatch"
-                    ]
-                )
-            #endif
-            return false
-        }
-        let selection = AgentSessionHydrationRuntime.selection(
-            for: payload, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels
-        )
-        // Install the existing app composition before entering the runtime transaction.
-        // The cold saved-target loader supplies its own configuration and remains separate.
-        _ = attachmentRuntime
-        _ = persistenceRuntime
-        return AgentSessionHydrationRuntime.commit(
-            payload, attempt: hydration, selection: selection,
-            codexPolicy: codexCoordinator.selectionPolicy(forModelRaw: selection.modelRaw, includeGlobalFallback: true),
-            indexedPlacement: ownerValidatedSessionIndex[payload.sessionID],
-            codex: codexCoordinator, claude: claudeCoordinator,
-            availableWorkflows: workflowStore.allWorkflows
-        )
     }
 
     func reconnectClaudeNativeSessionIfNeeded(_ session: TabSession) async {
-        guard session.operationAdmissionFailureMessage == nil,
-              session.selectedAgent.usesClaudeNativeRuntime,
-              session.runState.isActive,
-              session.activeRunOwnership == nil
-        else {
-            return
-        }
-
-        let currency = session.persistentBindingTransitionToken()
-        let expectedRunID = session.runID
-        let expectedProviderSessionID = session.providerSessionID
-        guard let expectedRunID,
-              let expectedProviderSessionID,
-              !expectedProviderSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            recoverOwnershiplessClaudeReconnectFailure(
-                session,
-                currency: currency,
-                expectedRunID: expectedRunID,
-                expectedProviderSessionID: expectedProviderSessionID,
-                message: "Claude reconnect failed because the prior runtime identity is unavailable."
-            )
-            return
-        }
-
-        let outcome = await claudeCoordinator.ensureClaudeNativeSession(
-            session: session,
-            intent: .reconnect(
-                runID: expectedRunID,
-                providerSessionID: expectedProviderSessionID,
-                currency: currency
-            )
-        )
-        guard case let .failed(message) = outcome else { return }
-        recoverOwnershiplessClaudeReconnectFailure(
+        let host = runtimeHost
+        let outcome = await host.w25ReconnectClaudeNativeSessionIfNeeded(
             session,
-            currency: currency,
-            expectedRunID: expectedRunID,
-            expectedProviderSessionID: expectedProviderSessionID,
-            message: message
+            baseRevision: activeTranscriptPresentation.revision,
+            restorationStore: transcriptRestoration
         )
+        guard outcome.recoveredFailure, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        if let snapshot = outcome.bindingsSnapshot {
+            w25ApplyUpdateBindingsSnapshot(snapshot, rebuildsTranscript: true)
+        }
+        requestUIRefresh(tabID: outcome.tabID, urgent: true)
     }
 
-    private func recoverOwnershiplessClaudeReconnectFailure(
-        _ session: TabSession,
-        currency: PersistentBindingTransitionToken,
-        expectedRunID: UUID?,
-        expectedProviderSessionID: String?,
-        message: String
-    ) {
-        guard session.operationAdmissionFailureMessage == nil,
-              persistentBindingTransitionIsCurrent(currency),
-              sessions[session.tabID] === session,
-              session.selectedAgent.usesClaudeNativeRuntime,
-              session.runState.isActive,
-              session.activeRunOwnership == nil,
-              session.runID == expectedRunID,
-              session.providerSessionID == expectedProviderSessionID
-        else {
-            return
-        }
-
-        if session.items.last?.kind != .error || session.items.last?.text != message {
-            session.appendItem(
-                AgentChatItem.error(
-                    message,
-                    sequenceIndex: session.nextSequenceIndex
-                )
-            )
-        }
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
-        session.waitingPrompt = nil
-        session.runState = .idle
-        session.isDirty = true
-        setAgentRunActive(session, isActive: false)
-        updateBindingsFromSession(session)
-        requestUIRefresh(tabID: session.tabID, urgent: true)
-        persistenceRuntime.scheduleSave(for: session)
-        publishMCPStateChange(for: session)
-    }
-
-    func unadmittedSession(tabID: UUID) -> TabSession {
-        let session = TabSession(tabID: tabID)
-        session.workspaceAdoptionPending = { true }
-        return session
+    private func w25ResumeQueuedEnsureSessionReady(
+        tabID: UUID,
+        id: UUID,
+        visibleWorkspaceID: UUID?,
+        reconnectActiveProviders: Bool,
+        intent: UUID?
+    ) async {
+        guard !hasPreparedForWindowClose,
+              workspaceManager?.activeWorkspaceID == visibleWorkspaceID,
+              workspaceManager?.activeAgentSessionID(forTabID: tabID) == id
+        else { return }
+        _ = await ensureSessionReady(
+            tabID: tabID,
+            reconnectActiveProviders: reconnectActiveProviders,
+            visitIntent: intent,
+            expectedWorkspaceID: visibleWorkspaceID
+        )
     }
 
     /// Ensures a session exists for the given tab ID and loads any persisted state.
@@ -1076,87 +834,97 @@ extension AgentModeViewModel {
             // A stale tab from the previous workspace must not be materialized by the new host.
             return workspaceManager?.activeWorkspace?.composeTabs.contains { $0.id == tabID } == true
         }
-        guard requestedTabIsCurrent() else { return unadmittedSession(tabID: tabID) }
+        guard requestedTabIsCurrent() else {
+            return await runtimeHost.w25MakeUnadmittedSession(tabID: tabID)
+        }
         // A failed join must not materialize a writer in the departing or successor host.
         if isAwaitingWorkspaceAdoption, await !awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: requestedWorkspaceID) {
-            return unadmittedSession(tabID: tabID)
+            return await runtimeHost.w25MakeUnadmittedSession(tabID: tabID)
         }
         let host = runtimeHost
         func activationIsCurrent() -> Bool {
             !Task.isCancelled && !isAwaitingWorkspaceAdoption && !hasPreparedForWindowClose && !hasDetachedClosingPresentation
                 && requestedTabIsCurrent() && runtimeHost === host
         }
-        guard activationIsCurrent() else { return unadmittedSession(tabID: tabID) }
+        guard activationIsCurrent() else {
+            return await host.w25MakeUnadmittedSession(tabID: tabID)
+        }
         let owners = preparedSessionRuntimes
         let visibleSessionID = workspaceManager?.activeAgentSessionID(forTabID: tabID)
         let visibleWorkspaceID = workspaceManager?.activeWorkspaceID
         // Readiness can carry an explicit visit, but a passive tool probe cannot supersede one.
         let intent = visitIntent
-        func visitIsCurrent() -> Bool {
+        func visitIsCurrent() async -> Bool {
             guard let intent else { return true }
             guard let visibleSessionID,
                   workspaceManager?.activeWorkspaceID == visibleWorkspaceID,
                   workspaceManager?.activeAgentSessionID(forTabID: tabID) == visibleSessionID
             else { return false }
-            return owners?.isRuntimeVisitIntentCurrent(visibleSessionID, intent: intent) == true
+            return await host.w25PreparedVisitIsCurrent(sessionID: visibleSessionID, intent: intent, owners: owners)
         }
-        guard visitIsCurrent() else { return session(for: tabID) }
-        let preparedVisitID = visibleSessionID.flatMap { owners?.hasPreparedRuntime($0) == true ? $0 : nil }
-        if let preparedVisitID {
-            // Only an explicit visit may take over a prepared owner and consume its queued visit.
-            guard intent != nil, owners?.claimPreparedRuntimeVisit(preparedVisitID) == true else {
-                return session(for: tabID)
+        guard await visitIsCurrent() else { return await session(for: tabID) }
+        if let visibleSessionID {
+            let visitOutcome = await host.w25PreparedVisitClaimAndRelease(
+                sessionID: visibleSessionID,
+                intent: intent,
+                requiresIntent: true,
+                owners: owners,
+                onQueueResume: { [weak self] in
+                    await self?.w25ResumeQueuedEnsureSessionReady(
+                        tabID: tabID,
+                        id: visibleSessionID,
+                        visibleWorkspaceID: visibleWorkspaceID,
+                        reconnectActiveProviders: reconnectActiveProviders,
+                        intent: intent
+                    )
+                }
+            )
+            switch visitOutcome {
+            case .noPreparedRuntime, .released:
+                break
+            case .claimRejected, .queuedForRetry:
+                return await session(for: tabID)
             }
         }
-        defer {
-            if let preparedVisitID {
-                owners?.finishPreparedRuntimeVisit(preparedVisitID)
-            }
+        guard activationIsCurrent(), await visitIsCurrent() else {
+            return await host.w25MakeUnadmittedSession(tabID: tabID)
         }
-        if let id = preparedVisitID, let owners,
-           await !(owners.releasePreparedOversightOwnerForVisit(sessionID: id, preparingReplacement: false))
-        {
-            // Keep one writer while the run settles; the user's visit is resumed by the
-            // owner's existing run-state observation, without a second click or polling timer.
-            owners.queuePreparedRuntimeVisit(id, intent: intent) { [weak self] in
-                guard let self, !self.hasPreparedForWindowClose,
-                      workspaceManager?.activeWorkspaceID == visibleWorkspaceID,
-                      workspaceManager?.activeAgentSessionID(forTabID: tabID) == id else { return }
-                _ = await ensureSessionReady(
-                    tabID: tabID, reconnectActiveProviders: reconnectActiveProviders, visitIntent: intent,
-                    expectedWorkspaceID: visibleWorkspaceID
-                )
-            }
-            return session(for: tabID)
-        }
-        guard activationIsCurrent(), visitIsCurrent() else { return unadmittedSession(tabID: tabID) }
-        let session = session(for: tabID)
+        let session = await session(for: tabID)
 
         // Load persisted session if we haven't already.
-        if !session.hasLoadedPersistedState {
+        let preLoadState = await host.w25EnsureSessionPostLoadState(
+            session: session,
+            reconnectActiveProviders: reconnectActiveProviders
+        )
+        if preLoadState.needsLoad {
             await loadSessionFromDisk(for: session)
         }
 
-        guard activationIsCurrent(), visitIsCurrent(), sessions[tabID] === session else { return unadmittedSession(tabID: tabID) }
+        guard activationIsCurrent(), await visitIsCurrent(), sessions[tabID] === session else {
+            return await host.w25MakeUnadmittedSession(tabID: tabID)
+        }
         // Apply to bindings if this is the active tab
         if tabID == currentTabID {
-            applySessionToBindings(session)
+            await applySessionToBindingsAsync(session)
         }
 
-        if reconnectActiveProviders, session.pendingHandoff.providerSwitchDelivery == nil,
-           session.operationAdmissionFailureMessage == nil,
-           sessions[tabID] === session, session.selectedAgent == .codexExec, session.runState.isActive
-        {
-            await codexCoordinator.ensureCodexNativeSession(session: session)
+        let postLoadState = await host.w25EnsureSessionPostLoadState(
+            session: session,
+            reconnectActiveProviders: reconnectActiveProviders
+        )
+        if postLoadState.shouldReconnectCodex, sessions[tabID] === session {
+            await host.w25ReconnectCodexIfNeeded(session: session)
         }
-        if activationIsCurrent(), visitIsCurrent(), reconnectActiveProviders, session.pendingHandoff.providerSwitchDelivery == nil,
-           session.operationAdmissionFailureMessage == nil,
-           sessions[tabID] === session, session.selectedAgent.usesClaudeNativeRuntime, session.runState.isActive
+        if activationIsCurrent(), await visitIsCurrent(), postLoadState.shouldReconnectClaude,
+           sessions[tabID] === session
         {
             await reconnectClaudeNativeSessionIfNeeded(session)
         }
 
-        return activationIsCurrent() && visitIsCurrent() && sessions[tabID] === session ? session : unadmittedSession(tabID: tabID)
+        guard activationIsCurrent(), await visitIsCurrent(), sessions[tabID] === session else {
+            return await host.w25MakeUnadmittedSession(tabID: tabID)
+        }
+        return session
     }
 
     /// The stash has no active writer until restoration. Prepare the transcript before
@@ -1170,6 +938,34 @@ extension AgentModeViewModel {
         }
     }
 
+    typealias PreparedVisitResume = @MainActor (UUID) async -> Void
+
+    private func w25ResumeQueuedRouteVisit(
+        tabID: UUID,
+        sessionID: UUID?,
+        workspace: WorkspaceModel,
+        expectedActivation: SessionIndexOwner?,
+        expectedVisibleID: UUID?,
+        intent: UUID?,
+        resumePreparedVisit: PreparedVisitResume?
+    ) async {
+        guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation, let intent,
+              sessionIndexStore.latestSessionIndexOwner == expectedActivation,
+              workspaceManager?.activeWorkspaceID == workspace.id,
+              workspaceManager?.activeAgentSessionID(forTabID: tabID) == expectedVisibleID
+        else { return }
+        if let resumePreparedVisit {
+            await resumePreparedVisit(intent)
+        } else {
+            _ = await activateRoutedAgentSession(
+                tabID: tabID,
+                sessionID: sessionID,
+                workspace: workspace,
+                visitIntent: intent
+            )
+        }
+    }
+
     func activateRoutedAgentSession(
         tabID: UUID,
         sessionID: UUID?,
@@ -1179,53 +975,65 @@ extension AgentModeViewModel {
         visitIntent: UUID? = nil,
         lookup: SessionLookup? = nil,
         trace: WorkspaceRevealTrace? = nil,
-        resumePreparedVisit: (@MainActor (UUID) async -> Void)? = nil
+        resumePreparedVisit: PreparedVisitResume? = nil
     ) async -> AgentRouteSessionActivationResult {
         let owners = preparedSessionRuntimes
         let qualifiesForVisit = !workspaceLink
         let visitSessionID = sessionID ?? workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
-        let intent = qualifiesForVisit ? visitIntent ?? visitSessionID.flatMap { owners?.beginRuntimeVisitIntent($0) } : nil
-        func visitIsCurrent() -> Bool {
-            guard qualifiesForVisit, let visitSessionID, let owners else { return true }
-            return owners.isRuntimeVisitIntentCurrent(visitSessionID, intent: intent)
+        let intent: UUID? = if qualifiesForVisit {
+            if let visitIntent {
+                visitIntent
+            } else if let visitSessionID {
+                await runtimeHost.w25PreparedVisitBeginIntent(sessionID: visitSessionID, owners: owners)
+            } else {
+                nil
+            }
+        } else {
+            nil
+        }
+        func visitIsCurrent() async -> Bool {
+            guard qualifiesForVisit, let visitSessionID else { return true }
+            return await runtimeHost.w25PreparedVisitIsCurrent(sessionID: visitSessionID, intent: intent, owners: owners)
         }
         if let adoption = workspaceAdoption, adoption.result == nil,
            await !awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
         {
             return .blockedByActiveDifferentSession
         }
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
-        if workspaceLink, let sessionID, owners?.hasPreparedRuntime(sessionID) == true {
-            return .blockedByActiveDifferentSession
-        }
-        let preparedVisitID = qualifiesForVisit
-            ? visitSessionID.flatMap { owners?.hasPreparedRuntime($0) == true ? $0 : nil } : nil
-        if let preparedVisitID, owners?.claimPreparedRuntimeVisit(preparedVisitID) != true {
-            return .blockedByActiveDifferentSession
-        }
-        defer {
-            if let preparedVisitID {
-                owners?.finishPreparedRuntimeVisit(preparedVisitID)
-            }
-        }
-        if let preparedVisitID, let owners,
-           await !(owners.releasePreparedOversightOwnerForVisit(sessionID: preparedVisitID, preparingReplacement: false))
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        if workspaceLink, let sessionID,
+           await runtimeHost.w25PreparedVisitHasRuntime(sessionID: sessionID, owners: owners)
         {
+            return .blockedByActiveDifferentSession
+        }
+        if qualifiesForVisit, let visitSessionID {
             let expectedVisibleID = workspaceManager?.activeAgentSessionID(forTabID: tabID)
             let expectedActivation = sessionIndexStore.latestSessionIndexOwner
-            owners.queuePreparedRuntimeVisit(preparedVisitID, intent: intent) { [weak self] in
-                guard let self, !hasPreparedForWindowClose, !hasDetachedClosingPresentation, let intent,
-                      sessionIndexStore.latestSessionIndexOwner == expectedActivation, workspaceManager?.activeWorkspaceID == workspace.id,
-                      workspaceManager?.activeAgentSessionID(forTabID: tabID) == expectedVisibleID else { return }
-                if let resumePreparedVisit {
-                    await resumePreparedVisit(intent)
-                } else {
-                    _ = await activateRoutedAgentSession(tabID: tabID, sessionID: sessionID, workspace: workspace, visitIntent: intent)
+            let visitOutcome = await runtimeHost.w25PreparedVisitClaimAndRelease(
+                sessionID: visitSessionID,
+                intent: intent,
+                requiresIntent: false,
+                owners: owners,
+                onQueueResume: { [weak self] in
+                    await self?.w25ResumeQueuedRouteVisit(
+                        tabID: tabID,
+                        sessionID: sessionID,
+                        workspace: workspace,
+                        expectedActivation: expectedActivation,
+                        expectedVisibleID: expectedVisibleID,
+                        intent: intent,
+                        resumePreparedVisit: resumePreparedVisit
+                    )
                 }
+            )
+            switch visitOutcome {
+            case .noPreparedRuntime, .released:
+                break
+            case .claimRejected, .queuedForRetry:
+                return .blockedByActiveDifferentSession
             }
-            return .blockedByActiveDifferentSession
         }
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
         if qualifiesForVisit, canonicalWorkspaceHostPreparation != nil, isAwaitingWorkspaceAdoption,
            workspaceAdoptionState.destructiveOwner == nil, queuedWorkspaceSwitchOwner == nil,
            workspaceManager?.activeWorkspaceID == workspace.id,
@@ -1234,7 +1042,7 @@ extension AgentModeViewModel {
             // The initial activation could not adopt while an exact drain owned the writer.
             // The same explicit visit may now install the new host after durable release.
             await handleWorkspaceSwitch(workspace)
-            guard visitIsCurrent(), !isAwaitingWorkspaceAdoption, !hasDetachedClosingPresentation,
+            guard await visitIsCurrent(), !isAwaitingWorkspaceAdoption, !hasDetachedClosingPresentation,
                   !hasPreparedForWindowClose, workspaceManager?.activeWorkspaceID == workspace.id
             else { return .blockedByActiveDifferentSession }
         }
@@ -1252,19 +1060,21 @@ extension AgentModeViewModel {
         if restoringStashedCarrier, canonicalWorkspaceHostPreparation != nil, let sessionID {
             /// The router restores this carrier only after the old writer settles. This first
             /// check reads the durable binding but does not install a session in the active host.
-            func stashedCarrierIsCurrent() -> Bool {
-                guard routeActivationIsCurrent(requiresActiveCarrier: false), visitIsCurrent(),
-                      owners?.hasPreparedRuntime(sessionID) != true,
-                      !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
-                      !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID),
-                      let current = workspaceManager?.activeWorkspace, current.customStoragePath == workspace.customStoragePath,
+            func stashedCarrierIsCurrent() async -> Bool {
+                guard routeActivationIsCurrent(requiresActiveCarrier: false),
+                      await visitIsCurrent(),
+                      let current = workspaceManager?.activeWorkspace,
+                      current.customStoragePath == workspace.customStoragePath,
                       !current.composeTabs.contains(where: { $0.id == tabID }),
-                      current.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab.activeAgentSessionID) == [sessionID],
-                      case .unavailable(.absent) = routeHost.scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace.id)
+                      current.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab.activeAgentSessionID) == [sessionID]
                 else { return false }
-                return true
+                return await routeHost.w25CheckStashedCarrierRuntimeEligibility(
+                    sessionID: sessionID,
+                    workspaceID: workspace.id,
+                    owners: owners
+                )
             }
-            guard stashedCarrierIsCurrent() else { return .blockedByActiveDifferentSession }
+            guard await stashedCarrierIsCurrent() else { return .blockedByActiveDifferentSession }
             let saved: AgentSession
             if let lookup {
                 let request = AgentSessionHydrationRequest(
@@ -1283,7 +1093,7 @@ extension AgentModeViewModel {
                 saved = stored
             }
             guard saved.id == sessionID else { return .sessionNotFound }
-            guard stashedCarrierIsCurrent() else { return .blockedByActiveDifferentSession }
+            guard await stashedCarrierIsCurrent() else { return .blockedByActiveDifferentSession }
             if let storedWorkspaceID = saved.workspaceID, storedWorkspaceID != workspace.id { return .sessionWorkspaceMismatch }
             if let storedTabID = saved.composeTabID, storedTabID != tabID { return .sessionTabMismatch }
             return .ready
@@ -1294,86 +1104,104 @@ extension AgentModeViewModel {
             let session = await ensureSessionReady(
                 tabID: tabID, reconnectActiveProviders: true, visitIntent: intent, expectedWorkspaceID: workspace.id
             )
-            guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
-            return sessions[tabID] === session && session.operationAdmissionFailureMessage == nil
+            guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+            return await routeHost.w25CheckSessionReadyNoID(tabID: tabID, session: session)
                 ? .ready : .sessionNotFound
         }
 
-        let currentBinding = sessions[tabID]?.activeAgentSessionID
-            ?? workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
-        func finishWorkspaceLink(_ session: TabSession) -> AgentRouteSessionActivationResult {
-            guard preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true else { return .blockedByActiveDifferentSession }
-            guard sessions[tabID] === session, session.activeAgentSessionID == sessionID,
-                  session.permitsBoundOperationAndSave else { return .sessionNotFound }
-            if tabID == currentTabID { applySessionToBindings(session) }
+        let fallbackWorkspaceSessionID = workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
+        let existingCheck = await routeHost.w25CheckRouteExistingSession(
+            tabID: tabID,
+            sessionID: sessionID,
+            workspaceLink: workspaceLink,
+            fallbackWorkspaceSessionID: fallbackWorkspaceSessionID,
+            owners: owners
+        )
+        switch existingCheck {
+        case let .finishWorkspaceLink(ready):
+            guard ready else { return .blockedByActiveDifferentSession }
+            if tabID == currentTabID, let session = sessions[tabID] {
+                applySessionToBindings(session)
+            }
             return .ready
-        }
-        if currentBinding == sessionID, workspaceLink, let session = sessions[tabID], session.hasLoadedPersistedState {
-            return finishWorkspaceLink(session)
-        }
-        if currentBinding == sessionID, !workspaceLink {
+        case .ensureExistingReady:
             let session = await ensureSessionReady(
                 tabID: tabID, reconnectActiveProviders: true, visitIntent: intent, expectedWorkspaceID: workspace.id
             )
-            guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
-            return sessions[tabID] === session && session.activeAgentSessionID == sessionID
-                && session.permitsBoundOperationAndSave ? .ready : .sessionNotFound
-        }
-
-        if let existing = sessions[tabID], existing.runState.isActive {
+            guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+            return await routeHost.w25CheckRouteBoundReady(
+                tabID: tabID,
+                session: session,
+                sessionID: sessionID,
+                owners: owners,
+                requireNoPreparedRuntime: false
+            ) ? .ready : .sessionNotFound
+        case .blockedByActiveRun:
             return .blockedByActiveDifferentSession
+        case .proceedToRebind:
+            break
         }
 
-        let session = session(for: tabID)
-        if session.isDirty, !session.composerState.recoveredQueue.isEmpty {
-            // Returned text belongs to the chat this tab is about to leave, so it has to be in that chat's file first.
-            guard case .success = await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspace.id),
-                  routeActivationIsCurrent(), visitIsCurrent(), sessions[tabID] === session
-            else { return .blockedByActiveDifferentSession }
-        }
-        let previousReadiness = session.permitsBoundOperationAndSave ? session.qualifiedRestorationReadiness : nil
-        let transitionGeneration = session.beginPersistentBindingTransition()
-        let transitionToken = session.persistentBindingTransitionToken()
-        defer {
-            session.finishPersistentBindingTransition(generation: transitionGeneration)
-            // A failed route has not replaced the visible payload. Preserve its earned readiness
-            // only while this exact transition still owns the unchanged runtime and carrier.
-            // The new endpoint remains a new incarnation; overseer activation is never restored.
-            if let previousReadiness, previousReadiness.isAuthoritative,
-               persistentBindingTransitionIsCurrent(transitionToken),
-               session.restorationReadiness == .unbound,
-               workspaceManager?.activeWorkspaceID == workspace.id,
-               workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
-               == transitionToken.binding?.sessionID
-            {
-                restoreReadinessAfterRefusedTransition(previousReadiness, for: session, expectedTransition: transitionToken)
-            }
-        }
-        let hydrationRequest = AgentSessionHydrationRequest(
-            workspace: workspace,
+        let session = await session(for: tabID)
+        let beginResult = await routeHost.w25BeginRouteBindingTransition(
+            session: session,
             tabID: tabID,
-            sessionID: sessionID,
-            resolvedDisplayName: resolvedSessionDisplayName(for: tabID),
-            hasPendingQuestionUI: session.hasPendingQuestionUI,
-            isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
-            initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
+            workspaceID: workspace.id
         )
+        guard case let .started(
+            previousReadiness,
+            transitionGeneration,
+            transitionToken,
+            membership,
+            hasPendingQuestionUI,
+            isCompressedHistoryRevealed,
+            initialPerformanceSnapshot
+        ) = beginResult.status,
+            routeActivationIsCurrent(),
+            await visitIsCurrent(),
+            sessions[tabID] === session
+        else { return .blockedByActiveDifferentSession }
 
-        let payload: AgentSessionHydrationPayload
-        #if DEBUG
-            let routePrepareStartMS = restorePerfRecorder.timestampMSIfEnabled()
-        #endif
-        do {
-            let prepared: AgentSessionHydrationPayload?
-            if let stash = lookup?.preparedStash {
-                guard workspaceManager?.activeAgentSessionID(forTabID: tabID) == sessionID else { return .sessionTabMismatch }
-                prepared = stash
-            } else {
-                trace?.mark(.hydrationStart)
-                defer { trace?.mark(.hydrationEnd) }
-                prepared = try await dataService.preparePersistedHydration(hydrationRequest)
-            }
-            guard let preparedPayload = prepared else {
+        func executeTransition() async -> AgentRouteSessionActivationResult {
+            let hydrationRequest = AgentSessionHydrationRequest(
+                workspace: workspace,
+                tabID: tabID,
+                sessionID: sessionID,
+                resolvedDisplayName: resolvedSessionDisplayName(for: tabID),
+                hasPendingQuestionUI: hasPendingQuestionUI,
+                isCompressedHistoryRevealed: isCompressedHistoryRevealed,
+                initialPerformanceSnapshot: initialPerformanceSnapshot
+            )
+
+            let payload: AgentSessionHydrationPayload
+            #if DEBUG
+                let routePrepareStartMS = restorePerfRecorder.timestampMSIfEnabled()
+            #endif
+            do {
+                let prepared: AgentSessionHydrationPayload?
+                if let stash = lookup?.preparedStash {
+                    guard workspaceManager?.activeAgentSessionID(forTabID: tabID) == sessionID else { return .sessionTabMismatch }
+                    prepared = stash
+                } else {
+                    trace?.mark(.hydrationStart)
+                    defer { trace?.mark(.hydrationEnd) }
+                    prepared = try await dataService.preparePersistedHydration(hydrationRequest)
+                }
+                guard let preparedPayload = prepared else {
+                    #if DEBUG
+                        restorePerfRecorder.event(
+                            "agentSessionHydration.routeActivationPrepare",
+                            fields: [
+                                "windowID": "\(windowID)",
+                                "tabID": restorePerfRecorder.shortID(tabID),
+                                "sessionID": restorePerfRecorder.shortID(sessionID),
+                                "outcome": "notFound",
+                                "duration": routePrepareStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
+                            ]
+                        )
+                    #endif
+                    return .sessionNotFound
+                }
                 #if DEBUG
                     restorePerfRecorder.event(
                         "agentSessionHydration.routeActivationPrepare",
@@ -1381,169 +1209,137 @@ extension AgentModeViewModel {
                             "windowID": "\(windowID)",
                             "tabID": restorePerfRecorder.shortID(tabID),
                             "sessionID": restorePerfRecorder.shortID(sessionID),
-                            "outcome": "notFound",
+                            "outcome": "payload",
                             "duration": routePrepareStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
+                        ]
+                    )
+                #endif
+                payload = preparedPayload
+            } catch {
+                #if DEBUG
+                    restorePerfRecorder.event(
+                        "agentSessionHydration.routeActivationPrepare",
+                        fields: [
+                            "windowID": "\(windowID)",
+                            "tabID": restorePerfRecorder.shortID(tabID),
+                            "sessionID": restorePerfRecorder.shortID(sessionID),
+                            "outcome": "error",
+                            "duration": routePrepareStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured",
+                            "error": String(describing: error)
                         ]
                     )
                 #endif
                 return .sessionNotFound
             }
-            #if DEBUG
-                restorePerfRecorder.event(
-                    "agentSessionHydration.routeActivationPrepare",
-                    fields: [
-                        "windowID": "\(windowID)",
-                        "tabID": restorePerfRecorder.shortID(tabID),
-                        "sessionID": restorePerfRecorder.shortID(sessionID),
-                        "outcome": "payload",
-                        "duration": routePrepareStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
-                    ]
-                )
-            #endif
-            payload = preparedPayload
-        } catch {
-            #if DEBUG
-                restorePerfRecorder.event(
-                    "agentSessionHydration.routeActivationPrepare",
-                    fields: [
-                        "windowID": "\(windowID)",
-                        "tabID": restorePerfRecorder.shortID(tabID),
-                        "sessionID": restorePerfRecorder.shortID(sessionID),
-                        "outcome": "error",
-                        "duration": routePrepareStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured",
-                        "error": String(describing: error)
-                    ]
-                )
-            #endif
-            return .sessionNotFound
-        }
 
-        guard routeActivationIsCurrent(), visitIsCurrent(), payload.sessionID == sessionID,
-              persistentBindingTransitionIsCurrent(transitionToken)
-        else {
-            return .sessionNotFound
-        }
-
-        let persistedSession = payload.persistedSession
-        if workspaceLink {
-            guard preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true else { return .blockedByActiveDifferentSession }
-            guard !Task.isCancelled, !hasPreparedForWindowClose, workspaceManager?.activeWorkspaceID == workspace.id,
-                  workspaceManager?.isSwitchingWorkspace == false else { return .sessionNotFound }
-            if currentBinding != sessionID, persistedSession.workspaceID == nil || persistedSession.composeTabID == nil {
+            guard routeActivationIsCurrent(), await visitIsCurrent(), payload.sessionID == sessionID,
+                  await routeHost.w25_persistentBindingTransitionIsCurrent(transitionToken)
+            else {
                 return .sessionNotFound
             }
-        }
-        if let persistedWorkspaceID = persistedSession.workspaceID,
-           persistedWorkspaceID != workspace.id
-        {
-            return .sessionWorkspaceMismatch
-        }
-        if let persistedTabID = persistedSession.composeTabID,
-           persistedTabID != tabID
-        {
-            return .sessionTabMismatch
-        }
 
-        do {
-            _ = try await rebindPersistentSession(
-                sessionID,
-                to: session,
-                expectedTransition: transitionToken,
-                requiresHydration: true,
+            let persistedSession = payload.persistedSession
+            if workspaceLink {
+                guard await !routeHost.w25PreparedVisitHasRuntime(sessionID: sessionID, owners: owners) else {
+                    return .blockedByActiveDifferentSession
+                }
+                guard !Task.isCancelled, !hasPreparedForWindowClose, workspaceManager?.activeWorkspaceID == workspace.id,
+                      workspaceManager?.isSwitchingWorkspace == false else { return .sessionNotFound }
+                if fallbackWorkspaceSessionID != sessionID,
+                   persistedSession.workspaceID == nil || persistedSession.composeTabID == nil
+                {
+                    return .sessionNotFound
+                }
+            }
+            if let persistedWorkspaceID = persistedSession.workspaceID,
+               persistedWorkspaceID != workspace.id
+            {
+                return .sessionWorkspaceMismatch
+            }
+            if let persistedTabID = persistedSession.composeTabID,
+               persistedTabID != tabID
+            {
+                return .sessionTabMismatch
+            }
+
+            do {
+                _ = try await rebindPersistentSession(
+                    sessionID,
+                    to: session,
+                    expectedTransition: transitionToken,
+                    requiresHydration: true,
+                    workspaceLink: workspaceLink,
+                    visitIntent: intent,
+                    bindingCommitIsCurrent: lookup?.isCurrent
+                )
+            } catch PersistentBindingMutationError.blockedByOwnership {
+                return .blockedByActiveDifferentSession
+            } catch {
+                return .sessionNotFound
+            }
+
+            guard routeActivationIsCurrent(), await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+            ui.transcript.clearDisclosureChoices(for: tabID)
+            let commitResult = await routeHost.w25CompleteRouteActivationHydration(
+                session: session,
+                payload: payload,
+                tabID: tabID,
+                sessionID: sessionID,
                 workspaceLink: workspaceLink,
-                visitIntent: intent,
-                bindingCommitIsCurrent: lookup?.isCurrent
+                transitionGeneration: transitionGeneration,
+                transitionToken: transitionToken,
+                availability: agentAvailabilityContext,
+                codexDynamicModels: codexDynamicModels,
+                indexedPlacement: ownerValidatedSessionIndex[payload.sessionID],
+                availableWorkflows: workflowStore.allWorkflows,
+                owner: currentPaneOwner,
+                restorationStore: transcriptRestoration,
+                owners: owners,
+                baseRevision: activeTranscriptPresentation.revision
             )
-        } catch PersistentBindingMutationError.blockedByOwnership {
-            return .blockedByActiveDifferentSession
-        } catch {
-            return .sessionNotFound
+            if let snapshot = commitResult.bindingsSnapshot {
+                ui.statusPills.cacheBindingsSnapshot(snapshot)
+            }
+            switch commitResult.status {
+            case .blockedByPreparedRuntime:
+                return .blockedByActiveDifferentSession
+            case .failed:
+                return .sessionNotFound
+            case let .committed(routeAttempt, finishWorkspaceLinkReady):
+                ui.statusPills.cacheRestorationRecord(
+                    .init(scope: routeAttempt.scope, phase: .settled(routeAttempt, .payloadApplied)),
+                    for: tabID
+                )
+                syncTranscriptUIState()
+                if workspaceLink {
+                    guard finishWorkspaceLinkReady else { return .sessionNotFound }
+                    if tabID == currentTabID, let snapshot = commitResult.bindingsSnapshot {
+                        w25ApplyBindingsSnapshot(snapshot)
+                    }
+                    return .ready
+                }
+                let hydrated = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true, visitIntent: intent)
+                guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+                return await routeHost.w25CheckRouteBoundReady(
+                    tabID: tabID,
+                    session: hydrated,
+                    sessionID: sessionID,
+                    owners: owners,
+                    requireNoPreparedRuntime: false
+                ) ? .ready : .sessionNotFound
+            }
         }
 
-        guard routeActivationIsCurrent(), visitIsCurrent() else { return .blockedByActiveDifferentSession }
-        if workspaceLink, preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
-            return .blockedByActiveDifferentSession
-        }
-        // An unchanged binding skips the rebind commit. Finish this route's preparation
-        // before publishing hydration readiness, including explicit tab links.
-        if workspaceLink, session.bindingTransitionInProgress {
-            guard persistentBindingTransitionIsCurrent(transitionToken),
-                  session.activeAgentSessionID == sessionID else { return .sessionNotFound }
-            session.finishPersistentBindingTransition(generation: transitionGeneration)
-        }
-        prepareSessionForRouteActivation(session)
-        guard let binding = session.persistentSessionBindingIdentity else {
-            return .sessionNotFound
-        }
-        let hydrationToken = AgentPersistedHydrationCommitToken(
-            transition: session.persistentBindingTransitionToken(),
-            requestedSessionID: binding.sessionID
+        let activationResult = await executeTransition()
+        await routeHost.w25FinishRouteBindingTransition(
+            session: session,
+            generation: transitionGeneration,
+            previousReadiness: previousReadiness,
+            transitionToken: transitionToken,
+            membership: membership,
+            workspaceMatches: workspaceManager?.activeWorkspaceID == workspace.id,
+            carrierSessionID: workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
         )
-        guard let hydration = AgentSessionHydrationRuntime.Attempt.capture(
-            session, in: runtimeSessionStore, transition: hydrationToken.transition
-        ) else { return .sessionNotFound }
-        let routeAttempt = admitSavedLoadAttempt(
-            for: session,
-            commitToken: hydrationToken,
-            sourceItemsRevision: session.sourceItemsRevision
-        )
-        guard applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration) else {
-            return .sessionNotFound
-        }
-        settlePersistedLoadAttempt(routeAttempt, exit: .payloadApplied)
-        if workspaceLink { return finishWorkspaceLink(session) }
-        let hydrated = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true, visitIntent: intent)
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
-        return sessions[tabID] === hydrated && hydrated.activeAgentSessionID == sessionID
-            && hydrated.permitsBoundOperationAndSave ? .ready : .sessionNotFound
-    }
-
-    private func prepareSessionForRouteActivation(_ session: TabSession) {
-        cancelPersistedLoad(for: session)
-        session.hasLoadedPersistedState = false
-        session.parentSessionID = nil
-        session.createdByOverseerSessionID = nil
-        session.ownedSubagentOf = nil
-        session.organizationalParentID = nil
-        session.delegationScopeID = nil
-        ui.transcript.clearDisclosureChoices(for: session.tabID)
-        session.setItemsSilently([], reason: .routeActivation)
-        session.clearDerivedTranscriptCaches()
-        session.hasSentFirstMessage = false
-        session.nextSequenceIndex = 0
-        session.runState = .idle
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
-        session.activeAgentRunStartedAt = nil
-        session.deferredActiveAgentRunTimerRollback = nil
-        session.originWorkflowID = nil
-        session.originWorkflowDisplayName = nil
-        session.lastRunStartedAt = nil
-        session.waitingPrompt = nil
-        session.pendingAskUser = nil
-        session.pendingUserInputRequest = nil
-        session.clearPendingApprovals()
-        if session.hasActiveCodexHookGateOperation {
-            session.resetCodexHookGateBinding()
-        }
-        session.pendingPermissionsRequest = nil
-        session.pendingMCPElicitationRequest = nil
-        session.pendingApplyEditsReview = nil
-        interactionRuntime.cancelPendingWorktreeMergeReview(for: session, reason: "Session reset")
-        session.queuedUserInputRequests.removeAll()
-        session.queuedMCPElicitationRequests.removeAll()
-        session.pendingInstructions.removeAll()
-        if session.composerState.recoveredQueue.isEmpty {
-            session.pendingFileAttachments.removeAll()
-            session.pendingTaggedFileAttachments.removeAll()
-        }
-        session.pendingTurnRuntimeAnchors.removeAll()
-        session.agentMessageRuntimeFootersByItemID.removeAll()
-        session.providerSessionID = nil
-        session.providerCleanupHandle = nil
-        session.providerTokenUsageByTurn.removeAll()
-        session.automationTurnAudit.removeAll()
-        session.lastUserMessageAt = nil
-        session.isDirty = false
+        return activationResult
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Restart recovery contains only local input, never expanded provider instructions.
@@ -140,7 +141,7 @@ package struct AgentQueuedComposerTurn: Equatable {
     package let workflow: AgentWorkflowDefinition?
     package let workflowGeneration: UInt64
 
-    @MainActor
+    @AgentSessionActor
     package func restorationText(for session: AgentTabSession, draft: String) -> String {
         let canRestore = session.selectedWorkflow == nil && session.userWorkflowSelectionMutationGeneration == workflowGeneration
         return AgentQueuedDraft(text: draft, tags: tags, workflow: workflow).reviewText(selecting: canRestore ? workflow?.id : nil)
@@ -249,7 +250,7 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
     }
 }
 
-@MainActor
+@AgentSessionActor
 package extension AgentRunPendingInstruction {
     var localACPSegments: [AgentTabSession.ACPSteeringInstruction] {
         acpManagedContext?.segments.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false } ?? []

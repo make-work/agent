@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
 /// Kept explicitly separate from authoritative run/persistence/oversight state so `draftText`
 /// keystrokes never emit session-level change signals; attachment setters signal explicitly.
-@MainActor
+@AgentSessionActor
 package struct AgentTabSessionComposerState {
     package var hasDraft: Bool {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
@@ -95,7 +96,7 @@ package struct AgentTabSessionComposerState {
     package var composerSubmissionToken = UUID()
 }
 
-@MainActor
+@AgentSessionActor
 package extension AgentTabSession {
     /// Draft text for input field.
     var draftText: String {

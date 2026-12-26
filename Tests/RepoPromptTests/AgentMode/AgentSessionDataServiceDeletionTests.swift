@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -158,7 +159,7 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRefusedDeletionAdmissionDoesNotInstallTombstone() async throws {
         let sessionID = UUID()
         do {
@@ -437,7 +438,7 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testPendingDeletionDoesNotDiscardAnAlreadyAdmittedSaveBeforeItsCommitFence() async throws {
         for authorityHolds in [false, true] {
             let registry = AgentSessionDeletionRegistry.shared
@@ -445,7 +446,7 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
             let fixture = try makeFixture()
             addTeardownBlock {
                 await fixture.service.test_setBeforeSessionWriteHook(nil)
-                await MainActor.run { registry.test_reset() }
+                await AgentSessionActor.run { registry.test_reset() }
                 try? FileManager.default.removeItem(at: fixture.storageURL)
             }
             var session = AgentSession(
@@ -523,14 +524,14 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testOverlappingDeletionRefusalCannotReleasePendingOrCommittedSaveFence() async throws {
         for refusalFinishesFirst in [false, true] {
             let registry = AgentSessionDeletionRegistry.shared
             registry.test_reset()
             let fixture = try makeFixture()
             addTeardownBlock {
-                await MainActor.run { registry.test_reset() }
+                await AgentSessionActor.run { registry.test_reset() }
                 try? FileManager.default.removeItem(at: fixture.storageURL)
             }
             let session = AgentSession(id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID)
@@ -596,7 +597,7 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testLateSaveCannotUnlinkAReplacementAfterDeletion() async throws {
         let registry = AgentSessionDeletionRegistry.shared
         registry.test_reset()
@@ -657,14 +658,14 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: image), before)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testCommittedDeletionRejectsSaveReturningFromItsWrite() async throws {
         let registry = AgentSessionDeletionRegistry.shared
         registry.test_reset()
         let fixture = try makeFixture()
         addTeardownBlock {
             await fixture.service.test_setAfterSessionWriteHook(nil)
-            await MainActor.run { registry.test_reset() }
+            await AgentSessionActor.run { registry.test_reset() }
             try? FileManager.default.removeItem(at: fixture.storageURL)
         }
         var session = AgentSession(id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID)
@@ -1206,7 +1207,7 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         return imageURL
     }
 
-    @MainActor
+    @AgentSessionActor
     func testTerminationRefusesDeletionWithoutDiscardingSaveBeforeAdmission() async throws {
         let registry = AgentSessionDeletionRegistry.shared
         registry.test_reset()
@@ -1214,7 +1215,7 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         addTeardownBlock {
             await fixture.service.test_setBeforeSessionWriteHook(nil)
             await fixture.service.test_setBeforeDeletionAdmissionHook(nil)
-            await MainActor.run { registry.test_reset() }
+            await AgentSessionActor.run { registry.test_reset() }
             try? FileManager.default.removeItem(at: fixture.storageURL)
         }
         let sessionURL = fixture.agentSessionsFolder.appendingPathComponent(agentSessionFilename(for: fixture.sessionID))
@@ -1761,7 +1762,7 @@ final class MinibrainImportedConversationAuthorityTests: XCTestCase {
         )
         var granted = Set<String>()
         for operation in [DomainAgentSessionTargetOperation.runSteer, .runCancel, .runRespond, .manageResume, .manageStop, .manageGetLog] {
-            if (try? AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: provenance, reference: "x")) != nil {
+            if (try? await AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: provenance, reference: "x")) != nil {
                 granted.insert(operation.rawValue)
             }
         }

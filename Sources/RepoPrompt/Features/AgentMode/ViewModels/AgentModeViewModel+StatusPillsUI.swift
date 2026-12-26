@@ -3,9 +3,76 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
-    /// Single read-only value adapter for status-pill projections; ready for `AgentSessionDirectory`.
+    private func overlayLiveMirror(
+        _ base: AgentStatusPillsSessionSnapshot,
+        mirror: AgentTabSession.LiveProjectionMirror
+    ) -> AgentStatusPillsSessionSnapshot {
+        AgentStatusPillsSessionSnapshot(
+            tabID: base.tabID,
+            sessionIdentity: base.sessionIdentity,
+            activeAgentSessionID: mirror.activeAgentSessionID,
+            activeRunID: base.activeRunID,
+            persistentSessionBindingIdentity: mirror.persistentBinding,
+            selectedWorkflow: base.selectedWorkflow,
+            selectedAgent: mirror.selectedAgent,
+            runState: mirror.runState,
+            autoEditEnabled: base.autoEditEnabled,
+            hasLoadedPersistedState: mirror.hasLoadedPersistedState,
+            operationAdmissionFailureMessage: mirror.operationAdmissionFailureMessage,
+            codexContextWindowSelection: base.codexContextWindowSelection,
+            permitsBoundOperationAndSave: mirror.permitsBoundOperationAndSave,
+            periodicIdleWakeEnabled: mirror.periodicIdleWakeEnabled,
+            periodicIdleWakeRequiresOversight: mirror.periodicIdleWakeEnabled && !mirror.periodicIdleWakeAllowsStandalone,
+            periodicIdleWakeIntervalSeconds: mirror.periodicIdleWakeIntervalSeconds,
+            isPreparingInitialWorktree: mirror.isPreparingInitialWorktree,
+            pendingInitialStartLocation: mirror.pendingInitialStartLocation,
+            executionLocationFailure: mirror.executionLocationFailure,
+            defersProviderLockUntilSend: mirror.defersProviderLockUntilSend,
+            hasPendingHandoffPayload: mirror.hasPendingHandoffPayload,
+            hasSentFirstMessage: mirror.hasSentFirstMessage,
+            hasWorktreeBindings: !mirror.worktreeBindings.isEmpty,
+            isChangingExecutionLocation: mirror.isChangingExecutionLocation,
+            isMCPControlledOrOriginated: mirror.isMCPOriginated || mirror.isMCPControlled,
+            parentSessionID: mirror.parentSessionID,
+            hasEmptyIdleExecutionLocation: mirror.hasEmptyIdleExecutionLocation
+        )
+    }
+
+    /// Single read-only value adapter for status-pill projections backed by cached snapshots and `AgentSessionDirectory`.
     func statusPillsSessionSnapshot(for tabID: UUID?) -> AgentStatusPillsSessionSnapshot? {
-        tabID.flatMap { sessions[$0] }.map(AgentStatusPillsUIStore.sessionSnapshot(for:))
+        guard let tabID else { return nil }
+        let liveSession = sessions[tabID] ?? runtimeHost.w25_liveSession(for: tabID)
+        let mirror = liveSession?.liveProjectionMirror()
+        if let cached = ui.statusPills.cachedSessionSnapshot(for: tabID) {
+            return mirror.map { overlayLiveMirror(cached, mirror: $0) } ?? cached
+        }
+        guard let session = liveSession else { return nil }
+        if let entry = w25DirectoryEntry(forTabID: tabID, flush: true) {
+            let base = AgentStatusPillsSessionSnapshot(directoryEntry: entry, sessionIdentity: ObjectIdentifier(session))
+            return mirror.map { overlayLiveMirror(base, mirror: $0) } ?? base
+        }
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let snapshot = await host.w25StatusPillsSessionSnapshot(tabID: tabID),
+                  let self,
+                  ObjectIdentifier(runtimeHost) == ObjectIdentifier(host)
+            else { return }
+            let previous = ui.statusPills.cachedSessionSnapshot(for: tabID)
+            ui.statusPills.cacheSessionSnapshot(snapshot, for: tabID)
+            if previous != snapshot, currentTabID == tabID, !isActiveUISyncSuppressed {
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+        }
+        let fallback = AgentStatusPillsSessionSnapshot(
+            tabID: tabID,
+            sessionIdentity: ObjectIdentifier(session),
+            activeAgentSessionID: workspaceManager?.activeAgentSessionID(forTabID: tabID),
+            selectedWorkflow: tabID == currentTabID ? selectedWorkflow : nil,
+            selectedAgent: tabID == currentTabID ? selectedAgent : .claudeCode,
+            runState: tabID == currentTabID ? runState : .idle,
+            autoEditEnabled: tabID == currentTabID ? autoEditEnabled : false
+        )
+        return mirror.map { overlayLiveMirror(fallback, mirror: $0) } ?? fallback
     }
 
     func makeStatusPillsSnapshot(subject: AgentComposerSubject = .currentTab) -> AgentStatusPillsSnapshot {
@@ -37,19 +104,29 @@ extension AgentModeViewModel {
 
     func setCodexContextWindow(_ selection: CodexContextWindowPreferences.Selection?, for target: AgentCodexWindowProps) {
         // A menu can outlive a tab switch or the start of a turn.
-        guard let session = activeSession, !runtimeSessionStore.isRetiring else { return }
-        guard AgentCodexWindowProps(session) == target else {
+        guard let tabID = currentTabID, sessions[tabID] != nil else { return }
+        if let currentSnapshot = statusPillsSessionSnapshot(for: tabID),
+           AgentCodexWindowProps(snapshot: currentSnapshot) != target
+        {
             ui.statusPills.update(makeStatusPillsSnapshot())
             return
         }
-        guard !target.isBusy, !session.terminalCommitInProgress, !session.isComposerSubmissionInFlight,
-              !codexCoordinator.hasCodexStartupClaim(for: session),
-              session.codexContextWindowSelectionRaw != selection?.rawValue else { return }
-        session.codexContextWindowSelection = selection
-        codexCoordinator.retireIdleControllerForWindowChange(session)
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: session)
-        ui.statusPills.update(makeStatusPillsSnapshot())
+        guard !target.isBusy else { return }
+        let host = runtimeHost
+        Task { [weak self] in
+            let (_, updatedSnapshot) = await host.w25SetCodexContextWindow(
+                selection,
+                for: target,
+                activeTabID: tabID
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            if let updatedSnapshot {
+                ui.statusPills.cacheSessionSnapshot(updatedSnapshot, for: tabID)
+            }
+            if currentTabID == tabID {
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+        }
     }
 
     private func keepAlivePillProps(
@@ -58,10 +135,13 @@ extension AgentModeViewModel {
     ) -> AgentKeepAlivePillProps? {
         // The monitor already resolved the exact endpoint for this snapshot. Read local readiness
         // and preferences only; the checkbox and picker re-admit the writer on mutation.
-        guard let snapshot, let endpoint, snapshot.permitsBoundOperationAndSave,
-              !runtimeSessionStore.isRetiring,
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: endpoint.sessionID)
-        else { return nil }
+        guard let snapshot, let endpoint, snapshot.permitsBoundOperationAndSave else { return nil }
+        _ = sessionDirectory.flushPendingBatch()
+        if let entry = sessionDirectory.uniqueEntry(forSessionID: endpoint.sessionID, workspaceID: endpoint.workspaceID) {
+            guard !entry.isRetiring, entry.isUniqueLiveWriter else { return nil }
+        } else if let localEntry = w25DirectoryEntry(forTabID: snapshot.tabID) {
+            guard !localEntry.isRetiring else { return nil }
+        }
         return .init(
             endpoint: endpoint,
             enabled: snapshot.periodicIdleWakeEnabled,
@@ -165,7 +245,7 @@ extension AgentModeViewModel {
     func isEligibleForInitialStartLocation(tabID: UUID, session: TabSession?) -> Bool {
         isEligibleForInitialStartLocation(
             tabID: tabID,
-            snapshot: session.map(AgentStatusPillsUIStore.sessionSnapshot(for:))
+            snapshot: session == nil ? nil : statusPillsSessionSnapshot(for: tabID)
         )
     }
 
@@ -199,19 +279,38 @@ extension AgentModeViewModel {
 
     func selectInitialStartLocation(_ selection: InitialStartLocation, for tabID: UUID) {
         guard tabID == currentTabID,
-              isEligibleForInitialStartLocation(tabID: tabID, session: sessions[tabID])
+              isEligibleForInitialStartLocation(tabID: tabID, snapshot: statusPillsSessionSnapshot(for: tabID))
         else {
             return
         }
-        let session = session(for: tabID)
-        guard !session.isPreparingInitialWorktree,
-              session.pendingInitialStartLocation != selection
-        else {
-            return
+        if let snapshot = statusPillsSessionSnapshot(for: tabID) {
+            guard !snapshot.isPreparingInitialWorktree,
+                  snapshot.pendingInitialStartLocation != selection
+            else {
+                return
+            }
         }
-        session.pendingInitialStartLocation = selection
-        syncComposerUIState(tabID: tabID)
-        ui.statusPills.update(makeStatusPillsSnapshot())
+        let host = runtimeHost
+        let previousTask = w25_pendingInitialStartLocationTasks[tabID]
+        let task = Task { [weak self] in
+            await previousTask?.value
+            _ = await self?.session(for: tabID)
+            let (changed, updatedSnapshot) = await host.w25SelectInitialStartLocation(selection, tabID: tabID)
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            if let updatedSnapshot {
+                ui.statusPills.cacheSessionSnapshot(updatedSnapshot, for: tabID)
+            }
+            if changed {
+                syncComposerUIState(tabID: tabID)
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+        }
+        w25_pendingInitialStartLocationTasks[tabID] = task
+    }
+
+    func w25_awaitPendingInitialStartLocation(for tabID: UUID?) async {
+        guard let tabID, let task = w25_pendingInitialStartLocationTasks[tabID] else { return }
+        await task.value
     }
 
     func setInterviewFirst(_ enabled: Bool) {

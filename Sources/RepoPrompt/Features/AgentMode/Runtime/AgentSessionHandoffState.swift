@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -27,7 +28,7 @@ struct AgentProviderSwitchSendPreparation {
     var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
     var pendingOverseerMessageBytes: Int = 0
 
-    @MainActor
+    @AgentSessionActor
     func validateInputSources() async -> Bool {
         guard command.isCurrent, inputSources.allSatisfy({ $0.isCurrent() }) else { return false }
         for source in inputSources {
@@ -36,7 +37,7 @@ struct AgentProviderSwitchSendPreparation {
         return true
     }
 
-    @MainActor
+    @AgentSessionActor
     func accepting(_ itemID: UUID, session: AgentTabSession) -> Self {
         var copy = self
         copy.acceptedInputID = itemID
@@ -49,7 +50,7 @@ struct AgentProviderSwitchSendPreparation {
         return copy
     }
 
-    @MainActor
+    @AgentSessionActor
     var physicalDispatch: AgentProviderSwitchPhysicalDispatch {
         .init(
             dispatchID: nil,
@@ -66,7 +67,7 @@ struct AgentProviderSwitchSendPreparation {
 }
 
 extension AgentProviderSwitchAdmissionEvidence {
-    @MainActor
+    @AgentSessionActor
     init(_ preparation: AgentProviderSwitchSendPreparation) {
         self.init(
             writerIdentity: preparation.command.writer.identity,

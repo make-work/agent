@@ -7,7 +7,7 @@ import RepoPromptDomainRuntime
 ///
 /// Keeps provider execution coordination decoupled from `AgentTabSession`, `AgentModeViewModel`,
 /// and AppKit/SwiftUI presentation state.
-@MainActor
+@AgentSessionActor
 package protocol ClaudeCoordinatorSession: AnyObject {
     var tabID: UUID { get }
     var runID: UUID? { get }
@@ -60,7 +60,7 @@ package enum ClaudeNativeSessionIntent: Equatable {
         return false
     }
 
-    @MainActor
+    @AgentSessionActor
     package func isCurrent(for session: any ClaudeCoordinatorSession) -> Bool {
         switch self {
         case let .runAttempt(ownership, runID):
@@ -78,7 +78,7 @@ package enum ClaudeNativeSessionIntent: Equatable {
 }
 
 /// Runtime-owned per-tab Claude controller lifecycle, epoch, and resume-transfer state machine.
-@MainActor
+@AgentSessionActor
 package final class ClaudeControllerLifecycleState {
     package var controllerLaunchSettingsByTabID: [UUID: ClaudeControllerLaunchSettings] = [:]
     private var controllerRetirementGenerationByTabID: [UUID: UUID] = [:]
@@ -91,7 +91,7 @@ package final class ClaudeControllerLifecycleState {
     /// teardown-completed cancellation can still join them after the listener was detached.
     private var withdrawnProviderRetirementsByTabID: [UUID: [Task<NativeAgentRuntimeSessionRef, Never>]] = [:]
 
-    package init() {}
+    package nonisolated init() {}
 
     package func sessionOwnsClaudeController(
         _ controller: any NativeAgentRuntimeControlling,
@@ -197,10 +197,10 @@ package final class ClaudeControllerLifecycleState {
         for tabID: UUID,
         contextEpoch: UUID?,
         captureProviderSessionID: Bool = true,
-        operation: @escaping @MainActor () async -> NativeAgentRuntimeSessionRef
+        operation: @escaping @AgentSessionActor () async -> NativeAgentRuntimeSessionRef
     ) -> Task<NativeAgentRuntimeSessionRef, Never> {
         guard pendingResumeTransferTasksByTabID[tabID] == nil else {
-            let task = Task { @MainActor in
+            let task = Task { @AgentSessionActor in
                 await operation()
             }
             retiredResumeTransferTasksByTabID[tabID, default: []].append(task)
@@ -209,7 +209,7 @@ package final class ClaudeControllerLifecycleState {
         let generation = UUID()
         pendingResumeTransferGenerationByTabID[tabID] = generation
         pendingResumeTransferEpochByTabID[tabID] = captureProviderSessionID ? contextEpoch : nil
-        let task = Task { @MainActor in
+        let task = Task { @AgentSessionActor in
             await operation()
         }
         pendingResumeTransferTasksByTabID[tabID] = task
@@ -267,7 +267,7 @@ package final class ClaudeControllerLifecycleState {
         tabID: UUID
     ) {
         withdrawnProviderRetirementsByTabID[tabID, default: []].append(retirement)
-        Task { @MainActor [weak self] in
+        Task { @AgentSessionActor [weak self] in
             _ = await retirement.value
             guard let self else { return }
             withdrawnProviderRetirementsByTabID[tabID]?.removeAll { $0 == retirement }

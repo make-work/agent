@@ -56,13 +56,11 @@ extension ServerNetworkManager {
               runPolicyStateByRunID[receipt.runID]?.expectedAgentPIDsByClient[Self.clientStorageKey(client)] != nil,
               let route = await authoritativeRunCatalogRouteToken(for: receipt.runID),
               let owner = receipt.routeOwner,
-              let binding = await MainActor.run(body: { () -> DeferredTransport.Binding? in
-                  let endpoint = route.observerEndpoint
-                  guard owner.registeredModelObserverEndpoint(
-                      registration: receipt, connectionID: route.connectionID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID
-                  ) == endpoint else { return nil }
-                  return DeferredTransport.Binding(owner.runRouteBindings.tabContextByConnectionID[route.connectionID])
-              }) else { return nil }
+              let binding = await owner.captureDeferredTransportBinding(
+                  registration: receipt,
+                  connectionID: route.connectionID,
+                  expectedEndpoint: route.observerEndpoint
+              ) else { return nil }
         #if DEBUG
             await owner.test_beforeDeferredTransportPublication?(receipt)
         #endif

@@ -57,6 +57,34 @@ struct AgentSidebarLiveSessionSnapshot: Equatable {
         self.isUnsentForegroundDraft = isUnsentForegroundDraft
     }
 
+    init(directoryEntry entry: AgentSessionDirectory.Entry) {
+        let mergeSummaries = entry.worktreeMergeSummaries
+        let primaryMerge = mergeSummaries
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .first {
+                $0.status == .conflicted
+                    || $0.status == .awaitingCommit
+                    || $0.status == .awaitingApproval
+            }
+        self.init(
+            tabID: entry.tabID,
+            activeAgentSessionID: entry.sessionID,
+            hasLoadedPersistedState: entry.hasLoadedPersistedState,
+            parentSessionID: entry.parentSessionID,
+            createdByOverseerSessionID: entry.createdByOverseerSessionID,
+            hasItems: !entry.itemsIsEmpty,
+            hasTranscriptTurns: !entry.transcriptTurnsIsEmpty,
+            runState: entry.runState,
+            lastActivityAt: entry.lastActivityAt,
+            lastUserMessageAt: entry.lastUserMessageAt,
+            lastUserInteractionDate: nil,
+            worktreeBindingSummaries: entry.worktreeBindingSummaries,
+            hasWorktreeMergeOperations: !mergeSummaries.isEmpty,
+            worktreeMergeAttention: primaryMerge.map(AgentWorktreeMergeAttention.init(summary:)),
+            isUnsentForegroundDraft: entry.isUnsentForegroundDraft
+        )
+    }
+
     var effectiveLastUserMessageAt: Date? {
         [lastUserMessageAt, lastUserInteractionDate].compactMap(\.self).max()
     }
@@ -67,28 +95,6 @@ struct AgentModeSidebarSessionBuilder {
     typealias SidebarSession = AgentModeViewModel.SidebarSession
     typealias TabSession = AgentModeViewModel.TabSession
     typealias LiveSessionSnapshot = AgentSidebarLiveSessionSnapshot
-
-    static func liveSessionSnapshot(for session: TabSession) -> LiveSessionSnapshot {
-        AgentSidebarLiveSessionSnapshot(
-            tabID: session.tabID,
-            activeAgentSessionID: session.activeAgentSessionID,
-            hasLoadedPersistedState: session.hasLoadedPersistedState,
-            parentSessionID: session.parentSessionID,
-            createdByOverseerSessionID: session.createdByOverseerSessionID,
-            hasItems: !session.items.isEmpty,
-            hasTranscriptTurns: !session.transcript.turns.isEmpty,
-            runState: session.runState,
-            lastActivityAt: session.lastActivityAt,
-            lastUserMessageAt: session.lastUserMessageAt,
-            lastUserInteractionDate: AgentTranscriptIO.lastUserInteractionDate(in: session.items),
-            worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
-            hasWorktreeMergeOperations: !session.worktreeMergeOperations.isEmpty,
-            worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
-                in: session.worktreeMergeOperations
-            ),
-            isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
-        )
-    }
 
     let allTabs: [ComposeTabState]
     let rowTabs: [ComposeTabState]
@@ -142,10 +148,20 @@ struct AgentModeSidebarSessionBuilder {
         mcpControlledTabIDs: Set<UUID>,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
+        var resolvedSnapshots: [UUID: LiveSessionSnapshot] = [:]
+        if !sessions.isEmpty {
+            let directory = AgentSessionRuntimeStore.shared.directory
+            _ = directory.flushPendingBatch()
+            for entry in directory.snapshot.entriesByKey.values where sessions[entry.tabID] != nil {
+                if resolvedSnapshots[entry.tabID] == nil || entry.isUniqueLiveWriter {
+                    resolvedSnapshots[entry.tabID] = LiveSessionSnapshot(directoryEntry: entry)
+                }
+            }
+        }
         self.init(
             allTabs: allTabs,
             rowTabs: rowTabs,
-            sessionSnapshots: sessions.mapValues(Self.liveSessionSnapshot(for:)),
+            sessionSnapshots: resolvedSnapshots,
             foreignWriters: foreignWriters,
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
             sessionIndex: sessionIndex,
@@ -199,7 +215,7 @@ struct AgentModeSidebarSessionBuilder {
         return result
     }
 
-    static func preferredSidebarEntry(
+    nonisolated static func preferredSidebarEntry(
         for tabID: UUID,
         tabName: String? = nil,
         sessionIndex: [UUID: AgentSessionIndexEntry]
@@ -411,7 +427,7 @@ struct AgentModeSidebarSessionBuilder {
         )
     }
 
-    static func preferredSidebarEntry(
+    nonisolated static func preferredSidebarEntry(
         for tabID: UUID,
         tabName: String?,
         entries: [AgentSessionIndexEntry]
@@ -953,7 +969,7 @@ struct AgentModeSidebarSessionBuilder {
         )
     }
 
-    private static func normalizedSessionTitle(_ raw: String?) -> String {
+    private nonisolated static func normalizedSessionTitle(_ raw: String?) -> String {
         AgentSessionRestoreSupport.normalizedSessionTitle(raw)
     }
 

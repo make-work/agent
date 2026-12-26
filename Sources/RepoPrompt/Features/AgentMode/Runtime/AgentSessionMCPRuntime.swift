@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,19 +12,19 @@ import RepoPromptWorkspaceCore
 /// Runtime-owned remote projections and publication. DomainAgentRunSessionStore and the
 /// terminal commit barrier remain the only lifecycle/terminal authorities. Presentation
 /// attachment is not required to build snapshots, wake waiters or publish a committed turn.
-@MainActor
+@AgentSessionActor
 final class AgentSessionMCPRuntime {
     /// Boxed storage preserves the runtime-sized task-local contract (#1039).
     nonisolated static let epochTransitionToken = BoxedTaskLocal<UUID?>(nil)
 
-    typealias AsyncHook = @MainActor () async -> Void
-    typealias SessionAsyncHandler = @MainActor (AgentTabSession) async -> Void
-    typealias OwnershipAdmissionValidator = @MainActor (ControlActivationOwnership) throws -> Void
+    typealias AsyncHook = @AgentSessionActor () async -> Void
+    typealias SessionAsyncHandler = @AgentSessionActor (AgentTabSession) async -> Void
+    typealias OwnershipAdmissionValidator = @AgentSessionActor (ControlActivationOwnership) throws -> Void
 
     #if DEBUG
         var test_afterEpochBegan: AsyncHook?
         var test_afterMCPControlActivation: SessionAsyncHandler?
-        var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)?
+        var test_afterMCPControlRegistration: (@AgentSessionActor (UUID) async -> Void)?
         var test_afterMCPControlSetupAwait: SessionAsyncHandler?
         var test_afterMCPControlDetached: SessionAsyncHandler?
     #endif
@@ -36,7 +37,7 @@ final class AgentSessionMCPRuntime {
         case resident
         case installed(context: AgentMCPControlContext, generation: UInt64)
 
-        @MainActor
+        @AgentSessionActor
         func matches(_ session: AgentTabSession) -> Bool {
             switch self {
             case .resident:
@@ -258,7 +259,7 @@ final class AgentSessionMCPRuntime {
     /// the exact runtime scope, not its optional presenter, until domain cleanup/drain releases it.
     /// A cancellation delivered during setup prevents publication; one delivered afterwards
     /// joins the existing run service's teardown, never a replacement session's run.
-    @MainActor
+    @AgentSessionActor
     final class ControlActivationCancellation {
         private let writer: AgentSessionRuntimeStore.Writer
         private var session: AgentTabSession {
@@ -312,7 +313,7 @@ final class AgentSessionMCPRuntime {
     /// store retains the originating writer before suspension; setup never acquires a successor.
     func registerControlActivation(
         command: AgentSessionRuntimeStore.Command, activationID: UUID,
-        revalidateAdmission: @MainActor () throws -> Void
+        revalidateAdmission: @AgentSessionActor () throws -> Void
     ) async throws -> ControlRegistration {
         let writer = command.writer
         guard writer.scope === scope, command.isCurrent, let execution = writer.scope.execution else {
@@ -496,8 +497,8 @@ final class AgentSessionMCPRuntime {
     }
 
     struct Metadata {
-        let sessionName: @MainActor (AgentTabSession, UUID) -> String?
-        let parentIsWorktreeBound: @MainActor (UUID) -> Bool?
+        let sessionName: @AgentSessionActor (AgentTabSession, UUID) -> String?
+        let parentIsWorktreeBound: @AgentSessionActor (UUID) -> Bool?
     }
 
     /// Main-only metadata facts passed in as plain values so MCP snapshot generation never needs
@@ -520,7 +521,7 @@ final class AgentSessionMCPRuntime {
     /// input until the window-free catalog host is installed; it never selects a writer.
     var outstandingProvisionalTargets: [UUID: AgentModeViewModel.MCPSessionTarget] = [:]
     var activeWorkspaceProvisionalClaims: Set<ProvisionalClaimKey> = []
-    var workspaceHasProvisionalClaim: (@MainActor (UUID, UUID) -> Bool)?
+    var workspaceHasProvisionalClaim: (@AgentSessionActor (UUID, UUID) -> Bool)?
 
     func settledSession(for writer: AgentSessionRuntimeStore.Writer) -> AgentTabSession? {
         guard writer.scope === scope, writer.isCurrent,
@@ -591,7 +592,7 @@ final class AgentSessionMCPRuntime {
     }
 
     func makeBindingObservationHooks(
-        providerResolvedDefaultModel: @escaping @MainActor (AgentTabSession, UUID, String, AgentRunOwnership) -> Void
+        providerResolvedDefaultModel: @escaping @AgentSessionActor (AgentTabSession, UUID, String, AgentRunOwnership) -> Void
     ) -> AgentModeRunService.RunBindingObservationHooks {
         .init(
             updateBindings: { [self] session in
@@ -1664,7 +1665,7 @@ final class AgentSessionMCPRuntime {
         session: AgentTabSession, expectedContext: AgentMCPControlContext,
         approvalStore: ApplyEditsApprovalStore, cleanupRegistration: Bool,
         requireInactive: Bool, publishChanges: Bool
-    ) -> (@MainActor () async -> Bool)? {
+    ) -> (@AgentSessionActor () async -> Bool)? {
         guard let scope, scope.sessions[session.tabID] === session,
               session.mcpControlContext == expectedContext,
               // Local ambiguity remains a veto. Across scopes, use structural installation

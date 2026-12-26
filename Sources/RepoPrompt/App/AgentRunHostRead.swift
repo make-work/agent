@@ -1,13 +1,15 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptSettingsCore
 
 extension AgentRunHostAdmission {
     /// One read's exact target. Epochs can advance within the captured registration, but a
     /// new registration, writer, or carrier must never inherit an in-flight read.
-    @MainActor
+    @AgentSessionActor
     struct ReadTarget {
         fileprivate let command: AgentSessionRuntimeStore.Command
         fileprivate let activation: AgentSessionHostWorkspaceActivation
@@ -70,6 +72,15 @@ extension AgentRunHostAdmission {
               let host = scope.executableHost, host.workspaceActivation === target.activation,
               target.activation.owns(scope: scope, route: host.route) else { return false }
         return target.controlIsCurrent
+    }
+
+    func beginReadWait(
+        matching sessionIDs: Set<UUID>,
+        in targets: [ReadTarget],
+        timeoutSeconds: TimeInterval,
+        operation: DomainAgentSessionTargetOperation = .runWait
+    ) -> AgentRunWaitScopeRegistration? {
+        beginReadWait(for: targets.filter { sessionIDs.contains($0.sessionID) }, timeoutSeconds: timeoutSeconds, operation: operation)
     }
 
     func beginReadWait(
@@ -178,16 +189,17 @@ extension AgentRunHostAdmission {
         var residents: [UUID: AgentRunMCPSnapshot] = [:]
         var overseers: [UUID: Value] = [:]
         if poll {
-            for target in targets where AgentModeViewModel.isMCPResidentAppOwned(target.command.writer.session) {
+            for target in targets where AgentSessionMCPRuntime.isMCPResidentAppOwned(target.command.writer.session) {
                 let (snapshot, overseer) = try await residentPoll(target)
                 residents[target.sessionID] = snapshot
                 overseers[target.sessionID] = overseer
             }
         }
         let read = readAccess(for: targets, operation: operation, residentSnapshots: residents)
-        let tools = makeHostToolService(waitTargets: targets)
+        let tools = await makeHostToolService(waitTargets: targets)
         let timeout = try poll ? 0 : AgentRunMCPToolService.resolvedWaitTimeoutSeconds(
-            args["timeout"], capturedDefaultWaitSeconds: AgentRunMCPToolService.capturedDefaultWaitTimeoutSeconds()
+            args["timeout"],
+            capturedDefaultWaitSeconds: TimeInterval(GlobalSettingsStore.sharedSessionSettings().subagentDefaultWaitSeconds)
         )
         let value: Value = if poll, usesArray {
             await tools.executeResolvedPollMany(sessionIDs: sessionIDs, read: read, overseers: overseers)
@@ -202,7 +214,7 @@ extension AgentRunHostAdmission {
                 sessionIDs: sessionIDs, read: read, metadata: invocation.metadata, timeoutSeconds: timeout
             )
         }
-        guard agent != nil else { return AgentInspectionPresence.project(value) }
+        guard agent != nil else { return await W25AppHostMainActorBridge.projectAgentInspectionPresence(value) }
         for target in expired {
             let current = try await captureExpiredRead(sessionID: target.entry.id, operation: operation)
             guard current.tab.id == target.tab.id, current.stashedTabID == target.stashedTabID,
@@ -224,7 +236,7 @@ extension AgentRunHostAdmission {
                 try authorizeExpiredRead(target, operation: operation)
             }
         }
-        return AgentInspectionPresence.project(value)
+        return await W25AppHostMainActorBridge.projectAgentInspectionPresence(value)
     }
 
     func executeControlCancellation(_ args: [String: Value]) async throws -> Value {
@@ -252,7 +264,7 @@ extension AgentRunHostAdmission {
         guard let target = targets.first, let interactions = target.command.writer.scope.installedInteractions else {
             throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
         }
-        let tools = makeHostToolService(waitTargets: targets, waitOperation: .runRespond)
+        let tools = await makeHostToolService(waitTargets: targets, waitOperation: .runRespond)
         let interactionID = try tools.requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try tools.resolveWorkflow(args: args)
         let (payload, wait) = try AgentRunMCPToolService.parseRunResponse(args: args)
@@ -344,14 +356,14 @@ extension AgentRunHostAdmission {
 
     func executeControlSteer(_ args: [String: Value]) async throws -> Value {
         let sessionID = try Self.controlSessionID(Self.requireControlSessionReference(args))
-        let tools = makeHostToolService()
+        let tools = await makeHostToolService()
         let text = try tools.resolveMessage(args["message"], name: "message")
         let workflow = try tools.resolveWorkflow(args: args)
-        let manager = WindowStatesManager.shared
+        let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
         var holdingPreparation = false
-        defer { if holdingPreparation { manager.endPreparedOversightPreparation(sessionID) } }
+        defer { if holdingPreparation { coordinator.endPreparedOversightPreparation(sessionID) } }
         func restore() async throws -> ReadTarget {
-            manager.beginPreparedOversightPreparation(sessionID)
+            coordinator.beginPreparedOversightPreparation(sessionID)
             holdingPreparation = true
             let restored = try await loadedWriter(sessionID)
             let target = try await requireSingleSteerTarget(sessionID)
@@ -407,7 +419,7 @@ extension AgentRunHostAdmission {
             on: initial.command.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none,
             sessionPolicy: session.workflowSessionPolicy
         )
-        let resident = AgentModeViewModel.isMCPResidentAppOwned(session)
+        let resident = AgentSessionMCPRuntime.isMCPResidentAppOwned(session)
         if resident {
             let shouldWait = AgentMCPToolHelpers.parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
@@ -452,7 +464,7 @@ extension AgentRunHostAdmission {
         }
         guard let qualified else { return tools.decoratedRunValue(snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID), workflow: workflow, delivery: delivery) }
         if let targetHost = qualified.command.writer.scope.executableHost {
-            manager.retainChildControl(qualified.command, host: targetHost)
+            coordinator.retainChildControl(qualified.command, host: targetHost)
         }
         let access = readAccess(for: [qualified], operation: .runSteer)
         let snapshot = await access.snapshot(sessionID)
@@ -480,7 +492,7 @@ extension AgentRunHostAdmission {
         let scope = original.command.writer.scope
         let session = original.command.writer.session
         guard !session.runState.isActive, session.mcpControlContext == nil,
-              !AgentModeViewModel.isMCPResidentAppOwned(session),
+              !AgentSessionMCPRuntime.isMCPResidentAppOwned(session),
               let targetHost = scope.executableHost, let interactions = scope.installedInteractions
         else { throw MCPError.invalidParams("The requested agent run is active but is not controlled by this MCP handle.") }
         let context = try await original.runtime.activateControlContext(
@@ -498,7 +510,7 @@ extension AgentRunHostAdmission {
             let restored = try await requireSingleSteerTarget(original.sessionID)
             guard restored.command.identity == original.command.identity, restored.registration == context.registration,
                   restored.controlActivationID == context.activationID else { throw MCPFileToolAuthorityFailure.superseded }
-            WindowStatesManager.shared.retainChildControl(restored.command, host: targetHost)
+            await AgentSessionLinksHostCoordinator.resolveSharedCoordinator().retainChildControl(restored.command, host: targetHost)
             return (restored, context)
         } catch {
             if session.mcpControlContext == context {
@@ -517,17 +529,17 @@ extension AgentRunHostAdmission {
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
         let hasLinks = await executor.agentSessionLinkHasActiveOutboundLink(endpoint)
         try await requireReadTargets([target], operation: .runPoll)
-        guard AgentModeViewModel.isMCPResidentAppOwned(session), executor.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
+        guard AgentSessionMCPRuntime.isMCPResidentAppOwned(session), executor.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
         let counts = try executor.mcpResidentLaneStateCounts(
             for: endpoint, hasOutboundLinks: hasLinks, props: target.command.writer.scope.presentation.monitorProps(for: endpoint)
         )
-        return (residentStatusSnapshot(target), AgentModeViewModel.mcpResidentOverseerValue(session: session, endpoint: endpoint, counts: counts))
+        return (residentStatusSnapshot(target), AgentMCPCanonicalSessionResolver.residentOverseerValue(session: session, endpoint: endpoint, counts: counts))
     }
 
     private func residentStatusSnapshot(_ target: ReadTarget) -> AgentRunMCPSnapshot {
         let writer = target.command.writer
-        return AgentModeViewModel.mcpResidentStatusSnapshot(
+        return AgentMCPCanonicalSessionResolver.residentStatusSnapshot(
             writer.session,
             observation: writer.scope.observation,
             sessionID: target.sessionID,
@@ -624,30 +636,36 @@ extension AgentRunHostAdmission {
 
     func makeHostToolService(
         waitTargets: [ReadTarget] = [], waitOperation: DomainAgentSessionTargetOperation = .runWait
-    ) -> AgentRunMCPToolService {
+    ) async -> AgentRunMCPToolService {
         let metadata = invocation.metadata
-        return AgentRunMCPToolService(
-            toolName: MCPWindowToolName.agentRun,
-            captureRequestMetadata: { metadata },
-            requireTargetWindow: { throw MCPError.invalidRequest("This Agent route has no presenter") },
-            resolveRequestedTabID: { _ in nil },
-            resolveSpawnParentSourceTabID: { _ in agent?.command.writer.session.tabID },
-            resolveSpawnParentSessionID: { _, _ in parentSessionID },
-            withHeartbeat: { connectionID, tool, stage, message, operation in
-                try await MCPToolHeartbeat.runProgress(
-                    connectionID: connectionID, tool: tool, stage: stage, message: message,
-                    invocation: invocation, operation: operation
-                )
-            },
-            beginAgentRunWait: { _, sessionIDs, timeout in
-                beginReadWait(for: waitTargets.filter { sessionIDs.contains($0.sessionID) }, timeoutSeconds: timeout, operation: waitOperation)
-            },
-            endAgentRunWait: { token, completion in
-                route.toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
-            },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
-                throw MCPError.internalError("The presenter start adapter is not installed on this host")
-            }
-        )
+        let parentTabID = agent?.command.writer.session.tabID
+        let parentSessionID = self.parentSessionID
+        let invocation = self.invocation
+        let route = self.route
+        return await MainActor.run {
+            AgentRunMCPToolService(
+                toolName: MCPWindowToolName.agentRun,
+                captureRequestMetadata: { metadata },
+                requireTargetWindow: { throw MCPError.invalidRequest("This Agent route has no presenter") },
+                resolveRequestedTabID: { _ in nil },
+                resolveSpawnParentSourceTabID: { _ in parentTabID },
+                resolveSpawnParentSessionID: { _, _ in parentSessionID },
+                withHeartbeat: { connectionID, tool, stage, message, operation in
+                    try await MCPToolHeartbeat.runProgress(
+                        connectionID: connectionID, tool: tool, stage: stage, message: message,
+                        invocation: invocation, operation: operation
+                    )
+                },
+                beginAgentRunWait: { _, sessionIDs, timeout in
+                    await self.beginReadWait(matching: sessionIDs, in: waitTargets, timeoutSeconds: timeout, operation: waitOperation)
+                },
+                endAgentRunWait: { token, completion in
+                    await route.toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
+                },
+                startRun: { _, _, _, _, _, _, _, _, _, _, _ in
+                    throw MCPError.internalError("The presenter start adapter is not installed on this host")
+                }
+            )
+        }
     }
 }

@@ -242,7 +242,7 @@ struct DelegationActiveScopesSection: View {
         }
     }
 
-    static func summary(_ scope: DomainDelegationScopeRecord) -> String {
+    nonisolated static func summary(_ scope: DomainDelegationScopeRecord) -> String {
         let kind = switch scope.grant.kind {
         case let .session(target): "only session \(DelegationDisplayNames.sessionTitle(target) ?? target.uuidString)"
         case .tree: "its own tree"

@@ -22,24 +22,26 @@ import SwiftUI
 @MainActor
 extension AgentModeViewModel {
     #if DEBUG
+        private func w25_invokeBeforeSessionPersistenceDrainWait() {
+            test_beforeSessionPersistenceDrainWait?()
+        }
+
         func test_drainSessionPersistenceAfterWindowClose() async {
             precondition(hasPreparedForWindowClose)
             while true {
-                let debounces = sessions.values.compactMap { session -> Task<Void, Never>? in
-                    let task = session.saveDebounceTask
-                    session.saveDebounceTask = nil
-                    task?.cancel()
-                    return task
-                }
                 let flushes = Array(workspaceSaveFlushTasks.values)
-                let inFlightIDs = Array(saveInFlightSessionIDs)
-                guard !debounces.isEmpty || !flushes.isEmpty || !inFlightIDs.isEmpty else { return }
-                test_beforeSessionPersistenceDrainWait?()
-                for task in debounces + flushes {
+                let result = await runtimeHost.w25_testDrainSaveDebounceTasks(
+                    hasExternalFlushes: !flushes.isEmpty,
+                    beforeWait: { [weak self] in
+                        await self?.w25_invokeBeforeSessionPersistenceDrainWait()
+                    }
+                )
+                guard result.hadDebounces || !flushes.isEmpty || !result.inFlightIDs.isEmpty else { return }
+                for task in flushes {
                     await task.value
                 }
-                for sessionID in inFlightIDs {
-                    await persistenceRuntime.waitForInFlightSave(sessionID: sessionID)
+                for sessionID in result.inFlightIDs {
+                    await runtimeHost.w25_testWaitForInFlightSave(sessionID: sessionID)
                 }
             }
         }
@@ -108,7 +110,7 @@ extension AgentModeViewModel {
         }
 
         var test_outstandingProvisionalMCPSessionTargetCount: Int {
-            mcpRuntime.outstandingProvisionalTargets.count
+            runtimeHost.w25SnapshotCache.withLock { $0.provisionalTargetsByRecoveryID.count }
         }
 
         var test_provisionalRuntimeTargetIdentityCount: Int {
@@ -118,9 +120,13 @@ extension AgentModeViewModel {
         func test_outstandingProvisionalMCPSessionTarget(
             sessionID: UUID
         ) -> MCPSessionTarget? {
-            mcpRuntime.outstandingProvisionalTargets.values.first {
-                $0.sessionID == sessionID
+            runtimeHost.w25SnapshotCache.withLock { cache in
+                cache.provisionalTargetsByRecoveryID.values.first { $0.sessionID == sessionID }
             }
+        }
+
+        func w25_testOutstandingProvisionalMCPSessionTargets() async -> [MCPSessionTarget] {
+            await runtimeHost.w25_testOutstandingProvisionalTargets()
         }
 
         func test_registerOutstandingProvisionalMCPSessionTarget(_ target: MCPSessionTarget) {
@@ -140,25 +146,37 @@ extension AgentModeViewModel {
             mcpServerEnabler: MCPServerEnabler? = nil,
             connectionPolicyInstaller: ConnectionPolicyInstaller? = nil,
             expectedPIDPolicyArmer: ((MCPBootstrapLeaseSpec) async -> Bool)? = nil
-        ) -> AgentModeRunService {
+        ) async -> AgentModeRunService {
             if mcpServerEnabler == nil, connectionPolicyInstaller == nil, expectedPIDPolicyArmer == nil {
-                _ = runService
-            } else {
-                precondition(sessions.values.allSatisfy { $0.activeRunOwnership == nil })
-                runtimeSessionStore.test_replaceExecution(makeRunService(mcpServerEnabler: mcpServerEnabler, connectionPolicyInstaller: connectionPolicyInstaller, expectedPIDPolicyArmer: expectedPIDPolicyArmer))
+                return await w25_ensureRunService()
             }
-            return runService
+            precondition(w25_tabSessionSnapshotsByTabID.values.allSatisfy { !$0.hasActiveRunOwnership })
+            let execution = await makeRunServiceAsync(
+                mcpServerEnabler: mcpServerEnabler,
+                connectionPolicyInstaller: connectionPolicyInstaller,
+                expectedPIDPolicyArmer: expectedPIDPolicyArmer
+            )
+            let store = runtimeSessionStore
+            await AgentSessionActor.run {
+                store.test_replaceExecution(execution)
+            }
+            return execution
         }
 
-        func test_composeRunService(_ execution: AgentModeRunService) -> AgentModeRunComposition {
-            AgentModeRunComposition(execution: execution, resources: runtimeHost.providerResources, workspace: .init(fallbackWorkspacePath: workspacePathProvider()))
+        func test_composeRunService(_ execution: AgentModeRunService) async -> AgentModeRunComposition {
+            let resources = runtimeHost.providerResources
+            let fallbackPath = workspacePathProvider()
+            return await AgentSessionActor.run {
+                AgentModeRunComposition(execution: execution, resources: resources, workspace: .init(fallbackWorkspacePath: fallbackPath))
+            }
         }
 
         func test_consumeClaudeTerminalEvents(
             _ events: AsyncStream<NativeAgentRuntimeEvent>, session: TabSession,
             runID: UUID, owner: AgentRunOwnership
         ) async -> AgentRunTerminalCommitRevision? {
-            await runService.test_consumeClaudeTerminalEvents(events, session: session, runID: runID, owner: owner)
+            let execution = await w25_ensureRunService()
+            return await execution.test_consumeClaudeTerminalEvents(events, session: session, runID: runID, owner: owner)
         }
 
         func test_startFollowUpRun(
@@ -178,6 +196,7 @@ extension AgentModeViewModel {
 
         func test_setCurrentTabIDOverride(_ tabID: UUID?) {
             test_currentTabIDOverride = tabID
+            w25_pushWorkspaceInputs()
         }
 
         /// Installs the real production observers for a fixture-attached prompt manager.
@@ -213,6 +232,7 @@ extension AgentModeViewModel {
             self.workspaceManager = workspaceManager
             installPromptManagerCascadeResolvers(promptManager)
             installAgentSessionLifecycleProjectionAuthority()
+            w25_pushWorkspaceInputs()
         }
 
         func test_setAllowsScheduledDerivedTranscriptRefreshWithoutPromptManager(_ value: Bool) {
@@ -250,22 +270,22 @@ extension AgentModeViewModel {
             successorKind: AgentRunEpochTransitionKind?,
             for session: TabSession
         ) async -> AgentRunTerminalPublicationResult {
-            await mcpRuntime.publishTerminalCommit(revision, successorKind: successorKind, for: session)
+            await runtimeHost.w25_testPublishTerminalCommit(revision, successorKind: successorKind, for: session)
         }
 
         var test_pendingAssistantPresentationCount: Int {
             pendingAssistantPresentationByTabID.count
         }
 
-        func test_installLiveSession(_ session: TabSession) {
-            installRuntimeSession(session)
+        func test_installLiveSession(_ session: TabSession) async {
+            await installRuntimeSessionAsync(session)
         }
 
         func test_installPersistentSessionBinding(
             sessionID: UUID?,
             on session: TabSession
-        ) -> AgentPersistentSessionBindingIdentity? {
-            installPersistentSessionBinding(
+        ) async -> AgentPersistentSessionBindingIdentity? {
+            await installPersistentSessionBinding(
                 sessionID: sessionID,
                 on: session,
                 mutationTarget: .runtimeOnly,
@@ -277,8 +297,8 @@ extension AgentModeViewModel {
             sessionID: UUID?,
             on session: TabSession,
             compareAndSetInWorkspaceID workspaceID: UUID
-        ) -> AgentPersistentSessionBindingIdentity? {
-            installPersistentSessionBinding(
+        ) async -> AgentPersistentSessionBindingIdentity? {
+            await installPersistentSessionBinding(
                 sessionID: sessionID,
                 on: session,
                 mutationTarget: .compareAndSet(workspaceID: workspaceID),
@@ -290,15 +310,15 @@ extension AgentModeViewModel {
             sessionID: UUID?,
             on session: TabSession,
             updateWorkspaceMetadata: Bool
-        ) -> AgentPersistentSessionBindingIdentity? {
+        ) async -> AgentPersistentSessionBindingIdentity? {
             if updateWorkspaceMetadata {
-                installPersistentSessionBindingUpdatingInferredWorkspace(
+                await installPersistentSessionBindingUpdatingInferredWorkspace(
                     sessionID: sessionID,
                     on: session,
                     invalidateAsyncWork: true
                 )
             } else {
-                installPersistentSessionBinding(
+                await installPersistentSessionBinding(
                     sessionID: sessionID,
                     on: session,
                     mutationTarget: .runtimeOnly,
@@ -307,8 +327,8 @@ extension AgentModeViewModel {
             }
         }
 
-        func test_ensureSessionBoundToTab(_ session: TabSession) -> UUID? {
-            ensureSessionBoundToTab(session)
+        func test_ensureSessionBoundToTab(_ session: TabSession) async -> UUID? {
+            await ensureSessionBoundToTab(session)
         }
 
         /// Removes one live tab session through the same `sessions` mutation every real teardown path
@@ -337,8 +357,8 @@ extension AgentModeViewModel {
         func test_commitWorktreeBindings(
             _ bindings: [AgentSessionWorktreeBinding],
             to session: TabSession
-        ) -> [AgentSessionWorktreeBinding] {
-            commitWorktreeBindings(bindings, to: session)
+        ) async -> [AgentSessionWorktreeBinding] {
+            await commitWorktreeBindings(bindings, to: session)
         }
 
         func test_resetPersistentBindingResolutionSnapshotBuildCount() {
@@ -349,8 +369,8 @@ extension AgentModeViewModel {
             test_persistentBindingResolutionSnapshotBuildCount
         }
 
-        func test_bindingTransitionToken(for session: TabSession) -> PersistentBindingTransitionToken {
-            session.persistentBindingTransitionToken()
+        func test_bindingTransitionToken(tabID: UUID) async -> PersistentBindingTransitionToken? {
+            await runtimeHost.w25_testBindingTransitionToken(tabID: tabID)
         }
 
         func test_isBindingTransitionCurrent(_ token: PersistentBindingTransitionToken) -> Bool {
@@ -373,13 +393,22 @@ extension AgentModeViewModel {
             try await rebindPersistentSession(sessionID, to: session, visitIntent: visitIntent)
         }
 
-        func test_saveCommitToken(for session: TabSession, workspaceID: UUID) -> SessionSaveCommitToken? {
-            guard let workspace = workspaceManager?.workspace(withID: workspaceID) else { return nil }
-            return persistenceRuntime.makeSaveCommitToken(for: session, workspace: workspace)
+        func test_saveCommitToken(for session: TabSession, workspaceID: UUID) async -> SessionSaveCommitToken? {
+            let tabID = w25_tabID(for: session) ?? session.tabID
+            return await w25_testSaveCommitToken(tabID: tabID, workspaceID: workspaceID)
         }
 
-        func test_isSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) -> Bool {
-            persistenceRuntime.isSaveCommitTokenCurrent(token, requireWorkspaceMatch: false)
+        func test_isSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) async -> Bool {
+            await w25_testIsSaveCommitTokenCurrent(token)
+        }
+
+        func w25_testSaveCommitToken(tabID: UUID, workspaceID: UUID) async -> SessionSaveCommitToken? {
+            guard let workspace = workspaceManager?.workspace(withID: workspaceID) else { return nil }
+            return await runtimeHost.w25_testSaveCommitToken(tabID: tabID, workspace: workspace)
+        }
+
+        func w25_testIsSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) async -> Bool {
+            await runtimeHost.w25_testIsSaveCommitTokenCurrent(token)
         }
 
         func test_shouldAcceptSidebarIndexEntry(_ entry: AgentSessionIndexEntry) -> Bool {
@@ -430,36 +459,21 @@ extension AgentModeViewModel {
         func test_drainWorkspaceSwitchBackgroundCleanup(
             timeoutNanoseconds: UInt64 = 5_000_000_000
         ) async throws {
-            try await workspaceSwitchProvider.test_drainBackgroundCleanup(
+            try await runtimeHost.w25_testDrainWorkspaceSwitchBackgroundCleanup(
                 timeoutNanoseconds: timeoutNanoseconds
             )
-        }
-
-        func test_prepareWorkspaceSwitchSessionDiscard(
-            _ session: TabSession,
-            reason: String = "Cancelled due to workspace switch"
-        ) -> WorkspaceSwitchSessionDiscardContext {
-            prepareWorkspaceSwitchSessionDiscard(session, reason: reason)
-        }
-
-        func test_finalizeWorkspaceSwitchSessionDiscard(
-            _ context: WorkspaceSwitchSessionDiscardContext
-        ) -> WorkspaceSwitchSessionCleanupTarget {
-            finalizeWorkspaceSwitchSessionDiscard(context)
         }
 
         func test_scheduleWorkspaceSwitchBackgroundCleanup(
             targets: [WorkspaceSwitchSessionCleanupTarget],
             reason: String = "workspace_switch"
         ) {
-            workspaceSwitchProvider.scheduleBackgroundCleanup(targets: targets, reason: reason)
-        }
-
-        func test_assembleWorkspaceSwitchCleanupTargets(
-            preparedContexts: [WorkspaceSwitchSessionDiscardContext],
-            reason: String = "Cancelled due to workspace switch"
-        ) -> [WorkspaceSwitchSessionCleanupTarget] {
-            assembleWorkspaceSwitchCleanupTargets(preparedContexts: preparedContexts, reason: reason)
+            Task { [runtimeHost] in
+                await runtimeHost.w25_testScheduleWorkspaceSwitchBackgroundCleanup(
+                    targets: targets,
+                    reason: reason
+                )
+            }
         }
 
         func test_setActiveWorkspaceIDForSessionIndex(_ workspaceID: UUID?) {
@@ -502,6 +516,7 @@ extension AgentModeViewModel {
             sessionIndexStore.setSessionIndex(entries)
             sessionIndexStore.rebuildSessionSortDatesFromIndex()
             sessionIndexStore.setSessionListCacheReadyDirectly(true)
+            w25_pushWorkspaceInputs()
         }
 
         func test_sessionTreeCascadePlan(
@@ -511,25 +526,22 @@ extension AgentModeViewModel {
             sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
         }
 
+        func test_drainPendingPresentationCallbacks() {
+            runtimeHost.w25_drainPendingPresentationCallbacks()
+        }
+
         func test_flushPendingUIRefresh() {
             flushPendingUIRefresh()
         }
 
         func test_pendingUIRefreshScopes(for tabID: UUID) -> Set<UIRefreshScope> {
-            pendingUIRefreshScopesByTabID[tabID] ?? []
+            runtimeHost.w25_drainPendingPresentationCallbacks()
+            return pendingUIRefreshScopesByTabID[tabID] ?? []
         }
 
         func test_drainScheduledDerivedTranscriptRefresh(tabID: UUID) async {
-            while let session = sessions[tabID], let task = session.derivedTranscriptRefreshTask {
-                let generation = session.derivedTranscriptRefreshGeneration
-                await task.value
-                await Task.yield()
-                if session.derivedTranscriptRefreshTask != nil,
-                   session.derivedTranscriptRefreshGeneration == generation
-                {
-                    session.derivedTranscriptRefreshTask = nil
-                }
-            }
+            await runtimeHost.w25_testDrainDerivedTranscriptRefresh(tabID: tabID)
+            await Task.yield()
         }
 
         func test_setMCPControlledTabIDs(_ tabIDs: Set<UUID>) {

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -239,7 +240,7 @@ final class AgentNotificationActionEligibilityTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentPendingInteractionDescriptorTests: XCTestCase {
     private func makeApproval(id: UUID = UUID(), command: String? = "ls") -> AgentApprovalRequest {
         AgentApprovalRequest(

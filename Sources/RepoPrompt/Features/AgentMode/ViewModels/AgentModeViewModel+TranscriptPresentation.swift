@@ -21,108 +21,12 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
-    private nonisolated static func transcriptPresentationMetadata(
-        from visibleRows: [AgentChatItem],
-        workingBlocks: [AgentTranscriptRenderBlock],
-        transcript: AgentTranscript,
-        runState: AgentSessionRunState
-    ) -> AgentTranscriptPresentationMetadata {
-        let (activeContextBuilderCallID, activeContextBuilderResultID) = activeContextBuilderItems(in: visibleRows)
-        let mostRecentEditID = visibleRows.last(where: { item in
-            guard item.kind == .toolResult,
-                  let toolName = normalizedToolCardName(item.toolName)
-            else {
-                return false
-            }
-            return toolName == "apply_edits" || toolName == "apply_patch"
-        })?.id
-        var recentAssistantItemIDs = Set(
-            visibleRows
-                .filter { $0.kind == .assistant || $0.kind == .assistantInline }
-                .suffix(2)
-                .map(\.id)
-        )
-        if runState.isActive,
-           let previousTurn = transcript.turns.dropLast().last
-        {
-            let previousTurnConclusionAssistantID = previousTurn.conclusionActivityID
-                ?? previousTurn.allActivities.reversed().first(where: { activity in
-                    activity.itemKind == .assistant || activity.itemKind == .assistantInline
-                })?.id
-            if let previousTurnConclusionAssistantID {
-                recentAssistantItemIDs.insert(previousTurnConclusionAssistantID)
-            }
+    func w25TabID(for session: TabSession) -> UUID? {
+        if let tabID = w25_tabID(for: session) {
+            if sessions[tabID] === session { return tabID }
+            return sessions.first(where: { $0.value === session })?.key
         }
-        let latestUserMessageID = visibleRows.last(where: { $0.kind == .user })?.id
-        let dynamicSummaryLockTargetTurnID: UUID? = {
-            guard runState.isActive,
-                  let latestTurn = transcript.turns.last else { return nil }
-            let hasToolActivity = latestTurn.allActivities.contains {
-                $0.itemKind == .toolCall || $0.itemKind == .toolResult
-            }
-            let hasDynamicSummaryBlock = workingBlocks.contains {
-                $0.turnID == latestTurn.id && ($0.kind == .activityCluster || $0.kind == .groupedHistory)
-            }
-            guard hasToolActivity || hasDynamicSummaryBlock else { return nil }
-            return latestTurn.id
-        }()
-        return .init(
-            latestUserMessageID: latestUserMessageID,
-            latestTurnID: transcript.turns.last?.id,
-            dynamicSummaryLockTargetTurnID: dynamicSummaryLockTargetTurnID,
-            recentAssistantItemIDs: recentAssistantItemIDs,
-            activeContextBuilderCallItemID: activeContextBuilderCallID,
-            activeContextBuilderResultItemID: activeContextBuilderResultID,
-            mostRecentEditItemID: mostRecentEditID
-        )
-    }
-
-    private func transcriptPresentationSnapshot(
-        from session: TabSession,
-        revision: Int
-    ) -> AgentTranscriptPresentationSnapshot {
-        let unbuiltTurns = AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: session)
-        let visibleProjection = AgentTranscriptProjectionBuilder.appendingRequests(
-            of: unbuiltTurns, to: session.transcriptProjection
-        )
-        let workingProjection = AgentTranscriptProjectionBuilder.appendingRequests(
-            of: unbuiltTurns, to: session.workingTranscriptProjection
-        )
-        var transcript = session.transcript
-        if !unbuiltTurns.isEmpty { transcript.turns += unbuiltTurns }
-        let archivedHistoryState = session.archivedTranscriptSnapshot.historyState
-        let nextVisibleBlocks = visibleProjection.archivedBlocks.isEmpty
-            ? visibleProjection.workingBlocks
-            : visibleProjection.archivedBlocks + visibleProjection.workingBlocks
-        let nextVisibleRows = visibleProjection.archivedRows.isEmpty
-            ? visibleProjection.workingRows
-            : visibleProjection.archivedRows + visibleProjection.workingRows
-        let isCapped = archivedHistoryState.hasArchivedHistory && !session.isCompressedHistoryRevealed
-        return .init(
-            tabID: session.tabID,
-            revision: revision,
-            visibleBlocks: nextVisibleBlocks,
-            workingBlocks: workingProjection.workingBlocks,
-            visibleRows: nextVisibleRows,
-            workingRows: workingProjection.workingRows,
-            rowAnchorIndex: visibleProjection.rowAnchorIndex,
-            anchorBlockIndex: visibleProjection.anchorBlockIndex,
-            archivedHistoryState: archivedHistoryState,
-            isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
-            isTranscriptWindowExpanded: session.isTranscriptWindowExpanded,
-            isWindowCappedWhileActive: isCapped,
-            bindingsHydrated: session.authoritativeHydratedBindingTransitionGeneration != nil,
-            hydratedPersistentBinding: session.authoritativeHydratedBinding,
-            hydratedBindingTransitionGeneration: session.authoritativeHydratedBindingTransitionGeneration,
-            performanceSnapshot: session.transcriptPerformanceSnapshot,
-            metadata: Self.transcriptPresentationMetadata(
-                from: nextVisibleRows,
-                workingBlocks: workingProjection.workingBlocks,
-                transcript: transcript,
-                runState: session.runState
-            ),
-            rawToolResultPayloadRenderRevisionByItemID: session.rawToolResultPayloadRenderRevisionByItemID
-        )
+        return nil
     }
 
     func loadingTranscriptPresentationSnapshot(tabID: UUID?, revision: Int) -> AgentTranscriptPresentationSnapshot {
@@ -158,13 +62,40 @@ extension AgentModeViewModel {
         )
     }
 
-    private var allowsHeadlessActiveTranscriptBindingPublication: Bool {
+    var allowsHeadlessActiveTranscriptBindingPublication: Bool {
         #if DEBUG
             if test_currentTabIDOverride != nil {
                 return false
             }
         #endif
         return promptManager == nil
+    }
+
+    func w25CanPresentDerivedTranscript(
+        for snapshot: AgentW25SessionBindingsSnapshot,
+        requiringLoadedPersistedState: Bool = true
+    ) -> Bool {
+        let runtimeAllows = requiringLoadedPersistedState
+            ? snapshot.canSynchronizeDerivedTranscript
+            : snapshot.canSynchronizeDerivedTranscriptUnloaded
+        guard runtimeAllows else { return false }
+        if let binding = snapshot.persistentSessionBindingIdentity,
+           let workspaceManager,
+           workspaceManager.activeAgentSessionID(forTabID: snapshot.tabID) != binding.sessionID
+        { return false }
+        return true
+    }
+
+    func w25CanBuildOrPublishActiveTranscriptBindings(for snapshot: AgentW25SessionBindingsSnapshot) -> Bool {
+        guard w25CanPresentDerivedTranscript(for: snapshot) else { return false }
+        if currentTabID == snapshot.tabID {
+            return true
+        }
+        guard allowsHeadlessActiveTranscriptBindingPublication else {
+            return false
+        }
+        return activeTranscriptPresentation.tabID == nil
+            || activeTranscriptPresentation.tabID == snapshot.tabID
     }
 
     /// Presentation eligibility is separate from runtime transcript materialization. A sidebar
@@ -174,12 +105,21 @@ extension AgentModeViewModel {
         for session: TabSession,
         requiringLoadedPersistedState: Bool = true
     ) -> Bool {
-        guard runtimeSessionStore.observation.canSynchronizeDerivedTranscript(
-            for: session, requiringLoadedPersistedState: requiringLoadedPersistedState
-        ) else { return false }
-        if let binding = session.persistentSessionBindingIdentity,
+        guard let tabID = w25TabID(for: session) else { return false }
+        if let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session)
+        {
+            return w25CanPresentDerivedTranscript(
+                for: cached,
+                requiringLoadedPersistedState: requiringLoadedPersistedState
+            )
+        }
+        guard let facts = w25TranscriptFacts(for: tabID, session: session) else { return false }
+        if requiringLoadedPersistedState, !facts.hasLoadedPersistedState { return false }
+        guard !facts.bindingTransitionInProgress else { return false }
+        if let binding = facts.persistentSessionBindingIdentity,
            let workspaceManager,
-           workspaceManager.activeAgentSessionID(forTabID: session.tabID) != binding.sessionID
+           workspaceManager.activeAgentSessionID(forTabID: tabID) != binding.sessionID
         { return false }
         return true
     }
@@ -190,23 +130,45 @@ extension AgentModeViewModel {
     /// Headless/test harness contexts without a prompt manager may also keep publishing the
     /// already-owned transcript presentation, preserving the existing publication fallback.
     func canBuildOrPublishActiveTranscriptBindings(for session: TabSession) -> Bool {
-        guard canPresentDerivedTranscript(for: session) else { return false }
-        if currentTabID == session.tabID {
+        guard canPresentDerivedTranscript(for: session),
+              let tabID = w25TabID(for: session)
+        else { return false }
+        if currentTabID == tabID {
             return true
         }
         guard allowsHeadlessActiveTranscriptBindingPublication else {
             return false
         }
         return activeTranscriptPresentation.tabID == nil
-            || activeTranscriptPresentation.tabID == session.tabID
+            || activeTranscriptPresentation.tabID == tabID
     }
 
     @discardableResult
-    func publishTranscriptPresentation(from session: TabSession, forceRevision: Bool = false) -> Bool {
+    func publishTranscriptPresentation(
+        from snapshot: AgentW25SessionBindingsSnapshot,
+        forceRevision: Bool = false
+    ) -> Bool {
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
         let currentSnapshot = activeTranscriptPresentation
-        let candidateSnapshot = transcriptPresentationSnapshot(
-            from: session,
-            revision: currentSnapshot.revision
+        let candidateSnapshot = AgentTranscriptPresentationSnapshot(
+            tabID: snapshot.transcriptPresentation.tabID,
+            revision: currentSnapshot.revision,
+            visibleBlocks: snapshot.transcriptPresentation.visibleBlocks,
+            workingBlocks: snapshot.transcriptPresentation.workingBlocks,
+            visibleRows: snapshot.transcriptPresentation.visibleRows,
+            workingRows: snapshot.transcriptPresentation.workingRows,
+            rowAnchorIndex: snapshot.transcriptPresentation.rowAnchorIndex,
+            anchorBlockIndex: snapshot.transcriptPresentation.anchorBlockIndex,
+            archivedHistoryState: snapshot.transcriptPresentation.archivedHistoryState,
+            isCompressedHistoryRevealed: snapshot.transcriptPresentation.isCompressedHistoryRevealed,
+            isTranscriptWindowExpanded: snapshot.transcriptPresentation.isTranscriptWindowExpanded,
+            isWindowCappedWhileActive: snapshot.transcriptPresentation.isWindowCappedWhileActive,
+            bindingsHydrated: snapshot.transcriptPresentation.bindingsHydrated,
+            hydratedPersistentBinding: snapshot.transcriptPresentation.hydratedPersistentBinding,
+            hydratedBindingTransitionGeneration: snapshot.transcriptPresentation.hydratedBindingTransitionGeneration,
+            performanceSnapshot: snapshot.transcriptPresentation.performanceSnapshot,
+            metadata: snapshot.transcriptPresentation.metadata,
+            rawToolResultPayloadRenderRevisionByItemID: snapshot.transcriptPresentation.rawToolResultPayloadRenderRevisionByItemID
         )
         let contentChanged = !candidateSnapshot.contentEqualsExcludingPerformance(currentSnapshot)
         #if DEBUG || EDIT_FLOW_PERF
@@ -280,18 +242,30 @@ extension AgentModeViewModel {
                 ))
             }
         #endif
+        let nextScope = snapshot.isInstalledInScope
+            ? transcriptPresentationScope(for: snapshot.transcriptFacts)
+            : nil
         guard contentChanged || performanceChanged || forceRevision else {
+            if activeTranscriptPresentationScope != nextScope {
+                activeTranscriptPresentationScope = nextScope
+                if !isActiveUISyncSuppressed { syncTranscriptUIState() }
+            }
             return false
         }
+        var performanceSnapshot = candidateSnapshot.performanceSnapshot
         #if DEBUG || EDIT_FLOW_PERF
             if contentChanged {
-                session.transcriptPerformanceSnapshot.projectionPublishCount += 1
+                performanceSnapshot.projectionPublishCount += 1
+                let host = runtimeHost
+                let tabID = snapshot.tabID
+                Task { await host.w25IncrementProjectionPublishCount(tabID: tabID) }
             }
         #endif
         let nextRevision = (contentChanged || forceRevision)
             ? currentSnapshot.revision &+ 1
             : currentSnapshot.revision
-        activeTranscriptPresentationScope = sessions[session.tabID] === session ? transcriptPresentationScope(for: session) : nil
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        activeTranscriptPresentationScope = nextScope
         activeTranscriptPresentation = AgentTranscriptPresentationSnapshot(
             tabID: candidateSnapshot.tabID,
             revision: nextRevision,
@@ -308,13 +282,13 @@ extension AgentModeViewModel {
             bindingsHydrated: candidateSnapshot.bindingsHydrated,
             hydratedPersistentBinding: candidateSnapshot.hydratedPersistentBinding,
             hydratedBindingTransitionGeneration: candidateSnapshot.hydratedBindingTransitionGeneration,
-            performanceSnapshot: session.transcriptPerformanceSnapshot,
+            performanceSnapshot: performanceSnapshot,
             metadata: candidateSnapshot.metadata,
             rawToolResultPayloadRenderRevisionByItemID: candidateSnapshot.rawToolResultPayloadRenderRevisionByItemID
         )
         if !isActiveUISyncSuppressed {
-            let isSameTabActiveStreamFlush = session.runState.isActive
-                && session.tabID == currentSnapshot.tabID
+            let isSameTabActiveStreamFlush = snapshot.runState.isActive
+                && snapshot.tabID == currentSnapshot.tabID
                 && !forceRevision
             let now = ProcessInfo.processInfo.systemUptime
             if !isSameTabActiveStreamFlush || (now - lastStreamingRuntimeMetricsSyncUptime) >= 0.25 {
@@ -323,6 +297,32 @@ extension AgentModeViewModel {
             syncRunInteractionUIState()
         }
         return contentChanged
+    }
+
+    @discardableResult
+    func publishTranscriptPresentation(from session: TabSession, forceRevision: Bool = false) -> Bool {
+        let host = runtimeHost
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        let publishedImmediately: Bool
+        if let tabID = w25TabID(for: session),
+           let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session)
+        {
+            publishedImmediately = publishTranscriptPresentation(from: cached, forceRevision: forceRevision)
+        } else {
+            publishedImmediately = false
+        }
+        Task { [weak self] in
+            let fresh = await host.w25BuildBindingsSnapshot(
+                for: session,
+                revision: revision,
+                restorationStore: restorationStore
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            _ = publishTranscriptPresentation(from: fresh, forceRevision: forceRevision && !publishedImmediately)
+        }
+        return publishedImmediately
     }
 
     #if DEBUG
@@ -340,112 +340,192 @@ extension AgentModeViewModel {
     func setActiveTranscriptBindingsHydrated(_ value: Bool) {
         if !value {
             if let tabID = activeTranscriptPresentation.tabID {
-                sessions[tabID]?.clearCurrentBindingHydration()
+                let host = runtimeHost
+                Task { await host.w25ClearCurrentBindingHydration(tabID: tabID) }
             }
             publishLoadingTranscriptPresentation(tabID: activeTranscriptPresentation.tabID)
             return
         }
         let snapshot = activeTranscriptPresentation
-        guard let tabID = snapshot.tabID,
-              let session = sessions[tabID],
-              session.hasLoadedPersistedState,
-              !session.bindingTransitionInProgress
-        else {
+        guard let tabID = snapshot.tabID, sessions[tabID] != nil else {
             return
         }
-        session.markCurrentBindingHydrated()
-        let hydratedBinding = session.authoritativeHydratedBinding
-        let hydratedTransitionGeneration = session.authoritativeHydratedBindingTransitionGeneration
-        guard !snapshot.bindingsHydrated
-            || snapshot.hydratedPersistentBinding != hydratedBinding
-            || snapshot.hydratedBindingTransitionGeneration != hydratedTransitionGeneration
-        else {
-            return
+        if let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.hasLoadedPersistedState,
+           !cached.bindingTransitionInProgress
+        {
+            let hydratedBinding = cached.persistentSessionBindingIdentity
+            let hydratedTransitionGeneration = cached.bindingTransitionGeneration
+            if !snapshot.bindingsHydrated
+                || snapshot.hydratedPersistentBinding != hydratedBinding
+                || snapshot.hydratedBindingTransitionGeneration != hydratedTransitionGeneration
+            {
+                activeTranscriptPresentation = .init(
+                    tabID: snapshot.tabID,
+                    revision: snapshot.revision,
+                    visibleBlocks: snapshot.visibleBlocks,
+                    workingBlocks: snapshot.workingBlocks,
+                    visibleRows: snapshot.visibleRows,
+                    workingRows: snapshot.workingRows,
+                    rowAnchorIndex: snapshot.rowAnchorIndex,
+                    anchorBlockIndex: snapshot.anchorBlockIndex,
+                    archivedHistoryState: snapshot.archivedHistoryState,
+                    isCompressedHistoryRevealed: snapshot.isCompressedHistoryRevealed,
+                    isTranscriptWindowExpanded: snapshot.isTranscriptWindowExpanded,
+                    isWindowCappedWhileActive: snapshot.isWindowCappedWhileActive,
+                    bindingsHydrated: true,
+                    hydratedPersistentBinding: hydratedBinding,
+                    hydratedBindingTransitionGeneration: hydratedTransitionGeneration,
+                    performanceSnapshot: snapshot.performanceSnapshot,
+                    metadata: snapshot.metadata,
+                    rawToolResultPayloadRenderRevisionByItemID: snapshot.rawToolResultPayloadRenderRevisionByItemID
+                )
+            }
         }
+        let host = runtimeHost
+        Task { @AgentSessionActor [weak self] in
+            guard let result = await host.w25MarkCurrentBindingHydrated(tabID: tabID) else { return }
+            await self?.applyHydratedTranscriptBinding(
+                host: host,
+                tabID: result.tabID,
+                hydratedPersistentBinding: result.hydratedPersistentBinding,
+                hydratedBindingTransitionGeneration: result.hydratedBindingTransitionGeneration
+            )
+        }
+    }
+
+    private func applyHydratedTranscriptBinding(
+        host: AgentSessionRuntimeHost,
+        tabID: UUID,
+        hydratedPersistentBinding: AgentPersistentSessionBindingIdentity?,
+        hydratedBindingTransitionGeneration: UInt64?
+    ) {
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        let current = activeTranscriptPresentation
+        guard current.tabID == tabID else { return }
+        guard !current.bindingsHydrated
+            || current.hydratedPersistentBinding != hydratedPersistentBinding
+            || current.hydratedBindingTransitionGeneration != hydratedBindingTransitionGeneration
+        else { return }
         activeTranscriptPresentation = .init(
-            tabID: snapshot.tabID,
-            revision: snapshot.revision,
-            visibleBlocks: snapshot.visibleBlocks,
-            workingBlocks: snapshot.workingBlocks,
-            visibleRows: snapshot.visibleRows,
-            workingRows: snapshot.workingRows,
-            rowAnchorIndex: snapshot.rowAnchorIndex,
-            anchorBlockIndex: snapshot.anchorBlockIndex,
-            archivedHistoryState: snapshot.archivedHistoryState,
-            isCompressedHistoryRevealed: snapshot.isCompressedHistoryRevealed,
-            isTranscriptWindowExpanded: snapshot.isTranscriptWindowExpanded,
-            isWindowCappedWhileActive: snapshot.isWindowCappedWhileActive,
-            bindingsHydrated: value,
-            hydratedPersistentBinding: hydratedBinding,
-            hydratedBindingTransitionGeneration: hydratedTransitionGeneration,
-            performanceSnapshot: snapshot.performanceSnapshot,
-            metadata: snapshot.metadata,
-            rawToolResultPayloadRenderRevisionByItemID: snapshot.rawToolResultPayloadRenderRevisionByItemID
+            tabID: current.tabID,
+            revision: current.revision,
+            visibleBlocks: current.visibleBlocks,
+            workingBlocks: current.workingBlocks,
+            visibleRows: current.visibleRows,
+            workingRows: current.workingRows,
+            rowAnchorIndex: current.rowAnchorIndex,
+            anchorBlockIndex: current.anchorBlockIndex,
+            archivedHistoryState: current.archivedHistoryState,
+            isCompressedHistoryRevealed: current.isCompressedHistoryRevealed,
+            isTranscriptWindowExpanded: current.isTranscriptWindowExpanded,
+            isWindowCappedWhileActive: current.isWindowCappedWhileActive,
+            bindingsHydrated: true,
+            hydratedPersistentBinding: hydratedPersistentBinding,
+            hydratedBindingTransitionGeneration: hydratedBindingTransitionGeneration,
+            performanceSnapshot: current.performanceSnapshot,
+            metadata: current.metadata,
+            rawToolResultPayloadRenderRevisionByItemID: current.rawToolResultPayloadRenderRevisionByItemID
         )
     }
 
     func setCompressedHistoryVisibility(tabID: UUID, isRevealed: Bool) {
-        guard let session = session(for: tabID, createIfNeeded: false) else { return }
-        guard session.isCompressedHistoryRevealed != isRevealed else { return }
-        session.isCompressedHistoryRevealed = isRevealed
-        session.transcriptProjection = AgentSessionTranscriptRuntime.materializedProjection(for: session)
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else { return }
-        _ = publishTranscriptPresentation(from: session)
+        guard sessions[tabID] != nil else { return }
+        Task { [weak self] in await self?.setCompressedHistoryVisibilityAsync(tabID: tabID, isRevealed: isRevealed) }
+    }
+
+    func setCompressedHistoryVisibilityAsync(tabID: UUID, isRevealed: Bool) async {
+        guard sessions[tabID] != nil else { return }
+        let host = runtimeHost
+        guard let snapshot = await host.w25SetCompressedHistoryVisibility(
+            tabID: tabID, isRevealed: isRevealed, revision: activeTranscriptPresentation.revision, restorationStore: transcriptRestoration
+        ), ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
+            w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
+        else { return }
+        _ = publishTranscriptPresentation(from: snapshot)
     }
 
     func setTranscriptWindowExpanded(tabID: UUID, isExpanded: Bool) {
-        guard let session = session(for: tabID, createIfNeeded: false) else { return }
-        guard session.isTranscriptWindowExpanded != isExpanded else { return }
-        session.isTranscriptWindowExpanded = isExpanded
-        session.transcriptProjection = AgentSessionTranscriptRuntime.materializedProjection(for: session)
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else { return }
-        _ = publishTranscriptPresentation(from: session)
+        guard sessions[tabID] != nil else { return }
+        Task { [weak self] in await self?.setTranscriptWindowExpandedAsync(tabID: tabID, isExpanded: isExpanded) }
     }
 
-    private func makeActiveTranscriptFollowBindingState(
-        from session: TabSession
-    ) -> ActiveTranscriptFollowBindingState {
-        ActiveTranscriptFollowBindingState(
-            tabID: session.tabID,
-            armingState: session.transcriptAutoFollowArmingState
-        )
+    func setTranscriptWindowExpandedAsync(tabID: UUID, isExpanded: Bool) async {
+        guard sessions[tabID] != nil else { return }
+        let host = runtimeHost
+        guard let snapshot = await host.w25SetTranscriptWindowExpanded(
+            tabID: tabID, isExpanded: isExpanded, revision: activeTranscriptPresentation.revision, restorationStore: transcriptRestoration
+        ), ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
+            w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
+        else { return }
+        _ = publishTranscriptPresentation(from: snapshot)
     }
 
-    private func syncActiveTranscriptFollowBindings(from session: TabSession) {
-        let nextState = makeActiveTranscriptFollowBindingState(from: session)
+    private func syncActiveTranscriptFollowBindings(
+        tabID: UUID,
+        armingState: AgentTranscriptAutoFollowArmingState
+    ) {
+        let nextState = ActiveTranscriptFollowBindingState(tabID: tabID, armingState: armingState)
         guard activeTranscriptFollowBindingState != nextState else { return }
         activeTranscriptFollowBindingState = nextState
     }
 
     func republishTranscriptPresentationForRunStateChangeIfNeeded(_ session: TabSession) {
         // Run facts are pane status even before the transcript is publishable (§4.4 row 3).
-        if session.tabID == currentTabID, sessions[session.tabID] === session {
+        if let tabID = w25TabID(for: session), tabID == currentTabID {
             syncTranscriptUIState()
         }
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else { return }
-        if currentTabID == session.tabID {
-            updateBindingsFromSession(session)
-        } else {
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-            _ = publishTranscriptPresentation(from: session)
+        let host = runtimeHost
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        let currentTabID = self.currentTabID
+        let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
+        let presentationTabID = activeTranscriptPresentation.tabID
+        let hasWorkspaceManager = workspaceManager != nil
+        let activeSessionIDForTab = w25TabID(for: session).flatMap { workspaceManager?.activeAgentSessionID(forTabID: $0) }
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
+        Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
+            let snapshot = await host.w25PrepareUpdateBindingsSnapshot(
+                session: session,
+                rebuildsTranscript: true,
+                currentTabID: currentTabID,
+                allowHeadlessFallback: allowHeadless,
+                currentPresentationTabID: presentationTabID,
+                hasWorkspaceManager: hasWorkspaceManager,
+                activeSessionIDForTab: activeSessionIDForTab,
+                revision: revision,
+                restorationStore: restorationStore,
+                includeDebugSummary: false
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            ui.statusPills.cacheBindingsSnapshot(snapshot)
+            if snapshot.tabID == self.currentTabID, snapshot.isInstalledInScope {
+                syncTranscriptUIState()
+            }
+            guard w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot) else { return }
+            if self.currentTabID == snapshot.tabID {
+                w25ApplyUpdateBindingsSnapshot(snapshot, rebuildsTranscript: true)
+            } else {
+                _ = publishTranscriptPresentation(from: snapshot)
+            }
         }
-    }
-
-    private func permissionControlsExternallyManagedReason(for session: TabSession) -> String? {
-        providerBindingService.externallyManagedPermissionReason(
-            isSubagent: usesSubagentPermissionPolicy(session),
-            isMCPControlled: session.mcpControlContext != nil,
-            permissionProfile: session.permissionProfile
-        )
     }
 
     @discardableResult
-    func updatePermissionBindingState(from session: TabSession, syncUI: Bool = true) -> Bool {
-        let externallyManagedReason = permissionControlsExternallyManagedReason(for: session)
-        let usesSubagentPolicy = usesSubagentPermissionPolicy(session)
+    func updatePermissionBindingState(
+        from snapshot: AgentW25SessionBindingsSnapshot,
+        syncUI: Bool = true
+    ) -> Bool {
+        let externallyManagedReason = AgentProviderControlsProjection.externallyManagedPermissionReason(
+            isSubagent: snapshot.usesSubagentPolicy,
+            isMCPControlled: snapshot.isMCPControlled,
+            permissionProfile: snapshot.permissionProfile
+        )
         let nextState = ActivePermissionChromeState(
-            permissionProfile: session.permissionProfile,
-            isSubagent: usesSubagentPolicy,
+            permissionProfile: snapshot.permissionProfile,
+            isSubagent: snapshot.usesSubagentPolicy,
             externallyManagedReason: externallyManagedReason
         )
         var didChange = false
@@ -454,13 +534,12 @@ extension AgentModeViewModel {
             didChange = true
         }
 
-        let nextControlsBinding = providerBindingService.controlsBinding(
-            selectedAgent: session.selectedAgent,
-            selectedModelRaw: session.selectedModelRaw,
-            claudeEffortLevel: session.selectedAgent.usesClaudeTooling
-                ? claudeCoordinator.displayedClaudeEffortLevel(for: session) : nil,
-            permissionProfile: session.permissionProfile,
-            isSubagent: usesSubagentPolicy,
+        let nextControlsBinding = AgentProviderControlsProjection().controlsBinding(
+            selectedAgent: snapshot.selectedAgent,
+            selectedModelRaw: snapshot.selectedModelRaw,
+            claudeEffortLevel: snapshot.claudeEffortLevel,
+            permissionProfile: snapshot.permissionProfile,
+            isSubagent: snapshot.usesSubagentPolicy,
             externallyManagedReason: externallyManagedReason
         )
         if activeProviderControlsBinding != nextControlsBinding {
@@ -468,106 +547,161 @@ extension AgentModeViewModel {
             didChange = true
         }
         if didChange, syncUI {
-            syncComposerUIState(tabID: session.tabID)
+            syncComposerUIState(tabID: snapshot.tabID)
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
         return didChange
     }
 
-    func applySessionToBindings(_ session: TabSession) {
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else {
-            if session.tabID == currentTabID, !publishRetainedLocalProjection(session) {
-                publishLoadingTranscriptPresentation(tabID: session.tabID)
+    @discardableResult
+    func updatePermissionBindingState(from session: TabSession, syncUI: Bool = true) -> Bool {
+        if let tabID = w25TabID(for: session),
+           let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session)
+        {
+            return updatePermissionBindingState(from: cached, syncUI: syncUI)
+        }
+        let host = runtimeHost
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        Task { [weak self] in
+            let snapshot = await host.w25BuildBindingsSnapshot(
+                for: session,
+                revision: revision,
+                restorationStore: restorationStore
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            ui.statusPills.cacheBindingsSnapshot(snapshot)
+            _ = updatePermissionBindingState(from: snapshot, syncUI: syncUI)
+        }
+        return false
+    }
+
+    func w25ApplyBindingsSnapshot(_ snapshot: AgentW25SessionBindingsSnapshot) {
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        guard w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot) else {
+            if snapshot.tabID == currentTabID, !publishRetainedLocalProjection(for: snapshot) {
+                publishLoadingTranscriptPresentation(tabID: snapshot.tabID)
             }
             return
         }
-        session.markCurrentBindingHydrated()
-        runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+        AgentSessionPresentationRuntime.withMainActorUISyncSuppressed {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            // Native Codex owns its item-scoped buffer and does not use the background delay.
-            if session.selectedAgent != .codexExec, !session.pendingAssistantDelta.isEmpty {
-                streamRuntime.flushPendingAssistantDelta(session)
-            }
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(
-                for: session,
-                reason: .liveMutation,
-                validateProjectionIntegrity: true
-            )
-            publishTranscriptPresentation(from: session, forceRevision: false)
+            publishTranscriptPresentation(from: snapshot, forceRevision: false)
 
-            let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
+            let nextLiveBashExecutionByItemID = snapshot.bashLiveExecutionByTranscriptItemID
             if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
                 activeBashLiveExecutionByItemID = nextLiveBashExecutionByItemID
             }
-            if runState != session.runState {
-                runState = session.runState
+            if runState != snapshot.runState {
+                runState = snapshot.runState
             }
-            if waitingPrompt != session.uiWaitingPrompt {
-                waitingPrompt = session.uiWaitingPrompt
+            if waitingPrompt != snapshot.uiWaitingPrompt {
+                waitingPrompt = snapshot.uiWaitingPrompt
             }
-            if runningStatusText != session.runningStatusText {
-                runningStatusText = session.runningStatusText
+            if runningStatusText != snapshot.runningStatusText {
+                runningStatusText = snapshot.runningStatusText
             }
-            if activeAgentRunStartedAt != session.activeAgentRunStartedAt {
-                activeAgentRunStartedAt = session.activeAgentRunStartedAt
+            if activeAgentRunStartedAt != snapshot.activeAgentRunStartedAt {
+                activeAgentRunStartedAt = snapshot.activeAgentRunStartedAt
             }
-            if pendingAskUser != session.uiPendingAskUser {
-                pendingAskUser = session.uiPendingAskUser
+            if pendingAskUser != snapshot.uiPendingAskUser {
+                pendingAskUser = snapshot.uiPendingAskUser
             }
-            if pendingApproval != session.uiPendingApproval {
-                pendingApproval = session.uiPendingApproval
+            if pendingApproval != snapshot.uiPendingApproval {
+                pendingApproval = snapshot.uiPendingApproval
             }
-            if pendingPermissionsRequest != session.uiPendingPermissionsRequest {
-                pendingPermissionsRequest = session.uiPendingPermissionsRequest
+            if pendingPermissionsRequest != snapshot.uiPendingPermissionsRequest {
+                pendingPermissionsRequest = snapshot.uiPendingPermissionsRequest
             }
-            if pendingMCPElicitationRequest != session.uiPendingMCPElicitationRequest {
-                pendingMCPElicitationRequest = session.uiPendingMCPElicitationRequest
+            if pendingMCPElicitationRequest != snapshot.uiPendingMCPElicitationRequest {
+                pendingMCPElicitationRequest = snapshot.uiPendingMCPElicitationRequest
             }
-            if pendingApplyEditsReview != session.uiPendingApplyEditsReview {
-                pendingApplyEditsReview = session.uiPendingApplyEditsReview
+            if pendingApplyEditsReview != snapshot.uiPendingApplyEditsReview {
+                pendingApplyEditsReview = snapshot.uiPendingApplyEditsReview
             }
-            if pendingWorktreeMergeReview != session.uiPendingWorktreeMergeReview {
-                pendingWorktreeMergeReview = session.uiPendingWorktreeMergeReview
+            if pendingWorktreeMergeReview != snapshot.uiPendingWorktreeMergeReview {
+                pendingWorktreeMergeReview = snapshot.uiPendingWorktreeMergeReview
             }
-            if autoEditEnabled != session.autoEditEnabled {
-                autoEditEnabled = session.autoEditEnabled
+            if autoEditEnabled != snapshot.autoEditEnabled {
+                autoEditEnabled = snapshot.autoEditEnabled
             }
-            updatePermissionBindingState(from: session, syncUI: false)
-            if contextUsage != session.codexContextUsage {
-                contextUsage = session.codexContextUsage
+            updatePermissionBindingState(from: snapshot, syncUI: false)
+            if contextUsage != snapshot.codexContextUsage {
+                contextUsage = snapshot.codexContextUsage
             }
-            if contextUsageSnapshot != session.contextUsageSnapshot {
-                contextUsageSnapshot = session.contextUsageSnapshot
+            if contextUsageSnapshot != snapshot.contextUsageSnapshot {
+                contextUsageSnapshot = snapshot.contextUsageSnapshot
             }
-            syncActiveTranscriptFollowBindings(from: session)
-            if pendingFileAttachments != session.pendingFileAttachments {
-                pendingFileAttachments = session.pendingFileAttachments
+            syncActiveTranscriptFollowBindings(tabID: snapshot.tabID, armingState: snapshot.followArmingState)
+            if pendingFileAttachments != snapshot.pendingFileAttachments {
+                pendingFileAttachments = snapshot.pendingFileAttachments
             }
-            if pendingTaggedFileAttachments != session.pendingTaggedFileAttachments {
-                pendingTaggedFileAttachments = session.pendingTaggedFileAttachments
+            if pendingTaggedFileAttachments != snapshot.pendingTaggedFileAttachments {
+                pendingTaggedFileAttachments = snapshot.pendingTaggedFileAttachments
             }
-            if selectedAgent != session.selectedAgent {
-                selectedAgent = session.selectedAgent
+            if selectedAgent != snapshot.selectedAgent {
+                selectedAgent = snapshot.selectedAgent
             }
-            if selectedModelRaw != session.selectedModelRaw {
-                selectedModelRaw = session.selectedModelRaw
+            if selectedModelRaw != snapshot.selectedModelRaw {
+                selectedModelRaw = snapshot.selectedModelRaw
             }
-            if selectedReasoningEffortRaw != session.selectedReasoningEffortRaw {
-                selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
+            if selectedReasoningEffortRaw != snapshot.selectedReasoningEffortRaw {
+                selectedReasoningEffortRaw = snapshot.selectedReasoningEffortRaw
             }
-            if selectedWorkflow != session.selectedWorkflow {
-                selectedWorkflow = session.selectedWorkflow
+            if selectedWorkflow != snapshot.selectedWorkflow {
+                selectedWorkflow = snapshot.selectedWorkflow
             }
         }
 
         updateDynamicModelPolling()
-        syncAllActiveUIState(tabID: session.tabID)
+        syncAllActiveUIState(tabID: snapshot.tabID)
+    }
+
+    func applySessionToBindings(_ session: TabSession) {
+        if let tabID = w25TabID(for: session),
+           let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session),
+           let mirror = session.liveProjectionMirror(),
+           cached.persistentSessionBindingIdentity == mirror.persistentBinding,
+           cached.bindingTransitionGeneration == mirror.bindingTransitionGeneration,
+           cached.bindingTransitionInProgress == mirror.bindingTransitionInProgress,
+           cached.hasLoadedPersistedState == mirror.hasLoadedPersistedState,
+           cached.transcriptFacts.qualifiedRestorationReadiness == mirror.restorationReadiness,
+           cached.sourceItemsRevision == mirror.sourceItemsRevision
+        {
+            w25ApplyBindingsSnapshot(cached)
+        }
+        Task { [weak self] in await self?.applySessionToBindingsAsync(session) }
+    }
+
+    func applySessionToBindingsAsync(_ session: TabSession) async {
+        let host = runtimeHost
+        let currentTabID = self.currentTabID
+        let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
+        let presentationTabID = activeTranscriptPresentation.tabID
+        let hasWorkspaceManager = workspaceManager != nil
+        let activeSessionIDForTab = w25TabID(for: session).flatMap { workspaceManager?.activeAgentSessionID(forTabID: $0) }
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        let snapshot = await host.w25PrepareApplySessionToBindings(
+            session: session,
+            currentTabID: currentTabID,
+            allowHeadlessFallback: allowHeadless,
+            currentPresentationTabID: presentationTabID,
+            hasWorkspaceManager: hasWorkspaceManager,
+            activeSessionIDForTab: activeSessionIDForTab,
+            revision: revision,
+            restorationStore: restorationStore
+        )
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        w25ApplyBindingsSnapshot(snapshot)
     }
 
     func clearBindings() {
-        runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+        AgentSessionPresentationRuntime.withMainActorUISyncSuppressed {
             activeSessionLoadInProgressTabID = nil
             isRestoringState = true
             defer { isRestoringState = false }
@@ -602,115 +736,25 @@ extension AgentModeViewModel {
     }
 
     #if DEBUG
-        private func recordAgentPerfSessionSnapshot(_ session: TabSession, source: String) {
-            guard perfRecorder.isEnabled else { return }
-            let projectionCacheRowCount = session.turnProjectionCaches.values.reduce(0) { partial, cache in
-                partial + cache.workingRows.count + cache.archivedRows.count
-            }
-            let projectionCacheBlockCount = session.turnProjectionCaches.values.reduce(0) { partial, cache in
-                partial + cache.workingBlocks.count + cache.archivedBlocks.count
-            }
-            let ephemeralPayloadBytes = session.ephemeralToolResultPayloadByItemID.values.reduce(0) { partial, payload in
-                partial + payload.utf8.count
-            }
-            let bashLiveOutputBytes = session.bashLiveExecutionByKey.values.reduce(0) { partial, state in
-                partial + (state.output?.utf8.count ?? 0)
-            }
-            let pendingCommandOutputBytes = session.pendingCommandRunningByKey.values.reduce(0) { partial, update in
-                partial + (update.appendedOutput?.utf8.count ?? 0)
-            }
-            let codexReasoningBytes = session.codexReasoningSegmentsByKey.values.reduce(0) { partial, segment in
-                partial + segment.summaryMarkdown.utf8.count + segment.bodyMarkdown.utf8.count
-            }
-            let claudeReasoningStatusBytes = session.claudeReasoningStatusBuffer.utf8.count
-            let pendingClaudeReasoningStatusBytes = session.claudeReasoningStatusPendingText?.utf8.count ?? 0
-            let pendingAssistantDeltaBytes = session.pendingAssistantDelta.utf8.count
-            let reasoningBytes = codexReasoningBytes
-                + claudeReasoningStatusBytes
-                + pendingClaudeReasoningStatusBytes
-                + pendingAssistantDeltaBytes
-            let pendingInstructionBytes = session.pendingInstructions.reduce(0) { partial, instruction in
-                partial + instruction.providerText.utf8.count
-            }
-            let ownership = session.activeRunOwnership
-            let liveness = session.activeRunLiveness
-            let nowUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
-            let ageMilliseconds: (UInt64?) -> AgentPerfSnapshotValue = { timestamp in
-                guard let timestamp, timestamp <= nowUptimeNanoseconds else { return .null }
-                return .double(Double(nowUptimeNanoseconds - timestamp) / 1_000_000)
-            }
-
-            var snapshotFields: [String: AgentPerfSnapshotValue] = [:]
-            snapshotFields["source"] = AgentPerfSnapshotValue(source)
-            snapshotFields["agent"] = AgentPerfSnapshotValue(session.selectedAgent.rawValue)
-            snapshotFields["runState"] = AgentPerfSnapshotValue(String(describing: session.runState))
-            snapshotFields["runAttemptID"] = AgentPerfSnapshotValue(perfRecorder.shortID(ownership?.attemptID))
-            snapshotFields["runBindingTabID"] = AgentPerfSnapshotValue(perfRecorder.shortID(ownership?.binding.tabID))
-            snapshotFields["runBindingPersistentSessionID"] = AgentPerfSnapshotValue(perfRecorder.shortID(ownership?.binding.persistentSessionID))
-            snapshotFields["runBindingGeneration"] = AgentPerfSnapshotValue(perfRecorder.shortID(ownership?.binding.generation))
-            snapshotFields["runLifecycleStage"] = AgentPerfSnapshotValue(liveness?.stage.rawValue ?? "nil")
-            snapshotFields["runRetryIntent"] = AgentPerfSnapshotValue(liveness?.retryIntent.rawValue ?? "nil")
-            snapshotFields["runProgressSequence"] = AgentPerfSnapshotValue(liveness?.lastAcceptedSequence ?? 0)
-            snapshotFields["runLastSignalAgeMS"] = ageMilliseconds(liveness?.lastSignalUptimeNanoseconds)
-            snapshotFields["runLastRealProgressAgeMS"] = ageMilliseconds(liveness?.lastRealProgressUptimeNanoseconds)
-            snapshotFields["runLastHeartbeatAgeMS"] = ageMilliseconds(liveness?.lastHeartbeatUptimeNanoseconds)
-            snapshotFields["items"] = AgentPerfSnapshotValue(session.items.count)
-            snapshotFields["turns"] = AgentPerfSnapshotValue(session.transcript.turns.count)
-            snapshotFields["baseWorkingRows"] = AgentPerfSnapshotValue(session.baseTranscriptProjection.workingRows.count)
-            snapshotFields["baseArchivedRows"] = AgentPerfSnapshotValue(session.baseTranscriptProjection.archivedRows.count)
-            snapshotFields["fullWorkingRows"] = AgentPerfSnapshotValue(session.fullTranscriptProjection.workingRows.count)
-            snapshotFields["fullArchivedRows"] = AgentPerfSnapshotValue(session.fullTranscriptProjection.archivedRows.count)
-            snapshotFields["workingRows"] = AgentPerfSnapshotValue(session.workingTranscriptProjection.workingRows.count)
-            snapshotFields["visibleRows"] = AgentPerfSnapshotValue(session.transcriptProjection.workingRows.count + session.transcriptProjection.archivedRows.count)
-            snapshotFields["turnProjectionCaches"] = AgentPerfSnapshotValue(session.turnProjectionCaches.count)
-            snapshotFields["projectionCacheRows"] = AgentPerfSnapshotValue(projectionCacheRowCount)
-            snapshotFields["projectionCacheBlocks"] = AgentPerfSnapshotValue(projectionCacheBlockCount)
-            snapshotFields["ephemeralPayloads"] = AgentPerfSnapshotValue(session.ephemeralToolResultPayloadByItemID.count)
-            snapshotFields["ephemeralPayloadBytes"] = AgentPerfSnapshotValue(ephemeralPayloadBytes)
-            snapshotFields["bashLiveExecutions"] = AgentPerfSnapshotValue(session.bashLiveExecutionByKey.count)
-            snapshotFields["bashLiveOutputBytes"] = AgentPerfSnapshotValue(bashLiveOutputBytes)
-            snapshotFields["pendingCommandRunning"] = AgentPerfSnapshotValue(session.pendingCommandRunningByKey.count)
-            snapshotFields["pendingCommandOutputBytes"] = AgentPerfSnapshotValue(pendingCommandOutputBytes)
-            snapshotFields["reasoningSegments"] = AgentPerfSnapshotValue(session.codexReasoningSegmentsByKey.count)
-            snapshotFields["reasoningBytes"] = AgentPerfSnapshotValue(reasoningBytes)
-            snapshotFields["runtimeFooters"] = AgentPerfSnapshotValue(session.agentMessageRuntimeFootersByItemID.count)
-            snapshotFields["pendingInstructions"] = AgentPerfSnapshotValue(session.pendingInstructions.count)
-            snapshotFields["pendingInstructionBytes"] = AgentPerfSnapshotValue(pendingInstructionBytes)
-            snapshotFields["providerTokenUsageTurns"] = AgentPerfSnapshotValue(session.providerTokenUsageByTurn.count)
-            snapshotFields["dirty"] = AgentPerfSnapshotValue(session.isDirty)
-            perfRecorder.recordSessionSnapshot(tabID: session.tabID, fields: snapshotFields)
-        }
-
         /// Diagnostic-only helper: record an `AgentModePerfDiagnostics` session snapshot for
         /// every live `TabSession`, or for the subset of tabs in `tabIDs` when provided.
-        ///
-        /// Used by the hidden `agent_perf_metrics` diagnostics op so scripted multi-window
-        /// validation can populate `latest_session_snapshots` without forcing each Agent tab
-        /// foreground. Does not invoke `updateBindingsFromSession`, `syncAllActiveUIState`,
-        /// or any UI publish path — it only reads `sessions.values` and hands each session to
-        /// the existing snapshot recorder.
-        ///
-        /// - Parameters:
-        ///   - source: Source label written into each snapshot's `source` field.
-        ///   - tabIDs: Optional allow-list. When non-nil, only tabs whose `TabSession.tabID`
-        ///     is contained in the set are snapshotted.
-        /// - Returns: The tab IDs for which snapshots were recorded.
         @discardableResult
         func test_recordPerfSessionSnapshotsForAllTabs(
             source: String,
             tabIDs: Set<UUID>? = nil
         ) -> [UUID] {
             guard perfRecorder.isEnabled else { return [] }
-            var recorded: [UUID] = []
-            recorded.reserveCapacity(sessions.count)
-            for session in sessions.values {
-                if let tabIDs, !tabIDs.contains(session.tabID) {
-                    continue
-                }
-                recordAgentPerfSessionSnapshot(session, source: source)
-                recorded.append(session.tabID)
+            let recorder = perfRecorder
+            let host = runtimeHost
+            let recordedTabIDs = Array(sessions.keys.filter { tabIDs?.contains($0) ?? true })
+            Task {
+                _ = await host.w25RecordPerfSessionSnapshots(
+                    source: source,
+                    tabIDs: tabIDs,
+                    perfRecorder: recorder
+                )
             }
-            return recorded
+            return recordedTabIDs
         }
     #endif
 
@@ -756,33 +800,44 @@ extension AgentModeViewModel {
         scheduleUIRefreshFlushIfNeeded()
     }
 
+    func admitAssistantPresentationRefresh(
+        request: AssistantPresentationRequest,
+        canAdmitRuntime: Bool,
+        session: TabSession
+    ) {
+        guard canAdmitRuntime,
+              canAdmitAssistantPresentationRequestOnMain(request, session: session)
+        else {
+            #if DEBUG
+                perfRecorder.increment("ui.assistantPresentation.rejectedBeforeAdmission", tabID: request.tabID)
+            #endif
+            return
+        }
+        pendingAssistantPresentationByTabID[request.tabID] = request
+        #if DEBUG
+            perfRecorder.increment("ui.assistantPresentation.admitted", tabID: request.tabID)
+        #endif
+        scheduleUIRefreshFlushIfNeeded()
+    }
+
     func requestAssistantPresentationRefresh(
         session: TabSession,
         sourceItemsRevision: Int,
         flushGeneration: UInt64
     ) {
-        let request = AssistantPresentationRequest(
-            tabID: session.tabID,
-            sessionIdentity: ObjectIdentifier(session),
-            persistentBinding: session.persistentSessionBindingIdentity,
-            bindingTransitionGeneration: session.bindingTransitionGeneration,
-            sourceItemsRevision: sourceItemsRevision,
-            flushGeneration: flushGeneration
-        )
-        guard canAdmitAssistantPresentationRequest(request, session: session) else {
-            #if DEBUG
-                perfRecorder.increment("ui.assistantPresentation.rejectedBeforeAdmission", tabID: session.tabID)
-            #endif
-            return
+        let host = runtimeHost
+        Task { [weak self] in
+            let (request, canAdmitRuntime) = await host.w25MakeAssistantPresentationRequest(
+                session: session,
+                sourceItemsRevision: sourceItemsRevision,
+                flushGeneration: flushGeneration
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            admitAssistantPresentationRefresh(request: request, canAdmitRuntime: canAdmitRuntime, session: session)
         }
-        pendingAssistantPresentationByTabID[session.tabID] = request
-        #if DEBUG
-            perfRecorder.increment("ui.assistantPresentation.admitted", tabID: session.tabID)
-        #endif
-        scheduleUIRefreshFlushIfNeeded()
     }
 
-    private func canAdmitAssistantPresentationRequest(
+    private func canAdmitAssistantPresentationRequestOnMain(
         _ request: AssistantPresentationRequest,
         session: TabSession
     ) -> Bool {
@@ -790,12 +845,6 @@ extension AgentModeViewModel {
               sessions[request.tabID] === session,
               ObjectIdentifier(session) == request.sessionIdentity,
               activeSessionLoadInProgressTabID != request.tabID,
-              !session.bindingTransitionInProgress,
-              session.hasLoadedPersistedState,
-              session.persistentSessionBindingIdentity == request.persistentBinding,
-              session.bindingTransitionGeneration == request.bindingTransitionGeneration,
-              session.sourceItemsRevision == request.sourceItemsRevision,
-              session.assistantDeltaFlushGeneration == request.flushGeneration,
               activeTranscriptPresentation.tabID == request.tabID,
               activeTranscriptPresentation.bindingsHydrated,
               activeTranscriptPresentation.hydratedPersistentBinding == request.persistentBinding,
@@ -845,11 +894,18 @@ extension AgentModeViewModel {
 
     /// Links, the window title and presence read which chat this is, so a change of chat can't wait.
     func activeTranscriptIdentifies(_ session: TabSession) -> Bool {
-        activeTranscriptPresentation.tabID == session.tabID
-            && activeTranscriptPresentation.hydratedPersistentBinding == session.authoritativeHydratedBinding
-            && activeTranscriptPresentation.hydratedBindingTransitionGeneration
-            == session.authoritativeHydratedBindingTransitionGeneration
-            && canBuildOrPublishActiveTranscriptBindings(for: session)
+        guard let tabID = w25TabID(for: session),
+              activeTranscriptPresentation.tabID == tabID
+        else { return false }
+        if let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+           cached.sessionIdentity == ObjectIdentifier(session)
+        {
+            return activeTranscriptPresentation.hydratedPersistentBinding == cached.authoritativeHydratedBinding
+                && activeTranscriptPresentation.hydratedBindingTransitionGeneration
+                == cached.authoritativeHydratedBindingTransitionGeneration
+                && w25CanBuildOrPublishActiveTranscriptBindings(for: cached)
+        }
+        return canBuildOrPublishActiveTranscriptBindings(for: session)
     }
 
     /// Fetches an immutable value snapshot for the currently visible tab across the session boundary.
@@ -872,50 +928,29 @@ extension AgentModeViewModel {
               !hasDetachedClosingPresentation,
               currentTabID == tabID,
               sessionActivationGeneration == expectedGeneration,
-              let session = sessions[tabID],
-              canBuildOrPublishActiveTranscriptBindings(for: session)
+              sessions[tabID] != nil
         else { return nil }
-        catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-        let baseRevision = activeTranscriptPresentation.revision
-        let candidate = transcriptPresentationSnapshot(from: session, revision: baseRevision)
-        let nextRevision = candidate.contentEqualsExcludingPerformance(activeTranscriptPresentation)
-            ? baseRevision
-            : baseRevision &+ 1
-        let presentation = AgentTranscriptPresentationSnapshot(
-            tabID: candidate.tabID,
-            revision: nextRevision,
-            visibleBlocks: candidate.visibleBlocks,
-            workingBlocks: candidate.workingBlocks,
-            visibleRows: candidate.visibleRows,
-            workingRows: candidate.workingRows,
-            rowAnchorIndex: candidate.rowAnchorIndex,
-            anchorBlockIndex: candidate.anchorBlockIndex,
-            archivedHistoryState: candidate.archivedHistoryState,
-            isCompressedHistoryRevealed: candidate.isCompressedHistoryRevealed,
-            isTranscriptWindowExpanded: candidate.isTranscriptWindowExpanded,
-            isWindowCappedWhileActive: candidate.isWindowCappedWhileActive,
-            bindingsHydrated: candidate.bindingsHydrated,
-            hydratedPersistentBinding: candidate.hydratedPersistentBinding,
-            hydratedBindingTransitionGeneration: candidate.hydratedBindingTransitionGeneration,
-            performanceSnapshot: session.transcriptPerformanceSnapshot,
-            metadata: candidate.metadata,
-            rawToolResultPayloadRenderRevisionByItemID: candidate.rawToolResultPayloadRenderRevisionByItemID
+        let host = runtimeHost
+        let result = await host.w25FetchVisibleTabPresentationSnapshot(
+            tabID: tabID,
+            expectedGeneration: expectedGeneration,
+            currentPresentation: activeTranscriptPresentation,
+            owner: currentPaneOwner,
+            activeSessionIDForTab: workspaceManager?.activeAgentSessionID(forTabID: tabID),
+            isCurrentTab: currentTabID == tabID,
+            allowHeadlessFallback: allowsHeadlessActiveTranscriptBindingPublication,
+            restorationStore: transcriptRestoration
         )
-        return AgentVisibleTabPresentationSnapshot(
-            tabID: session.tabID,
-            sessionActivationGeneration: expectedGeneration,
-            presentationScope: transcriptPresentationScope(for: session),
-            presentation: presentation,
-            followBindingState: makeActiveTranscriptFollowBindingState(from: session),
-            activeBashLiveExecutionByItemID: session.bashLiveExecutionByTranscriptItemID,
-            runtimeFooterByItemID: session.agentMessageRuntimeFootersByItemID,
-            archivedBlocks: session.archivedTranscriptSnapshot.blocks,
-            displayMaskRevision: session.quietLedger.displayMaskRevision,
-            restorationRecoveryNotice: session.restorationRecoveryNotice,
-            runState: session.runState,
-            runningStatusText: session.runningStatusText,
-            activeAgentRunStartedAt: session.activeAgentRunStartedAt
-        )
+        guard !Task.isCancelled,
+              !hasPreparedForWindowClose,
+              !hasDetachedClosingPresentation,
+              currentTabID == tabID,
+              sessionActivationGeneration == expectedGeneration,
+              ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
+              let result
+        else { return nil }
+        ui.statusPills.cacheBindingsSnapshot(result.bindings)
+        return result.visible
     }
 
     func applyVisibleTabPresentationSnapshot(_ snapshot: AgentVisibleTabPresentationSnapshot) {
@@ -924,7 +959,7 @@ extension AgentModeViewModel {
               !hasPreparedForWindowClose,
               !hasDetachedClosingPresentation
         else { return }
-        runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+        AgentSessionPresentationRuntime.withMainActorUISyncSuppressed {
             if activeTranscriptPresentation != snapshot.presentation
                 || activeTranscriptPresentationScope != snapshot.presentationScope
             {
@@ -983,6 +1018,7 @@ extension AgentModeViewModel {
     }
 
     func flushPendingUIRefresh() {
+        runtimeHost.w25_drainPendingPresentationCallbacks()
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
         #endif
@@ -1015,7 +1051,7 @@ extension AgentModeViewModel {
                 didRequestFullRefresh = true
                 updateBindingsFromSession(session)
             } else {
-                performScopedUIRefresh(session: session, scopes: scopes)
+                performScopedUIRefresh(tabID: tabID, scopes: scopes)
             }
         }
         // Sidebar revision is already bumped by dedicated publishers (sessions,
@@ -1056,43 +1092,64 @@ extension AgentModeViewModel {
         session: TabSession,
         request: AssistantPresentationRequest
     ) {
-        guard canAdmitAssistantPresentationRequest(request, session: session) else {
+        guard canAdmitAssistantPresentationRequestOnMain(request, session: session) else {
             #if DEBUG
-                perfRecorder.increment("ui.assistantPresentation.rejectedAtFlush", tabID: session.tabID)
+                perfRecorder.increment("ui.assistantPresentation.rejectedAtFlush", tabID: request.tabID)
             #endif
             return
         }
-
-        let didRefreshDerivedTranscript = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-        }
-        guard canAdmitAssistantPresentationRequest(request, session: session) else {
-            #if DEBUG
-                perfRecorder.increment("ui.assistantPresentation.rejectedAfterCatchUp", tabID: session.tabID)
-            #endif
-            return
-        }
-
-        if !didRefreshDerivedTranscript {
-            runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-                _ = publishTranscriptPresentation(from: session)
+        let host = runtimeHost
+        let currentTabID = self.currentTabID
+        let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
+        let presentationTabID = activeTranscriptPresentation.tabID
+        let hasWorkspaceManager = workspaceManager != nil
+        let activeSessionIDForTab = workspaceManager?.activeAgentSessionID(forTabID: request.tabID)
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
+        Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
+            let outcome = await host.w25PerformAssistantPresentationRefresh(
+                tabID: request.tabID,
+                request: request,
+                currentTabID: currentTabID,
+                allowHeadlessFallback: allowHeadless,
+                currentPresentationTabID: presentationTabID,
+                hasWorkspaceManager: hasWorkspaceManager,
+                activeSessionIDForTab: activeSessionIDForTab,
+                revision: revision,
+                restorationStore: restorationStore
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            guard outcome.admitted,
+                  let snapshot = outcome.snapshot,
+                  canAdmitAssistantPresentationRequestOnMain(request, session: session)
+            else {
+                #if DEBUG
+                    perfRecorder.increment("ui.assistantPresentation.rejectedAfterCatchUp", tabID: request.tabID)
+                #endif
+                return
             }
+            AgentSessionPresentationRuntime.withMainActorUISyncSuppressed {
+                _ = publishTranscriptPresentation(from: snapshot)
+            }
+            syncTranscriptUIState()
+            #if DEBUG
+                perfRecorder.increment("ui.assistantPresentation.published", tabID: request.tabID)
+            #endif
         }
-        syncTranscriptUIState()
-        #if DEBUG
-            perfRecorder.increment("ui.assistantPresentation.published", tabID: session.tabID)
-        #endif
     }
 
     private func performScopedUIRefresh(
-        session: TabSession,
+        tabID: UUID,
         scopes: Set<UIRefreshScope>
     ) {
-        guard session.tabID == currentTabID else {
+        guard tabID == currentTabID else {
             #if DEBUG
                 perfRecorder.event(
                     "ui.refresh.scopedSkipped",
-                    tabID: session.tabID,
+                    tabID: tabID,
                     fields: [
                         "reason": "inactiveTab",
                         "currentTabID": perfRecorder.shortID(currentTabID),
@@ -1102,72 +1159,93 @@ extension AgentModeViewModel {
             #endif
             return
         }
-
-        if scopes.contains(.transcriptRuntime) {
-            // Deferred owner-side catch-up, never on the ledger/mask callback stack.
-            // In particular an occurrence can release staged rows without adding text.
-            if !session.terminalCommitInProgress {
-                _ = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-                    catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
+        let host = runtimeHost
+        let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
+        let presentationTabID = activeTranscriptPresentation.tabID
+        let hasWorkspaceManager = workspaceManager != nil
+        let activeSessionIDForTab = workspaceManager?.activeAgentSessionID(forTabID: tabID)
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
+        Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
+            guard let result = await host.w25PerformScopedUIRefresh(
+                tabID: tabID,
+                scopes: scopes,
+                currentTabID: tabID,
+                allowHeadlessFallback: allowHeadless,
+                currentPresentationTabID: presentationTabID,
+                hasWorkspaceManager: hasWorkspaceManager,
+                activeSessionIDForTab: activeSessionIDForTab,
+                revision: revision,
+                restorationStore: restorationStore
+            ),
+                let self,
+                ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
+                currentTabID == tabID
+            else { return }
+            ui.statusPills.cacheBindingsSnapshot(result.bindingsSnapshot)
+            if result.includesTranscriptRuntime {
+                #if DEBUG
+                    perfRecorder.increment("ui.refresh.flush.scope.transcriptRuntime", tabID: tabID)
+                #endif
+                if w25CanBuildOrPublishActiveTranscriptBindings(for: result.bindingsSnapshot) {
+                    AgentSessionPresentationRuntime.withMainActorUISyncSuppressed {
+                        _ = publishTranscriptPresentation(from: result.bindingsSnapshot)
+                    }
+                }
+                if let nextLiveBash = result.bashLiveExecutionByItemID,
+                   activeBashLiveExecutionByItemID != nextLiveBash
+                {
+                    activeBashLiveExecutionByItemID = nextLiveBash
+                } else {
+                    syncTranscriptUIState()
+                }
+            }
+            if result.includesRuntimeMetrics {
+                #if DEBUG
+                    perfRecorder.increment("ui.refresh.flush.scope.runtimeMetrics", tabID: tabID)
+                #endif
+                let didChangeUsage = contextUsage != result.codexContextUsage
+                let didChangeSnapshot = contextUsageSnapshot != result.contextUsageSnapshot
+                if didChangeSnapshot {
+                    contextUsageSnapshot = result.contextUsageSnapshot
+                }
+                if didChangeUsage {
+                    contextUsage = result.codexContextUsage
+                } else if didChangeSnapshot {
+                    syncRuntimeMetricsUIState()
                 }
             }
             #if DEBUG
-                perfRecorder.increment("ui.refresh.flush.scope.transcriptRuntime", tabID: session.tabID)
+                perfRecorder.event(
+                    "ui.refresh.scopedComplete",
+                    tabID: tabID,
+                    fields: [
+                        "scopes": scopes.map(\.rawValue).sorted().joined(separator: ",")
+                    ]
+                )
             #endif
-            let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
-            if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
-                activeBashLiveExecutionByItemID = nextLiveBashExecutionByItemID
-            } else {
-                syncTranscriptUIState()
-            }
         }
-
-        if scopes.contains(.runtimeMetrics) {
-            #if DEBUG
-                perfRecorder.increment("ui.refresh.flush.scope.runtimeMetrics", tabID: session.tabID)
-            #endif
-            let didChangeUsage = contextUsage != session.codexContextUsage
-            let didChangeSnapshot = contextUsageSnapshot != session.contextUsageSnapshot
-            if didChangeSnapshot {
-                contextUsageSnapshot = session.contextUsageSnapshot
-            }
-            if didChangeUsage {
-                contextUsage = session.codexContextUsage
-            } else if didChangeSnapshot {
-                syncRuntimeMetricsUIState()
-            }
-        }
-
-        #if DEBUG
-            perfRecorder.event(
-                "ui.refresh.scopedComplete",
-                tabID: session.tabID,
-                fields: [
-                    "scopes": scopes.map(\.rawValue).sorted().joined(separator: ",")
-                ]
-            )
-        #endif
     }
 
-    /// Code outside the views also reads these copies, for example a new chat takes its model from
-    /// them. `rebuildsTranscript: false` updates them at once while the costly transcript waits.
-    func updateBindingsFromSession(_ session: TabSession, rebuildsTranscript: Bool = true) {
-        providerSwitchPreviewDidChange(session)
+    func w25ApplyUpdateBindingsSnapshot(
+        _ snapshot: AgentW25SessionBindingsSnapshot,
+        rebuildsTranscript: Bool = true
+    ) {
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        let tabID = snapshot.tabID
         #if DEBUG
-            test_updateBindingsCallCount += 1
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
-            perfRecorder.increment("ui.updateBindings.called", tabID: session.tabID)
         #endif
-        // Run-state transition observation runs before the inactive-tab guard
-        // so background sessions still raise sidebar attention badges when
-        // providers call updateBindings directly (e.g. draft attachments).
-        observeSidebarRunStateTransition(for: session)
-        guard session.tabID == currentTabID else {
+        observeSidebarRunStateTransition(tabID: tabID, runState: snapshot.runState)
+        guard tabID == currentTabID else {
             #if DEBUG
-                perfRecorder.increment("ui.updateBindings.skippedInactive", tabID: session.tabID)
+                perfRecorder.increment("ui.updateBindings.skippedInactive", tabID: tabID)
                 perfRecorder.event(
                     "ui.updateBindings.skipped",
-                    tabID: session.tabID,
+                    tabID: tabID,
                     fields: [
                         "reason": "inactiveTab",
                         "currentTabID": perfRecorder.shortID(currentTabID)
@@ -1176,9 +1254,9 @@ extension AgentModeViewModel {
             #endif
             return
         }
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else {
-            if !publishRetainedLocalProjection(session) {
-                publishLoadingTranscriptPresentation(tabID: session.tabID)
+        guard w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot) else {
+            if !publishRetainedLocalProjection(for: snapshot) {
+                publishLoadingTranscriptPresentation(tabID: tabID)
             }
             return
         }
@@ -1189,127 +1267,125 @@ extension AgentModeViewModel {
         let previousTranscriptSnapshot = ui.transcript.snapshot
         let previousRunInteractionSnapshot = ui.runInteraction.snapshot
 
-        if ui.composer.props.currentTabID != session.tabID {
+        if ui.composer.props.currentTabID != tabID {
             invalidation.insert(.composer)
         }
-        if ui.statusPills.snapshot.currentTabID != session.tabID {
+        if ui.statusPills.snapshot.currentTabID != tabID {
             invalidation.insert(.statusPills)
         }
-        if previousTranscriptSnapshot.currentTabID != session.tabID {
+        if previousTranscriptSnapshot.currentTabID != tabID {
             invalidation.insert(.transcript)
         }
-        if previousRunInteractionSnapshot.currentTabID != session.tabID {
+        if previousRunInteractionSnapshot.currentTabID != tabID {
             invalidation.insert(.runInteraction)
         }
 
-        runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+        AgentSessionPresentationRuntime.withMainActorUISyncSuppressed {
             isRestoringState = true
             defer { isRestoringState = false }
 
             if rebuildsTranscript {
-                catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-                publishTranscriptPresentation(from: session)
+                publishTranscriptPresentation(from: snapshot)
                 if activeTranscriptPresentation != previousTranscriptPresentation {
                     invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
                 }
-                let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
+                let nextLiveBashExecutionByItemID = snapshot.bashLiveExecutionByTranscriptItemID
                 if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
                     activeBashLiveExecutionByItemID = nextLiveBashExecutionByItemID
                     invalidation.insert(.transcript)
                 }
-                if previousTranscriptSnapshot.runtimeFooterByItemID != session.agentMessageRuntimeFootersByItemID {
+                if previousTranscriptSnapshot.runtimeFooterByItemID != snapshot.runtimeFootersByItemID {
                     invalidation.insert(.transcript)
                 }
                 let previousFollowBindingState = activeTranscriptFollowBindingState
-                syncActiveTranscriptFollowBindings(from: session)
+                syncActiveTranscriptFollowBindings(tabID: tabID, armingState: snapshot.followArmingState)
                 if activeTranscriptFollowBindingState != previousFollowBindingState {
                     invalidation.insert(.transcript)
                 }
             }
-            if runState != session.runState {
-                runState = session.runState
+            if runState != snapshot.runState {
+                runState = snapshot.runState
                 invalidation.formUnion([.composer, .statusPills, .runInteraction])
                 shouldRefreshSidebarForRunState = true
             }
-            if waitingPrompt != session.uiWaitingPrompt {
-                waitingPrompt = session.uiWaitingPrompt
+            if waitingPrompt != snapshot.uiWaitingPrompt {
+                waitingPrompt = snapshot.uiWaitingPrompt
                 invalidation.formUnion([.composer, .runInteraction])
             }
-            if runningStatusText != session.runningStatusText {
-                runningStatusText = session.runningStatusText
+            if runningStatusText != snapshot.runningStatusText {
+                runningStatusText = snapshot.runningStatusText
                 invalidation.insert(.runInteraction)
             }
-            if activeAgentRunStartedAt != session.activeAgentRunStartedAt {
-                activeAgentRunStartedAt = session.activeAgentRunStartedAt
+            if activeAgentRunStartedAt != snapshot.activeAgentRunStartedAt {
+                activeAgentRunStartedAt = snapshot.activeAgentRunStartedAt
                 invalidation.insert(.runInteraction)
             }
-            if pendingAskUser != session.uiPendingAskUser {
-                pendingAskUser = session.uiPendingAskUser
+            if pendingAskUser != snapshot.uiPendingAskUser {
+                pendingAskUser = snapshot.uiPendingAskUser
                 invalidation.insert(.runInteraction)
             }
-            if previousRunInteractionSnapshot.pendingUserInputRequest != session.uiPendingUserInputRequest {
+            if previousRunInteractionSnapshot.pendingUserInputRequest != snapshot.uiPendingUserInputRequest {
                 invalidation.insert(.runInteraction)
             }
-            if pendingApproval != session.uiPendingApproval {
-                pendingApproval = session.uiPendingApproval
+            if pendingApproval != snapshot.uiPendingApproval {
+                pendingApproval = snapshot.uiPendingApproval
                 invalidation.insert(.runInteraction)
             }
-            if pendingPermissionsRequest != session.uiPendingPermissionsRequest {
-                pendingPermissionsRequest = session.uiPendingPermissionsRequest
+            if pendingPermissionsRequest != snapshot.uiPendingPermissionsRequest {
+                pendingPermissionsRequest = snapshot.uiPendingPermissionsRequest
                 invalidation.insert(.runInteraction)
             }
-            if pendingApplyEditsReview != session.uiPendingApplyEditsReview {
-                pendingApplyEditsReview = session.uiPendingApplyEditsReview
+            if pendingApplyEditsReview != snapshot.uiPendingApplyEditsReview {
+                pendingApplyEditsReview = snapshot.uiPendingApplyEditsReview
                 invalidation.insert(.runInteraction)
             }
-            if pendingWorktreeMergeReview != session.uiPendingWorktreeMergeReview {
-                pendingWorktreeMergeReview = session.uiPendingWorktreeMergeReview
+            if pendingWorktreeMergeReview != snapshot.uiPendingWorktreeMergeReview {
+                pendingWorktreeMergeReview = snapshot.uiPendingWorktreeMergeReview
                 invalidation.insert(.runInteraction)
             }
-            if previousRunInteractionSnapshot.activeRunID != session.runID {
+            if previousRunInteractionSnapshot.activeRunID != snapshot.runID {
                 invalidation.insert(.runInteraction)
             }
-            let nextLatestUserSequenceIndex = session.items.last(where: { $0.kind == .user })?.sequenceIndex
-            if previousRunInteractionSnapshot.latestUserSequenceIndex != nextLatestUserSequenceIndex {
+            if previousRunInteractionSnapshot.latestUserSequenceIndex != snapshot.latestUserSequenceIndex {
                 invalidation.insert(.runInteraction)
             }
-            if autoEditEnabled != session.autoEditEnabled {
-                autoEditEnabled = session.autoEditEnabled
+            if autoEditEnabled != snapshot.autoEditEnabled {
+                autoEditEnabled = snapshot.autoEditEnabled
                 invalidation.formUnion([.composer, .statusPills])
             }
-            if updatePermissionBindingState(from: session, syncUI: false) {
+            if updatePermissionBindingState(from: snapshot, syncUI: false) {
                 invalidation.formUnion([.composer, .statusPills])
             }
-            if contextUsage != session.codexContextUsage {
-                contextUsage = session.codexContextUsage
+            if contextUsage != snapshot.codexContextUsage {
+                contextUsage = snapshot.codexContextUsage
                 invalidation.insert(.runtimeMetrics)
             }
-            if contextUsageSnapshot != session.contextUsageSnapshot {
-                contextUsageSnapshot = session.contextUsageSnapshot
+            if contextUsageSnapshot != snapshot.contextUsageSnapshot {
+                contextUsageSnapshot = snapshot.contextUsageSnapshot
                 invalidation.insert(.runtimeMetrics)
             }
-            if pendingFileAttachments != session.pendingFileAttachments {
-                pendingFileAttachments = session.pendingFileAttachments
+            if pendingFileAttachments != snapshot.pendingFileAttachments {
+                pendingFileAttachments = snapshot.pendingFileAttachments
                 invalidation.insert(.composer)
             }
-            if pendingTaggedFileAttachments != session.pendingTaggedFileAttachments {
-                pendingTaggedFileAttachments = session.pendingTaggedFileAttachments
+            if pendingTaggedFileAttachments != snapshot.pendingTaggedFileAttachments {
+                pendingTaggedFileAttachments = snapshot.pendingTaggedFileAttachments
                 invalidation.insert(.composer)
             }
-            if selectedAgent != session.selectedAgent {
-                selectedAgent = session.selectedAgent
+            if selectedAgent != snapshot.selectedAgent {
+                selectedAgent = snapshot.selectedAgent
                 invalidation.formUnion([.composer, .statusPills, .runtimeMetrics, .runInteraction])
             }
-            if selectedModelRaw != session.selectedModelRaw {
-                selectedModelRaw = session.selectedModelRaw
+            if selectedModelRaw != snapshot.selectedModelRaw {
+                selectedModelRaw = snapshot.selectedModelRaw
                 invalidation.formUnion([.composer, .runtimeMetrics, .runInteraction])
             }
-            if selectedReasoningEffortRaw != session.selectedReasoningEffortRaw {
-                selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
+            if selectedReasoningEffortRaw != snapshot.selectedReasoningEffortRaw {
+                selectedReasoningEffortRaw = snapshot.selectedReasoningEffortRaw
                 invalidation.formUnion([.composer, .runInteraction])
             }
-            if selectedWorkflow != session.selectedWorkflow {
-                selectedWorkflow = session.selectedWorkflow
+            if selectedWorkflow != snapshot.selectedWorkflow {
+                selectedWorkflow = snapshot.selectedWorkflow
                 invalidation.insert(.statusPills)
             }
         }
@@ -1317,12 +1393,12 @@ extension AgentModeViewModel {
             syncSidebarUIState(refresh: true, reason: .runState)
         }
         let runtimeSnapshot = ui.runtimeMetrics.runtimeVM.snapshot
-        let analyticsSnapshot = session.transcriptAnalyticsSnapshot
+        let analyticsSnapshot = snapshot.transcriptAnalyticsSnapshot
         if runtimeSnapshot.estimatedTranscriptTokens != analyticsSnapshot.estimatedTranscriptTokens
             || runtimeSnapshot.observedReadFileCount != analyticsSnapshot.observedReadFiles.count
-            || runtimeSnapshot.selectedAgent != session.selectedAgent
-            || runtimeSnapshot.selectedModelRaw != session.selectedModelRaw
-            || runtimeSnapshot.claudeWakePressure != .init(session: session)
+            || runtimeSnapshot.selectedAgent != snapshot.selectedAgent
+            || runtimeSnapshot.selectedModelRaw != snapshot.selectedModelRaw
+            || runtimeSnapshot.claudeWakePressure != snapshot.claudeWakePressure
         {
             invalidation.insert(.runtimeMetrics)
         }
@@ -1334,36 +1410,34 @@ extension AgentModeViewModel {
             invalidation.insert(.runtimeMetrics)
         }
         if !invalidation.contains(.statusPills),
-           ui.statusPills.snapshot.codexWindow != (selectedAgent == .codexExec ? AgentCodexWindowProps(session) : nil)
+           ui.statusPills.snapshot.codexWindow != (selectedAgent == .codexExec ? AgentCodexWindowProps(snapshot: snapshot.statusPillsSnapshot) : nil)
         {
             invalidation.insert(.statusPills)
         }
-        if !invalidation.contains(.composer), ui.composer.props != makeComposerProps(tabID: session.tabID) {
+        if !invalidation.contains(.composer), ui.composer.props != makeComposerProps(tabID: tabID) {
             invalidation.insert(.composer)
         }
         if invalidation.isEmpty {
             #if DEBUG
-                perfRecorder.event("ui.updateBindings.noUISync", tabID: session.tabID)
+                perfRecorder.event("ui.updateBindings.noUISync", tabID: tabID)
             #endif
         } else {
-            syncActiveUIState(tabID: session.tabID, invalidation: invalidation)
+            syncActiveUIState(tabID: tabID, invalidation: invalidation)
         }
-        let visibleProjection = session.transcriptProjection
-        let workingProjection = session.workingTranscriptProjection
         #if DEBUG
-            if let diagnosticsStartMS {
+            if let diagnosticsStartMS, let summary = snapshot.debugSummary {
                 perfRecorder.event(
                     "ui.updateBindings.complete",
-                    tabID: session.tabID,
+                    tabID: tabID,
                     fields: [
                         "duration": perfRecorder.formatElapsedMS(since: diagnosticsStartMS),
-                        "runState": String(describing: session.runState),
-                        "items": String(session.items.count),
-                        "workingRows": String(workingProjection.workingRows.count),
-                        "visibleRows": String(visibleProjection.archivedRows.count + visibleProjection.workingRows.count),
-                        "pendingApproval": String(session.pendingApproval != nil),
-                        "liveBash": String(session.bashLiveExecutionByKey.count),
-                        "runtimeFooters": String(session.agentMessageRuntimeFootersByItemID.count),
+                        "runState": String(describing: snapshot.runState),
+                        "items": String(summary.itemsCount),
+                        "workingRows": String(summary.workingRowsCount),
+                        "visibleRows": String(summary.visibleRowsCount),
+                        "pendingApproval": String(summary.hasPendingApproval),
+                        "liveBash": String(summary.liveBashCount),
+                        "runtimeFooters": String(summary.runtimeFootersCount),
                         "syncComposer": String(invalidation.contains(.composer)),
                         "syncStatus": String(invalidation.contains(.statusPills)),
                         "syncRuntime": String(invalidation.contains(.runtimeMetrics)),
@@ -1372,54 +1446,177 @@ extension AgentModeViewModel {
                     ]
                 )
             }
-            recordAgentPerfSessionSnapshot(session, source: "updateBindings")
         #endif
-        Self.logCodexDebug("[AgentModeVM][Transcript] updateBindings tab=\(session.tabID) runState=\(session.runState) sourceItems=\(session.items.count) workingRows=\(workingProjection.workingRows.count) visibleRows=\(visibleProjection.archivedRows.count + visibleProjection.workingRows.count) archivedHidden=\(session.archivedTranscriptSnapshot.historyState.hasArchivedHistory && !session.isCompressedHistoryRevealed) pendingApproval=\(session.pendingApproval != nil)")
-        Self.logCodexDebug(
-            "[AgentModeVM][TranscriptOrder] updateBindings tab=\(session.tabID) sourceTail=\(AgentSessionTranscriptRefreshRuntime.transcriptRowDebugWindow(session.items)) workingRowTail=\(AgentSessionTranscriptRefreshRuntime.transcriptRowDebugWindow(workingProjection.workingRows)) workingBlockTail=\(AgentSessionTranscriptRefreshRuntime.transcriptBlockDebugWindow(workingProjection.workingBlocks))"
+        if let summary = snapshot.debugSummary {
+            Self.logCodexDebug("[AgentModeVM][Transcript] updateBindings tab=\(tabID) runState=\(snapshot.runState) sourceItems=\(summary.itemsCount) workingRows=\(summary.workingRowsCount) visibleRows=\(summary.visibleRowsCount) archivedHidden=\(summary.archivedHidden) pendingApproval=\(summary.hasPendingApproval)")
+            Self.logCodexDebug(
+                "[AgentModeVM][TranscriptOrder] updateBindings tab=\(tabID) sourceTail=\(summary.sourceTailDebug) workingRowTail=\(summary.workingRowTailDebug) workingBlockTail=\(summary.workingBlockTailDebug)"
+            )
+        }
+    }
+
+    private func prepareUpdateBindingsForActiveTab(
+        _ session: TabSession,
+        triggerProviderSwitchCheck: Bool = true
+    ) -> UUID? {
+        if triggerProviderSwitchCheck {
+            providerSwitchPreviewDidChange(session)
+        }
+        let resolvedTabID = w25TabID(for: session)
+        #if DEBUG
+            test_updateBindingsCallCount += 1
+            if let resolvedTabID {
+                perfRecorder.increment("ui.updateBindings.called", tabID: resolvedTabID)
+            }
+        #endif
+        // Run-state transition observation runs before the inactive-tab guard
+        // so background sessions still raise sidebar attention badges when
+        // providers call updateBindings directly (e.g. draft attachments).
+        observeSidebarRunStateTransition(for: session)
+        guard let tabID = resolvedTabID, tabID == currentTabID else {
+            #if DEBUG
+                if let resolvedTabID {
+                    perfRecorder.increment("ui.updateBindings.skippedInactive", tabID: resolvedTabID)
+                    perfRecorder.event(
+                        "ui.updateBindings.skipped",
+                        tabID: resolvedTabID,
+                        fields: [
+                            "reason": "inactiveTab",
+                            "currentTabID": perfRecorder.shortID(currentTabID)
+                        ]
+                    )
+                }
+            #endif
+            return nil
+        }
+        return tabID
+    }
+
+    /// Code outside the views also reads these copies, for example a new chat takes its model from
+    /// them. `rebuildsTranscript: false` updates them at once while the costly transcript waits.
+    func updateBindingsFromSession(_ session: TabSession, rebuildsTranscript: Bool = true) {
+        guard let tabID = prepareUpdateBindingsForActiveTab(session) else { return }
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
+        Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
+            await self?.applyAsyncUpdateBindingsFromSession(
+                session,
+                tabID: tabID,
+                rebuildsTranscript: rebuildsTranscript
+            )
+        }
+    }
+
+    func updateBindingsFromSessionAsync(_ session: TabSession, rebuildsTranscript: Bool = true) async {
+        await providerSwitchPreviewDidChangeAsync(session)
+        guard let tabID = prepareUpdateBindingsForActiveTab(session, triggerProviderSwitchCheck: false) else { return }
+        await applyAsyncUpdateBindingsFromSession(
+            session,
+            tabID: tabID,
+            rebuildsTranscript: rebuildsTranscript
         )
+    }
+
+    private func applyAsyncUpdateBindingsFromSession(
+        _ session: TabSession,
+        tabID: UUID,
+        rebuildsTranscript: Bool
+    ) async {
+        guard tabID == currentTabID else { return }
+        let host = runtimeHost
+        let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
+        let presentationTabID = activeTranscriptPresentation.tabID
+        let hasWorkspaceManager = workspaceManager != nil
+        let activeSessionIDForTab = workspaceManager?.activeAgentSessionID(forTabID: tabID)
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        #if DEBUG
+            let includeDebugSummary = perfRecorder.isEnabled
+            let recorder = perfRecorder
+        #else
+            let includeDebugSummary = false
+        #endif
+        let snapshot = await host.w25PrepareUpdateBindingsSnapshot(
+            session: session,
+            rebuildsTranscript: rebuildsTranscript,
+            currentTabID: tabID,
+            allowHeadlessFallback: allowHeadless,
+            currentPresentationTabID: presentationTabID,
+            hasWorkspaceManager: hasWorkspaceManager,
+            activeSessionIDForTab: activeSessionIDForTab,
+            revision: revision,
+            restorationStore: restorationStore,
+            includeDebugSummary: includeDebugSummary
+        )
+        #if DEBUG
+            if includeDebugSummary {
+                _ = await host.w25RecordPerfSessionSnapshots(
+                    source: "updateBindings",
+                    tabIDs: [snapshot.tabID],
+                    perfRecorder: recorder
+                )
+            }
+        #endif
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        w25ApplyUpdateBindingsSnapshot(snapshot, rebuildsTranscript: rebuildsTranscript)
     }
 
     func selectWorkflow(_ workflow: AgentWorkflowDefinition?, tabID requested: UUID? = nil) {
         guard let tabID = requested ?? currentTabID else { return }
-        if tabID != currentTabID {
-            guard let session = sessions[tabID], let id = session.activeAgentSessionID,
-                  let command = try? runtimeCommand(sessionID: id), command.writer.session === session else { return }
-        }
-        let session = session(for: tabID)
-        let priorRecovery = session.composerState.recoveredQueue
-        session.userWorkflowSelectionMutationGeneration &+= 1
-        session.selectedWorkflow = workflow
-        if session.composerState.recoveredQueue != priorRecovery {
-            session.isDirty = true
-            persistenceRuntime.scheduleSave(for: session)
-        }
-        if tabID == currentTabID {
+        let isCurrentTab = tabID == currentTabID
+        if isCurrentTab {
             selectedWorkflow = workflow
-            syncComposerUIState(tabID: tabID)
-            ui.statusPills.update(makeStatusPillsSnapshot())
+        } else if sessions[tabID] == nil {
+            return
         }
-        providerSwitchPreviewDidChange(session)
+        let host = runtimeHost
+        Task { [weak self] in
+            if isCurrentTab {
+                _ = await self?.session(for: tabID)
+            }
+            let outcome = await host.w25SelectWorkflow(
+                workflow,
+                tabID: tabID,
+                isCurrentTab: isCurrentTab
+            )
+            guard outcome.applied, let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            if let statusPills = outcome.statusPills {
+                ui.statusPills.cacheSessionSnapshot(statusPills, for: tabID)
+            }
+            if tabID == currentTabID {
+                selectedWorkflow = workflow
+                syncComposerUIState(tabID: tabID)
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+            if let session = outcome.session {
+                await providerSwitchPreviewDidChangeAsync(session)
+            }
+        }
     }
 
     func normalizeTranscriptFollowStateForViewActivation(tabID: UUID?) {
-        guard let tabID,
-              let session = session(for: tabID, createIfNeeded: false)
-        else {
-            return
+        guard let tabID, sessions[tabID] != nil else { return }
+        guard tabID == currentTabID || promptManager == nil else { return }
+        if tabID == currentTabID {
+            syncActiveTranscriptFollowBindings(tabID: tabID, armingState: .armed)
         }
-        guard session.tabID == currentTabID || promptManager == nil else { return }
-        applyTranscriptAutoFollowArmingState(.armed, to: session)
-        if session.tabID == currentTabID {
-            syncActiveTranscriptFollowBindings(from: session)
-        }
+        let host = runtimeHost
+        Task { _ = await host.w25SetTranscriptAutoFollowArmingState(.armed, tabID: tabID) }
     }
 
     func setTranscriptAutoFollowArmingState(
         tabID: UUID,
         state: AgentTranscriptAutoFollowArmingState
     ) {
-        applyTranscriptAutoFollowArmingState(state, to: session(for: tabID))
+        if tabID == currentTabID {
+            syncActiveTranscriptFollowBindings(tabID: tabID, armingState: state)
+        }
+        let host = runtimeHost
+        Task { [weak self] in
+            _ = await self?.session(for: tabID)
+            _ = await host.w25SetTranscriptAutoFollowArmingState(state, tabID: tabID)
+        }
     }
 
     func refreshDerivedTranscriptState(
@@ -1427,89 +1624,78 @@ extension AgentModeViewModel {
         reason: DerivedTranscriptRefreshReason = .manualRefresh,
         publishActivePresentation: Bool = true
     ) {
-        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: reason)
-        if publishActivePresentation { publishDerivedTranscriptState(for: session) }
-    }
-
-    func publishDerivedTranscriptState(for session: TabSession) {
-        if canBuildOrPublishActiveTranscriptBindings(for: session) {
-            let publishSignpost = EditFlowPerf.begin(
-                EditFlowPerf.Stage.Transcript.publish,
-                EditFlowPerf.Dimensions(lineCount: session.transcriptCanonicalVisibleRowCount)
+        Task { [weak self] in
+            await self?.refreshDerivedTranscriptStateAsync(
+                for: session,
+                reason: reason,
+                publishActivePresentation: publishActivePresentation
             )
-            _ = publishTranscriptPresentation(from: session)
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Transcript.publish,
-                publishSignpost,
-                EditFlowPerf.Dimensions(lineCount: session.transcriptCanonicalVisibleRowCount)
-            )
-        } else {
-            // Retained cancelled-drift scope: publish this already-built local projection (§4.3).
-            publishRetainedLocalProjection(session)
         }
     }
 
-    @discardableResult
-    private func catchUpDerivedTranscriptIfNeeded(
+    func refreshDerivedTranscriptStateAsync(
         for session: TabSession,
-        reason: DerivedTranscriptRefreshReason,
-        validateProjectionIntegrity: Bool = false,
+        reason: DerivedTranscriptRefreshReason = .manualRefresh,
         publishActivePresentation: Bool = true
-    ) -> Bool {
-        runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(
-            for: session, reason: reason,
-            validateProjectionIntegrity: validateProjectionIntegrity,
-            publishPresentation: publishActivePresentation,
-            keepsAppliedWhileRebuilding: !validateProjectionIntegrity
+    ) async {
+        let host = runtimeHost
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        let snapshot = await host.w25RefreshDerivedTranscriptState(
+            session: session,
+            reason: reason,
+            revision: revision,
+            restorationStore: restorationStore
         )
+        guard ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+        ui.statusPills.cacheBindingsSnapshot(snapshot)
+        if publishActivePresentation {
+            publishDerivedTranscriptSnapshot(snapshot)
+        }
     }
 
-    @discardableResult
-    private func catchUpDerivedTranscriptForActiveBindingIfNeeded(
-        for session: TabSession,
-        reason: DerivedTranscriptRefreshReason,
-        validateProjectionIntegrity: Bool = false
-    ) -> Bool {
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else { return false }
-        return catchUpDerivedTranscriptIfNeeded(
-            for: session,
-            reason: reason,
-            validateProjectionIntegrity: validateProjectionIntegrity
-        )
+    func publishDerivedTranscriptState(for session: TabSession) {
+        let host = runtimeHost
+        let revision = activeTranscriptPresentation.revision
+        let restorationStore = transcriptRestoration
+        Task { [weak self] in
+            let snapshot = await host.w25BuildBindingsSnapshot(
+                for: session,
+                revision: revision,
+                restorationStore: restorationStore
+            )
+            guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
+            publishDerivedTranscriptSnapshot(snapshot)
+        }
+    }
+
+    private func publishDerivedTranscriptSnapshot(_ snapshot: AgentW25SessionBindingsSnapshot) {
+        if w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot) {
+            let publishSignpost = EditFlowPerf.begin(
+                EditFlowPerf.Stage.Transcript.publish,
+                EditFlowPerf.Dimensions(lineCount: snapshot.transcriptCanonicalVisibleRowCount)
+            )
+            _ = publishTranscriptPresentation(from: snapshot)
+            EditFlowPerf.end(
+                EditFlowPerf.Stage.Transcript.publish,
+                publishSignpost,
+                EditFlowPerf.Dimensions(lineCount: snapshot.transcriptCanonicalVisibleRowCount)
+            )
+        } else {
+            // Retained cancelled-drift scope: publish this already-built local projection (§4.3).
+            publishRetainedLocalProjection(for: snapshot)
+        }
     }
 
     #if DEBUG
         /// W0 paired harness access to the existing live-refresh commit, not a new owner.
         func test_applyQuietW0ScalePresentation(_ presentation: BuiltTranscriptPresentation, to session: TabSession) {
-            AgentSessionTranscriptRefreshRuntime.applyBuiltTranscriptPresentation(presentation, sourceItems: session.items, isLiveRefresh: true, to: session)
+            let host = runtimeHost
+            Task {
+                await host.w25ApplyQuietW0ScalePresentation(presentation, to: session)
+            }
         }
     #endif
-
-    @discardableResult
-    private func hydrateSession(
-        _ session: TabSession,
-        withCanonicalItems canonicalItems: [AgentChatItem],
-        transcript: AgentTranscript,
-        reason: TabSession.SilentItemReplacementReason,
-        isColdLoad: Bool = false,
-        builtPresentation: BuiltTranscriptPresentation? = nil
-    ) -> BuiltTranscriptPresentation {
-        session.setItemsSilently(canonicalItems, reason: reason)
-        if let builtPresentation {
-            AgentSessionTranscriptRefreshRuntime.applyBuiltTranscriptPresentation(
-                builtPresentation,
-                sourceItems: canonicalItems,
-                to: session
-            )
-            return builtPresentation
-        }
-        return AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(
-            transcript,
-            sourceItems: canonicalItems,
-            to: session,
-            isColdLoad: isColdLoad
-        )
-    }
 
     func resolvedSessionDisplayName(for tabID: UUID) -> String {
         normalizedSessionTitle(workspaceManager?.composeTabName(with: tabID))
@@ -1680,8 +1866,16 @@ extension AgentModeViewModel {
         peerIndexObservation = nil
         pendingPeerBindings.removeAll()
         if owner.workspaceID != nil {
-            peerIndexObservation = runtimeSessionStore.store.observeIndexCommits { [weak self] identity, entry in
-                self?.receivePeerIndexEntry(entry, from: identity, owner: owner)
+            let host = runtimeHost
+            let task = Task { [weak self] in
+                let stream = await host.w25ObserveIndexCommits()
+                for await (identity, entry) in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    await receivePeerIndexEntry(entry, from: identity, owner: owner)
+                }
+            }
+            peerIndexObservation = AnyCancellable {
+                task.cancel()
             }
         }
         sessionIndexStore.installOwner(owner, workspace: workspace)
@@ -1703,14 +1897,25 @@ extension AgentModeViewModel {
     }
 
     private func receivePeerIndexEntry(
-        _ entry: AgentSessionIndexEntry, from identity: AgentSessionRuntimeStore.WriterIdentity, owner: SessionIndexOwner
-    ) {
-        guard identity.workspaceID == owner.workspaceID, identity.scopeID != runtimeSessionStore.id,
-              !hasDetachedClosingPresentation, !hasPreparedForWindowClose, sessionIndexStore.isOwnerCurrent(owner),
+        _ entry: AgentSessionIndexEntry,
+        from identity: AgentSessionRuntimeStore.WriterIdentity,
+        owner: SessionIndexOwner
+    ) async {
+        guard identity.workspaceID == owner.workspaceID,
+              !hasDetachedClosingPresentation, !hasPreparedForWindowClose,
+              sessionIndexStore.isOwnerCurrent(owner),
               let manager = workspaceManager, manager.activeWorkspaceID == owner.workspaceID,
               !sessionIndexStore.sessionIndexLocalRemovals.contains(entry.id),
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: entry.id),
-              ownerValidatedSessionIndex[entry.id].map({ $0.tabID == entry.tabID }) != false else { return }
+              ownerValidatedSessionIndex[entry.id].map({ $0.tabID == entry.tabID }) != false
+        else { return }
+        let host = runtimeHost
+        guard await host.w25CanAcceptPeerIndexEntry(sessionID: entry.id, identity: identity) else { return }
+        guard !hasDetachedClosingPresentation, !hasPreparedForWindowClose,
+              sessionIndexStore.isOwnerCurrent(owner),
+              workspaceManager === manager, manager.activeWorkspaceID == owner.workspaceID,
+              !sessionIndexStore.sessionIndexLocalRemovals.contains(entry.id),
+              ownerValidatedSessionIndex[entry.id].map({ $0.tabID == entry.tabID }) != false
+        else { return }
         pendingPeerBindings[entry.tabID] = nil
         let carriers = manager.sessionCarriers(sessionIDs: [entry.id], tabIDs: [entry.tabID])
         guard carriers.count <= 1 else { return }
@@ -1729,12 +1934,9 @@ extension AgentModeViewModel {
                         guard let self, sessionIndexStore.isOwnerCurrent(owner) else { return }
                         pendingPeerBindings[entry.tabID] = nil
                         guard workspaceManager?.uniqueSessionCarrier(tabID: entry.tabID)?.tab.activeAgentSessionID == entry.id else { return }
-                        switch runtimeSessionStore.resolveWriter(sessionID: entry.id) {
-                        case .unavailable(.absent): break
-                        case let .unique(writer) where writer.identity == identity: break
-                        default: return
+                        Task { [weak self] in
+                            await self?.receivePeerIndexEntry(entry, from: identity, owner: owner)
                         }
-                        receivePeerIndexEntry(entry, from: identity, owner: owner)
                     }
                 return
             }

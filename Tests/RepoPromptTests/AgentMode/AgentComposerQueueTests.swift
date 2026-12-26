@@ -9,10 +9,14 @@ import RepoPromptDomainRuntime
 import SwiftUI
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentComposerQueueTests: XCTestCase {
+    private func storeDraft(_ vm: AgentModeViewModel, tabID: UUID, _ text: String, acknowledgingThrough sequence: UInt64 = 0) {
+        vm.test_runtimeHost.w25StoreDraftText(tabID: tabID, text: text, acknowledgingThrough: sequence, publish: { _, _ in })
+    }
+
     func testBusyFilesStayEditableAndRefusalRestoresSiblingsInOrder() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -31,30 +35,40 @@ final class AgentComposerQueueTests: XCTestCase {
         let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
         session.pendingFileAttachments = [file]
         session.pendingTaggedFileAttachments = [tag]
-        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
-        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
-        actions.storeDraft(tab, "first", 0)
-        XCTAssertEqual(actions.queueMessage(target, "first", .steerWhenReady), .queued)
-        let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromote: { vm.canPromoteQueuedComposerMessage($0, for: session) }).first)
+        let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+        let firstQueued = await Task { @MainActor in
+            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+            actions.storeDraft(tab, "first", 0)
+            return await actions.queueMessage(target, "first", .steerWhenReady)
+        }.value
+        XCTAssertEqual(firstQueued, .queued)
+        let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromote: { vm.test_runtimeHost.w25CanPromoteQueuedComposerMessage($0, for: session) }).first)
         XCTAssertFalse(row.canPromoteNow)
         XCTAssertEqual(row.attachmentCount, 1)
         XCTAssertEqual(row.taggedFileCount, 1)
         XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
-        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tab, id: row.id))
+        let cancelled = await vm.cancelQueuedComposerMessage(tabID: tab, id: row.id)
+        XCTAssertTrue(cancelled)
         XCTAssertEqual(session.pendingFileAttachments, [file])
         XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
-        let restored = actions.loadDraft(tab)
-        XCTAssertEqual(restored.text, "first")
-        actions.storeDraft(tab, restored.text, restored.restorationSequence)
-        XCTAssertEqual(actions.queueMessage(target, restored.text, .afterTurn), .queued)
-        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "second"), .queued)
-        vm.storeDraftText(for: tab, "newer")
+        let (restoredText, reQueued) = await Task { @MainActor in
+            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+            let restored = actions.loadDraft(tab)
+            actions.storeDraft(tab, restored.text, restored.restorationSequence)
+            let queued = await actions.queueMessage(target, restored.text, .afterTurn)
+            return (restored.text, queued)
+        }.value
+        XCTAssertEqual(restoredText, "first")
+        XCTAssertEqual(reQueued, .queued)
+        let secondQueued = await vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "second")
+        XCTAssertEqual(secondQueued, .queued)
+        storeDraft(vm, tabID: tab, "newer")
         let head = session.pendingInstructions.removeFirst()
         session.runState = .completed
         session.mcpFollowUpRunPending = true
         var launched = false
-        await vm.runtimeSessionStore.continuation.startFollowUp(
+        await vm.test_runtimeScope.continuation.startFollowUp(
             session: session, instruction: head,
             launch: .init { target, input, outcome in
                 launched = true
@@ -73,8 +87,8 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     /// A restored Claude session whose agent is waiting for an approval.
-    private func makeBusyFixture() throws -> AgentComposerTestFixture {
-        let fixture = try AgentComposerTestFixture()
+    private func makeBusyFixture() async throws -> AgentComposerTestFixture {
+        let fixture = try await AgentComposerTestFixture()
         try fixture.installPersistentWriter()
         fixture.session.hasLoadedPersistedState = true
         fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
@@ -86,37 +100,43 @@ final class AgentComposerQueueTests: XCTestCase {
     private func enqueue(
         _ text: String, _ delivery: AgentQueuedComposerTurn.Delivery, files: [AgentFileAttachment] = [],
         tags: [AgentTaggedFileAttachment] = [], in fixture: AgentComposerTestFixture
-    ) -> AgentModeViewModel.QueueComposerMessageResult {
+    ) async -> AgentModeViewModel.QueueComposerMessageResult {
         fixture.session.pendingFileAttachments = files
         fixture.session.pendingTaggedFileAttachments = tags
-        return fixture.viewModel.enqueueComposerMessage(tabID: fixture.session.tabID, rawDraftSnapshot: text, delivery: delivery)
+        return await fixture.viewModel.enqueueComposerMessage(tabID: fixture.session.tabID, rawDraftSnapshot: text, delivery: delivery)
     }
 
     private let unreadableTag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
 
     func testReturnWaitsAheadOfAfterTurnMessages() async throws {
-        let fixture = try makeBusyFixture()
+        let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
         let session = fixture.session
         let rows = session.items
-        XCTAssertEqual(enqueue("after", .afterTurn, in: fixture), .queued)
-        XCTAssertEqual(enqueue("first", .steerWhenReady, in: fixture), .queued)
-        XCTAssertEqual(enqueue("second", .steerWhenReady, in: fixture), .queued)
+        let afterResult = await enqueue("after", .afterTurn, in: fixture)
+        XCTAssertEqual(afterResult, .queued)
+        let firstResult = await enqueue("first", .steerWhenReady, in: fixture)
+        XCTAssertEqual(firstResult, .queued)
+        let secondResult = await enqueue("second", .steerWhenReady, in: fixture)
+        XCTAssertEqual(secondResult, .queued)
         XCTAssertEqual(session.pendingInstructions.map { $0.queuedTurn?.displayText }, ["first", "second", "after"])
         XCTAssertEqual(session.items, rows, "A waiting message has no transcript row")
     }
 
     func testReplyToWaitingAgentNeverQueuesBehindOlderMessage() async throws {
-        let fixture = try makeBusyFixture()
+        let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
         let session = fixture.session
-        XCTAssertEqual(enqueue("older", .steerWhenReady, in: fixture), .queued)
+        let olderResult = await enqueue("older", .steerWhenReady, in: fixture)
+        XCTAssertEqual(olderResult, .queued)
         var reply: AgentModeViewModel.QueueComposerMessageResult?
-        let wait = Task { @MainActor in
+        let wait = Task { @AgentSessionActor in
             try await withCheckedThrowingContinuation {
-                installInstructionWaitForTest(session: session, runtime: fixture.viewModel.linkExecutionRuntime, continuation: $0)
+                installInstructionWaitForTest(session: session, runtime: fixture.viewModel.test_linkExecution, continuation: $0)
                 session.runState = .waitingForUser
-                reply = enqueue("reply", .steerWhenReady, in: fixture)
+                Task { @AgentSessionActor in
+                    reply = await enqueue("reply", .steerWhenReady, in: fixture)
+                }
             }
         }
         defer {
@@ -134,15 +154,18 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testReservedSuccessorRefusesNewQueueEntries() async throws {
-        let fixture = try makeBusyFixture()
+        let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
         let session = fixture.session
-        XCTAssertEqual(enqueue("head", .steerWhenReady, in: fixture), .queued)
+        let headResult = await enqueue("head", .steerWhenReady, in: fixture)
+        XCTAssertEqual(headResult, .queued)
         let reserved = session.pendingInstructions
         session.mcpFollowUpRunPending = true
-        XCTAssertEqual(enqueue("text", .steerWhenReady, in: fixture), .notEligible)
+        let textResult = await enqueue("text", .steerWhenReady, in: fixture)
+        XCTAssertEqual(textResult, .notEligible)
         let file = AgentFileAttachment(source: .localFile(path: "/late.png"))
-        guard case .refused = enqueue("with a file", .steerWhenReady, files: [file], in: fixture) else {
+        let fileResult = await enqueue("with a file", .steerWhenReady, files: [file], in: fixture)
+        guard case .refused = fileResult else {
             return XCTFail("A file must not fall through to the ordinary send path")
         }
         XCTAssertEqual(session.pendingFileAttachments, [file])
@@ -150,57 +173,66 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testRefusedPromotionHoldsLaterWaitingMessages() async throws {
-        let fixture = try makeBusyFixture()
+        let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
         let session = fixture.session
         let vm = fixture.viewModel
-        XCTAssertEqual(enqueue("read this", .steerWhenReady, tags: [unreadableTag], in: fixture), .queued)
-        XCTAssertEqual(enqueue("then fix it", .steerWhenReady, in: fixture), .queued)
+        let readResult = await enqueue("read this", .steerWhenReady, tags: [unreadableTag], in: fixture)
+        XCTAssertEqual(readResult, .queued)
+        let fixResult = await enqueue("then fix it", .steerWhenReady, in: fixture)
+        XCTAssertEqual(fixResult, .queued)
         session.runState = .running
-        vm.sendReadyMessages(in: session, mayInterrupt: true)
-        XCTAssertEqual(session.pendingInstructions.map { $0.queuedTurn?.displayText }, ["then fix it"])
+        await MainActor.run { vm.sendReadyMessages(tabID: session.tabID, mayInterrupt: true) }
         try await AsyncTestWait.waitUntil("the refused message returns") {
             session.draftText == "read this" && session.activeComposerSubmitAttempt == nil
         }
+        XCTAssertEqual(session.pendingInstructions.map { $0.queuedTurn?.displayText }, ["then fix it"])
         XCTAssertEqual(session.pendingTaggedFileAttachments, [unreadableTag])
         XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["read this"])
 
-        vm.sendReadyMessages(in: session, mayInterrupt: true)
+        await MainActor.run { vm.sendReadyMessages(tabID: session.tabID, mayInterrupt: true) }
+        await Task.yield()
         let held = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
         XCTAssertEqual(held.displayText, "then fix it")
         XCTAssertEqual(held.delivery, .afterTurn)
-        XCTAssertTrue(vm.canPromoteQueuedComposerMessage(held, for: session), "The user can still send it")
+        XCTAssertTrue(vm.test_runtimeHost.w25CanPromoteQueuedComposerMessage(held, for: session), "The user can still send it")
         XCTAssertFalse(session.items.contains { $0.text == "then fix it" })
     }
 
     func testBlockedPromotionLeavesTurnQueued() async throws {
-        let fixture = try makeBusyFixture()
+        let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
         let session = fixture.session
         let vm = fixture.viewModel
-        XCTAssertEqual(enqueue("waiting", .steerWhenReady, in: fixture), .queued)
+        let waitingResult = await enqueue("waiting", .steerWhenReady, in: fixture)
+        XCTAssertEqual(waitingResult, .queued)
         session.runState = .running
-        let claim = try fixture.claim(text: "another send")
-        defer { vm.releaseComposerSubmitClaim(claim) }
+        let claim = try await fixture.claim(text: "another send")
+        defer { vm.test_linkExecution.releaseComposerSubmitClaim(claim) }
         let queued = session.pendingInstructions
         let id = try XCTUnwrap(queued.first?.queuedTurn?.id)
-        guard case .blocked = vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id) else {
+        let promoted = await vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id)
+        guard case .blocked = promoted else {
             return XCTFail("One composer submission at a time")
         }
-        vm.sendReadyMessages(in: session, mayInterrupt: true)
+        await MainActor.run { vm.sendReadyMessages(tabID: session.tabID, mayInterrupt: true) }
+        await Task.yield()
         XCTAssertEqual(session.pendingInstructions, queued)
         XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
     }
 
     func testStopReturnsWaitingMessagesWithFilesInOrder() async throws {
-        let fixture = try makeBusyFixture()
+        let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
         let session = fixture.session
         let files = ["one", "two", "three"].map { AgentFileAttachment(source: .localFile(path: "/\($0).png")) }
-        XCTAssertEqual(enqueue("third", .afterTurn, files: [files[2]], in: fixture), .queued)
-        XCTAssertEqual(enqueue("first", .steerWhenReady, files: [files[0]], in: fixture), .queued)
-        XCTAssertEqual(enqueue("second", .steerWhenReady, files: [files[1]], in: fixture), .queued)
-        fixture.viewModel.runService.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        let thirdResult = await enqueue("third", .afterTurn, files: [files[2]], in: fixture)
+        XCTAssertEqual(thirdResult, .queued)
+        let firstResult = await enqueue("first", .steerWhenReady, files: [files[0]], in: fixture)
+        XCTAssertEqual(firstResult, .queued)
+        let secondResult = await enqueue("second", .steerWhenReady, files: [files[1]], in: fixture)
+        XCTAssertEqual(secondResult, .queued)
+        try XCTUnwrap(fixture.viewModel.test_execution).withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
         XCTAssertEqual(session.draftText.split(separator: "\n"), ["first", "second", "third"])
         XCTAssertEqual(session.pendingFileAttachments, files)
         XCTAssertTrue(session.pendingInstructions.isEmpty)
@@ -210,13 +242,13 @@ final class AgentComposerQueueTests: XCTestCase {
     func testReturnedMessagesAreSavedExactlyOnce() async throws {
         enum Return: CaseIterable { case edit, stop, stopSteering }
         for way in Return.allCases {
-            let fixture = try makeBusyFixture()
+            let fixture = try await makeBusyFixture()
             defer { fixture.cleanUp() }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ReturnedText-\(UUID())")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: folder) }
             let session = fixture.session, vm = fixture.viewModel, tabID = session.tabID
-            let drafts = vm.draftRuntime
+            let drafts = vm.test_drafts
             let workspaceID = UUID()
             drafts.unsentTextStore = AgentUnsentTextStore()
             await drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: {
@@ -244,28 +276,30 @@ final class AgentComposerQueueTests: XCTestCase {
                     optimisticUserItemID: nil, createdAt: Date()
                 )]
             } else {
-                XCTAssertEqual(enqueue("waiting", .afterTurn, in: fixture), .queued)
+                let queued = await enqueue("waiting", .afterTurn, in: fixture)
+                XCTAssertEqual(queued, .queued)
             }
-            vm.storeDraftText(for: tabID, "beside")
+            storeDraft(vm, tabID: tabID, "beside")
             var lines = try await savedLines()
             XCTAssertEqual(lines, way == .stopSteering ? ["beside"] : ["waiting", "beside"], "\(way)")
 
             if way == .edit {
                 let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
-                XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+                let cancelled = await vm.cancelQueuedComposerMessage(tabID: tabID, id: id)
+                XCTAssertTrue(cancelled)
             } else {
-                vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+                try XCTUnwrap(vm.test_execution).withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
             }
             XCTAssertEqual(session.draftText, "waiting\nbeside", "\(way)")
             lines = try await savedLines()
             XCTAssertEqual(lines, ["waiting", "beside"], "\(way)")
 
             let shown = drafts.loadSnapshot(tabID: tabID)
-            vm.storeDraftText(for: tabID, shown.text + " and more", acknowledgingThrough: shown.restorationSequence)
+            storeDraft(vm, tabID: tabID, shown.text + " and more", acknowledgingThrough: shown.restorationSequence)
             lines = try await savedLines()
             XCTAssertEqual(lines, ["waiting", "beside and more"], "\(way)")
 
-            vm.storeDraftText(for: tabID, "")
+            storeDraft(vm, tabID: tabID, "")
             lines = try await savedLines()
             XCTAssertEqual(lines, [], "\(way)")
         }
@@ -274,7 +308,7 @@ final class AgentComposerQueueTests: XCTestCase {
     /// The chat's own file has the returned message only after its next save.
     func testAMessageReturnedByHandSurvivesAForceQuitUntilTheUserClearsIt() async throws {
         for (tags, typed) in [([], ""), ([unreadableTag], ""), ([unreadableTag], "beside")] {
-            let fixture = try makeBusyFixture()
+            let fixture = try await makeBusyFixture()
             defer { fixture.cleanUp() }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("HandReturned-\(UUID())")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -286,26 +320,28 @@ final class AgentComposerQueueTests: XCTestCase {
                     AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Returned", customStoragePath: folder), root: folder
                 )
             }
-            vm.persistenceRuntime.saver = { _, _, _ in throw CocoaError(.fileWriteOutOfSpace) }
-            vm.draftRuntime.unsentTextStore = AgentUnsentTextStore()
-            await vm.draftRuntime.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: locate)?.value
+            vm.test_persistence.saver = { _, _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+            vm.test_drafts.unsentTextStore = AgentUnsentTextStore()
+            await vm.test_drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: locate)?.value
             func afterRestart() async -> [AgentQueuedDraft] {
-                await vm.draftRuntime.unsentTextStore.flushAll()
+                await vm.test_drafts.unsentTextStore.flushAll()
                 let store = AgentUnsentTextStore()
                 store.open(workspaceID, locate: locate)
                 await store.synchronize(workspaceID)
                 return store.claim(tabID, in: workspaceID, for: nil) { _ in true }.map(\.draft)
             }
 
-            XCTAssertEqual(enqueue("waiting", .afterTurn, tags: tags, in: fixture), .queued)
-            vm.storeDraftText(for: tabID, typed)
+            let queued = await enqueue("waiting", .afterTurn, tags: tags, in: fixture)
+            XCTAssertEqual(queued, .queued)
+            storeDraft(vm, tabID: tabID, typed)
             let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
-            XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+            let cancelled = await vm.cancelQueuedComposerMessage(tabID: tabID, id: id)
+            XCTAssertTrue(cancelled)
             var saved = await afterRestart()
             XCTAssertEqual(saved.filter { $0.text == "waiting" }.map(\.tags), [tags])
 
-            let shown = vm.draftRuntime.loadSnapshot(tabID: tabID)
-            vm.storeDraftText(for: tabID, "", acknowledgingThrough: shown.restorationSequence)
+            let shown = vm.test_drafts.loadSnapshot(tabID: tabID)
+            storeDraft(vm, tabID: tabID, "", acknowledgingThrough: shown.restorationSequence)
             session.pendingTaggedFileAttachments = []
             saved = await afterRestart()
             XCTAssertEqual(saved, [], "Cleared text must not come back")
@@ -313,7 +349,7 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testAcceptedClaudeTaskRestoresUnwrittenQueuedTagsOnlyOnce() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -326,7 +362,7 @@ final class AgentComposerQueueTests: XCTestCase {
             providerText: "expanded", localDraftText: "review", stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
         )
         var delivery: ((Bool) -> Void)?
-        await fixture.viewModel.runtimeSessionStore.continuation.startFollowUp(
+        await fixture.viewModel.test_runtimeScope.continuation.startFollowUp(
             session: session, instruction: input,
             launch: .init { _, _, outcome in
                 delivery = outcome.installQueuedClaudeDelivery()
@@ -344,7 +380,7 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testComposerQueueRetainsTextDuringAttachmentImport() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -352,10 +388,11 @@ final class AgentComposerQueueTests: XCTestCase {
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.runState = .running
         let vm = fixture.viewModel
-        vm.storeDraftText(for: session.tabID, "see attachment")
+        storeDraft(vm, tabID: session.tabID, "see attachment")
         let intake = session.beginDraftAttachmentIntake()
         defer { intake.cancel() }
-        guard case .refused = vm.enqueueComposerMessage(tabID: session.tabID) else {
+        let result = await vm.enqueueComposerMessage(tabID: session.tabID)
+        guard case .refused = result else {
             return XCTFail("A deferred paste must keep its draft until its file is available")
         }
         XCTAssertEqual(session.draftText, "see attachment")
@@ -363,7 +400,7 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testComposerQueueSeparatesIdenticalDraftsFromOrdinaryFollowUps() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -371,12 +408,14 @@ final class AgentComposerQueueTests: XCTestCase {
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         let vm = fixture.viewModel
         let tabID = session.tabID
-        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "idle"), .notEligible)
+        let idleResult = await vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "idle")
+        XCTAssertEqual(idleResult, .notEligible)
         session.runState = .running
         session.pendingInstructions = [.providerOnly("other")]
         let original = session.items
         for _ in 0 ..< 2 {
-            XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "same"), .queued)
+            let queued = await vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "same")
+            XCTAssertEqual(queued, .queued)
         }
         let rows = session.userQueuedComposerMessages(canPromote: { _ in true })
         XCTAssertEqual(rows.map(\.displayText), ["same", "same"])
@@ -384,26 +423,36 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertEqual(session.items, original)
         let id = try XCTUnwrap(rows.last?.id)
         session.mcpFollowUpRunPending = true
-        XCTAssertFalse(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
-        guard case .blocked = vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id) else {
+        let cancelledWhileReserved = await vm.cancelQueuedComposerMessage(tabID: tabID, id: id)
+        XCTAssertFalse(cancelledWhileReserved)
+        let promotedWhileReserved = await vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id)
+        guard case .blocked = promotedWhileReserved else {
             return XCTFail("Send now must not race a reserved follow-up")
         }
         session.mcpFollowUpRunPending = false
-        vm.storeDraftText(for: tabID, "new draft")
-        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
-        XCTAssertFalse(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+        storeDraft(vm, tabID: tabID, "new draft")
+        let cancelled = await vm.cancelQueuedComposerMessage(tabID: tabID, id: id)
+        XCTAssertTrue(cancelled)
+        let cancelledAgain = await vm.cancelQueuedComposerMessage(tabID: tabID, id: id)
+        XCTAssertFalse(cancelledAgain)
         XCTAssertTrue(session.draftText.hasPrefix("same"))
         XCTAssertTrue(session.draftText.hasSuffix("new draft"))
         XCTAssertEqual(session.pendingInstructions.first, .providerOnly("other"))
         XCTAssertEqual(session.pendingInstructions.last?.queuedTurn?.id, rows.first?.id)
     }
 
+    @MainActor
+    private final class ResetTriggerBox: ObservableObject {
+        @Published var reset = false
+    }
+
+    @MainActor
     private struct QueueComposerHost: View {
         let vm: AgentModeViewModel
         let tab: UUID
         // A subsequent draft publication would independently reload the editor and mask a missed clear.
         let props: AgentComposerProps
-        @State private var reset = false
+        @ObservedObject var resetBox: ResetTriggerBox
         @FocusState private var focused: Bool
 
         var body: some View {
@@ -412,27 +461,32 @@ final class AgentComposerQueueTests: XCTestCase {
                 actions: .make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1),
                 promptManager: nil, workspaceSearchService: nil, selectionCoordinator: nil,
                 windowID: 1, currentTabID: tab, subject: .tab(tab),
-                pendingSubmissionStore: vm.ui.composer, resetTextFieldTrigger: $reset,
+                pendingSubmissionStore: vm.ui.composer, resetTextFieldTrigger: $resetBox.reset,
                 composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0),
                 bubbleTopOverflow: .constant(0), isFocused: _focused
             )
         }
     }
 
+    @MainActor
     func testQueueClearsFocusedComposerTextStorage() async throws {
-        let fixture = try AgentComposerTestFixture()
-        defer { fixture.cleanUp() }
-        try fixture.installPersistentWriter()
-        let session = fixture.session
-        session.hasLoadedPersistedState = true
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        session.installRunID(UUID())
-        session.runState = .running
-        let vm = fixture.viewModel
-        let tab = session.tabID
+        let fixture = try await AgentComposerTestFixture()
+        addTeardownBlock { await AgentSessionActor.run { fixture.cleanUp() } }
+        let (vm, session, tab) = try await AgentSessionActor.run {
+            try fixture.installPersistentWriter()
+            let session = fixture.session
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.installRunID(UUID())
+            session.runState = .running
+            return (fixture.viewModel, session, session.tabID)
+        }
         let draft = "what's this about?"
         vm.storeDraftText(for: tab, draft)
-        let composer = QueueComposerHost(vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)))
+        let composer = QueueComposerHost(
+            vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)),
+            resetBox: ResetTriggerBox()
+        )
         let host = NSHostingView(rootView: composer.frame(width: 640, height: 300))
         let window = NSWindow(
             contentRect: .init(x: 0, y: 0, width: 640, height: 300), styleMask: .borderless, backing: .buffered, defer: false
@@ -454,25 +508,35 @@ final class AgentComposerQueueTests: XCTestCase {
         editor.setSelectedRange(NSRange(location: draft.utf16.count, length: 0))
         let queueReturn = try XCTUnwrap(editor.queueReturnHandler)
         XCTAssertTrue(queueReturn())
-        let instruction = try XCTUnwrap(session.pendingInstructions.first)
-        XCTAssertEqual(AgentQueuedDraft(instruction)?.text, draft)
         try await AsyncTestWait.waitUntil("focused composer clears queued draft") {
             host.layoutSubtreeIfNeeded()
-            return editor.string.isEmpty
+            let hasInstruction = await AgentSessionActor.run { !session.pendingInstructions.isEmpty }
+            return hasInstruction && editor.string.isEmpty
         }
-        XCTAssertEqual(session.draftText, "")
+        let (instruction, remainingDraft) = await AgentSessionActor.run {
+            let firstInstruction: AgentTabSession.PendingInstruction? = session.pendingInstructions.first
+            return (firstInstruction, session.draftText)
+        }
+        let unwrappedInstruction = try XCTUnwrap(instruction)
+        XCTAssertEqual(AgentQueuedDraft(unwrappedInstruction)?.text, draft)
+        XCTAssertEqual(remainingDraft, "")
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertEqual(editor.textStorage?.length, 0)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
     }
 
+    @MainActor
     func testUnsentTextSurvivesLeavingATabAndReturning() async throws {
-        let fixture = try AgentComposerTestFixture()
-        defer { fixture.cleanUp() }
-        let vm = fixture.viewModel
-        let tab = fixture.session.tabID, other = vm.session(for: UUID()).tabID
+        let fixture = try await AgentComposerTestFixture()
+        addTeardownBlock { await AgentSessionActor.run { fixture.cleanUp() } }
+        let (vm, tab) = await AgentSessionActor.run { (fixture.viewModel, fixture.session.tabID) }
+        let other = await vm.session(for: UUID()).tabID
+        let resetBox = ResetTriggerBox()
         func composer(_ tab: UUID) -> some View {
-            QueueComposerHost(vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)))
+            QueueComposerHost(
+                vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)),
+                resetBox: resetBox
+            )
                 .frame(width: 640, height: 300)
         }
         vm.storeDraftText(for: other, "other draft")
@@ -498,15 +562,17 @@ final class AgentComposerQueueTests: XCTestCase {
 
         host.rootView = composer(other)
         try await AsyncTestWait.waitUntil("the other tab shows its own draft") { (try? editor().string) == "other draft" }
-        XCTAssertEqual(vm.draftRuntime.text(for: tab), "unsent words")
+        let tabDraft = await AgentSessionActor.run { vm.test_drafts.text(for: tab) }
+        XCTAssertEqual(tabDraft, "unsent words")
 
         host.rootView = composer(tab)
         try await AsyncTestWait.waitUntil("the typed text returns") { (try? editor().string) == "unsent words" }
-        XCTAssertEqual(vm.draftRuntime.text(for: other), "other draft")
+        let otherDraft = await AgentSessionActor.run { vm.test_drafts.text(for: other) }
+        XCTAssertEqual(otherDraft, "other draft")
     }
 
     func testComposerQueueCreatesRowOnlyAtLaunchAndRollsBackRefusal() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -514,7 +580,8 @@ final class AgentComposerQueueTests: XCTestCase {
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         let vm = fixture.viewModel
         session.runState = .running
-        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "  later  "), .queued)
+        let queued = await vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "  later  ")
+        XCTAssertEqual(queued, .queued)
         let instruction = try XCTUnwrap(session.pendingInstructions.first)
         let turn = try XCTUnwrap(instruction.queuedTurn)
         let data = try JSONEncoder().encode(XCTUnwrap(AgentQueuedDraft(instruction)))
@@ -523,7 +590,7 @@ final class AgentComposerQueueTests: XCTestCase {
         session.runState = .completed
         session.mcpFollowUpRunPending = true
         var launched = false
-        await vm.runtimeSessionStore.continuation.startFollowUp(
+        await vm.test_runtimeScope.continuation.startFollowUp(
             session: session, instruction: instruction,
             launch: .init { target, input, outcome in
                 launched = true
@@ -541,7 +608,7 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testShutdownPreservesOnlyLocalComposerInputForManualRecovery() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -555,8 +622,9 @@ final class AgentComposerQueueTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.pendingFileAttachments = [file]
         session.pendingInstructions = [.providerOnly("private provider input")]
-        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "review"), .queued)
-        await vm.runService.cancelRun(
+        let queued = await vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "review")
+        XCTAssertEqual(queued, .queued)
+        try await XCTUnwrap(vm.test_execution).cancelRun(
             tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
         )
         XCTAssertTrue(session.pendingInstructions.isEmpty)
@@ -567,7 +635,7 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testRetirementRestoresAnUnstartedDequeuedTurnBeforeItsSiblings() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -576,13 +644,14 @@ final class AgentComposerQueueTests: XCTestCase {
         let vm = fixture.viewModel
         session.runState = .running
         for text in ["one", "two"] {
-            XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: text), .queued)
+            let queued = await vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: text)
+            XCTAssertEqual(queued, .queued)
         }
         let first = try XCTUnwrap(session.pendingInstructions.first)
         session.pendingInstructions.removeFirst()
         session.runState = .completed
         session.mcpFollowUpRunPending = true
-        let scope = vm.runtimeSessionStore
+        let scope = vm.test_runtimeScope
         scope.beginRetirement()
         await scope.continuation.startFollowUp(session: session, instruction: first, launch: nil)
         XCTAssertFalse(session.mcpFollowUpRunPending)
@@ -591,31 +660,31 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testOnlyEditsToRecoveredTextDirtyTheSessionIncludingRemoval() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         let vm = fixture.viewModel
-        vm.storeDraftText(for: session.tabID, "before")
+        storeDraft(vm, tabID: session.tabID, "before")
         session.composerState.recoveredQueue = [.init(text: "before", tags: [], workflow: nil)]
         session.isDirty = false
-        vm.storeDraftText(for: session.tabID, "edited")
+        storeDraft(vm, tabID: session.tabID, "edited")
         XCTAssertTrue(session.isDirty)
         XCTAssertEqual(session.composerState.recoveredQueue.first?.text, "edited")
         session.isDirty = false
-        vm.storeDraftText(for: session.tabID, "")
+        storeDraft(vm, tabID: session.tabID, "")
         XCTAssertTrue(session.isDirty)
         XCTAssertTrue(session.composerState.recoveredQueue.isEmpty)
         session.isDirty = false
-        vm.storeDraftText(for: session.tabID, "ordinary text")
+        storeDraft(vm, tabID: session.tabID, "ordinary text")
         XCTAssertFalse(session.isDirty)
         XCTAssertTrue(session.composerState.recoveredQueue.isEmpty)
     }
 
     func testReplacingBindingClearsOnlyItsRecoveredComposerInput() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -624,12 +693,11 @@ final class AgentComposerQueueTests: XCTestCase {
         let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "private template")
         let vm = fixture.viewModel
         let tabID = session.tabID
-        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tabID), composerUI: vm.ui.composer, windowID: 1)
-        XCTAssertTrue(vm.draftRuntime.restoreRejectedSubmission(
+        XCTAssertTrue(vm.test_drafts.restoreRejectedSubmission(
             session: session, draftText: "private A", attachments: [], taggedFiles: [tag], workflow: workflow,
             workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration, message: ""
         ))
-        let previous = try XCTUnwrap(vm.draftRuntime.ledger.tabs[tabID]?.pendingFragments.last?.sequence)
+        let previous = try XCTUnwrap(vm.test_drafts.ledger.tabs[tabID]?.pendingFragments.last?.sequence)
         session.composerState.recoveredQueue = [.init(text: "private A", tags: [tag], workflow: workflow)]
         session.installPersistentSessionBinding(binding)
         XCTAssertEqual(session.draftText, "private A")
@@ -638,22 +706,31 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertNil(session.selectedWorkflow)
         XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
         XCTAssertTrue(session.composerState.recoveredQueue.isEmpty)
-        XCTAssertTrue(vm.draftRuntime.ledger.tabs[tabID]?.pendingFragments.isEmpty == true)
-        let replacement = AgentComposerProjection.props(vm: vm, subject: .tab(tabID)).draftReplacementSequence
+        XCTAssertTrue(vm.test_drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == true)
+        let replacement = await MainActor.run {
+            AgentComposerProjection.props(vm: vm, subject: .tab(tabID)).draftReplacementSequence
+        }
         XCTAssertGreaterThan(replacement, previous)
-        actions.storeDraft(tabID, "private A", previous)
+        await MainActor.run {
+            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tabID), composerUI: vm.ui.composer, windowID: 1)
+            actions.storeDraft(tabID, "private A", previous)
+        }
+        await Task.yield()
         XCTAssertTrue(session.draftText.isEmpty)
-        vm.storeDraftText(for: tabID, "new B")
+        storeDraft(vm, tabID: tabID, "new B")
         XCTAssertEqual(session.draftText, "new B")
-        let snapshot = actions.loadDraft(tabID)
+        let snapshot = await MainActor.run {
+            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tabID), composerUI: vm.ui.composer, windowID: 1)
+            return actions.loadDraft(tabID)
+        }
         XCTAssertEqual(snapshot.restorationSequence, replacement)
-        actions.storeDraft(tabID, "ordinary tab draft", snapshot.restorationSequence)
+        storeDraft(vm, tabID: tabID, "ordinary tab draft", acknowledgingThrough: snapshot.restorationSequence)
         session.installPersistentSessionBinding(binding)
         XCTAssertEqual(session.draftText, "ordinary tab draft")
     }
 
     func testRecoveredQueueKeepsWorkflowOnlyEntriesAndSubsequentTagEdits() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -682,7 +759,7 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     func testStopRestoresQueuedWorkflowAndTagsWithoutRecoveringProviderSyntax() async throws {
-        let fixture = try AgentComposerTestFixture()
+        let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }
         try fixture.installPersistentWriter()
         let session = fixture.session
@@ -698,7 +775,7 @@ final class AgentComposerQueueTests: XCTestCase {
             providerText: "provider-only", localDraftText: "inspect", stopFence: AgentRunStartStopFence(session: session),
             queuedTurn: turn
         )]
-        fixture.viewModel.runService.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        try XCTUnwrap(fixture.viewModel.test_execution).withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
         XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
         XCTAssertEqual(session.selectedWorkflow?.id, workflow.id)
         XCTAssertEqual(session.draftText, "inspect")
@@ -712,21 +789,27 @@ final class AgentComposerQueueTests: XCTestCase {
     #if DEBUG
         func testRefusedPromotionReleasesItsFilesEvenAfterTheTabIsRebound() async throws {
             for rebinds in [false, true] {
-                let fixture = try makeBusyFixture()
+                let fixture = try await makeBusyFixture()
                 defer { fixture.cleanUp() }
                 let session = fixture.session
                 let vm = fixture.viewModel
                 let file = AgentFileAttachment(source: .localFile(path: "/queued.png"))
-                XCTAssertEqual(enqueue("read this", .steerWhenReady, files: [file], tags: [unreadableTag], in: fixture), .queued)
+                let queued = await enqueue("read this", .steerWhenReady, files: [file], tags: [unreadableTag], in: fixture)
+                XCTAssertEqual(queued, .queued)
                 let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
                 let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
-                vm.test_beforeProviderSwitchScheduledAdmission = { session in
-                    if rebinds {
-                        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: binding.workspaceID))
+                await MainActor.run {
+                    vm.test_beforeProviderSwitchScheduledAdmission = { session in
+                        if rebinds {
+                            await AgentSessionActor.run {
+                                session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: binding.workspaceID))
+                            }
+                        }
                     }
                 }
                 session.runState = .running
-                XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id), .submitted)
+                let promoted = await vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id)
+                XCTAssertEqual(promoted, .submitted)
                 XCTAssertEqual(session.composerState.dispatchingFiles, [file], "The files are held while the message is prepared")
                 try await AsyncTestWait.waitUntil("the hold is released") { session.composerState.dispatchingFiles.isEmpty }
                 XCTAssertEqual(session.draftText, rebinds ? "" : "read this")
@@ -737,7 +820,7 @@ final class AgentComposerQueueTests: XCTestCase {
         }
 
         func testQueuedTurnRefusesUnavailableFileBeforeProviderDispatch() async throws {
-            let fixture = try AgentComposerTestFixture()
+            let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }
             try fixture.installPersistentWriter()
             let session = fixture.session
@@ -747,17 +830,22 @@ final class AgentComposerQueueTests: XCTestCase {
             session.runState = .running
             let tag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
             session.pendingTaggedFileAttachments = [tag]
-            XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "inspect"), .queued)
+            let queued = await vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "inspect")
+            XCTAssertEqual(queued, .queued)
             let instruction = try XCTUnwrap(session.pendingInstructions.first)
             let turn = try XCTUnwrap(instruction.queuedTurn)
             session.pendingInstructions.removeFirst()
             session.runState = .completed
             session.mcpFollowUpRunPending = true
             let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let (skillCatalog, perfRecorder) = await MainActor.run { (vm.skillCatalog, vm.perfRecorder) }
+            let providerInput = vm.test_runtimeHost.w25ProviderInputRuntime {
+                vm.test_runtimeScope.providerInput(skillCatalog: skillCatalog, perfRecorder: perfRecorder)
+            }
             var environment = AgentSessionRunStartRuntime.Environment(
                 currentWorkspaceID: { nil }, prepareSession: { _ in }, availabilityFailure: { _ in nil },
                 bindSession: { _ in .init(sessionID: sessionID, creation: nil) },
-                providerSwitchRefusal: { _ in "Unexpected switch" }, input: vm.providerInputRuntime,
+                providerSwitchRefusal: { _ in "Unexpected switch" }, input: providerInput,
                 workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
                 composition: { preconditionFailure("A missing file must prevent dispatch") }
             )
@@ -766,13 +854,13 @@ final class AgentComposerQueueTests: XCTestCase {
                 return true
             }
             var refusal: String?
-            await vm.runtimeSessionStore.continuation.startFollowUp(
+            await vm.test_runtimeScope.continuation.startFollowUp(
                 session: session, instruction: instruction,
                 launch: .init { target, input, outcome in
-                    _ = await vm.runtimeSessionStore.startup.start(
+                    _ = await vm.test_runtimeScope.startup.start(
                         session: target, initialMessage: input.providerText, taggedFileAttachments: input.queuedTurn?.tags ?? [],
-                        directStartOptions: input.followUpOptions, startOutcome: outcome, claudeCoordinator: vm.claudeCoordinator,
-                        links: vm.linkExecutionRuntime, environment: environment
+                        directStartOptions: input.followUpOptions, startOutcome: outcome, claudeCoordinator: vm.test_runtimeHost.claudeCoordinator,
+                        links: vm.test_linkExecution, environment: environment
                     )
                     if case let .startFailed(message) = outcome.outcome { refusal = message }
                 }
@@ -787,33 +875,40 @@ final class AgentComposerQueueTests: XCTestCase {
 }
 
 /// One restorable session in a window without a workspace manager. No provider can start.
-@MainActor
+@AgentSessionActor
 final class AgentComposerTestFixture {
     let startGate = AgentComposerTestGate()
     let viewModel: AgentModeViewModel
     let session: AgentModeViewModel.TabSession
     private let root: URL
 
-    init() throws {
+    init() async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let gate = startGate
-        viewModel = AgentModeViewModel(
-            testWorkspacePath: root.path,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Composer tests must not start Codex") },
-            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
-            mcpServerEnabler: { await gate.wait() }
-        )
+        let rootPath = root.path
         let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        session = viewModel.session(for: tabID)
+        let viewModel: AgentModeViewModel = await MainActor.run {
+            let viewModel = AgentModeViewModel(
+                testWorkspacePath: rootPath,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Composer tests must not start Codex") },
+                headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
+                mcpServerEnabler: { await gate.wait() }
+            )
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            return viewModel
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
+        self.viewModel = viewModel
+        self.session = session
         session.selectedAgent = .claudeCode
     }
 
     /// Qualifies the restored runtime identity; callers still establish payload restoration themselves.
     func installPersistentWriter() throws {
         let sessionID = UUID()
-        XCTAssertNil(viewModel.runtimeSessionStore.bindingRejection(sessionID, on: session))
+        XCTAssertNil(viewModel.w25_currentRuntimeScope.bindingRejection(sessionID, on: session))
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: UUID()))
         guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) else {
             throw NSError(domain: "AgentComposerTestFixture.writer", code: 1)
@@ -822,16 +917,17 @@ final class AgentComposerTestFixture {
         XCTAssertTrue(writer.isCurrent)
     }
 
-    func claim(text: String) throws -> AgentModeViewModel.AgentComposerSubmitClaim {
-        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+    func claim(text: String) async throws -> AgentModeViewModel.AgentComposerSubmitClaim {
+        let maybeTarget = await viewModel.makeComposerSubmitTargetAsync(tabID: session.tabID, session: session)
+        let target = try XCTUnwrap(maybeTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: text)
-        guard case let .claimed(claim) = viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+        guard case let .claimed(claim) = await viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
         else { throw CancellationError() }
         return claim
     }
 
     func cleanUp() {
-        for session in viewModel.sessions.values {
+        for session in viewModel.w25_currentRuntimeScope.sessions.values {
             session.agentTask?.cancel()
             session.saveDebounceTask?.cancel()
             session.derivedTranscriptRefreshTask?.cancel()

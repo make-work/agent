@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
@@ -11,8 +12,15 @@ import XCTest
 
 @MainActor
 final class CursorModelParameterSelectionTests: XCTestCase {
+    private var savedLastUsedAgent: Any?
+    private var savedLastUsedModelsByAgent: Any?
+
     override func setUp() {
         super.setUp()
+        savedLastUsedAgent = UserDefaults.standard.object(forKey: AgentModeViewModel.lastUsedAgentKey)
+        savedLastUsedModelsByAgent = UserDefaults.standard.object(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+        UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedAgentKey)
+        UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         installCursorFixture()
     }
@@ -54,6 +62,18 @@ final class CursorModelParameterSelectionTests: XCTestCase {
 
     override func tearDown() {
         AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor)
+        if let savedLastUsedAgent {
+            UserDefaults.standard.set(savedLastUsedAgent, forKey: AgentModeViewModel.lastUsedAgentKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedAgentKey)
+        }
+        if let savedLastUsedModelsByAgent {
+            UserDefaults.standard.set(savedLastUsedModelsByAgent, forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: AgentModeViewModel.lastUsedModelsByAgentKey)
+        }
+        savedLastUsedAgent = nil
+        savedLastUsedModelsByAgent = nil
         super.tearDown()
     }
 
@@ -425,110 +445,116 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         XCTAssertEqual(projected.first(where: { $0.kind == .speed })?.valueRaw, "false")
     }
 
-    func testRetainedCursorComposerAuthorityRejectsChangedSessionAndActiveRun() {
-        let viewModel = makeViewModel()
-        let a = AgentModeViewModel.TabSession(tabID: UUID())
-        let b = AgentModeViewModel.TabSession(tabID: UUID())
-        for session in [a, b] {
-            session.hasLoadedPersistedState = true
-            session.selectedAgent = .cursor
-            session.selectedModelRaw = "grok-4.6"
-            viewModel.test_installLiveSession(session)
-        }
+    func testRetainedCursorComposerAuthorityRejectsChangedSessionAndActiveRun() async {
+        let viewModel = await makeViewModel()
+        let a = await makeInstalledSession(on: viewModel, tabID: UUID(), agent: .cursor, modelRaw: "grok-4.6", applyBindings: false)
+        let b = await makeInstalledSession(on: viewModel, tabID: UUID(), agent: .cursor, modelRaw: "grok-4.6", applyBindings: false)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
         viewModel.test_setCurrentTabIDOverride(a.tabID)
-        viewModel.applySessionToBindings(a)
-        let retainedSelection = {
+        await applySessionToBindings(a, on: viewModel)
+        let retainedSelection: @MainActor () async -> Void = {
             guard viewModel.canMutateCursorComposerModel(expectedSession: a, expectedTabID: a.tabID) else { return }
             viewModel.selectACPModelParameter(self.cursorEffortSelection(valueRaw: "low"))
+            await self.flushParameterMutation(a, on: viewModel)
         }
         XCTAssertTrue(viewModel.canMutateCursorComposerModel(expectedSession: a, expectedTabID: a.tabID))
         viewModel.test_setCurrentTabIDOverride(b.tabID)
-        viewModel.applySessionToBindings(b)
-        retainedSelection()
-        XCTAssertTrue(a.acpModelParameterSelections.isEmpty)
-        XCTAssertTrue(b.acpModelParameterSelections.isEmpty)
+        await applySessionToBindings(b, on: viewModel)
+        await retainedSelection()
+        let (aEmptyAfterSwitch, bEmptyAfterSwitch) = await AgentSessionActor.run {
+            (a.acpModelParameterSelections.isEmpty, b.acpModelParameterSelections.isEmpty)
+        }
+        XCTAssertTrue(aEmptyAfterSwitch)
+        XCTAssertTrue(bEmptyAfterSwitch)
         viewModel.test_setCurrentTabIDOverride(a.tabID)
-        viewModel.applySessionToBindings(a)
-        a.runState = .running
-        retainedSelection()
-        XCTAssertTrue(a.acpModelParameterSelections.isEmpty)
-        a.runState = .idle
+        await applySessionToBindings(a, on: viewModel)
+        await AgentSessionActor.run { a.runState = .running }
+        await syncSessionSnapshot(a, on: viewModel)
+        await retainedSelection()
+        let aEmptyWhileRunning = await AgentSessionActor.run { a.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(aEmptyWhileRunning)
+        await AgentSessionActor.run { a.runState = .idle }
+        await syncSessionSnapshot(a, on: viewModel)
         viewModel.test_setMCPControlledTabIDs([a.tabID])
-        retainedSelection()
-        XCTAssertTrue(a.acpModelParameterSelections.isEmpty)
+        await retainedSelection()
+        let aEmptyWhileControlled = await AgentSessionActor.run { a.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(aEmptyWhileControlled)
         viewModel.test_setMCPControlledTabIDs([])
-        retainedSelection()
-        XCTAssertEqual(a.acpModelParameterSelections.first?.valueRaw, "low")
+        await retainedSelection()
+        let aFirstValue = await AgentSessionActor.run { a.acpModelParameterSelections.first?.valueRaw }
+        XCTAssertEqual(aFirstValue, "low")
         let oldProps = viewModel.makeComposerProps(tabID: a.tabID)
-        let replacement = AgentModeViewModel.TabSession(tabID: a.tabID)
-        replacement.hasLoadedPersistedState = true
-        replacement.selectedAgent = .cursor
-        replacement.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(replacement)
-        viewModel.applySessionToBindings(replacement)
+        let replacement = await makeInstalledSession(on: viewModel, tabID: a.tabID, agent: .cursor, modelRaw: "grok-4.6")
         XCTAssertFalse(viewModel.canMutateCursorComposerModel(expectedSession: a, expectedTabID: a.tabID))
         XCTAssertNotEqual(oldProps.submitTarget?.expectedSourceTabSessionIdentity, viewModel.makeComposerProps(tabID: a.tabID).submitTarget?.expectedSourceTabSessionIdentity)
+        _ = replacement
     }
 
-    func testCursorEncodedHandoffEffortCanBeChangedAndClearedWithoutLosingSpeed() {
-        let viewModel = makeViewModel()
+    func testCursorEncodedHandoffEffortCanBeChangedAndClearedWithoutLosingSpeed() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6[fast=false,effort=low]"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(
+            on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6[fast=false,effort=low]"
+        )
         XCTAssertEqual(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.first(where: { $0.kind == .thinking })?.savedValueRaw, "low")
         viewModel.selectACPModelParameter(cursorEffortSelection(valueRaw: "high"))
+        await flushParameterMutation(session, on: viewModel)
         XCTAssertEqual(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.first(where: { $0.kind == .thinking })?.savedValueRaw, "high")
         viewModel.clearCursorModelParameter(ACPModelParameterIdentity(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .thinking))
+        await flushParameterMutation(session, on: viewModel)
         XCTAssertEqual(viewModel.selectedModelRaw, "grok-4.6[fast=false]")
         let props = viewModel.makeComposerProps(tabID: tabID)
         XCTAssertNil(props.acpModelParameterControls.first(where: { $0.kind == .thinking })?.savedValueRaw)
         XCTAssertEqual(props.acpModelParameterControls.first(where: { $0.kind == .speed })?.savedValueRaw, "false")
     }
 
-    func testActiveCursorRunLocksParameterControlsAndRejectsDefensiveSelection() {
+    func testActiveCursorRunLocksParameterControlsAndRejectsDefensiveSelection() async {
         AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor)
         defer { AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor) }
-        let viewModel = makeViewModel()
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        session.runState = .running
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(
+            on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6", runState: .running
+        )
 
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).areModelControlsDisabled)
         viewModel.selectACPModelParameter(cursorEffortSelection(valueRaw: "high"))
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        await flushParameterMutation(session, on: viewModel)
+        let selectionsWhileRunning = await AgentSessionActor.run { session.acpModelParameterSelections }
+        XCTAssertTrue(selectionsWhileRunning.isEmpty)
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.isEmpty)
 
         installCursorFixture()
-        session.runState = .idle
-        viewModel.updateBindingsFromSession(session)
+        await AgentSessionActor.run { session.runState = .idle }
+        await updateBindingsFromSession(session, on: viewModel)
         XCTAssertFalse(viewModel.makeComposerProps(tabID: tabID).areModelControlsDisabled)
-        session.isDirty = false
-        let previousGeneration = session.persistenceMutationGeneration
+        let previousGeneration = await AgentSessionActor.run {
+            session.isDirty = false
+            return session.persistenceMutationGeneration
+        }
         viewModel.selectACPModelParameter(cursorEffortSelection(valueRaw: "high"))
-        XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["high"])
+        await flushParameterMutation(session, on: viewModel)
+        let (values, isDirty, currentGeneration) = await AgentSessionActor.run {
+            (session.acpModelParameterSelections.map(\.valueRaw), session.isDirty, session.persistenceMutationGeneration)
+        }
+        XCTAssertEqual(values, ["high"])
 
-        XCTAssertTrue(session.isDirty)
-        XCTAssertGreaterThan(session.persistenceMutationGeneration, previousGeneration)
+        XCTAssertTrue(isDirty)
+        XCTAssertGreaterThan(currentGeneration, previousGeneration)
 
         viewModel.test_setMCPControlledTabIDs([tabID])
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).areModelControlsDisabled)
         viewModel.selectACPModelParameter(cursorSpeedSelection(valueRaw: "true"))
-        XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["high"])
+        await flushParameterMutation(session, on: viewModel)
+        let valuesAfterControlled = await AgentSessionActor.run {
+            session.acpModelParameterSelections.map(\.valueRaw)
+        }
+        XCTAssertEqual(valuesAfterControlled, ["high"])
     }
 
     func testCompactParameterControlExposesAccessibleNameAndSelection() {
@@ -551,78 +577,58 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         XCTAssertEqual(control.accessibilityValue, "High")
     }
 
-    func testSelectingKnownCursorModelPublishesLocalControlsSynchronously() {
-        let viewModel = makeViewModel(workspacePath: "/workspace-a")
+    func testSelectingKnownCursorModelPublishesLocalControlsSynchronously() async {
+        let viewModel = await makeViewModel(workspacePath: "/workspace-a")
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
 
         let controls = viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls
         XCTAssertEqual(controls.map(\.displayName), ["Effort", "Speed"])
         XCTAssertEqual(controls.map(\.selectedDisplayName), ["High", "Fast"])
     }
 
-    func testSwitchingKnownCursorModelsImmediatelyReplacesControls() {
-        let viewModel = makeViewModel(workspacePath: "/workspace-a")
+    func testSwitchingKnownCursorModelsImmediatelyReplacesControls() async {
+        let viewModel = await makeViewModel(workspacePath: "/workspace-a")
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
         XCTAssertEqual(
             viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.map(\.displayName),
             ["Effort", "Speed"]
         )
 
-        session.selectedModelRaw = "composer-2.5"
-        viewModel.applySessionToBindings(session)
+        await AgentSessionActor.run { session.selectedModelRaw = "composer-2.5" }
+        await applySessionToBindings(session, on: viewModel)
         XCTAssertEqual(
             viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.map(\.displayName),
             ["Speed"]
         )
     }
 
-    func testNonACPComposerHasNoParameterControls() {
-        let viewModel = makeViewModel()
+    func testNonACPComposerHasNoParameterControls() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .codexExec
-        session.selectedModelRaw = "gpt-5"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .codexExec, modelRaw: "gpt-5")
 
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.isEmpty)
     }
 
-    func testOpenCodeComposerPublishesEffortControlWhenMetadataExists() {
+    func testOpenCodeComposerPublishesEffortControlWhenMetadataExists() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         installOpenCodeObservation(viewModel, workspacePath: workspacePath)
 
         let controls = viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls
@@ -630,35 +636,33 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         XCTAssertEqual(controls.map(\.selectedDisplayName), ["Low"])
     }
 
-    func testComposerShowsUnsupportedSavedACPIntentWithoutInventingChoices() throws {
+    func testComposerShowsUnsupportedSavedACPIntentWithoutInventingChoices() async throws {
         for agent: AgentProviderKind in [.openCode, .cursor] {
             let workspacePath = "/workspace-a"
-            let viewModel = makeViewModel(workspacePath: workspacePath)
+            let viewModel = await makeViewModel(workspacePath: workspacePath)
             let tabID = UUID()
             viewModel.test_setCurrentTabIDOverride(tabID)
             defer { viewModel.test_setCurrentTabIDOverride(nil) }
-            let session = AgentModeViewModel.TabSession(tabID: tabID)
-            session.hasLoadedPersistedState = true
-            session.selectedAgent = agent
-            session.selectedModelRaw = agent == .openCode ? "ollama-cloud/kimi-k3" : "grok-4.6"
-            viewModel.test_installLiveSession(session)
-            viewModel.applySessionToBindings(session)
+            let modelRaw = agent == .openCode ? "ollama-cloud/kimi-k3" : "grok-4.6"
+            let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: agent, modelRaw: modelRaw)
             if agent == .openCode {
                 installOpenCodeObservation(viewModel, workspacePath: workspacePath)
             }
             let providerID = try XCTUnwrap(agent.acpProviderID)
             let defaultControl = try XCTUnwrap(viewModel.makeComposerProps().acpModelParameterControls.first)
             XCTAssertFalse(defaultControl.isSavedValueUnavailable)
-            XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+            let initialEmpty = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+            XCTAssertTrue(initialEmpty)
 
             let saved = ACPModelParameterSelection(
                 providerID: providerID,
-                baseModelRaw: session.selectedModelRaw,
+                baseModelRaw: modelRaw,
                 kind: .thinking,
                 configID: "effort",
                 valueRaw: "retired-effort"
             )
-            session.acpModelParameterSelections = [saved]
+            await AgentSessionActor.run { session.acpModelParameterSelections = [saved] }
+            await syncSessionSnapshot(session, on: viewModel)
             let control = try XCTUnwrap(viewModel.makeComposerProps().acpModelParameterControls.first)
             XCTAssertEqual(control.selectedValueRaw, saved.valueRaw)
             XCTAssertEqual(control.selectedDisplayName, saved.valueRaw)
@@ -666,44 +670,38 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             XCTAssertEqual(control.choices, defaultControl.choices)
             XCTAssertTrue(control.tooltip.contains(saved.valueRaw))
             XCTAssertEqual(control.accessibilityValue, "retired-effort, unavailable")
+            let (resolvedModel, persistedSelections) = await AgentSessionActor.run {
+                (session.selectedModelRaw, session.acpModelParameterSelections)
+            }
             XCTAssertEqual(ACPModelParameterResolver.effectiveSelections(
                 providerID: providerID,
-                selectedModelRaw: session.selectedModelRaw,
-                persistedSelections: session.acpModelParameterSelections
+                selectedModelRaw: resolvedModel,
+                persistedSelections: persistedSelections
             ), [saved])
         }
     }
 
-    func testOpenCodeComposerHasNoControlsWhenMetadataMissing() {
-        let viewModel = makeViewModel(workspacePath: "/workspace-a")
+    func testOpenCodeComposerHasNoControlsWhenMetadataMissing() async {
+        let viewModel = await makeViewModel(workspacePath: "/workspace-a")
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "anthropic/claude-sonnet"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "anthropic/claude-sonnet")
 
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.isEmpty)
     }
 
-    func testSelectingDisplayedFallbackCreatesExplicitOpenCodeIntent() {
+    func testSelectingDisplayedFallbackCreatesExplicitOpenCodeIntent() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
+        let initialEmpty = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(initialEmpty)
 
         installOpenCodeObservation(viewModel, workspacePath: workspacePath)
         let discoveryKey = viewModel.makeComposerProps(tabID: tabID)
@@ -720,31 +718,30 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             ),
             openCodeDiscoveryKey: discoveryKey
         )
+        await flushParameterMutation(session, on: viewModel)
 
-        XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["low"])
+        let (selectedValues, modelRaw, persistedSelections) = await AgentSessionActor.run {
+            (session.acpModelParameterSelections.map(\.valueRaw), session.selectedModelRaw, session.acpModelParameterSelections)
+        }
+        XCTAssertEqual(selectedValues, ["low"])
         XCTAssertEqual(
             ACPModelParameterResolver.effectiveSelections(
                 providerID: .openCode,
-                selectedModelRaw: session.selectedModelRaw,
-                persistedSelections: session.acpModelParameterSelections
+                selectedModelRaw: modelRaw,
+                persistedSelections: persistedSelections
             ).map(\.valueRaw),
             ["low"]
         )
     }
 
-    func testStaleModelParameterSelectionIsRejected() {
+    func testStaleModelParameterSelectionIsRejected() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
 
         installOpenCodeObservation(viewModel, workspacePath: workspacePath)
         let discoveryKey = viewModel.makeComposerProps(tabID: tabID)
@@ -762,23 +759,20 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             ),
             openCodeDiscoveryKey: discoveryKey
         )
+        await flushParameterMutation(session, on: viewModel)
 
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let selectionsEmpty = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(selectionsEmpty)
     }
 
-    func testOpenCodeParameterActionWithoutDiscoveryKeyIsRejected() {
+    func testOpenCodeParameterActionWithoutDiscoveryKeyIsRejected() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         installOpenCodeObservation(viewModel, workspacePath: workspacePath)
 
         // A click with no key (or a key that does not match the held observation) never creates
@@ -793,7 +787,9 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             ),
             openCodeDiscoveryKey: nil
         )
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        await flushParameterMutation(session, on: viewModel)
+        let emptyAfterNilKey = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(emptyAfterNilKey)
 
         let mismatchedKey = OpenCodeACPModelParameterKey(
             workspacePath: "/other-workspace",
@@ -809,23 +805,20 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             ),
             openCodeDiscoveryKey: mismatchedKey
         )
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        await flushParameterMutation(session, on: viewModel)
+        let emptyAfterMismatch = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(emptyAfterMismatch)
     }
 
     /// A held `.available` observation with a legitimately NIL-workspace key renders, matching
     /// the setter's whole-key comparison (a successfully resolved nil-workspace key is valid).
-    func testOpenCodeNilWorkspaceKeyObservationStillRenders() {
-        let viewModel = makeViewModel(workspacePath: nil)
+    func testOpenCodeNilWorkspaceKeyObservationStillRenders() async {
+        let viewModel = await makeViewModel(workspacePath: nil)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         installOpenCodeObservation(viewModel, workspacePath: nil)
 
         XCTAssertFalse(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.isEmpty)
@@ -836,54 +829,47 @@ final class CursorModelParameterSelectionTests: XCTestCase {
     /// `effectiveWorkspacePath` throw, so the held available NIL-workspace observation must NOT
     /// render — the setter would reject the click by whole-key comparison, so rendering would
     /// show a control that is displayed but not clickable.
-    func testOpenCodeNilWorkspaceObservationIsWithheldWhenWorkspaceResolutionFails() {
-        let viewModel = makeViewModel(workspacePath: nil)
+    func testOpenCodeNilWorkspaceObservationIsWithheldWhenWorkspaceResolutionFails() async {
+        let viewModel = await makeViewModel(workspacePath: nil)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         installOpenCodeObservation(viewModel, workspacePath: nil)
         XCTAssertFalse(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.isEmpty)
 
         // With no workspace fallback the session binds to its single worktree; a garbage root
         // makes the binding's validated execution root unresolvable, which throws.
         let garbage = "/definitely/not/a/real/root-\(UUID().uuidString)"
-        session.worktreeBindings = [
-            AgentSessionWorktreeBinding(
-                id: "binding",
-                repositoryID: "repo",
-                repoKey: "repo-key",
-                logicalRootPath: garbage,
-                logicalRootName: "fixture",
-                worktreeID: "worktree",
-                worktreeRootPath: garbage,
-                source: "test"
-            )
-        ]
+        await AgentSessionActor.run {
+            session.worktreeBindings = [
+                AgentSessionWorktreeBinding(
+                    id: "binding",
+                    repositoryID: "repo",
+                    repoKey: "repo-key",
+                    logicalRootPath: garbage,
+                    logicalRootName: "fixture",
+                    worktreeID: "worktree",
+                    worktreeRootPath: garbage,
+                    source: "test"
+                )
+            ]
+        }
+        await syncSessionSnapshot(session, on: viewModel)
 
         XCTAssertNil(viewModel.openCodeParameterDiscoveryKey(session: session, modelRaw: "ollama-cloud/kimi-k3"))
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).acpModelParameterControls.isEmpty)
     }
 
-    func testOneChoiceOpenCodeObservationRendersSingleMenuOption() {
+    func testOneChoiceOpenCodeObservationRendersSingleMenuOption() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         installOpenCodeObservation(
             viewModel,
             workspacePath: workspacePath,
@@ -897,19 +883,14 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         XCTAssertEqual(controls.first?.selectedDisplayName, "Max")
     }
 
-    func testOpenCodeLoadingObservationOmitsControlsButKeepsSubmissionUsable() {
+    func testOpenCodeLoadingObservationOmitsControlsButKeepsSubmissionUsable() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         viewModel.test_setOpenCodeModelParameterObservation(
             OpenCodeACPModelParameterSnapshot(
                 key: OpenCodeACPModelParameterKey(workspacePath: workspacePath, modelRaw: "ollama-cloud/kimi-k3"),
@@ -923,18 +904,13 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         XCTAssertNotNil(props.submitTarget)
     }
 
-    func testStaleProviderParameterSelectionIsRejected() {
-        let viewModel = makeViewModel()
+    func testStaleProviderParameterSelectionIsRejected() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
 
         viewModel.selectACPModelParameter(
             ACPModelParameterSelection(
@@ -945,8 +921,10 @@ final class CursorModelParameterSelectionTests: XCTestCase {
                 valueRaw: "high"
             )
         )
+        await flushParameterMutation(session, on: viewModel)
 
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let selectionsEmpty = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(selectionsEmpty)
     }
 
     func testOpenCodeSavedIntentSurvivesAbsentCachedMetadataForLiveValidation() {
@@ -976,21 +954,17 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         )
     }
 
-    func testActiveOpenCodeRunLocksParameterControls() {
+    func testActiveOpenCodeRunLocksParameterControls() async {
         let workspacePath = "/workspace-a"
-        let viewModel = makeViewModel(workspacePath: workspacePath)
+        let viewModel = await makeViewModel(workspacePath: workspacePath)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
         installOpenCodeObservation(viewModel, workspacePath: workspacePath)
-        session.runState = .running
+        await AgentSessionActor.run { session.runState = .running }
+        await applySessionToBindings(session, on: viewModel)
 
         XCTAssertTrue(viewModel.makeComposerProps(tabID: tabID).areModelControlsDisabled)
         let discoveryKey = viewModel.makeComposerProps(tabID: tabID)
@@ -1005,22 +979,20 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             ),
             openCodeDiscoveryKey: discoveryKey
         )
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        await flushParameterMutation(session, on: viewModel)
+        let selectionsEmpty = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(selectionsEmpty)
     }
 
-    func testActiveOpenCodeRunWithoutParameterMetadataDoesNotLockModelControls() {
-        let viewModel = makeViewModel(workspacePath: "/workspace-a")
+    func testActiveOpenCodeRunWithoutParameterMetadataDoesNotLockModelControls() async {
+        let viewModel = await makeViewModel(workspacePath: "/workspace-a")
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "anthropic/claude-sonnet"
-        session.runState = .running
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(
+            on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "anthropic/claude-sonnet", runState: .running
+        )
 
         XCTAssertFalse(viewModel.makeComposerProps(tabID: tabID).areModelControlsDisabled)
     }
@@ -1119,18 +1091,16 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
+        defer { viewModel.stopOpenCodeModelsSubscription() }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
         // Drive the production resync path: switching the agent through the VM's public mutable
         // state fires the didSet hook that subscribes to the injected stream. (The direct-setter
         // picker tests bypass this subscription entirely; the lifecycle tests must not.)
+        let baseline = await recorder.registrationCount()
         viewModel.selectedAgent = .openCode
         // The test availability context lacks the demand-scoped catalog model, so the VM's didSet
         // normalizes to the resolved OpenCode default; model the observation on that resolved
@@ -1143,7 +1113,7 @@ final class CursorModelParameterSelectionTests: XCTestCase {
 
         // Deliver a normalized-key observation onto the registered subscription only after the
         // resync has registered it; bounded so a broken acceptance gate fails fast.
-        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5)
+        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5, after: baseline)
         let observation = openCodeEffortObservation(
             workspacePath: "/workspace-root",
             modelRaw: effectiveModelRaw
@@ -1180,34 +1150,33 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
-        let firstSubscription = try await recorder.waitForSubscription(model: session.selectedModelRaw, seconds: 5)
+        defer { viewModel.stopOpenCodeModelsSubscription() }
+        let session = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .openCode, modelRaw: "ollama-cloud/kimi-k3")
+        let firstModelRaw = await AgentSessionActor.run { session.selectedModelRaw }
+        let firstSubscription = try await recorder.waitForSubscription(model: firstModelRaw, seconds: 5)
         let firstObservation = openCodeEffortObservation(workspacePath: workspacePath)
         await recorder.continuation(for: firstSubscription)?.yield(firstObservation)
         try await eventually(seconds: 5) { viewModel.openCodeModelParameterObservation == firstObservation }
 
         // Hydration applies under isRestoringState, bypassing the model property's didSet.
-        session.selectedModelRaw = "anthropic/claude-sonnet"
-        viewModel.applySessionToBindings(session)
+        await AgentSessionActor.run { session.selectedModelRaw = "anthropic/claude-sonnet" }
+        await applySessionToBindings(session, on: viewModel)
         XCTAssertNil(viewModel.openCodeModelParameterObservation)
         XCTAssertTrue(viewModel.ui.composer.props.acpModelParameterControls.isEmpty)
-        let secondSubscription = try await recorder.waitForSubscription(model: session.selectedModelRaw, seconds: 5)
-        let secondObservation = openCodeEffortObservation(workspacePath: workspacePath, modelRaw: session.selectedModelRaw)
+        let secondModelRaw = await AgentSessionActor.run { session.selectedModelRaw }
+        let secondSubscription = try await recorder.waitForSubscription(model: secondModelRaw, seconds: 5)
+        let secondObservation = openCodeEffortObservation(workspacePath: workspacePath, modelRaw: secondModelRaw)
         await recorder.continuation(for: secondSubscription)?.yield(secondObservation)
         try await eventually(seconds: 5) { viewModel.openCodeModelParameterObservation == secondObservation }
 
         // Reapplying bindings, canonical-equivalent spelling, and ordinary UI publications
         // must retain both the held result and its subscription (no extra ACP acquisition).
-        session.selectedModelRaw = " ANTHROPIC/CLAUDE-SONNET "
-        viewModel.applySessionToBindings(session)
-        viewModel.applySessionToBindings(session)
+        await AgentSessionActor.run { session.selectedModelRaw = " ANTHROPIC/CLAUDE-SONNET " }
+        await applySessionToBindings(session, on: viewModel)
+        await applySessionToBindings(session, on: viewModel)
         viewModel.syncComposerUIState()
         XCTAssertEqual(viewModel.openCodeModelParameterObservation, secondObservation)
         XCTAssertEqual(viewModel.makeComposerProps().acpModelParameterControls.first?.selectedDisplayName, "Low")
@@ -1216,8 +1185,9 @@ final class CursorModelParameterSelectionTests: XCTestCase {
 
         // A late previous-target delivery cannot replace the restored target's controls.
         await recorder.continuation(for: firstSubscription)?.yield(firstObservation)
+        let currentModelRaw = await AgentSessionActor.run { session.selectedModelRaw }
         await recorder.continuation(for: secondSubscription)?.yield(
-            openCodeEffortObservation(workspacePath: workspacePath, modelRaw: session.selectedModelRaw, currentValueRaw: "high")
+            openCodeEffortObservation(workspacePath: workspacePath, modelRaw: currentModelRaw, currentValueRaw: "high")
         )
         try await eventually(seconds: 5) {
             viewModel.makeComposerProps().acpModelParameterControls.first?.selectedDisplayName == "High"
@@ -1262,15 +1232,12 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
+        defer { viewModel.stopOpenCodeModelsSubscription() }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
         viewModel.selectedAgent = .openCode
         viewModel.selectedModelRaw = modelA
 
@@ -1336,19 +1303,17 @@ final class CursorModelParameterSelectionTests: XCTestCase {
             }
         )
         let tabID = UUID()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setCurrentTabIDOverride(tabID)
         defer { viewModel.test_setCurrentTabIDOverride(nil) }
+        defer { viewModel.stopOpenCodeModelsSubscription() }
 
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(session)
-        viewModel.applySessionToBindings(session)
+        _ = await makeInstalledSession(on: viewModel, tabID: tabID, agent: .cursor, modelRaw: "grok-4.6")
+        let baseline = await recorder.registrationCount()
         viewModel.selectedAgent = .openCode
         let effectiveModelRaw = viewModel.selectedModelRaw
 
-        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5)
+        let subscriptionID = try await recorder.waitForSubscription(model: effectiveModelRaw, seconds: 5, after: baseline)
         await recorder.continuation(for: subscriptionID)?.yield(
             openCodeEffortObservation(workspacePath: workspacePath, modelRaw: effectiveModelRaw)
         )
@@ -1389,13 +1354,102 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         throw ConditionTimeout()
     }
 
-    private func makeViewModel(workspacePath: String? = nil) -> AgentModeViewModel {
-        AgentModeViewModel(
+    private func makeViewModel(workspacePath: String? = nil) async -> AgentModeViewModel {
+        let viewModel = AgentModeViewModel(
             testWorkspacePath: workspacePath,
             codexControllerFactory: { _, _, _, _, _, _ in
                 preconditionFailure("Picker-only tests must not start a Codex session")
             }
         )
+        await viewModel.test_ensureRuntimeBootstrapped()
+        return viewModel
+    }
+
+    private func makeInstalledSession(
+        on viewModel: AgentModeViewModel,
+        tabID: UUID,
+        agent: AgentProviderKind,
+        modelRaw: String,
+        runState: AgentSessionRunState = .idle,
+        applyBindings: Bool = true
+    ) async -> AgentModeViewModel.TabSession {
+        let session = await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: tabID)
+            session.hasLoadedPersistedState = true
+            session.selectedAgent = agent
+            session.selectedModelRaw = modelRaw
+            session.runState = runState
+            return session
+        }
+        await viewModel.test_installLiveSession(session)
+        if applyBindings {
+            await applySessionToBindings(session, on: viewModel)
+        }
+        return session
+    }
+
+    private func syncSessionSnapshot(
+        _ session: AgentModeViewModel.TabSession,
+        on viewModel: AgentModeViewModel
+    ) async {
+        let snapshot = await AgentSessionActor.run {
+            let host = viewModel.test_runtimeHost
+            host.w25_refreshSnapshotCache(for: session)
+            return host.w25_tabSessionSnapshotSync(forTabID: session.tabID)
+        }
+        if let snapshot {
+            viewModel.w25_applyTabSessionSnapshot(snapshot)
+        }
+    }
+
+    private func applySessionToBindings(
+        _ session: AgentModeViewModel.TabSession,
+        on viewModel: AgentModeViewModel
+    ) async {
+        await syncSessionSnapshot(session, on: viewModel)
+        let snapshot = await viewModel.runtimeHost.w25PrepareApplySessionToBindings(
+            session: session,
+            currentTabID: viewModel.currentTabID,
+            allowHeadlessFallback: viewModel.allowsHeadlessActiveTranscriptBindingPublication,
+            currentPresentationTabID: viewModel.activeTranscriptPresentation.tabID,
+            hasWorkspaceManager: viewModel.workspaceManager != nil,
+            activeSessionIDForTab: viewModel.w25TabID(for: session).flatMap {
+                viewModel.workspaceManager?.activeAgentSessionID(forTabID: $0)
+            },
+            revision: viewModel.activeTranscriptPresentation.revision,
+            restorationStore: viewModel.transcriptRestoration
+        )
+        viewModel.w25ApplyBindingsSnapshot(snapshot)
+    }
+
+    private func updateBindingsFromSession(
+        _ session: AgentModeViewModel.TabSession,
+        on viewModel: AgentModeViewModel
+    ) async {
+        await syncSessionSnapshot(session, on: viewModel)
+        guard let tabID = viewModel.w25TabID(for: session), tabID == viewModel.currentTabID else { return }
+        let snapshot = await viewModel.runtimeHost.w25PrepareUpdateBindingsSnapshot(
+            session: session,
+            rebuildsTranscript: true,
+            currentTabID: tabID,
+            allowHeadlessFallback: viewModel.allowsHeadlessActiveTranscriptBindingPublication,
+            currentPresentationTabID: viewModel.activeTranscriptPresentation.tabID,
+            hasWorkspaceManager: viewModel.workspaceManager != nil,
+            activeSessionIDForTab: viewModel.workspaceManager?.activeAgentSessionID(forTabID: tabID),
+            revision: viewModel.activeTranscriptPresentation.revision,
+            restorationStore: viewModel.transcriptRestoration,
+            includeDebugSummary: false
+        )
+        viewModel.w25ApplyBindingsSnapshot(snapshot)
+    }
+
+    private func flushParameterMutation(
+        _ session: AgentModeViewModel.TabSession,
+        on viewModel: AgentModeViewModel
+    ) async {
+        await Task.yield()
+        await syncSessionSnapshot(session, on: viewModel)
+        await Task.yield()
     }
 
     /// OpenCode effort metadata is demand-scoped, so picker tests install a scripted observation

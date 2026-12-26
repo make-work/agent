@@ -1,9 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// A cancellation never retargets after suspension, even to a successor run of the same session.
-@MainActor
+@AgentSessionActor
 struct AgentRunCapturedCancellation {
     let sessionID: UUID
     let control: AgentMCPControlContext
@@ -11,7 +12,7 @@ struct AgentRunCapturedCancellation {
     private let session: AgentTabSession
     private let runtime: AgentSessionMCPRuntime
     private let executor: AgentSessionLinkExecutionRuntime
-    private let requireOrigin: @MainActor () throws -> Void
+    private let requireOrigin: @AgentSessionActor () throws -> Void
     private let binding: AgentPersistentSessionBindingIdentity
     private let controlGeneration: UInt64
     private let ownership: AgentRunOwnership?
@@ -25,7 +26,7 @@ struct AgentRunCapturedCancellation {
     init?(
         sessionID: UUID, session: AgentTabSession,
         runtime: AgentSessionMCPRuntime, executor: AgentSessionLinkExecutionRuntime,
-        requireOrigin: @escaping @MainActor () throws -> Void
+        requireOrigin: @escaping @AgentSessionActor () throws -> Void
     ) {
         guard runtime.controlledWriter(sessionID: sessionID)?.session === session,
               session.activeAgentSessionID == sessionID,
@@ -70,7 +71,7 @@ struct AgentRunCapturedCancellation {
               ),
               !session.terminalCommitInProgress,
               pendingStart ? (!session.runState.isActive && session.mcpFollowUpRunPending) : session.runState.isActive
-        else { throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID) }
+        else { throw W25SessionAdminValues.denialError(sessionID: sessionID) }
     }
 
     func cancel() async throws -> Value {
@@ -96,7 +97,7 @@ struct AgentRunCapturedCancellation {
             if admitted { outcomeSnapshot = runtime.mcpSnapshot(for: session) }
         } else {
             guard let ownership else {
-                throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+                throw W25SessionAdminValues.denialError(sessionID: sessionID)
             }
             let recorder = AgentRunCancellationOutcomeRecorder(
                 expectedOwnership: ownership, expectedRunID: runID, expectedBinding: binding,
@@ -118,7 +119,7 @@ struct AgentRunCapturedCancellation {
                 completion: .terminalPublished
             )
         }
-        guard admitted else { throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID) }
+        guard admitted else { throw W25SessionAdminValues.denialError(sessionID: sessionID) }
         // The effect is settled. Read no UUID-routed store or successor snapshot after this point.
         // Natural completion can win the terminal race; only the matching original revision may
         // describe that outcome. The receipt still distinguishes initiation from a stopped run.

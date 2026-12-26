@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import ObjectiveC
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -600,9 +601,11 @@ final class MainWindowSceneHostTests: XCTestCase {
     }
 
     private func releaseWriters(of hosts: [AgentSessionRuntimeHost]) async {
-        for host in hosts where !host.scope.hasReleasedWriterClaims {
-            _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
-        }
+        await { @AgentSessionActor in
+            for host in hosts where !host.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+            }
+        }()
     }
 
     func testAWindowThatStartsMinimizedDrawsOnceWhenFirstShownWithItsUnsentText() async throws {
@@ -644,26 +647,32 @@ final class MainWindowSceneHostTests: XCTestCase {
         defer { loading.finish() }
         try await open(model, tabID: tab.id, in: state)
         assertNothingDrawn("After the project opened")
-        XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true)
+        let initiallyLoaded = await AgentSessionActor.run { vm.test_session(for: tab.id)?.hasLoadedPersistedState }
+        XCTAssertNotEqual(initiallyLoaded, true)
 
         // Another chat's text rewrites the whole file; quitting then writes it once more.
         let otherTab = UUID()
-        AgentUnsentTextStore.shared.record(
-            .init(text: "Elsewhere", tags: [], workflow: nil), for: otherTab, in: model.id, by: vm.draftRuntime
-        )
+        await AgentSessionActor.run {
+            AgentUnsentTextStore.shared.record(
+                .init(text: "Elsewhere", tags: [], workflow: nil), for: otherTab, in: model.id, by: vm.test_drafts
+            )
+        }
         await AgentUnsentTextStore.shared.flushAll()
         XCTAssertEqual(try savedTexts(tab.id), [unsent], "A chat that isn't loaded keeps its text")
         XCTAssertEqual(try savedTexts(otherTab), ["Elsewhere"])
 
         loading.finish()
         let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: model.id)
-        XCTAssertEqual(vm.draftRuntime.text(for: tab.id), unsent)
+        let restoredDraft = await AgentSessionActor.run { vm.test_drafts.text(for: tab.id) }
+        XCTAssertEqual(restoredDraft, unsent)
         await AgentUnsentTextStore.shared.flushAll()
         XCTAssertEqual(try savedTexts(tab.id), [unsent])
         let questionID = UUID()
-        session.pendingAskUser = AgentAskUserPendingState(interaction: AgentAskUserInteraction(
-            id: questionID, questions: [AgentAskUserQuestion(id: "q", question: "Proceed?", options: [], allowsCustom: true)]
-        ))
+        await AgentSessionActor.run {
+            session.pendingAskUser = AgentAskUserPendingState(interaction: AgentAskUserInteraction(
+                id: questionID, questions: [AgentAskUserQuestion(id: "q", question: "Proceed?", options: [], allowsCustom: true)]
+            ))
+        }
         vm.notificationAttention.revealRequests.send(tab.id)
         state.promptManager.requestUserComposerActivation(tabID: UUID())
         assertNothingDrawn("After a tool loaded the chat")
@@ -683,7 +692,8 @@ final class MainWindowSceneHostTests: XCTestCase {
         let editor = try XCTUnwrap(draftEditor())
         XCTAssertEqual(Set(focus), [tab.id])
         XCTAssertEqual(vm.ui.runInteraction.snapshot.pendingAskUser?.interaction.id, questionID)
-        XCTAssertTrue(vm.sessions[tab.id] === session)
+        let isSameSession = await AgentSessionActor.run { vm.test_session(for: tab.id) === session }
+        XCTAssertTrue(isSameSession)
 
         window.deminiaturize(nil)
         window.mini = true
@@ -703,7 +713,7 @@ final class MainWindowSceneHostTests: XCTestCase {
         view.rootView = nil
         view.layoutSubtreeIfNeeded()
         XCTAssertEqual(log.events("dismantled").compactMap { $0["mount"] }.sorted(), created.compactMap { $0["mount"] }.sorted())
-        session.pendingAskUser = nil
+        await AgentSessionActor.run { session.pendingAskUser = nil }
         let runtime = vm.runtimeHost
         await tearDown(owner, windows: [window])
         await releaseWriters(of: [runtime])
@@ -743,15 +753,19 @@ final class MainWindowSceneHostTests: XCTestCase {
                 let editor = try XCTUnwrap(composer())
                 editor.insertText(text, replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
             }
-            try await AsyncTestWait.waitUntil("The typed text is kept") { vm.draftRuntime.text(for: tab.id) == "Typed text" }
-            XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true)
+            try await AsyncTestWait.waitUntil("The typed text is kept") {
+                await AgentSessionActor.run { vm.test_drafts.text(for: tab.id) == "Typed text" }
+            }
+            let loadedWhileHeld = await AgentSessionActor.run { vm.test_session(for: tab.id)?.hasLoadedPersistedState }
+            XCTAssertNotEqual(loadedWhileHeld, true)
             await AgentUnsentTextStore.shared.flushAll()
             XCTAssertEqual(try savedTexts(), ["Saved text", "Typed text"], "A quit now loses neither")
 
             loading.finish()
             _ = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: workspace.id)
             let both = "Saved text\nTyped text"
-            XCTAssertEqual(vm.draftRuntime.text(for: tab.id), both)
+            let mergedDraft = await AgentSessionActor.run { vm.test_drafts.text(for: tab.id) }
+            XCTAssertEqual(mergedDraft, both)
             try await AsyncTestWait.waitUntil("The composer shows both texts") { composer()?.string == both }
             await AgentUnsentTextStore.shared.flushAll()
             XCTAssertEqual(try savedTexts(), [both])
@@ -791,7 +805,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             let owner = manager()
             let (host, state, window) = try agentDetailScene(in: owner) { host, _ in
                 host.claudeControllerFactoryForTesting = { _, _, _, _ in
-                    progress.steps.append("Claude created")
+                    Task { @MainActor in progress.steps.append("Claude created") }
                     return claude
                 }
             }
@@ -808,12 +822,22 @@ final class MainWindowSceneHostTests: XCTestCase {
             loading.finish()
             /// Where the message got to, for a wait that runs out.
             @MainActor func chatState() async -> String {
-                let session = vm.sessions[tab.id]
-                let rows = session?.items.suffix(4).map { "\($0.kind): \($0.text.prefix(200))" } ?? []
+                let (runState, runID, loaded, pendingCount, hasClaude, rows): (String, String, Bool, Int, Bool, [String]) = await AgentSessionActor.run {
+                    let session = vm.test_session(for: tab.id)
+                    let rows = session?.items.suffix(4).map { "\($0.kind): \($0.text.prefix(200))" } ?? []
+                    return (
+                        String(describing: session?.runState),
+                        String(describing: session?.runID),
+                        session?.hasLoadedPersistedState == true,
+                        session?.pendingInstructions.count ?? -1,
+                        session?.claudeController != nil,
+                        rows
+                    )
+                }
                 return await """
-                runState=\(String(describing: session?.runState)) runID=\(String(describing: session?.runID)) \
-                loaded=\(session?.hasLoadedPersistedState == true) pendingInstructions=\(session?.pendingInstructions.count ?? -1) \
-                hasClaude=\(session?.claudeController != nil) steps=\(progress.steps) \
+                runState=\(runState) runID=\(runID) \
+                loaded=\(loaded) pendingInstructions=\(pendingCount) \
+                hasClaude=\(hasClaude) steps=\(progress.steps) \
                 starts=\(claude.startOrResumeExistingSessionIDs.count) sent=\(claude.sentCount) shutdowns=\(claude.shutdownCount) \
                 rows=\(rows)
                 """
@@ -839,58 +863,74 @@ final class MainWindowSceneHostTests: XCTestCase {
 
             // Nothing asks for this chat, but its saved wake only counts down once it is loaded.
             try await wait(for: "The chat loads by itself and its wake counts down") {
-                vm.sessions[tab.id]?.oversight.periodicDeadline != nil
+                await AgentSessionActor.run { vm.test_session(for: tab.id)?.oversight.periodicDeadline != nil }
             }
             XCTAssertNil(host.presented)
             XCTAssertNil(vm.pendingTabIDForLoad, "The first show opens the tab chosen by then, not this one")
 
             // Every chat tool starts here.
             let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: workspace.id)
-            XCTAssertEqual(session.activeAgentSessionID, sessionID)
-            XCTAssertTrue(session.hasLoadedPersistedState)
+            await vm.test_ensureRuntimeBootstrapped()
+            let (boundSessionID, isLoaded) = await AgentSessionActor.run {
+                (session.activeAgentSessionID, session.hasLoadedPersistedState)
+            }
+            XCTAssertEqual(boundSessionID, sessionID)
+            XCTAssertTrue(isLoaded)
 
-            let links = vm.linkExecutionRuntime
-            let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
-            let candidate = try XCTUnwrap(links.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false))
-            let delivery = await links.agentSessionLinkPerformSend(
-                to: candidate,
-                request: AgentSessionLinkSendRequest(
-                    linkID: UUID(), linkGeneration: 1,
-                    observerEndpoint: .init(
-                        windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
-                        persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            let (endpoint, delivery) = try await { @AgentSessionActor () async throws -> (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkSendTransactionOutcome) in
+                let links = vm.test_linkExecution
+                let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
+                let candidate = try XCTUnwrap(links.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false))
+                let delivery = await links.agentSessionLinkPerformSend(
+                    to: candidate,
+                    request: AgentSessionLinkSendRequest(
+                        linkID: UUID(), linkGeneration: 1,
+                        observerEndpoint: .init(
+                            windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                        ),
+                        observerDisplayName: "Planning", message: "Run the tests", workflow: nil
                     ),
-                    observerDisplayName: "Planning", message: "Run the tests", workflow: nil
-                ),
-                liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
-                commitAuthorization: { .committed }
-            )
+                    liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                    commitAuthorization: { .committed }
+                )
+                return (endpoint, delivery)
+            }()
             // A delivered message may also be only saved, or saved with a run that failed to start.
             guard case let .delivered(sent) = delivery, sent.deliveryState == .runStarted else {
                 return await XCTFail("No run started: \(delivery) \(chatState())")
             }
             try await waitUntilClaudeReceives("Run the tests")
 
-            XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab.id, rawDraftSnapshot: "Then the docs"), .queued)
+            let enqueueOutcome = await vm.enqueueComposerMessage(tabID: tab.id, rawDraftSnapshot: "Then the docs")
+            XCTAssertEqual(enqueueOutcome, .queued)
             await claude.completeLastTurn(text: "Done")
             try await waitUntilClaudeReceives("Then the docs")
             await claude.completeLastTurn(text: "Done")
             try await wait(for: "The chat is idle") {
-                AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session)
+                await AgentSessionActor.run {
+                    AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session)
+                }
             }
 
-            let wake = AgentSessionLinkAutoWakeAttempt(
-                wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
-                wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
-                physicalOutcome: .notAttempted, phase: .scheduled, task: nil,
-                stopFence: AgentRunStartStopFence(session: session)
-            )
-            session.oversight.pendingAutoWake = wake
-            await links.agentSessionLinkRunPeriodicAttempt(wake, session: session)
+            await { @AgentSessionActor in
+                let wake = AgentSessionLinkAutoWakeAttempt(
+                    wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                    wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                    physicalOutcome: .notAttempted, phase: .scheduled, task: nil,
+                    stopFence: AgentRunStartStopFence(session: session)
+                )
+                session.oversight.pendingAutoWake = wake
+                await vm.test_linkExecution.agentSessionLinkRunPeriodicAttempt(wake, session: session)
+            }()
             try await waitUntilClaudeReceives("[Periodic wake-up.")
-            session.oversight.periodicIdleWakeEnabled = false
+            await AgentSessionActor.run {
+                session.oversight.periodicIdleWakeEnabled = false
+            }
             await claude.completeLastTurn(text: "Nothing due")
-            try await wait(for: "The wake finished") { !session.runState.isActive }
+            try await wait(for: "The wake finished") {
+                await AgentSessionActor.run { !session.runState.isActive }
+            }
 
             window.contentView = nil
             let runtime = vm.runtimeHost
@@ -986,7 +1026,8 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await open(workspace, tabID: tab.id, in: writer.state)
             let source = writer.state.agentModeViewModel
             let session = await source.ensureSessionReady(tabID: tab.id)
-            XCTAssertEqual(session.activeAgentSessionID, sessionID)
+            let activeSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
+            XCTAssertEqual(activeSessionID, sessionID)
             let reader = try agentDetailScene(in: owner)
             try await open(workspace, tabID: tab.id, in: reader.state)
             let vm = reader.state.agentModeViewModel
@@ -1327,9 +1368,11 @@ final class MainWindowSceneHostTests: XCTestCase {
             let host: MainWindowSceneHost
             let workspace: WorkspaceModel
 
-            var draft: String? {
-                guard let tab = workspace.activeComposeTabID else { return nil }
-                return host.readyState?.agentModeViewModel.draftRuntime.text(for: tab)
+            func draft() async -> String? {
+                guard let tab = workspace.activeComposeTabID,
+                      let viewModel = host.readyState?.agentModeViewModel
+                else { return nil }
+                return await AgentSessionActor.run { viewModel.test_drafts.text(for: tab) }
             }
         }
 
@@ -1550,10 +1593,11 @@ final class MainWindowSceneHostTests: XCTestCase {
                   scenes.count(where: { $0.host.awaitsFirstShow }) == cell.deferredCount else { throw WindowActivationFailure.topology }
             for (index, scene) in scenes.enumerated() {
                 let host = scene.host
+                let currentDraft = await scene.draft()
                 guard let state = host.readyState, state.nsWindow === scene.window, host.materializationCount == 1,
                       state.workspaceManager.activeWorkspaceID == scene.workspace.id, state.promptManager.activeComposeTabID == scene.workspace.activeComposeTabID,
                       !state.mcpServer.windowToolsAreRequested, scene.window.isMiniaturized == (index > 0 && index != cell.targetIndex),
-                      scene.draft == "", scene.window.tabbingMode == .disallowed,
+                      currentDraft == "", scene.window.tabbingMode == .disallowed,
                       (scene.window.tabbedWindows?.count ?? 0) <= 1, host.awaitsFirstShow || chromeMatches(scene),
                       (editor(in: scene.window.contentView) == nil) == host.awaitsFirstShow else { throw WindowActivationFailure.topology }
             }
@@ -1702,7 +1746,15 @@ final class MainWindowSceneHostTests: XCTestCase {
                 let reset = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 field.insertText("", replacementRange: glyph)
                 guard field.string == marker, field.selectedRange() == NSRange(location: end, length: 0) else { throw WindowActivationFailure.input }
-                try await WindowActivationDriver.wait(failure: .draft) { scene.draft == self.marker }
+                let draftDeadline = DispatchTime.now() + 10
+                while await scene.draft() != marker {
+                    try Task.checkCancellation()
+                    guard DispatchTime.now() < draftDeadline else { throw WindowActivationFailure.draft }
+                    if let event = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.002), inMode: .default, dequeue: true) {
+                        NSApp.sendEvent(event)
+                    }
+                    await Task.yield()
+                }
                 _ = try await driver.exchange("cover", since: reset)
                 try await WindowActivationDriver.wait { !NSApp.isActive }
                 if cell.reveal {
@@ -1813,7 +1865,8 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             for (ordinal, current) in scenes.enumerated() {
                 let expected = ordinal == cell.targetIndex ? marker + "m" : ""
-                if current.draft != expected || (ordinal == cell.targetIndex && field.string != expected) {
+                let currentDraft = await current.draft()
+                if currentDraft != expected || (ordinal == cell.targetIndex && field.string != expected) {
                     sample.failure = sample.failure ?? .draft
                 }
                 if current.host.state?.workspaceManager.activeWorkspaceID != current.workspace.id ||

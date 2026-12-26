@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 /// Request-correlated native completion and one-shot continuation. The injectable clock makes
 /// the 300-second native deadline and the 90-second ACP settle testable without wall-clock waits.
@@ -7,41 +8,41 @@ import Foundation
 /// ACP completion is best-effort. A completed command turn, however long it took, is not verified
 /// compaction. Only a vouched context drop is, and a settle timeout parks the note instead of
 /// sending one.
-@MainActor
+@AgentSessionActor
 package final class AgentSelfCompactNativeCompletionCoordinator {
     package typealias State = AgentSelfCompactState
-    package typealias NoteDispatch = @MainActor (
+    package typealias NoteDispatch = @AgentSessionActor (
         _ requestID: UUID,
-        _ stillAdmissible: @escaping @MainActor () -> Bool
+        _ stillAdmissible: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool
 
-    private let load: @MainActor () -> State
-    private let store: @MainActor (State) -> Void
-    private let isCurrentOwner: @MainActor (AgentSelfCompactOwner) -> Bool
+    private let load: @AgentSessionActor () -> State
+    private let store: @AgentSessionActor (State) -> Void
+    private let isCurrentOwner: @AgentSessionActor (AgentSelfCompactOwner) -> Bool
     private let dispatchNote: NoteDispatch
-    private let verifyOverflow: @MainActor (AgentSelfCompactAttempt) -> Bool
-    private let sleep: @MainActor (Duration) async -> Void
-    package typealias ProducerStarted = @MainActor (UUID, Task<Void, Never>) -> Void
+    private let verifyOverflow: @AgentSessionActor (AgentSelfCompactAttempt) -> Bool
+    private let sleep: @AgentSessionActor (Duration) async -> Void
+    package typealias ProducerStarted = @AgentSessionActor (UUID, Task<Void, Never>) -> Void
 
-    private let now: @MainActor () -> ContinuousClock.Instant
+    private let now: @AgentSessionActor () -> ContinuousClock.Instant
     private let producerStarted: ProducerStarted
     private var deadlineTask: Task<Void, Never>?
     private var holdTask: Task<Void, Never>?
     private var noteTask: Task<Void, Never>?
     private var compactBoundAt: [UUID: ContinuousClock.Instant] = [:]
     private var runtimeCancelled = false
-    private var acpTeardownSettled: (@MainActor () -> Bool)?
+    private var acpTeardownSettled: (@AgentSessionActor () -> Bool)?
 
     package init(
-        load: @escaping @MainActor () -> State,
-        store: @escaping @MainActor (State) -> Void,
-        isCurrentOwner: @escaping @MainActor (AgentSelfCompactOwner) -> Bool,
+        load: @escaping @AgentSessionActor () -> State,
+        store: @escaping @AgentSessionActor (State) -> Void,
+        isCurrentOwner: @escaping @AgentSessionActor (AgentSelfCompactOwner) -> Bool,
         dispatchNote: @escaping NoteDispatch,
-        sleep: @escaping @MainActor (Duration) async -> Void = { duration in
+        sleep: @escaping @AgentSessionActor (Duration) async -> Void = { duration in
             try? await Task.sleep(for: duration)
         },
-        now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
-        verifyOverflow: @escaping @MainActor (AgentSelfCompactAttempt) -> Bool = { _ in false },
+        now: @escaping @AgentSessionActor () -> ContinuousClock.Instant = { ContinuousClock.now },
+        verifyOverflow: @escaping @AgentSessionActor (AgentSelfCompactAttempt) -> Bool = { _ in false },
         producerStarted: @escaping ProducerStarted = { _, _ in }
     ) {
         self.load = load
@@ -112,7 +113,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
     package func compactTurnSettled(
         revision: AgentRunTerminalCommitRevision,
         publication: AgentRunTerminalPublicationResult,
-        teardownSettled: @escaping @MainActor () -> Bool,
+        teardownSettled: @escaping @AgentSessionActor () -> Bool,
         assistantOrToolRowCount: Int? = nil,
         vouchedTokenCount: Int? = nil
     ) {
@@ -209,7 +210,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
 
     private func settleOverflow(
         _ attempt: AgentSelfCompactAttempt, owner: AgentSelfCompactOwner,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) async {
         let deadline = now().advanced(by: .seconds(60))
         while !Task.isCancelled {
@@ -307,7 +308,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         terminalCompleted: Bool,
         assistantOrToolRowCount: Int?,
         vouchedTokenCount: Int?,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) {
         guard terminalCompleted else {
             var state = load()
@@ -352,7 +353,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
     private func beginVerifiedACPNote(
         requestID: UUID,
         owner: AgentSelfCompactOwner,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) {
         holdTask?.cancel()
         holdTask = nil
@@ -410,7 +411,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
     private func beginNote(
         requestID: UUID,
         owner: AgentSelfCompactOwner,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) async {
         for _ in 0 ..< 600 {
             guard !runtimeCancelled, load().active?.id == requestID,

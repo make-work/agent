@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,7 +12,7 @@ import RepoPromptDomainRuntime
 /// the final reauthorization. `fork` is the ordinary Handoff/Fork migration into a background tab;
 /// the fork joins the caller's scope by organizational placement, and the scope's spawn guardrails
 /// were already evaluated by the core. Session deletion is human-only and has no operation here.
-@MainActor
+@AgentSessionActor
 final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHandler {
     let operations: Set<DomainAgentSessionTargetOperation> = [.adminSetModel, .adminSetEffort, .adminFork]
 
@@ -108,14 +109,14 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
         case .adminFork:
             return try await fork(batch)
         default:
-            throw SessionAdminMCPToolService.notImplemented(batch.request.operation.rawValue)
+            throw W25SessionAdminValues.notImplemented(batch.request.operation.rawValue)
         }
     }
 
     private func apply(
         _ batch: AgentSessionAdministrationAuthorizedBatch,
         op: String,
-        effect: (UUID, @escaping @MainActor () -> Bool) async -> SessionAdminLifecycleOutcome
+        effect: (UUID, @escaping @AgentSessionActor () -> Bool) async -> SessionAdminLifecycleOutcome
     ) async -> Value {
         var items: [SessionAdminItemResult] = []
         var authorityLost = false
@@ -192,7 +193,7 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
             creator: caller, operation: .adminFork, scopes: context.scopes, projector: context.projector
         )
         if let denial = evaluation.denial {
-            return try SessionAdminMCPToolService.deniedValue(denial, sessionID: nil)
+            return try W25SessionAdminValues.deniedValue(denial, sessionID: nil)
         }
         // Reserved before the first suspension, right after the guardrail checks, so concurrent forks
         // and spawns cannot overshoot `maxLiveSessions`.

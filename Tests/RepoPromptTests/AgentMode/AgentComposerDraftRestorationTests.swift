@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 import XCTest
 
 /// Another window's composer: an open one takes its text back, a closed one refuses it.
-@MainActor
+@AgentSessionActor
 final class StubPeerComposerInput: AgentPeerComposerInput {
     let id = UUID()
     let text: String
@@ -33,13 +33,13 @@ final class StubPeerComposerInput: AgentPeerComposerInput {
 
 @MainActor
 final class AgentComposerDraftRestorationTests: XCTestCase {
-    func testCoalescedManualAndQueuedRecoveriesRestoreEachFragmentOnce() throws {
-        let viewModel = makeViewModel()
+    func testCoalescedManualAndQueuedRecoveriesRestoreEachFragmentOnce() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
-        let session = viewModel.session(for: tabID)
-        viewModel.storeDraftText(for: tabID, "D")
+        let session = await viewModel.session(for: tabID)
+        await storeDraft(on: viewModel, tabID: tabID, "D")
 
-        viewModel.restoreRejectedManualSubmissionComposerState(
+        await viewModel.restoreRejectedManualSubmissionComposerState(
             tabID: tabID,
             session: session,
             draftText: "B",
@@ -49,7 +49,9 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             selectedWorkflowMutationGeneration: nil,
             message: "Failed start"
         )
-        viewModel.restoreComposerDraft(
+        await drainPresentation(of: viewModel)
+        await restoreDraft(
+            on: viewModel,
             tabID: tabID,
             text: "C",
             message: "Stopped queued work",
@@ -58,7 +60,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
 
         let finalEvent = try XCTUnwrap(viewModel.draftRestorationEvent)
         let operation = try XCTUnwrap(finalEvent.operation)
-        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "C\nB\nD")
+        let storedText = await AgentSessionActor.run { viewModel.test_drafts.text(for: tabID) }
+        XCTAssertEqual(storedText, "C\nB\nD")
         XCTAssertEqual(
             AgentComposerDraftRestorationReducer.apply(
                 operation,
@@ -69,11 +72,12 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         )
     }
 
-    func testConsumedRecoveryAndNewerTypingAreNotDuplicated() throws {
-        let viewModel = makeViewModel()
+    func testConsumedRecoveryAndNewerTypingAreNotDuplicated() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
-        viewModel.storeDraftText(for: tabID, "D")
-        viewModel.restoreComposerDraft(
+        await storeDraft(on: viewModel, tabID: tabID, "D")
+        await restoreDraft(
+            on: viewModel,
             tabID: tabID,
             text: "B",
             message: "Failed start",
@@ -88,12 +92,14 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(firstEditorText, "B\nD")
 
         let editedText = firstEditorText + "\nnew typing"
-        viewModel.storeDraftText(
-            for: tabID,
+        await storeDraft(
+            on: viewModel,
+            tabID: tabID,
             editedText,
             acknowledgingThrough: firstOperation.fragments.last?.sequence ?? 0
         )
-        viewModel.restoreComposerDraft(
+        await restoreDraft(
+            on: viewModel,
             tabID: tabID,
             text: "C",
             message: "Stopped queued work",
@@ -110,19 +116,19 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         )
     }
 
-    func testSkippedIntermediateRecoveryStillAppliesOnlyMissingFragments() throws {
-        let viewModel = makeViewModel()
+    func testSkippedIntermediateRecoveryStillAppliesOnlyMissingFragments() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
-        viewModel.storeDraftText(for: tabID, "D")
-        viewModel.restoreComposerDraft(tabID: tabID, text: "A", message: "", strategy: .prependAlways)
+        await storeDraft(on: viewModel, tabID: tabID, "D")
+        await restoreDraft(on: viewModel, tabID: tabID, text: "A", message: "", strategy: .prependAlways)
         let firstOperation = try XCTUnwrap(viewModel.draftRestorationEvent?.operation)
         let firstEditorText = AgentComposerDraftRestorationReducer.apply(
             firstOperation,
             to: "D",
             acknowledgedSequence: 0
         )
-        viewModel.restoreComposerDraft(tabID: tabID, text: "B", message: "", strategy: .prependAlways)
-        viewModel.restoreComposerDraft(tabID: tabID, text: "C", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "B", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "C", message: "", strategy: .prependAlways)
 
         let finalOperation = try XCTUnwrap(viewModel.draftRestorationEvent?.operation)
         XCTAssertEqual(
@@ -135,15 +141,15 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         )
     }
 
-    func testInterleavedTabsRetainEachTabsUnconsumedFragments() throws {
-        let viewModel = makeViewModel()
+    func testInterleavedTabsRetainEachTabsUnconsumedFragments() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let otherTabID = UUID()
-        viewModel.storeDraftText(for: tabID, "D")
+        await storeDraft(on: viewModel, tabID: tabID, "D")
 
-        viewModel.restoreComposerDraft(tabID: tabID, text: "A", message: "", strategy: .prependAlways)
-        viewModel.restoreComposerDraft(tabID: otherTabID, text: "X", message: "", strategy: .prependAlways)
-        viewModel.restoreComposerDraft(tabID: tabID, text: "B", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "A", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: otherTabID, text: "X", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "B", message: "", strategy: .prependAlways)
 
         let operation = try XCTUnwrap(viewModel.draftRestorationEvent?.operation)
         XCTAssertEqual(operation.fragments.map(\.text), ["A", "B"])
@@ -153,40 +159,62 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             acknowledgedSequence: 0
         )
         XCTAssertEqual(editorText, "B\nA\nD")
-        viewModel.storeDraftText(
-            for: tabID,
+        await storeDraft(
+            on: viewModel,
+            tabID: tabID,
             editorText,
             acknowledgingThrough: operation.fragments.last?.sequence ?? 0
         )
-        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "B\nA\nD")
-        XCTAssertTrue(viewModel.draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty == true)
-        XCTAssertEqual(viewModel.draftRestorationLedger.tabs[otherTabID]?.pendingFragments.map(\.text), ["X"])
+        let (storedText, pendingIsEmpty, otherPending) = await AgentSessionActor.run {
+            (
+                viewModel.test_drafts.text(for: tabID),
+                viewModel.test_drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == true,
+                viewModel.test_drafts.ledger.tabs[otherTabID]?.pendingFragments.map(\.text)
+            )
+        }
+        XCTAssertEqual(storedText, "B\nA\nD")
+        XCTAssertTrue(pendingIsEmpty)
+        XCTAssertEqual(otherPending, ["X"])
     }
 
-    func testStaleEditorStorePreservesRecoveryPendingAtTabSwitch() {
-        let viewModel = makeViewModel()
+    func testStaleEditorStorePreservesRecoveryPendingAtTabSwitch() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
-        viewModel.storeDraftText(for: tabID, "D")
-        viewModel.restoreComposerDraft(tabID: tabID, text: "A", message: "", strategy: .prependAlways)
+        await storeDraft(on: viewModel, tabID: tabID, "D")
+        await restoreDraft(on: viewModel, tabID: tabID, text: "A", message: "", strategy: .prependAlways)
 
         // The old editor value is stored as the tab changes before it sees A.
-        viewModel.storeDraftText(for: tabID, "D", acknowledgingThrough: 0)
-        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "A\nD")
-        let snapshot = viewModel.draftRuntime.loadSnapshot(tabID: tabID)
-        XCTAssertEqual(snapshot.text, "A\nD")
-        XCTAssertTrue(viewModel.draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty == true)
+        await storeDraft(on: viewModel, tabID: tabID, "D", acknowledgingThrough: 0)
+        let (storedText, snapshotText, pendingIsEmpty) = await AgentSessionActor.run {
+            let text = viewModel.test_drafts.text(for: tabID)
+            let snapshot = viewModel.test_drafts.loadSnapshot(tabID: tabID)
+            return (
+                text,
+                snapshot.text,
+                viewModel.test_drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == true
+            )
+        }
+        XCTAssertEqual(storedText, "A\nD")
+        XCTAssertEqual(snapshotText, "A\nD")
+        XCTAssertTrue(pendingIsEmpty)
     }
 
-    func testLoadedSnapshotAndDeletionDoNotResurrectAcknowledgedRecovery() throws {
-        let viewModel = makeViewModel()
+    func testLoadedSnapshotAndDeletionDoNotResurrectAcknowledgedRecovery() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
-        viewModel.restoreComposerDraft(tabID: tabID, text: "A", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "A", message: "", strategy: .prependAlways)
         let oldOperation = try XCTUnwrap(viewModel.draftRestorationEvent?.operation)
-        let snapshot = viewModel.draftRuntime.loadSnapshot(tabID: tabID)
+        let (snapshot, firstPendingEmpty) = await AgentSessionActor.run {
+            let snapshot = viewModel.test_drafts.loadSnapshot(tabID: tabID)
+            return (
+                snapshot,
+                viewModel.test_drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == true
+            )
+        }
         XCTAssertEqual(snapshot.text, "A")
-        XCTAssertTrue(viewModel.draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty == true)
+        XCTAssertTrue(firstPendingEmpty)
 
-        viewModel.storeDraftText(for: tabID, "", acknowledgingThrough: snapshot.restorationSequence)
+        await storeDraft(on: viewModel, tabID: tabID, "", acknowledgingThrough: snapshot.restorationSequence)
         XCTAssertEqual(
             AgentComposerDraftRestorationReducer.apply(
                 oldOperation,
@@ -195,8 +223,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             ),
             ""
         )
-        viewModel.restoreComposerDraft(tabID: tabID, text: "B", message: "", strategy: .prependAlways)
-        viewModel.restoreComposerDraft(tabID: tabID, text: "C", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "B", message: "", strategy: .prependAlways)
+        await restoreDraft(on: viewModel, tabID: tabID, text: "C", message: "", strategy: .prependAlways)
 
         let operation = try XCTUnwrap(viewModel.draftRestorationEvent?.operation)
         XCTAssertEqual(operation.fragments.map(\.text), ["B", "C"])
@@ -206,16 +234,24 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             acknowledgedSequence: snapshot.restorationSequence
         )
         XCTAssertEqual(editorText, "C\nB")
-        viewModel.storeDraftText(
-            for: tabID,
+        await storeDraft(
+            on: viewModel,
+            tabID: tabID,
             editorText,
             acknowledgingThrough: operation.fragments.last?.sequence ?? 0
         )
-        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "C\nB")
-        XCTAssertTrue(viewModel.draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty == true)
+        let (finalText, finalPendingEmpty) = await AgentSessionActor.run {
+            (
+                viewModel.test_drafts.text(for: tabID),
+                viewModel.test_drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == true
+            )
+        }
+        XCTAssertEqual(finalText, "C\nB")
+        XCTAssertTrue(finalPendingEmpty)
     }
 
-    func testRuntimeRecoveryWithoutPresentationPreservesUnacknowledgedFragments() throws {
+    @AgentSessionActor
+    func testRuntimeRecoveryWithoutPresentationPreservesUnacknowledgedFragments() async throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -235,7 +271,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(session.draftText, "edited")
     }
 
-    func testRuntimeRecoveryRejectsRecycledObjectButContinuesAfterPresentationDetaches() {
+    @AgentSessionActor
+    func testRuntimeRecoveryRejectsRecycledObjectButContinuesAfterPresentationDetaches() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let original = AgentTabSession(tabID: UUID())
         scope.replaceSessions([original.tabID: original])
@@ -260,7 +297,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(scope.drafts.ledger.tabs[original.tabID]?.storedDraftSequence, sequence)
     }
 
-    func testRestorationEventCannotCrossAReentrantPresentationReplacement() {
+    @AgentSessionActor
+    func testRestorationEventCannotCrossAReentrantPresentationReplacement() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let original = AgentTabSession(tabID: UUID())
         let replacement = AgentTabSession(tabID: original.tabID)
@@ -284,7 +322,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(restoredEvents, 0, "Neither detached nor replacement presentation receives the old event")
     }
 
-    func testRuntimeRecoveryAfterStashDetachesTheObjectPreservesPendingTabDraft() {
+    @AgentSessionActor
+    func testRuntimeRecoveryAfterStashDetachesTheObjectPreservesPendingTabDraft() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -317,66 +356,90 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         window.workspaceManager.activeWorkspace = workspace
         window.promptManager.loadComposeTabsFromWorkspace(workspace)
         let host = window.agentModeViewModel
+        await host.test_ensureRuntimeBootstrapped()
         host.test_removeSession(tabID: tab.id)
-        host.storeDraftText(for: tab.id, "typed without a runtime")
-        host.restoreComposerDraft(tabID: tab.id, text: "queued", message: "Recovered", strategy: .prependAlways)
+        await host.test_runtimeHost.w25_removeSession(tabID: tab.id)
+        await storeDraft(on: host, tabID: tab.id, "typed without a runtime")
+        await restoreDraft(on: host, tabID: tab.id, text: "queued", message: "Recovered", strategy: .prependAlways)
         XCTAssertNil(host.sessions[tab.id], "Draft reads and edits must not hydrate or elect a writer")
-        XCTAssertEqual(host.tabDraftText[tab.id]?.text, "queued\ntyped without a runtime")
-        let session = try XCTUnwrap(host.session(for: tab.id, createIfNeeded: false))
-        XCTAssertEqual(session.activeAgentSessionID, tab.activeAgentSessionID)
-        XCTAssertEqual(session.draftText, "queued\ntyped without a runtime")
-        XCTAssertNil(host.tabDraftText[tab.id], "Adoption consumes the fallback rather than leaving a stale copy")
-        let snapshot = host.draftRuntime.loadSnapshot(tabID: tab.id)
+        let pendingBeforeAdoption = await AgentSessionActor.run { host.test_drafts.pendingTabDrafts[tab.id]?.text }
+        XCTAssertEqual(pendingBeforeAdoption, "queued\ntyped without a runtime")
+        let maybeSession = await host.session(for: tab.id, createIfNeeded: false)
+        let session = try XCTUnwrap(maybeSession)
+        let (sessionID, adoptedText, pendingAfterAdoption, snapshot) = await AgentSessionActor.run {
+            (
+                session.activeAgentSessionID,
+                session.draftText,
+                host.test_drafts.pendingTabDrafts[tab.id],
+                host.test_drafts.loadSnapshot(tabID: tab.id)
+            )
+        }
+        XCTAssertEqual(sessionID, tab.activeAgentSessionID)
+        XCTAssertEqual(adoptedText, "queued\ntyped without a runtime")
+        XCTAssertNil(pendingAfterAdoption, "Adoption consumes the fallback rather than leaving a stale copy")
         XCTAssertEqual(snapshot.restorationSequence, 1)
-        host.storeDraftText(for: tab.id, "edited", acknowledgingThrough: snapshot.restorationSequence)
-        XCTAssertEqual(host.draftRuntime.text(for: tab.id), "edited")
-        XCTAssertTrue(try XCTUnwrap(host.draftRestorationLedger.tabs[tab.id]).pendingFragments.isEmpty)
+        await storeDraft(on: host, tabID: tab.id, "edited", acknowledgingThrough: snapshot.restorationSequence)
+        let (finalText, finalPending) = try await AgentSessionActor.run {
+            (
+                host.test_drafts.text(for: tab.id),
+                try XCTUnwrap(host.test_drafts.ledger.tabs[tab.id]).pendingFragments.isEmpty
+            )
+        }
+        XCTAssertEqual(finalText, "edited")
+        XCTAssertTrue(finalPending)
     }
 
     #if DEBUG
-        func testDuplicatePendingDraftSkipsSlashProjectionButStillAcknowledgesRecovery() throws {
-            let host = makeViewModel()
+        func testDuplicatePendingDraftSkipsSlashProjectionButStillAcknowledgesRecovery() async throws {
+            let host = await makeViewModel()
             let tabID = UUID()
-            host.storeDraftText(for: tabID, "typed")
+            await storeDraft(on: host, tabID: tabID, "typed")
             let beforeDuplicate = host.test_stagedSlashCommandPropsCallCount
-            host.storeDraftText(for: tabID, "typed")
+            await storeDraft(on: host, tabID: tabID, "typed")
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, beforeDuplicate)
 
-            host.restoreComposerDraft(tabID: tabID, text: "queued", message: "Recovered", strategy: .prependAlways)
+            await restoreDraft(on: host, tabID: tabID, text: "queued", message: "Recovered", strategy: .prependAlways)
             let sequence = try XCTUnwrap(host.draftRestorationEvent?.operation?.fragments.last?.sequence)
             let beforeAck = host.test_stagedSlashCommandPropsCallCount
-            host.storeDraftText(for: tabID, "queued\ntyped", acknowledgingThrough: sequence)
+            await storeDraft(on: host, tabID: tabID, "queued\ntyped", acknowledgingThrough: sequence)
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, beforeAck)
-            XCTAssertTrue(try XCTUnwrap(host.draftRestorationLedger.tabs[tabID]).pendingFragments.isEmpty)
-            XCTAssertEqual(host.tabDraftText[tabID]?.text, "queued\ntyped")
+            let (pendingEmpty, pendingDraftText) = try await AgentSessionActor.run {
+                (
+                    try XCTUnwrap(host.test_drafts.ledger.tabs[tabID]).pendingFragments.isEmpty,
+                    host.test_drafts.pendingTabDrafts[tabID]?.text
+                )
+            }
+            XCTAssertTrue(pendingEmpty)
+            XCTAssertEqual(pendingDraftText, "queued\ntyped")
             XCTAssertNil(host.sessions[tabID])
         }
 
-        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesTransitions() {
+        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesTransitions() async {
             CodexGoalSupport.setEnabledForTesting(true)
             defer { CodexGoalSupport.setEnabledForTesting(nil) }
-            let host = makeViewModel()
+            let host = await makeViewModel()
             let tabID = UUID()
-            let session = host.session(for: tabID)
+            let session = await host.session(for: tabID)
             host.test_currentTabIDOverride = tabID
-            session.selectedAgent = .codexExec
+            await AgentSessionActor.run { session.selectedAgent = .codexExec }
             let goal = "/goal ship it"
-            host.storeDraftText(for: tabID, goal)
+            await storeDraft(on: host, tabID: tabID, goal)
             XCTAssertEqual(host.ui.statusPills.snapshot.stagedSlashCommand?.kind, .codexGoal)
 
             let calls = host.test_stagedSlashCommandPropsCallCount
             let syncs = host.test_syncComposerCallCount
-            host.storeDraftText(for: tabID, goal)
+            await storeDraft(on: host, tabID: tabID, goal)
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, calls)
             XCTAssertEqual(host.test_syncComposerCallCount, syncs)
 
-            host.storeDraftText(for: tabID, "plain")
+            await storeDraft(on: host, tabID: tabID, "plain")
             XCTAssertNil(host.ui.statusPills.snapshot.stagedSlashCommand)
             XCTAssertGreaterThan(host.test_syncComposerCallCount, syncs)
         }
     #endif
 
-    func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() {
+    @AgentSessionActor
+    func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -398,7 +461,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual([closed.returned, open.returned], [1, 1])
     }
 
-    func testRefusedSlashSkillMessageReturnsToItsSenderOnce() {
+    @AgentSessionActor
+    func testRefusedSlashSkillMessageReturnsToItsSenderOnce() async {
         let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
         for isOpen in [true, false] {
             let scope = AgentSessionRuntimeStore().makeScope()
@@ -419,7 +483,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
-    func testRuntimeRouteRefusalRestoresOnlyTheOriginatingUserTurnOnceWithoutUI() {
+    @AgentSessionActor
+    func testRuntimeRouteRefusalRestoresOnlyTheOriginatingUserTurnOnceWithoutUI() async {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         let user = AgentChatItem.user(
@@ -450,27 +515,28 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
     }
 
     /// The row leaves out a skill's command, and stands in for files sent without text.
-    func testRefusedMessageReturnsWhatWasTypedNotWhatItsRowShows() throws {
+    @AgentSessionActor
+    func testRefusedMessageReturnsWhatWasTypedNotWhatItsRowShows() async throws {
         let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "/review")
         let image = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
         for (shown, files, workflow, typed) in [
             ("this change", [], skill, "/review this change"), ("Sent 1 attachment", [image], nil, "")
         ] as [(String, [AgentFileAttachment], AgentWorkflowDefinition?, String)] {
-            let fixture = try AgentComposerTestFixture()
+            let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }
             try fixture.installPersistentWriter()
             let session = fixture.session
             session.hasLoadedPersistedState = true
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            let claim = try fixture.claim(text: typed)
+            let claim = try await fixture.claim(text: typed)
             let row = AgentChatItem.user(shown, attachments: files, workflow: workflow)
             session.appendItem(row)
             claim.cancellation.recordOptimisticInput(row.id, typedText: typed, on: session)
             let opening = try XCTUnwrap(AgentRunOpeningInput(rowID: row.id, session: session, startOutcome: nil))
             // The send lets go of its claim long before a slow start is refused.
-            fixture.viewModel.releaseComposerSubmitClaim(claim)
+            _ = await fixture.viewModel.releaseComposerSubmitClaim(claim)
 
-            fixture.viewModel.draftRuntime.makeRunHooks().restoreRouteRefusedUnsentTurn(
+            fixture.viewModel.test_drafts.makeRunHooks().restoreRouteRefusedUnsentTurn(
                 session, opening.rowID, "Restored", .init(typedText: opening.typedText)
             )
             XCTAssertEqual(session.draftText, typed)
@@ -480,7 +546,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
     }
 
     /// A refused message left in the history would look sent, so newer input never keeps it there.
-    func testRefusedTurnReturnsAboveNewerInput() {
+    @AgentSessionActor
+    func testRefusedTurnReturnsAboveNewerInput() async {
         let review = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
         let slashSkill = AgentWorkflowDefinition(customID: UUID(), displayName: "/review")
         let unsentImage = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
@@ -521,8 +588,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
-    private func makeViewModel() -> AgentModeViewModel {
-        AgentModeViewModel(
+    private func makeViewModel() async -> AgentModeViewModel {
+        let viewModel = AgentModeViewModel(
             codexControllerFactory: { _, _, _, _, _, _ in
                 preconditionFailure("Draft restoration tests must not start Codex")
             },
@@ -530,6 +597,63 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
                 UnsupportedHeadlessAgentProvider(reason: "draft restoration test")
             }
         )
+        await viewModel.test_ensureRuntimeBootstrapped()
+        return viewModel
+    }
+
+    private func drainPresentation(of viewModel: AgentModeViewModel) async {
+        let dispatcher = await AgentSessionActor.run {
+            viewModel.test_runtimeHost.w25PresentationDispatcher
+        }
+        await withCheckedContinuation { continuation in
+            dispatcher.enqueue {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func storeDraft(
+        on viewModel: AgentModeViewModel,
+        tabID: UUID,
+        _ text: String,
+        acknowledgingThrough sequence: UInt64 = 0
+    ) async {
+        let published = await AgentSessionActor.run { () -> (UUID, String)? in
+            let outcome = viewModel.test_drafts.performStoreDraft(
+                tabID: tabID,
+                text: text,
+                acknowledgingThrough: sequence
+            )
+            return outcome.hadRuntime ? nil : (tabID, outcome.previousText)
+        }
+        if let (publishedTabID, previousText) = published {
+            viewModel.publishDraftTextChange(tabID: publishedTabID, previousText: previousText, session: nil)
+        }
+        await drainPresentation(of: viewModel)
+    }
+
+    private func restoreDraft(
+        on viewModel: AgentModeViewModel,
+        tabID: UUID,
+        text: String,
+        message: String,
+        strategy: AgentModeRunService.DraftRestorationStrategy
+    ) async {
+        let published = await AgentSessionActor.run { () -> (UUID, String, AgentComposerDraftRestorationEvent)? in
+            let outcome = viewModel.test_drafts.performRestoreDraft(
+                tabID: tabID,
+                text: text,
+                message: message,
+                strategy: .init(strategy),
+                operation: nil
+            )
+            return outcome.draft.hadRuntime ? nil : (tabID, outcome.draft.previousText, outcome.event)
+        }
+        if let (publishedTabID, previousText, event) = published {
+            viewModel.publishDraftTextChange(tabID: publishedTabID, previousText: previousText, session: nil)
+            viewModel.publishDraftRestoration(event)
+        }
+        await drainPresentation(of: viewModel)
     }
 }
 
@@ -576,15 +700,18 @@ final class AgentAttachmentIntakeTests: XCTestCase {
         // Unreadable: any attempt to hash, probe or copy would fail differently than the size refusal.
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: big.path)
 
-        let viewModel = makeViewModel()
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         await viewModel.attachFiles(tabID: tabID, urls: [big]).value
 
-        let session = viewModel.session(for: tabID)
-        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        let session = await viewModel.session(for: tabID)
+        let (pendingEmpty, refusalText) = await AgentSessionActor.run {
+            (session.pendingFileAttachments.isEmpty, session.items.last { $0.kind == .error }?.text)
+        }
+        XCTAssertTrue(pendingEmpty)
         let storageRoot = AgentAttachmentStore.managedStorageRootURL(for: workspaceDirectory)
         XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: storageRoot.path)) ?? [], [])
-        let refusal = try XCTUnwrap(session.items.last { $0.kind == .error }?.text)
+        let refusal = try XCTUnwrap(refusalText)
         XCTAssertTrue(refusal.contains("big.bin"), refusal)
         XCTAssertTrue(refusal.contains("the file is 20.1 MiB, over the 20.0 MiB attachment limit"), refusal)
     }
@@ -618,11 +745,12 @@ final class AgentAttachmentIntakeTests: XCTestCase {
         try Data("{}".utf8).write(to: dev)
         try Data("{}".utf8).write(to: prod)
 
-        let viewModel = makeViewModel()
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         await viewModel.attachFiles(tabID: tabID, urls: [dev, prod]).value
 
-        let names = viewModel.session(for: tabID).pendingFileAttachments.map(\.fileName)
+        let session = await viewModel.session(for: tabID)
+        let names = await AgentSessionActor.run { session.pendingFileAttachments.map(\.fileName) }
         XCTAssertEqual(names, ["config.dev.json", "config.prod.json"])
     }
 
@@ -630,13 +758,19 @@ final class AgentAttachmentIntakeTests: XCTestCase {
         let file = root.appendingPathComponent("table.csv")
         try Data("a,b\n1,2\n".utf8).write(to: file)
 
-        let viewModel = makeViewModel()
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         await viewModel.attachFiles(tabID: tabID, urls: [file]).value
         await viewModel.attachFiles(tabID: tabID, urls: [file]).value
 
-        XCTAssertEqual(viewModel.session(for: tabID).pendingFileAttachments.map(\.fileName), ["table.csv"])
-        let notices = viewModel.session(for: tabID).items.filter { $0.kind == .error }.map(\.text)
+        let session = await viewModel.session(for: tabID)
+        let (names, notices) = await AgentSessionActor.run {
+            (
+                session.pendingFileAttachments.map(\.fileName),
+                session.items.filter { $0.kind == .error }.map(\.text)
+            )
+        }
+        XCTAssertEqual(names, ["table.csv"])
         XCTAssertEqual(notices, ["Failed to attach table.csv: it is already attached."])
     }
 
@@ -645,9 +779,9 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             let file = root.appendingPathComponent("delayed.txt")
             let data = Data("attachment content".utf8)
             try data.write(to: file)
-            let viewModel = makeViewModel()
+            let viewModel = await makeViewModel()
             let tabID = UUID()
-            let session = viewModel.session(for: tabID)
+            let session = await viewModel.session(for: tabID)
             let gate = AttachmentIntakePublicationGate()
             gate.selectedTabID = tabID
             let storageRoot = AgentAttachmentStore.managedStorageRootURL(for: workspaceDirectory)
@@ -668,17 +802,23 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             let filesAfterCopy = try Set(FileManager.default.contentsOfDirectory(atPath: storageRoot.path))
             let importedCopies = filesAfterCopy.subtracting(filesBefore)
             XCTAssertEqual(importedCopies.count, 1, change)
-            XCTAssertTrue(session.pendingFileAttachments.isEmpty, change)
-            XCTAssertTrue(session.items.isEmpty, change)
+            let (pendingBeforeRelease, itemsBeforeRelease) = await AgentSessionActor.run {
+                (session.pendingFileAttachments.isEmpty, session.items.isEmpty)
+            }
+            XCTAssertTrue(pendingBeforeRelease, change)
+            XCTAssertTrue(itemsBeforeRelease, change)
 
             switch change {
             case "cleared selection": gate.selectedTabID = nil
             case "different selection": gate.selectedTabID = UUID()
             case "replaced session":
                 viewModel.test_removeSession(tabID: tabID)
-                _ = viewModel.session(for: tabID)
-            case "rebound session": session.testInstallPersistentSessionBinding(sessionID: UUID())
-            case "cycled binding": session.testInstallPersistentSessionBinding(sessionID: nil)
+                await viewModel.test_runtimeHost.w25_removeSession(tabID: tabID)
+                _ = await viewModel.session(for: tabID)
+            case "rebound session":
+                await AgentSessionActor.run { session.testInstallPersistentSessionBinding(sessionID: UUID()) }
+            case "cycled binding":
+                await AgentSessionActor.run { session.testInstallPersistentSessionBinding(sessionID: nil) }
             default: break
             }
             gate.release()
@@ -686,9 +826,15 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             AgentModeViewModel.attachmentIntakeDidImportForTesting = nil
 
             let admitted = change == "unchanged"
-            XCTAssertEqual(session.pendingFileAttachments.map(\.fileName), admitted ? ["delayed.txt"] : [], change)
+            let (pendingNames, errorTexts) = await AgentSessionActor.run {
+                (
+                    session.pendingFileAttachments.map(\.fileName),
+                    session.items.filter { $0.kind == .error }.map(\.text)
+                )
+            }
+            XCTAssertEqual(pendingNames, admitted ? ["delayed.txt"] : [], change)
             XCTAssertEqual(
-                session.items.filter { $0.kind == .error }.map(\.text),
+                errorTexts,
                 admitted ? ["Failed to attach \(root.lastPathComponent): Only files can be attached, not folders."] : [],
                 change
             )
@@ -699,8 +845,12 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             )
             XCTAssertEqual(try Data(contentsOf: file), data, "\(change): the original source belongs to the user")
             if change == "replaced session" {
-                XCTAssertTrue(viewModel.session(for: tabID).pendingFileAttachments.isEmpty)
-                XCTAssertTrue(viewModel.session(for: tabID).items.isEmpty)
+                let replacement = await viewModel.session(for: tabID)
+                let (replacementPendingEmpty, replacementItemsEmpty) = await AgentSessionActor.run {
+                    (replacement.pendingFileAttachments.isEmpty, replacement.items.isEmpty)
+                }
+                XCTAssertTrue(replacementPendingEmpty)
+                XCTAssertTrue(replacementItemsEmpty)
             }
         }
     }
@@ -724,15 +874,20 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             [AgentAttachmentFailure(fileName: "Reports", reason: "Only files can be attached, not folders.")]
         )
 
-        let viewModel = makeViewModel()
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         viewModel.reportAttachmentFailures(tabID: tabID, result.1)
-        let message = try XCTUnwrap(viewModel.session(for: tabID).items.last { $0.kind == .error }?.text)
+        var message: String?
+        try await AsyncTestWait.waitUntil("attachment failure reported") {
+            let session = await viewModel.session(for: tabID)
+            message = await AgentSessionActor.run { session.items.last { $0.kind == .error }?.text }
+            return message != nil
+        }
         XCTAssertEqual(message, "Failed to attach Reports: Only files can be attached, not folders.")
     }
 
-    private func makeViewModel() -> AgentModeViewModel {
-        AgentModeViewModel(
+    private func makeViewModel() async -> AgentModeViewModel {
+        let viewModel = AgentModeViewModel(
             testWorkspaceDirectory: workspaceDirectory,
             codexControllerFactory: { _, _, _, _, _, _ in
                 preconditionFailure("Attachment intake tests must not start Codex")
@@ -741,6 +896,8 @@ final class AgentAttachmentIntakeTests: XCTestCase {
                 UnsupportedHeadlessAgentProvider(reason: "attachment intake test")
             }
         )
+        await viewModel.test_ensureRuntimeBootstrapped()
+        return viewModel
     }
 }
 

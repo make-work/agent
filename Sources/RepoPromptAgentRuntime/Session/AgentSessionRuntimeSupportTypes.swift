@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptVCS
@@ -154,7 +155,7 @@ package struct AgentSelfWorktreeRelocation: Equatable {
 }
 
 /// The continuation and its originating receipt are one runtime-owned wait, not UI state.
-@MainActor
+@AgentSessionActor
 package struct AgentWorktreeMergeReviewWait {
     package let reviewID: UUID
     package let operationID: String
@@ -274,7 +275,7 @@ package struct AgentMCPControlContext: Equatable {
 
 /// One transient wait, including its originating writer and run. Read projections on the payload
 /// are not mutation authority; response and timeout paths must claim this exact record.
-@MainActor
+@AgentSessionActor
 package final class AgentInstructionWait {
     package let id: UUID
     package let writer: AgentSessionRuntimeStore.WriterIdentity
@@ -306,7 +307,7 @@ package final class AgentInstructionWait {
     }
 }
 
-@MainActor
+@AgentSessionActor
 package final class AgentSessionLinkStartedAttempt {
     package let reference: DomainAgentSessionLinkReference
     package let writer: AgentSessionRuntimeStore.WriterIdentity
@@ -509,13 +510,13 @@ package struct AgentSessionAttachmentPlacement {
     package let location: AgentSessionAttachmentLocation
     package let binding: AgentPersistentSessionBindingIdentity?
     /// The storage owner selected at reservation, not a replacement configuration at completion.
-    package let validateLocation: @MainActor (AgentTabSession) async -> Bool
+    package let validateLocation: @AgentSessionActor (AgentTabSession) async -> Bool
     package let requiresCurrentLocationBeforeIO: Bool
 
     package init(
         location: AgentSessionAttachmentLocation,
         binding: AgentPersistentSessionBindingIdentity?,
-        validateLocation: @escaping @MainActor (AgentTabSession) async -> Bool,
+        validateLocation: @escaping @AgentSessionActor (AgentTabSession) async -> Bool,
         requiresCurrentLocationBeforeIO: Bool
     ) {
         self.location = location
@@ -569,19 +570,19 @@ package struct AgentRefusedOpeningContext {
 /// Authority: queued-work recovery projection.
 package struct AgentQueuedWorkRecoveryHooks {
     package let restoreDraftText: (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: AgentDraftRestorationStrategy) -> Void
-    package var isCurrentSessionBinding: @MainActor (AgentTabSession, AgentRunStartStopFence) -> Bool = { session, fence in
+    package var isCurrentSessionBinding: @AgentSessionActor (AgentTabSession, AgentRunStartStopFence) -> Bool = { session, fence in
         fence.binding == session.persistentSessionBindingIdentity
     }
 
     /// Returns text typed in other windows to them, and what is left for this session's own composer.
-    package var takeLocalDrafts: @MainActor (
+    package var takeLocalDrafts: @AgentSessionActor (
         _ session: AgentTabSession, _ queued: [AgentReturnedInput]
     ) -> [String] = { _, queued in queued.map { $0.draft.text } }
 
     /// Withdraws a run's initial user row whose send was refused by route verification before
     /// any provider dispatch, returning it to the window that typed it or above this composer's draft (see
     /// `AgentSessionDraftRuntime.restoreRouteRefusedUnsentTurn`). Recovery does not require a composer.
-    package var restoreRouteRefusedUnsentTurn: @MainActor (
+    package var restoreRouteRefusedUnsentTurn: @AgentSessionActor (
         _ session: AgentTabSession,
         _ userItemID: UUID,
         _ message: String,
@@ -590,13 +591,13 @@ package struct AgentQueuedWorkRecoveryHooks {
 
     package init(
         restoreDraftText: @escaping (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: AgentDraftRestorationStrategy) -> Void,
-        isCurrentSessionBinding: @escaping @MainActor (AgentTabSession, AgentRunStartStopFence) -> Bool = { session, fence in
+        isCurrentSessionBinding: @escaping @AgentSessionActor (AgentTabSession, AgentRunStartStopFence) -> Bool = { session, fence in
             fence.binding == session.persistentSessionBindingIdentity
         },
-        takeLocalDrafts: @escaping @MainActor (
+        takeLocalDrafts: @escaping @AgentSessionActor (
             _ session: AgentTabSession, _ queued: [AgentReturnedInput]
         ) -> [String] = { _, queued in queued.map { $0.draft.text } },
-        restoreRouteRefusedUnsentTurn: @escaping @MainActor (
+        restoreRouteRefusedUnsentTurn: @escaping @AgentSessionActor (
             _ session: AgentTabSession,
             _ userItemID: UUID,
             _ message: String,

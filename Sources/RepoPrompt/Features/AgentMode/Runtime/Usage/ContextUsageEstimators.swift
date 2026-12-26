@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 protocol ContextUsageEstimating: AnyObject {
     var agent: AgentProviderKind { get }
 

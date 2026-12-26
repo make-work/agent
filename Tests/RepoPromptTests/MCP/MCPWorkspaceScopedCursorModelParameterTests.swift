@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -67,6 +68,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         // Deterministic real worktree: a genuine repo + `git worktree add` (resolvable identity),
         // not an empty `.git` that may or may not resolve.
         let git = try ReviewGitRepositoryFixture()
+        defer { git.cleanup() }
         let logicalRoot = try git.makeRepository(named: "logical", files: ["README.md": "fixture"])
         let worktree = fixture.root.appendingPathComponent("linked-worktree", isDirectory: true)
         try git.runGit(["worktree", "add", "--detach", worktree.path, "HEAD"], at: logicalRoot)
@@ -83,35 +85,42 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let tabID = try XCTUnwrap(workspace.activeComposeTabID)
         let sessionID = UUID()
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(
+        await AgentSessionActor.run {
+            session.selectedAgent = .openCode
+            session.selectedModelRaw = "ollama-cloud/kimi-k3"
+        }
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID,
             on: session,
             compareAndSetInWorkspaceID: workspace.id
-        ))
-        XCTAssertNotNil(session.operationAdmissionFailureMessage, "A new binding requires its own restoration proof")
-        // Model-parameter resume starts from a restored session, after binding installation.
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        )
+        XCTAssertNotNil(installedBinding)
+        let (failureBeforeRestore, failureAfterRestore) = await AgentSessionActor.run {
+            let before = session.operationAdmissionFailureMessage
+            // Model-parameter resume starts from a restored session, after binding installation.
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            // Bind the session to the worktree whose logical root is the workspace repo path; the
+            // effective workspace path must then be the worktree root, not `repoPaths.first`.
+            session.worktreeBindings = [
+                AgentSessionWorktreeBinding(
+                    id: UUID().uuidString,
+                    repositoryID: identity.repository.repositoryID,
+                    repoKey: workspace.repoPaths.first ?? logicalRoot.path,
+                    logicalRootPath: logicalRoot.path,
+                    worktreeID: identity.worktreeID,
+                    worktreeRootPath: worktree.path,
+                    commonGitDir: identity.repository.commonGitDir,
+                    isMainWorktree: identity.isMain,
+                    source: "test"
+                )
+            ]
+            return (before, session.operationAdmissionFailureMessage)
+        }
+        XCTAssertNotNil(failureBeforeRestore, "A new binding requires its own restoration proof")
         _ = try XCTUnwrap(
-            session.operationAdmissionFailureMessage == nil ? session : nil,
+            failureAfterRestore == nil ? session : nil,
             "The restored fixture must reach the model-parameter admission being tested"
         )
-        // Bind the session to the worktree whose logical root is the workspace repo path; the
-        // effective workspace path must then be the worktree root, not `repoPaths.first`.
-        session.worktreeBindings = [
-            AgentSessionWorktreeBinding(
-                id: UUID().uuidString,
-                repositoryID: identity.repository.repositoryID,
-                repoKey: workspace.repoPaths.first ?? logicalRoot.path,
-                logicalRootPath: logicalRoot.path,
-                worktreeID: identity.worktreeID,
-                worktreeRootPath: worktree.path,
-                commonGitDir: identity.repository.commonGitDir,
-                isMainWorktree: identity.isMain,
-                source: "test"
-            )
-        ]
 
         // Seed the catalog with the OpenCode model so validation/serialization see it.
         AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .openCode)
@@ -189,8 +198,9 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             "resume must acquire OpenCode metadata for the session's effective worktree root"
         )
         // (2) The persisted selection: the store gate then accepts and stores it.
+        let persistedSelections = await AgentSessionActor.run { session.acpModelParameterSelections }
         XCTAssertEqual(
-            session.acpModelParameterSelections,
+            persistedSelections,
             [
                 ACPModelParameterSelection(
                     providerID: .openCode,
@@ -214,9 +224,11 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        try installRestoredParameterWriter(session, in: window)
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
+        try await installRestoredParameterWriter(session, in: window)
+        await AgentSessionActor.run {
+            session.selectedAgent = .openCode
+            session.selectedModelRaw = "ollama-cloud/kimi-k3"
+        }
 
         let openCodeSelection = ACPModelParameterSelection(
             providerID: .openCode,
@@ -225,9 +237,10 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             configID: "effort",
             valueRaw: "high"
         )
-        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [openCodeSelection])
+        try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [openCodeSelection])
 
-        XCTAssertEqual(session.acpModelParameterSelections, [openCodeSelection])
+        let storedSelections = await AgentSessionActor.run { session.acpModelParameterSelections }
+        XCTAssertEqual(storedSelections, [openCodeSelection])
     }
 
     /// The widened gate still rejects the mismatches it exists to catch: a selection whose
@@ -241,24 +254,28 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        try installRestoredParameterWriter(session, in: window)
-        session.selectedAgent = .openCode
-        session.selectedModelRaw = "ollama-cloud/kimi-k3"
+        try await installRestoredParameterWriter(session, in: window)
+        await AgentSessionActor.run {
+            session.selectedAgent = .openCode
+            session.selectedModelRaw = "ollama-cloud/kimi-k3"
+        }
 
         // Provider mismatch: a Cursor selection on an OpenCode session is rejected.
-        XCTAssertThrowsError(
-            try viewModel.mcpApplyModelParameterSelections(
+        do {
+            try await viewModel.mcpApplyModelParameterSelections(
                 tabID: tabID,
                 selections: [selection(value: "high")]
             )
-        ) { error in
+            XCTFail("Expected provider mismatch to be rejected")
+        } catch {
             XCTAssertTrue(String(describing: error).contains("base model"))
         }
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let emptyAfterProviderMismatch = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(emptyAfterProviderMismatch)
 
         // Model mismatch: an OpenCode selection for ANOTHER OpenCode model is rejected too.
-        XCTAssertThrowsError(
-            try viewModel.mcpApplyModelParameterSelections(
+        do {
+            try await viewModel.mcpApplyModelParameterSelections(
                 tabID: tabID,
                 selections: [
                     ACPModelParameterSelection(
@@ -270,16 +287,20 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                     )
                 ]
             )
-        ) { error in
+            XCTFail("Expected model mismatch to be rejected")
+        } catch {
             XCTAssertTrue(String(describing: error).contains("base model"))
         }
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let emptyAfterModelMismatch = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(emptyAfterModelMismatch)
 
         // Non-ACP agent: rejected outright, with wording naming the actual provider.
-        session.selectedAgent = .codexExec
-        session.selectedModelRaw = "gpt-5"
-        XCTAssertThrowsError(
-            try viewModel.mcpApplyModelParameterSelections(
+        await AgentSessionActor.run {
+            session.selectedAgent = .codexExec
+            session.selectedModelRaw = "gpt-5"
+        }
+        do {
+            try await viewModel.mcpApplyModelParameterSelections(
                 tabID: tabID,
                 selections: [
                     ACPModelParameterSelection(
@@ -291,11 +312,13 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                     )
                 ]
             )
-        ) { error in
+            XCTFail("Expected non-ACP agent to be rejected")
+        } catch {
             XCTAssertTrue(String(describing: error).contains("ACP providers"))
             XCTAssertTrue(String(describing: error).contains(AgentProviderKind.codexExec.displayName))
         }
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let emptyAfterNonACP = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(emptyAfterNonACP)
     }
 
     /// A failed OpenCode parameter acquisition on a target-creating path must discard the
@@ -401,21 +424,29 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let tabID = try XCTUnwrap(workspace.activeComposeTabID)
         let sessionID = UUID()
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(
+        await AgentSessionActor.run {
+            session.selectedAgent = .cursor
+            session.selectedModelRaw = "grok-4.6"
+        }
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID,
             on: session,
             compareAndSetInWorkspaceID: workspace.id
-        ))
-        XCTAssertNotNil(session.operationAdmissionFailureMessage, "A new binding requires its own restoration proof")
-        // Model-parameter resume starts from a restored session, after binding installation.
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        )
+        XCTAssertNotNil(installedBinding)
+        let (failureBeforeRestore, failureAfterRestore) = await AgentSessionActor.run {
+            let before = session.operationAdmissionFailureMessage
+            // Model-parameter resume starts from a restored session, after binding installation.
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            let after = session.operationAdmissionFailureMessage
+            session.runState = .running
+            return (before, after)
+        }
+        XCTAssertNotNil(failureBeforeRestore, "A new binding requires its own restoration proof")
         _ = try XCTUnwrap(
-            session.operationAdmissionFailureMessage == nil ? session : nil,
+            failureAfterRestore == nil ? session : nil,
             "The restored fixture must reach the model-parameter admission being tested"
         )
-        session.runState = .running
 
         let service = makeManageService(window: window)
         do {
@@ -433,7 +464,8 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("actively running"))
         }
-        XCTAssertTrue(session.acpModelParameterSelections.isEmpty)
+        let selectionsEmpty = await AgentSessionActor.run { session.acpModelParameterSelections.isEmpty }
+        XCTAssertTrue(selectionsEmpty)
     }
 
     func testParameterWriteRejectsSessionThatBecameActiveAfterSetup() async throws {
@@ -444,20 +476,23 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        try installRestoredParameterWriter(session, in: window)
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [selection(value: "low")])
+        try await installRestoredParameterWriter(session, in: window)
+        await AgentSessionActor.run {
+            session.selectedAgent = .cursor
+            session.selectedModelRaw = "grok-4.6"
+        }
+        try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [selection(value: "low")])
 
         // Setup admitted an idle session; a run starts before the final write.
-        session.runState = .running
+        await AgentSessionActor.run { session.runState = .running }
         do {
-            try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [selection(value: "high")])
+            try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [selection(value: "high")])
             XCTFail("The final write must recheck run activity")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("actively running"))
         }
-        XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["low"])
+        let values = await AgentSessionActor.run { session.acpModelParameterSelections.map(\.valueRaw) }
+        XCTAssertEqual(values, ["low"])
     }
 
     func testConfigurationRejectsRunActivatedDuringHydrationBeforeChangingModelOrParameters() async throws {
@@ -468,16 +503,22 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        try installRestoredParameterWriter(session, in: window)
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
-        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [selection(value: "low")])
-        session.hasLoadedPersistedState = false
-        session.persistedLoadTask = Task { @MainActor in
-            session.hasLoadedPersistedState = true
-            session.runState = .running
+        try await installRestoredParameterWriter(session, in: window)
+        await AgentSessionActor.run {
+            session.selectedAgent = .cursor
+            session.selectedModelRaw = "grok-4.6"
         }
-        defer { session.persistedLoadTask = nil }
+        try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [selection(value: "low")])
+        await AgentSessionActor.run {
+            session.hasLoadedPersistedState = false
+            session.persistedLoadTask = Task { @AgentSessionActor in
+                session.hasLoadedPersistedState = true
+                session.runState = .running
+            }
+        }
+        addTeardownBlock {
+            await AgentSessionActor.run { session.persistedLoadTask = nil }
+        }
         do {
             try await viewModel.mcpConfigureSession(
                 tabID: tabID, agentRaw: AgentProviderKind.cursor.rawValue,
@@ -492,9 +533,13 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("actively running"))
         }
-        XCTAssertEqual(session.runState, .running)
-        XCTAssertEqual(session.selectedModelRaw, "grok-4.6")
-        XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["low"])
+        let (runState, selectedModelRaw, parameterValues) = await AgentSessionActor.run {
+            session.persistedLoadTask = nil
+            return (session.runState, session.selectedModelRaw, session.acpModelParameterSelections.map(\.valueRaw))
+        }
+        XCTAssertEqual(runState, .running)
+        XCTAssertEqual(selectedModelRaw, "grok-4.6")
+        XCTAssertEqual(parameterValues, ["low"])
     }
 
     func testExplicitResumeRejectsCompetingRunBeforeAndAfterActivationAndPreservesControl() async throws {
@@ -513,7 +558,8 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             let target = try await viewModel.mcpResolveOrCreateSessionTarget(
                 tabID: nil, sessionID: sessionID, createIfNeeded: false, sessionName: nil
             )
-            let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
+            let maybeSession = await viewModel.session(for: target.tabID, createIfNeeded: false)
+            let session = try XCTUnwrap(maybeSession)
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
             let reached = AsyncStream<Void>.makeStream()
             let release = AsyncStream<Void>.makeStream()
@@ -539,9 +585,13 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                     forTabID: target.tabID, sessionID: sessionID, originatingConnectionID: UUID()
                 )
             }
-            let competingControl = try XCTUnwrap(session.mcpControlContext?.activationID)
-            let capturedSelections = session.acpModelParameterSelections
-            session.runState = .running
+            let (maybeCompetingControl, capturedSelections) = await AgentSessionActor.run {
+                let activationID = session.mcpControlContext?.activationID
+                let selections = session.acpModelParameterSelections
+                session.runState = .running
+                return (activationID, selections)
+            }
+            let competingControl = try XCTUnwrap(maybeCompetingControl)
             release.continuation.yield(())
             do {
                 _ = try await resume.value
@@ -549,18 +599,30 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             } catch {
                 XCTAssertTrue(error.localizedDescription.contains("active") || error.localizedDescription.contains("running"))
             }
-            XCTAssertTrue(viewModel.session(for: target.tabID, createIfNeeded: false) === session)
-            XCTAssertEqual(session.runState, .running)
-            XCTAssertEqual(session.acpModelParameterSelections, capturedSelections)
-            XCTAssertEqual(session.selectedModelRaw, "grok-4.6")
-            XCTAssertEqual(session.mcpControlContext?.activationID, competingControl)
+            let liveAfterLoss = await viewModel.session(for: target.tabID, createIfNeeded: false)
+            XCTAssertTrue(liveAfterLoss === session)
+            let (runState, currentSelections, selectedModelRaw, currentControl) = await AgentSessionActor.run {
+                (
+                    session.runState,
+                    session.acpModelParameterSelections,
+                    session.selectedModelRaw,
+                    session.mcpControlContext?.activationID
+                )
+            }
+            XCTAssertEqual(runState, .running)
+            XCTAssertEqual(currentSelections, capturedSelections)
+            XCTAssertEqual(selectedModelRaw, "grok-4.6")
+            XCTAssertEqual(currentControl, competingControl)
 
             service.test_resumeSetupBoundary = nil
             _ = try await service.execute(args: [
                 "op": .string("resume_session"), "session_id": .string(sessionID.uuidString)
             ])
-            XCTAssertEqual(session.mcpControlContext?.activationID, competingControl)
-            XCTAssertEqual(session.acpModelParameterSelections, capturedSelections)
+            let (finalControl, finalSelections) = await AgentSessionActor.run {
+                (session.mcpControlContext?.activationID, session.acpModelParameterSelections)
+            }
+            XCTAssertEqual(finalControl, competingControl)
+            XCTAssertEqual(finalSelections, capturedSelections)
         }
     }
 
@@ -599,17 +661,27 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
 
         let activationReached = expectation(description: "Resume published MCP control")
         let releaseActivation = AsyncStream<Void>.makeStream()
-        var activatedSession: AgentModeViewModel.TabSession?
-        viewModel.test_afterMCPControlActivation = { session in
-            activatedSession = session
-            activationReached.fulfill()
-            for await _ in releaseActivation.stream {
-                break
+        actor ActivationBox {
+            var session: AgentModeViewModel.TabSession?
+            func set(_ session: AgentModeViewModel.TabSession) {
+                self.session = session
             }
         }
-        defer {
+        let activationBox = ActivationBox()
+        await AgentSessionActor.run {
+            viewModel.test_mcp.test_afterMCPControlActivation = { session in
+                await activationBox.set(session)
+                activationReached.fulfill()
+                for await _ in releaseActivation.stream {
+                    break
+                }
+            }
+        }
+        addTeardownBlock {
             releaseActivation.continuation.yield(())
-            viewModel.test_afterMCPControlActivation = nil
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlActivation = nil
+            }
         }
 
         let resumeService = makeManageService(window: window)
@@ -624,15 +696,23 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         defer { resume.cancel() }
         await fulfillment(of: [activationReached], timeout: 5)
 
-        let session = try XCTUnwrap(activatedSession)
-        XCTAssertEqual(session.activeAgentSessionID, sessionID)
+        let maybeActivatedSession = await activationBox.session
+        let session = try XCTUnwrap(maybeActivatedSession)
+        let activeSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
+        XCTAssertEqual(activeSessionID, sessionID)
         var steerService = makeRunService(window: window)
         steerService.testDispatchSteerInstruction = { dispatchedSessionID, _, _, agentModeVM in
             XCTAssertEqual(dispatchedSessionID, sessionID)
-            let controlledSession = try XCTUnwrap(agentModeVM.mcpRuntime.controlledWriter(sessionID: dispatchedSessionID)?.session)
-            XCTAssertTrue(controlledSession.mcpFollowUpRunPending)
-            controlledSession.runState = .running
-            agentModeVM.publishMCPStateChange(for: controlledSession)
+            let followUpPending = try await AgentSessionActor.run {
+                let controlledSession = try XCTUnwrap(
+                    agentModeVM.test_mcp.controlledWriter(sessionID: dispatchedSessionID)?.session
+                )
+                let pending = controlledSession.mcpFollowUpRunPending
+                controlledSession.runState = .running
+                agentModeVM.test_runtimeHost.w25_publishMCPStateChange(for: controlledSession)
+                return pending
+            }
+            XCTAssertTrue(followUpPending)
             return .startedRun
         }
         _ = try await steerService.execute(args: [
@@ -640,8 +720,11 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             "session_id": .string(sessionID.uuidString),
             "message": .string("start the newer public run")
         ])
-        XCTAssertTrue(session.runState.isActive)
-        XCTAssertNotNil(session.mcpControlContext)
+        let (isActiveAfterSteer, hasControlAfterSteer) = await AgentSessionActor.run {
+            (session.runState.isActive, session.mcpControlContext != nil)
+        }
+        XCTAssertTrue(isActiveAfterSteer)
+        XCTAssertTrue(hasControlAfterSteer)
 
         releaseActivation.continuation.yield(())
         do {
@@ -660,10 +743,16 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         )
         XCTAssertEqual(settledTarget.origin, .existingSession)
         viewModel.mcpAcceptSessionTarget(settledTarget)
-        XCTAssertTrue(session.runState.isActive)
-        XCTAssertNotNil(session.mcpControlContext)
+        let (isActiveAfterSettle, hasControlAfterSettle) = await AgentSessionActor.run {
+            let active = session.runState.isActive
+            let controlled = session.mcpControlContext != nil
+            session.runState = .completed
+            viewModel.test_mcp.test_afterMCPControlActivation = nil
+            return (active, controlled)
+        }
+        XCTAssertTrue(isActiveAfterSettle)
+        XCTAssertTrue(hasControlAfterSettle)
 
-        session.runState = .completed
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
     }
 
@@ -675,12 +764,15 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let original = await viewModel.ensureSessionReady(tabID: tabID)
-        let expected = original.persistentBindingTransitionToken()
-        let replacement = AgentModeViewModel.TabSession(tabID: tabID)
-        replacement.hasLoadedPersistedState = true
-        replacement.selectedAgent = .cursor
-        replacement.selectedModelRaw = "grok-4.6"
-        viewModel.test_installLiveSession(replacement)
+        let (expected, replacement) = await AgentSessionActor.run {
+            let expected = original.persistentBindingTransitionToken()
+            let replacement = AgentModeViewModel.TabSession(tabID: tabID)
+            replacement.hasLoadedPersistedState = true
+            replacement.selectedAgent = .cursor
+            replacement.selectedModelRaw = "grok-4.6"
+            return (expected, replacement)
+        }
+        await viewModel.test_installLiveSession(replacement)
         do {
             try await viewModel.mcpConfigureSession(
                 tabID: tabID, agentRaw: AgentProviderKind.cursor.rawValue,
@@ -691,8 +783,11 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("binding changed"))
         }
-        XCTAssertEqual(replacement.selectedModelRaw, "grok-4.6")
-        XCTAssertTrue(replacement.acpModelParameterSelections.isEmpty)
+        let (replacementModel, replacementSelectionsEmpty) = await AgentSessionActor.run {
+            (replacement.selectedModelRaw, replacement.acpModelParameterSelections.isEmpty)
+        }
+        XCTAssertEqual(replacementModel, "grok-4.6")
+        XCTAssertTrue(replacementSelectionsEmpty)
     }
 
     func testLosingResumePreservesNewerInactiveActivationOnSameBinding() async throws {
@@ -710,20 +805,28 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let target = try await viewModel.mcpResolveOrCreateSessionTarget(
             tabID: nil, sessionID: sessionID, createIfNeeded: false, sessionName: nil
         )
-        let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
+        let maybeSession = await viewModel.session(for: target.tabID, createIfNeeded: false)
+        let session = try XCTUnwrap(maybeSession)
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
         let reached = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()
-        var holdFirstActivation = true
-        viewModel.test_afterMCPControlRegistration = { _ in
-            guard holdFirstActivation else { return }
-            holdFirstActivation = false
-            reached.continuation.yield(())
-            for await _ in release.stream {
-                break
+        await AgentSessionActor.run {
+            var holdFirstActivation = true
+            viewModel.test_mcp.test_afterMCPControlRegistration = { _ in
+                guard holdFirstActivation else { return }
+                holdFirstActivation = false
+                reached.continuation.yield(())
+                for await _ in release.stream {
+                    break
+                }
             }
         }
-        defer { viewModel.test_afterMCPControlRegistration = nil }
+        addTeardownBlock {
+            release.continuation.yield(())
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlRegistration = nil
+            }
+        }
         let losingResume = Task { @MainActor in
             try await service.execute(args: [
                 "op": .string("resume_session"), "session_id": .string(sessionID.uuidString),
@@ -737,8 +840,11 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             "op": .string("resume_session"), "session_id": .string(sessionID.uuidString),
             "model_parameters": request([("effort", "medium")])
         ])
-        let winningContext = try XCTUnwrap(session.mcpControlContext)
-        XCTAssertFalse(session.runState.isActive)
+        let (maybeWinningContext, isActiveBeforeRelease) = await AgentSessionActor.run {
+            (session.mcpControlContext, session.runState.isActive)
+        }
+        let winningContext = try XCTUnwrap(maybeWinningContext)
+        XCTAssertFalse(isActiveBeforeRelease)
         release.continuation.yield(())
         do {
             _ = try await losingResume.value
@@ -746,11 +852,21 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("control activation"))
         }
-        XCTAssertTrue(viewModel.session(for: target.tabID, createIfNeeded: false) === session)
-        XCTAssertFalse(session.runState.isActive)
-        XCTAssertEqual(session.mcpControlContext?.activationID, winningContext.activationID)
-        XCTAssertEqual(session.mcpControlContext?.registration, winningContext.registration)
-        XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["medium"])
+        let liveAfterLoss = await viewModel.session(for: target.tabID, createIfNeeded: false)
+        XCTAssertTrue(liveAfterLoss === session)
+        let (finalActive, finalActivationID, finalRegistration, finalValues) = await AgentSessionActor.run {
+            viewModel.test_mcp.test_afterMCPControlRegistration = nil
+            return (
+                session.runState.isActive,
+                session.mcpControlContext?.activationID,
+                session.mcpControlContext?.registration,
+                session.acpModelParameterSelections.map(\.valueRaw)
+            )
+        }
+        XCTAssertFalse(finalActive)
+        XCTAssertEqual(finalActivationID, winningContext.activationID)
+        XCTAssertEqual(finalRegistration, winningContext.registration)
+        XCTAssertEqual(finalValues, ["medium"])
     }
 
     /// Apps may delete the chats they made, but not a user's chat they only went on with.
@@ -767,24 +883,30 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             let target = try await viewModel.mcpResolveOrCreateSessionTarget(
                 tabID: nil, sessionID: sessionID, createIfNeeded: false, sessionName: nil
             )
-            let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
-            XCTAssertTrue(session.isMCPOriginated)
+            let maybeSession = await viewModel.session(for: target.tabID, createIfNeeded: false)
+            let session = try XCTUnwrap(maybeSession)
+            let initiallyMCPOriginated = await AgentSessionActor.run { session.isMCPOriginated }
+            XCTAssertTrue(initiallyMCPOriginated)
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
-            session.isMCPOriginated = false
+            await AgentSessionActor.run { session.isMCPOriginated = false }
 
             if operation == "start" {
                 _ = try? await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target, message: "Go on", metadata: .init(connectionID: UUID(), clientName: "app", windowID: window.windowID),
                     agentModeVM: viewModel, agentRaw: nil, modelRaw: nil,
                     dispatchInstruction: { _, _, _, _, _ in
-                        XCTAssertNotNil(session.mcpControlContext)
-                        XCTAssertFalse(session.isMCPOriginated)
+                        let (hasControl, originated) = await AgentSessionActor.run {
+                            (session.mcpControlContext != nil, session.isMCPOriginated)
+                        }
+                        XCTAssertTrue(hasControl)
+                        XCTAssertFalse(originated)
                         throw MCPError.internalError("Nothing is sent in this test.")
                     }
                 )
             } else {
                 _ = try await service.execute(args: ["op": .string(operation), "session_id": .string(sessionID.uuidString)])
-                XCTAssertNotNil(session.mcpControlContext)
+                let hasControl = await AgentSessionActor.run { session.mcpControlContext != nil }
+                XCTAssertTrue(hasControl)
             }
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
             let reply = try await service.execute(args: [
@@ -792,7 +914,8 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             ])
             let kept = reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue
             XCTAssertEqual(kept?["reason"], .string("not_mcp_originated"), "\(operation): \(reply)")
-            XCTAssertTrue(viewModel.session(for: target.tabID, createIfNeeded: false) === session)
+            let liveAfterCleanup = await viewModel.session(for: target.tabID, createIfNeeded: false)
+            XCTAssertTrue(liveAfterCleanup === session)
         }
     }
 
@@ -808,9 +931,10 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let target = try await viewModel.mcpResolveOrCreateSessionTarget(
             tabID: nil, sessionID: sessionID, createIfNeeded: false, sessionName: nil
         )
-        let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
+        let maybeSession = await viewModel.session(for: target.tabID, createIfNeeded: false)
+        let session = try XCTUnwrap(maybeSession)
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
-        session.draftText = "Not sent yet"
+        await AgentSessionActor.run { session.draftText = "Not sent yet" }
 
         let reply = try await service.execute(args: [
             "op": .string("cleanup_sessions"), "session_ids": .array([.string(sessionID.uuidString)])
@@ -818,8 +942,10 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let kept = reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue
         XCTAssertEqual(kept?["reason"], .string("unsent_input"), "\(reply)")
         XCTAssertNotNil(kept?["name"]?.stringValue)
-        XCTAssertTrue(viewModel.session(for: target.tabID, createIfNeeded: false) === session)
-        XCTAssertEqual(session.draftText, "Not sent yet")
+        let liveAfterCleanup = await viewModel.session(for: target.tabID, createIfNeeded: false)
+        XCTAssertTrue(liveAfterCleanup === session)
+        let draftText = await AgentSessionActor.run { session.draftText }
+        XCTAssertEqual(draftText, "Not sent yet")
     }
 
     func testOwnedDeactivationCannotRemoveSuccessorActivation() async throws {
@@ -843,14 +969,19 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             sessionID: sessionID, expectedContext: oldContext
         )
         XCTAssertFalse(didRemove)
-        let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
-        XCTAssertEqual(session.mcpControlContext?.activationID, successor.activationID)
-        XCTAssertEqual(session.mcpControlContext?.registration, successor.registration)
+        let maybeSession = await viewModel.session(for: target.tabID, createIfNeeded: false)
+        let session = try XCTUnwrap(maybeSession)
+        let (activationID, registration) = await AgentSessionActor.run {
+            (session.mcpControlContext?.activationID, session.mcpControlContext?.registration)
+        }
+        XCTAssertEqual(activationID, successor.activationID)
+        XCTAssertEqual(registration, successor.registration)
         let removedOwnedSuccessor = await viewModel.mcpDeactivateOwnedControlContext(
             sessionID: sessionID, expectedContext: successor
         )
         XCTAssertTrue(removedOwnedSuccessor)
-        XCTAssertNil(session.mcpControlContext)
+        let clearedContext = await AgentSessionActor.run { session.mcpControlContext }
+        XCTAssertNil(clearedContext)
     }
 
     func testListAgentsPublishesUnpersistedLiveCodexCatalogueNotWindowOverride() async throws {
@@ -1082,8 +1213,10 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             window: window,
             targetTabID: tabID,
             beforeStartFailure: { viewModel, targetTabID in
-                stagedValueAtFailure = viewModel.session(for: targetTabID)
-                    .acpModelParameterSelections.first?.valueRaw
+                let session = await viewModel.session(for: targetTabID)
+                stagedValueAtFailure = await AgentSessionActor.run {
+                    session.acpModelParameterSelections.first?.valueRaw
+                }
             }
         )
 
@@ -1099,10 +1232,13 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             XCTAssertTrue(String(describing: error).contains("Injected provider start failure"))
         }
 
-        let retainedSession = agentModeVM.session(for: tabID)
+        let retainedSession = await agentModeVM.session(for: tabID)
+        let (retainedSessionID, retainedValue) = await AgentSessionActor.run {
+            (retainedSession.activeAgentSessionID, retainedSession.acpModelParameterSelections.first?.valueRaw)
+        }
         XCTAssertEqual(stagedValueAtFailure, "high")
-        XCTAssertEqual(retainedSession.activeAgentSessionID, sessionID)
-        XCTAssertEqual(retainedSession.acpModelParameterSelections.first?.valueRaw, "low")
+        XCTAssertEqual(retainedSessionID, sessionID)
+        XCTAssertEqual(retainedValue, "low")
     }
 
     func testRollbackRestoresOnlyParametersWithoutNewerIntent() async throws {
@@ -1113,24 +1249,33 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
         let session = await viewModel.ensureSessionReady(tabID: tabID)
-        try installRestoredParameterWriter(session, in: window)
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
+        try await installRestoredParameterWriter(session, in: window)
+        await AgentSessionActor.run {
+            session.selectedAgent = .cursor
+            session.selectedModelRaw = "grok-4.6"
+        }
         let speed: (String) -> ACPModelParameterSelection = { value in
             .init(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .speed, configID: "fast", valueRaw: value)
         }
-        try viewModel.mcpApplyModelParameterSelections(
+        try await viewModel.mcpApplyModelParameterSelections(
             tabID: tabID, selections: [selection(value: "low"), speed("false")]
         )
-        let rollback = try XCTUnwrap(viewModel.mcpStageModelParameterSelections(
+        let maybeRollback = try await viewModel.mcpStageModelParameterSelections(
             tabID: tabID, agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: "grok-4.6",
             selections: [selection(value: "high"), speed("true")]
-        ))
+        )
+        let rollback = try XCTUnwrap(maybeRollback)
         // The newer intent adopts the staged Speed value, leaving Effort owned by the old start.
-        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [speed("true")])
-        viewModel.mcpRollbackStagedModelParameterSelections(rollback)
-        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "low")
-        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
+        try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [speed("true")])
+        await viewModel.mcpRollbackStagedModelParameterSelections(rollback)
+        let (thinkingValue, speedValue) = await AgentSessionActor.run {
+            (
+                session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw,
+                session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw
+            )
+        }
+        XCTAssertEqual(thinkingValue, "low")
+        XCTAssertEqual(speedValue, "true")
     }
 
     func testAgentRunFailedStartPreservesNewerCursorParameterSelection() async throws {
@@ -1178,10 +1323,11 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             XCTAssertTrue(String(describing: error).contains("Injected provider start failure"))
         }
 
-        XCTAssertEqual(
-            agentModeVM.session(for: tabID).acpModelParameterSelections.first?.valueRaw,
-            newerValue
-        )
+        let liveSession = await agentModeVM.session(for: tabID)
+        let finalValue = await AgentSessionActor.run {
+            liveSession.acpModelParameterSelections.first?.valueRaw
+        }
+        XCTAssertEqual(finalValue, newerValue)
     }
 
     private var cursorModelID: String {
@@ -1189,17 +1335,25 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
     }
 
     /// Parameter-only fixtures start with a restored writer, not an unbound local draft.
-    private func installRestoredParameterWriter(_ session: AgentTabSession, in window: WindowState) throws {
+    private func installRestoredParameterWriter(_ session: AgentTabSession, in window: WindowState) async throws {
         let viewModel = window.agentModeViewModel
         let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.id)
         let sessionID = UUID()
-        XCTAssertNil(viewModel.runtimeSessionStore.bindingRejection(sessionID, on: session))
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let rejection = await AgentSessionActor.run {
+            viewModel.test_runtimeScope.bindingRejection(sessionID, on: session)
+        }
+        XCTAssertNil(rejection)
+        let binding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, compareAndSetInWorkspaceID: workspaceID
-        ))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-        XCTAssertIdentical(command.writer.session, session)
+        )
+        _ = try XCTUnwrap(binding)
+        await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        }
+        let maybeCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(maybeCommand)
+        let writerSession = await AgentSessionActor.run { command.writer.session }
+        XCTAssertIdentical(writerSession, session)
     }
 
     /// These downstream rollback/control tests need an existing configured session. Complete its
@@ -1208,16 +1362,28 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         _ target: AgentModeViewModel.MCPSessionTarget, in viewModel: AgentModeViewModel
     ) async throws {
         let creationHandle = try XCTUnwrap(target.creationHandle)
-        XCTAssertTrue(creationHandle.session.qualifiedRestorationReadiness.isCreating)
-        XCTAssertNotNil(creationHandle.session.operationAdmissionFailureMessage)
+        let (isCreatingBefore, admissionFailureBefore) = await AgentSessionActor.run {
+            (
+                creationHandle.session.qualifiedRestorationReadiness.isCreating,
+                creationHandle.session.operationAdmissionFailureMessage
+            )
+        }
+        XCTAssertTrue(isCreatingBefore)
+        XCTAssertNotNil(admissionFailureBefore)
         try await viewModel.mcpConfigureSession(
             tabID: target.tabID, agentRaw: AgentProviderKind.cursor.rawValue,
             modelRaw: "grok-4.6", reasoningEffortRaw: nil, creationHandle: creationHandle
         )
         let committed = await viewModel.commitConfiguredSessionCreation(target: target)
         _ = try XCTUnwrap(committed ? creationHandle.session : nil, "Fixture first save must succeed")
-        XCTAssertTrue(creationHandle.session.permitsBoundOperationAndSave)
-        XCTAssertNil(creationHandle.session.operationAdmissionFailureMessage)
+        let (permitsAfter, admissionFailureAfter) = await AgentSessionActor.run {
+            (
+                creationHandle.session.permitsBoundOperationAndSave,
+                creationHandle.session.operationAdmissionFailureMessage
+            )
+        }
+        XCTAssertTrue(permitsAfter)
+        XCTAssertNil(admissionFailureAfter)
     }
 
     private func makeFixture() throws -> Fixture {
@@ -1247,6 +1413,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         )
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+        await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
         return window
     }
 
@@ -1277,7 +1444,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
     private func makeRunService(
         window: WindowState,
         targetTabID: UUID? = nil,
-        beforeStartFailure: ((AgentModeViewModel, UUID) throws -> Void)? = nil,
+        beforeStartFailure: ((AgentModeViewModel, UUID) async throws -> Void)? = nil,
         resumeValueBeforeStartFailure: String? = nil,
         successfulStart: Bool = false,
         observeSuccessfulStart: (([ACPModelParameterSelection]) -> Void)? = nil
@@ -1319,10 +1486,13 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                         startExpiry: expiry
                     )
                 }
-                try beforeStartFailure?(agentModeVM, target.tabID)
+                try await beforeStartFailure?(agentModeVM, target.tabID)
                 if successfulStart {
-                    let session = agentModeVM.session(for: target.tabID)
-                    observeSuccessfulStart?(session.acpModelParameterSelections)
+                    let session = await agentModeVM.session(for: target.tabID)
+                    let (parameterSelections, parentSessionID) = await AgentSessionActor.run {
+                        (session.acpModelParameterSelections, session.parentSessionID)
+                    }
+                    observeSuccessfulStart?(parameterSelections)
                     let snapshot = AgentRunMCPSnapshot(
                         sessionID: target.sessionID ?? UUID(),
                         tabID: target.tabID,
@@ -1331,7 +1501,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                         agentDisplayName: agentRaw.flatMap { AgentProviderKind(rawValue: $0)?.displayName },
                         modelRaw: modelRaw,
                         reasoningEffortRaw: nil,
-                        modelParameterSelections: session.acpModelParameterSelections.map {
+                        modelParameterSelections: parameterSelections.map {
                             .init(
                                 providerID: $0.providerID.rawValue,
                                 baseModelRaw: $0.baseModelRaw,
@@ -1346,7 +1516,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                         interaction: nil,
                         transcriptItemCount: 0,
                         updatedAt: Date(),
-                        parentSessionID: session.parentSessionID,
+                        parentSessionID: parentSessionID,
                         failureReason: nil,
                         worktreeBindings: [],
                         activeWorktreeMerges: []

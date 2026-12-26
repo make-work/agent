@@ -1667,7 +1667,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         }
         let activations = AgentWorkspaceSessionIndexStore()
         activations.receiveWorkspaceSwitchNotification(workspace)
-        let activation = try AgentSessionHostWorkspaceActivation(
+        let activation = try await AgentSessionHostWorkspaceActivation(
             windowID: -910,
             authority: authority,
             activations: activations,

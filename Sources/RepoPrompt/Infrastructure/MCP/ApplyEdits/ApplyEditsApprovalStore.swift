@@ -298,15 +298,15 @@ actor ApplyEditsApprovalStore: Sendable {
         finishAndRemoveAllSubscriptions(for: scope)
     }
 
-    func cleanupWindowScopes(windowID: Int, reason: String) {
-        var scopesToCleanup = Set(syncRevisions.keys.filter { $0.windowID == windowID })
-        for scope in autoEditOverridesByScope.keys where scope.windowID == windowID {
+    func cleanupWindowScopes(windowID: Int, reason: String, excludingTabIDs: Set<UUID> = []) {
+        var scopesToCleanup = Set(syncRevisions.keys.filter { $0.windowID == windowID && !excludingTabIDs.contains($0.tabID) })
+        for scope in autoEditOverridesByScope.keys where scope.windowID == windowID && !excludingTabIDs.contains(scope.tabID) {
             scopesToCleanup.insert(scope)
         }
-        for scope in pendingByScope.keys where scope.windowID == windowID {
+        for scope in pendingByScope.keys where scope.windowID == windowID && !excludingTabIDs.contains(scope.tabID) {
             scopesToCleanup.insert(scope)
         }
-        for scope in subscriptions.keys where scope.windowID == windowID {
+        for scope in subscriptions.keys where scope.windowID == windowID && !excludingTabIDs.contains(scope.tabID) {
             scopesToCleanup.insert(scope)
         }
         guard !scopesToCleanup.isEmpty else { return }

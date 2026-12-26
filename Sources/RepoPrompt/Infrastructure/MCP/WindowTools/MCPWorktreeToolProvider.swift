@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -9,7 +10,7 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
+@AgentSessionActor
 final class MCPWorktreeToolProvider: MCPAppToolProviding {
     let group: MCPAppToolGroup = .git
 
@@ -21,7 +22,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     )
 
     private let physical: Dependencies?
-    let canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?
+    let canonicalCommand: (@AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?
     /// Set while serving one call of an outside app that is bound to a tab.
     let tabClient: (tab: MCPBoundTab, resources: MCPTabClientResources)?
 
@@ -36,19 +37,14 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     private let resolveObserverEndpoint: AgentSessionTargetOperationGuard.ObserverEndpointResolver
     private let hasManageGrant: AgentSessionTargetOperationGuard.ManageGrantResolver
 
-    init(
+    nonisolated init(
         runtime: MCPAppToolBinder,
         execution: MCPAppPhysicalCapabilityAdapters.Execution,
         context: MCPAppPhysicalCapabilityAdapters.Context,
         selection: MCPAppPhysicalCapabilityAdapters.Selection,
         resolveSpawnParentSessionID: @escaping AgentSessionTargetOperationGuard.SpawnParentSessionResolver,
         resolveObserverEndpoint: @escaping AgentSessionTargetOperationGuard.ObserverEndpointResolver,
-        hasManageGrant: @escaping AgentSessionTargetOperationGuard.ManageGrantResolver = { observerEndpoint, targetSessionID in
-            await MCPWorktreeToolProvider.sessionLinkManageGrant(
-                observerEndpoint: observerEndpoint,
-                targetSessionID: targetSessionID
-            )
-        },
+        hasManageGrant: AgentSessionTargetOperationGuard.ManageGrantResolver? = nil,
         vcsService: VCSService = .shared,
         resolver: GitRepoTargetResolver = GitRepoTargetResolver()
     ) {
@@ -58,21 +54,26 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         tabClient = nil
         self.resolveSpawnParentSessionID = resolveSpawnParentSessionID
         self.resolveObserverEndpoint = resolveObserverEndpoint
-        self.hasManageGrant = hasManageGrant
+        self.hasManageGrant = hasManageGrant ?? { observerEndpoint, targetSessionID in
+            await MCPWorktreeToolProvider.sessionLinkManageGrant(
+                observerEndpoint: observerEndpoint,
+                targetSessionID: targetSessionID
+            )
+        }
         self.vcsService = vcsService
         self.resolver = resolver
     }
 
-    convenience init(canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
+    nonisolated convenience init(canonicalCommand: @escaping @AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
         self.init(canonicalCommand: canonicalCommand, tabClient: nil)
     }
 
-    convenience init(tab: MCPBoundTab, resources: MCPTabClientResources) {
+    nonisolated convenience init(tab: MCPBoundTab, resources: MCPTabClientResources) {
         self.init(canonicalCommand: nil, tabClient: (tab, resources))
     }
 
-    private init(
-        canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?,
+    private nonisolated init(
+        canonicalCommand: (@AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?,
         tabClient: (tab: MCPBoundTab, resources: MCPTabClientResources)?
     ) {
         runtime = nil
@@ -116,6 +117,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         return nil
     }
 
+    // Stays @MainActor at W4 — conforms to @MainActor protocol MCPAppToolProviding.
+    @MainActor
     func buildTools() -> [Tool] {
         guard let runtime else { return [] }
         return [
@@ -351,12 +354,14 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let identity: WorktreeVisualIdentity
         var visualWarning: String?
         do {
-            identity = try bindingRequest == nil
-                ? persistOrResolveVisualIdentity(for: created, args: args, persist: true)
-                : plannedVisualIdentity(for: created, args: args)
+            identity = if bindingRequest == nil {
+                try await persistOrResolveVisualIdentity(for: created, args: args, persist: true)
+            } else {
+                try plannedVisualIdentity(for: created, args: args)
+            }
         } catch {
             // Git already committed. Preserve that receipt even if presentation metadata fails.
-            identity = GlobalSettingsStore.shared.resolvedWorktreeVisualIdentity(
+            identity = GlobalSettingsStore.sharedSessionSettings().resolvedWorktreeVisualIdentity(
                 repositoryID: created.repository.repositoryID, worktreeID: created.worktreeID,
                 fallbackLabel: fallbackLabel(for: created)
             )
@@ -413,7 +418,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                     owner.appendItem(.system(warning, sequenceIndex: owner.nextSequenceIndex))
                     owner.isDirty = true
                     bindingRequest.admission.command.writer.scope.persistence.scheduleSave(for: owner)
-                    bindingRequest.agentModeVM?.syncTranscriptUIState()
+                    if let agentModeVM = bindingRequest.agentModeVM {
+                        await MainActor.run { agentModeVM.syncTranscriptUIState() }
+                    }
                 }
                 if currentBindings != nil, applied == nil {
                     AgentSessionLinkRuntimeBridge.shared.worktreeOwnership.markReleased([
@@ -554,7 +561,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     /// Freeze the writer and binding baseline before caller authorization can suspend. Legacy
     /// windows also freeze their resource admission here; canonical writers never borrow it.
-    @MainActor
+    @AgentSessionActor
     struct ExecutionAdmission {
         private enum Source {
             case legacy(Result<AgentSessionWorktreeRuntime.Admission, Error>)
@@ -645,7 +652,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             if persistsVisualIdentity {
                 try await commitBindingMutation(request)
                 try commitPresentationAuthority(request)
-                try Self.persistPlannedVisualIdentity(
+                try await Self.persistPlannedVisualIdentity(
                     visualIdentity, repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID
                 )
             }
@@ -681,7 +688,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             try requireNoPendingSelfRelocation(request)
             try await commitBindingMutation(request)
             try commitPresentationAuthority(request)
-            try Self.persistPlannedVisualIdentity(
+            try await Self.persistPlannedVisualIdentity(
                 visualIdentity, repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID
             )
             return (bindingDTO(binding), nil, nil)
@@ -694,7 +701,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             }
         )
         if persistsVisualIdentity {
-            try Self.persistPlannedVisualIdentity(
+            try await Self.persistPlannedVisualIdentity(
                 visualIdentity, repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID
             )
         }
@@ -721,9 +728,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     static func commitAfterBindingAuthorization(
-        validatePlacement: (@MainActor () async throws -> Void)?,
-        revalidateAuthority: @MainActor () async throws -> Void,
-        commit: @MainActor () throws -> Void
+        validatePlacement: (@AgentSessionActor () async throws -> Void)?,
+        revalidateAuthority: @AgentSessionActor () async throws -> Void,
+        commit: @AgentSessionActor () throws -> Void
     ) async throws {
         do {
             try await revalidateAuthority()
@@ -749,7 +756,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     private func transitionOrScheduleBindings(
         _ desiredBindings: [WorkspaceSessionWorktreeBinding],
         request: BindingRequest,
-        beforeCommit: @escaping @MainActor () async throws -> Void
+        beforeCommit: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentSelfWorktreeRelocation? {
         try request.admission.requireCurrent()
         if let origin = selfRunOrigin(for: request.sessionID),
@@ -824,6 +831,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
     }
 
+    // Stays @MainActor at W4 — writes GlobalSettingsStore.shared and serves sync tests.
+    @MainActor
     static func persistPlannedVisualIdentity(
         _ identity: WorktreeVisualIdentity,
         repositoryID: String,
@@ -836,6 +845,16 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             try store.setWorktreeVisualIdentity(identity, repositoryID: repositoryID, worktreeID: worktreeID)
         } catch let error as GlobalSettingsStore.WorktreeVisualIdentityError {
             throw MCPError.invalidParams("Invalid worktree visual identity: \(error)")
+        }
+    }
+
+    private nonisolated static func isValidHexColor(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard scalars.count == 7, scalars.first == "#" else { return false }
+        return scalars.dropFirst().allSatisfy { scalar in
+            (48 ... 57).contains(scalar.value)
+                || (65 ... 70).contains(scalar.value)
+                || (97 ... 102).contains(scalar.value)
         }
     }
 
@@ -854,14 +873,14 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     static func validatedPlannedVisualColor(_ requestedColor: String?) throws -> String? {
         guard let requestedColor else { return nil }
         let color = requestedColor.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard GlobalSettingsStore.isValidWorktreeColorHex(color) else {
+        guard Self.isValidHexColor(color) else {
             throw MCPError.invalidParams("Invalid worktree visual identity: color must be a #RRGGBB hex value.")
         }
         return color
     }
 
     private func plannedVisualIdentity(for worktree: GitWorktreeDescriptor, args: [String: Value]) throws -> WorktreeVisualIdentity {
-        let existing = try persistOrResolveVisualIdentity(for: worktree, args: args, persist: false)
+        let existing = try resolveVisualIdentity(for: worktree, args: args)
         return try WorktreeVisualIdentity(
             label: trimmedString(args["label"]) ?? existing.label ?? fallbackLabel(for: worktree),
             colorHex: Self.validatedPlannedVisualColor(trimmedString(args["color"])) ?? existing.colorHex,
@@ -899,24 +918,37 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             return try await resolveTabBindingRequest(explicitSessionID: explicitSessionID, tab: tabClient.tab, resources: tabClient.resources)
         }
         let dependencies = try physicalDependencies()
-        let resolved: MCPResolvedTabContextSnapshot? = if explicitSessionID == nil {
-            try dependencies.context.resolveTabContextSnapshot(
-                metadata,
-                MCPWindowToolName.manageWorktree
-            )
-        } else {
-            try? dependencies.context.resolveTabContextSnapshot(
-                metadata,
-                MCPWindowToolName.manageWorktree
-            )
+        let physicalContext = try await MainActor.run { () throws -> (
+            resolved: MCPResolvedTabContextSnapshot?,
+            targetWindow: WindowState,
+            agentModeVM: AgentModeViewModel,
+            localScope: AgentSessionRuntimeStore.Scope
+        ) in
+            let resolved: MCPResolvedTabContextSnapshot? = if explicitSessionID == nil {
+                try dependencies.context.resolveTabContextSnapshot(
+                    metadata,
+                    MCPWindowToolName.manageWorktree
+                )
+            } else {
+                try? dependencies.context.resolveTabContextSnapshot(
+                    metadata,
+                    MCPWindowToolName.manageWorktree
+                )
+            }
+            guard explicitSessionID != nil || resolved?.snapshot.activeAgentSessionID != nil else {
+                throw MCPError.invalidParams("session_id is required because current MCP routing does not resolve an active Agent session.")
+            }
+            let targetWindow = try dependencies.execution.requireTargetWindow()
+            let agentModeVM = targetWindow.agentModeViewModel
+            return (resolved, targetWindow, agentModeVM, agentModeVM.runtimeSessionStore)
         }
-        guard let sessionID = explicitSessionID ?? resolved?.snapshot.activeAgentSessionID else {
+        guard let sessionID = explicitSessionID ?? physicalContext.resolved?.snapshot.activeAgentSessionID else {
             throw MCPError.invalidParams("session_id is required because current MCP routing does not resolve an active Agent session.")
         }
-        let targetWindow = try dependencies.execution.requireTargetWindow()
-        let agentModeVM = targetWindow.agentModeViewModel
+        let targetWindow = physicalContext.targetWindow
+        let agentModeVM = physicalContext.agentModeVM
         // Capture before authorization suspends, but do not disclose liveness until it succeeds.
-        let capturedCommand = try? agentModeVM.runtimeCommand(sessionID: sessionID)
+        let capturedCommand = Self.localRuntimeCommand(sessionID: sessionID, localScope: physicalContext.localScope)
         let capturedAdmission = capturedCommand.map(ExecutionAdmission.init)
         let authority: AgentSessionTargetOperationGuard.WorktreeBindingAuthority = if let explicitSessionID {
             // A caller-supplied session UUID is a target reference, not authority over that session.
@@ -927,10 +959,11 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 resolveSpawnParentSessionID: resolveSpawnParentSessionID,
                 resolveObserverEndpoint: resolveObserverEndpoint,
                 resolveTargetProvenance: { targetSessionID in
-                    await AgentSessionTargetOperationGuard.provenance(
+                    let activeWorkspace = await MainActor.run { targetWindow.workspaceManager.activeWorkspace }
+                    return await AgentSessionTargetOperationGuard.provenance(
                         for: targetSessionID,
-                        agentModeVM: targetWindow.agentModeViewModel,
-                        workspace: targetWindow.workspaceManager.activeWorkspace
+                        agentModeVM: agentModeVM,
+                        workspace: activeWorkspace
                     )
                 },
                 hasManageGrant: hasManageGrant
@@ -959,7 +992,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private func resolveHostBindingRequest(
         explicitSessionID: UUID?, invocationContext: ToolInvocationContext,
-        canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?
+        canonicalCommand: @escaping @AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?
     ) async throws -> BindingRequest {
         guard let origin = canonicalCommand(invocationContext) else { throw MCPFileToolAuthorityFailure.unavailable }
         let originID = origin.identity.sessionID
@@ -998,7 +1031,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             try requireOrigin()
             throw error
         }
-        let current: @MainActor () throws -> Void = {
+        let current: @AgentSessionActor () throws -> Void = {
             try requireOrigin()
             try admission.requireCurrent()
         }
@@ -1060,6 +1093,16 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         return try? writer.admitCommand().get()
     }
 
+    static func localRuntimeCommand(
+        sessionID: UUID,
+        localScope: AgentSessionRuntimeStore.Scope
+    ) -> AgentSessionRuntimeStore.Command? {
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
+              writer.scope === localScope
+        else { return nil }
+        return try? writer.admitCommand().get()
+    }
+
     // MARK: - Repository and worktree resolution
 
     /// One capture per operation: discovery roots, the lookup they came from, and the election authority.
@@ -1070,7 +1113,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let visibleRoots: [WorkspaceRootRef]
         let lookupContext: WorkspaceLookupContext
         let mutationRootMappings: [DomainMutationPhysicalRootMapping]
-        var validate: (@MainActor () async throws -> Void)?
+        var validate: (@AgentSessionActor () async throws -> Void)?
     }
 
     /// A real selected repository and the logical root its binding mutations are attributed to.
@@ -1097,7 +1140,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             let source = AgentWorkspaceLookupContextSource(activeAgentSessionID: command.identity.sessionID, worktreeBindings: admission.bindings)
             let lookup = try await admission.resources.lookup(for: source)
             let repos = await discoverGitRepos(in: lookup.roots)
-            let validate: @MainActor () async throws -> Void = {
+            let validate: @AgentSessionActor () async throws -> Void = {
                 try await admission.resources.validatePlacement?()
                 guard canonicalCommand(invocationContext)?.identity == command.identity, !Task.isCancelled else {
                     throw MCPFileToolAuthorityFailure.superseded
@@ -1121,33 +1164,45 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             validate: { try await tab.requireCurrent(source) })
         }
         let dependencies = try physicalDependencies()
-        guard let workspaceManager = dependencies.context.workspaceManager,
-              let activeWorkspace = workspaceManager.activeWorkspace
-        else {
+        let hasActiveWorkspace = await MainActor.run { dependencies.context.workspaceManager?.activeWorkspace != nil }
+        guard hasActiveWorkspace else {
             throw MCPError.invalidParams("No active workspace in this window. Load a workspace before using manage_worktree.")
         }
         let metadata = invocationContext.metadata
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         // Captured after the lookup, whose resolution may hydrate the session's bindings; election refuses
         // when the two disagree.
-        let routed = try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
-        // PRIMARY comes from the routed workspace; only an unrouted call uses the window's active one,
-        // exactly as its lookup does.
-        let workspace: WorkspaceModel? = if let workspaceID = routed?.snapshot.workspaceID {
-            workspaceManager.workspaces.first { $0.id == workspaceID }
-        } else {
-            activeWorkspace
+        let captured = try await MainActor.run { () throws -> (
+            workspaceID: UUID?,
+            declaredRepoPaths: [String],
+            routed: MCPResolvedTabContextSnapshot?,
+            store: WorkspaceFileContextStore
+        ) in
+            guard let workspaceManager = dependencies.context.workspaceManager,
+                  let activeWorkspace = workspaceManager.activeWorkspace
+            else {
+                throw MCPError.invalidParams("No active workspace in this window. Load a workspace before using manage_worktree.")
+            }
+            let routed = try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
+            // PRIMARY comes from the routed workspace; only an unrouted call uses the window's active one,
+            // exactly as its lookup does.
+            let workspace: WorkspaceModel? = if let workspaceID = routed?.snapshot.workspaceID {
+                workspaceManager.workspaces.first { $0.id == workspaceID }
+            } else {
+                activeWorkspace
+            }
+            let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
+            return (workspace?.id, workspace?.repoPaths ?? [], routed, store)
         }
-        let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
-        let visibleRoots = await store.rootRefs(scope: lookupContext.rootScope)
+        let visibleRoots = await captured.store.rootRefs(scope: lookupContext.rootScope)
         let allRepos = await discoverGitRepos(in: visibleRoots)
         return await DiscoveryContext(
             metadata: metadata,
             election: .init(
-                workspaceID: workspace?.id,
-                declaredRepoPaths: workspace?.repoPaths ?? [],
+                workspaceID: captured.workspaceID,
+                declaredRepoPaths: captured.declaredRepoPaths,
                 bindingSource: WorkspaceDefaultGitRepositoryElection.Snapshot.bindingSource(
-                    routed: routed,
+                    routed: captured.routed,
                     runPurpose: metadata.runPurpose
                 ),
                 lookupContext: lookupContext,
@@ -1155,7 +1210,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             ),
             allRepos: allRepos,
             visibleRoots: visibleRoots,
-            lookupContext: lookupContext, mutationRootMappings: lookupContext.domainMutationPhysicalRootMappings(store: store)
+            lookupContext: lookupContext,
+            mutationRootMappings: lookupContext.domainMutationPhysicalRootMappings(store: captured.store)
         )
     }
 
@@ -1298,14 +1354,17 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 return selection
             }
             let dependencies = try physicalDependencies()
-            let currentWorkspace = discovery.election.workspaceID.flatMap { id in
-                dependencies.context.workspaceManager?.workspaces.first { $0.id == id }
+            let (declaredRepoPaths, currentSource) = await MainActor.run {
+                let currentWorkspace = discovery.election.workspaceID.flatMap { id in
+                    dependencies.context.workspaceManager?.workspaces.first { $0.id == id }
+                }
+                let currentSource = WorkspaceDefaultGitRepositoryElection.Snapshot.bindingSource(
+                    routed: try? dependencies.context.resolveTabContextSnapshot(discovery.metadata, MCPWindowToolName.manageWorktree),
+                    runPurpose: discovery.metadata.runPurpose
+                )
+                return (currentWorkspace?.repoPaths, currentSource)
             }
-            let currentSource = WorkspaceDefaultGitRepositoryElection.Snapshot.bindingSource(
-                routed: try? dependencies.context.resolveTabContextSnapshot(discovery.metadata, MCPWindowToolName.manageWorktree),
-                runPurpose: discovery.metadata.runPurpose
-            )
-            guard discovery.election.isCurrent(declaredRepoPaths: currentWorkspace?.repoPaths, bindingSource: currentSource) else {
+            guard discovery.election.isCurrent(declaredRepoPaths: declaredRepoPaths, bindingSource: currentSource) else {
                 throw WorkspaceDefaultGitRepositoryElection.Failure.superseded
             }
             return selection
@@ -1441,7 +1500,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         includeStatus: Bool,
         persistVisuals: Bool
     ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
-        let visual = try persistOrResolveVisualIdentity(for: worktree, args: [:], persist: persistVisuals)
+        let visual = try await persistOrResolveVisualIdentity(for: worktree, args: [:], persist: persistVisuals)
         return try await worktreeDTO(worktree, visualIdentity: visual, includeStatus: includeStatus)
     }
 
@@ -1481,12 +1540,37 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
+    private func resolveVisualIdentity(
+        for worktree: GitWorktreeDescriptor,
+        args: [String: Value]
+    ) throws -> WorktreeVisualIdentity {
+        let settings = GlobalSettingsStore.sharedSessionSettings()
+        let storedIdentity = settings.worktreeVisualIdentity(
+            repositoryID: worktree.repository.repositoryID,
+            worktreeID: worktree.worktreeID
+        )
+        let label = trimmedString(args["label"]) ?? storedIdentity?.label ?? fallbackLabel(for: worktree)
+        let iconName = trimmedString(args["icon_name"])
+        let markerStyle = try parseMarkerStyle(args["marker_style"])
+        return settings.resolvedWorktreeVisualIdentity(
+            repositoryID: worktree.repository.repositoryID,
+            worktreeID: worktree.worktreeID,
+            fallbackLabel: label,
+            fallbackIconName: iconName,
+            fallbackMarkerStyle: markerStyle
+        )
+    }
+
     private func persistOrResolveVisualIdentity(
         for worktree: GitWorktreeDescriptor,
         args: [String: Value],
         persist: Bool
-    ) throws -> WorktreeVisualIdentity {
-        let storedIdentity = GlobalSettingsStore.shared.worktreeVisualIdentity(
+    ) async throws -> WorktreeVisualIdentity {
+        guard persist else {
+            return try resolveVisualIdentity(for: worktree, args: args)
+        }
+        let settings = GlobalSettingsStore.sharedSessionSettings()
+        let storedIdentity = settings.worktreeVisualIdentity(
             repositoryID: worktree.repository.repositoryID,
             worktreeID: worktree.worktreeID
         )
@@ -1494,11 +1578,13 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let color = trimmedString(args["color"])
         let iconName = trimmedString(args["icon_name"])
         let markerStyle = try parseMarkerStyle(args["marker_style"])
-        if persist {
+        let repositoryID = worktree.repository.repositoryID
+        let worktreeID = worktree.worktreeID
+        return try await MainActor.run {
             do {
                 return try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
-                    repositoryID: worktree.repository.repositoryID,
-                    worktreeID: worktree.worktreeID,
+                    repositoryID: repositoryID,
+                    worktreeID: worktreeID,
                     label: label,
                     colorHex: color,
                     iconName: iconName,
@@ -1508,13 +1594,6 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 throw MCPError.invalidParams("Invalid worktree visual identity: \(error)")
             }
         }
-        return GlobalSettingsStore.shared.resolvedWorktreeVisualIdentity(
-            repositoryID: worktree.repository.repositoryID,
-            worktreeID: worktree.worktreeID,
-            fallbackLabel: label,
-            fallbackIconName: iconName,
-            fallbackMarkerStyle: markerStyle
-        )
     }
 
     private func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
@@ -1624,7 +1703,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             throw MCPError.invalidParams("all cannot be combined with a worktree or repository selector.")
         }
         _ = try parseMarkerStyle(args["marker_style"])
-        if let color = trimmedString(args["color"]), !GlobalSettingsStore.isValidWorktreeColorHex(color) {
+        if let color = trimmedString(args["color"]), !Self.isValidHexColor(color) {
             throw MCPError.invalidParams("color must be a valid #RRGGBB value.")
         }
     }

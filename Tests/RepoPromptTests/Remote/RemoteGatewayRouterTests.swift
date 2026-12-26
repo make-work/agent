@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -1577,10 +1578,11 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let agent = window.agentModeViewModel
         let tabID = UUID()
-        let session = try XCTUnwrap(agent.session(for: tabID, createIfNeeded: true))
+        let createdSession = await agent.session(for: tabID, createIfNeeded: true)
+        let session = try XCTUnwrap(createdSession)
         XCTAssertTrue(agent.sessions[tabID] === session)
-        session.runState = .running
-        defer { session.runState = .idle }
+        await AgentSessionActor.run { session.runState = .running }
+        addTeardownBlock { await AgentSessionActor.run { session.runState = .idle } }
         XCTAssertFalse(agent.sessionIndex.values.contains { $0.tabID == tabID })
 
         let gateway = RemoteGatewayController()
@@ -1600,8 +1602,8 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first?.id)
         let session = await agentMode.ensureSessionReady(tabID: tabID)
         let sessionID = UUID()
-        _ = agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
-        session.runState = .completed
+        _ = await agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+        await AgentSessionActor.run { session.runState = .completed }
 
         let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.id.uuidString)
         let request = RemoteCommandRequest(
@@ -1619,7 +1621,8 @@ final class RemoteMutationBehaviorTests: XCTestCase {
                 return XCTFail("Expected command rejection, got \(error).")
             }
         }
-        XCTAssertEqual(session.runState, .completed)
+        let finalState = await AgentSessionActor.run { session.runState }
+        XCTAssertEqual(finalState, .completed)
     }
 
     func testConfigureSessionRejectsActiveRunWithoutChangingSelection() async throws {
@@ -1630,10 +1633,11 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first?.id)
         let session = await agentMode.ensureSessionReady(tabID: tabID)
         let sessionID = UUID()
-        _ = agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
-        session.runState = .running
-        let originalAgent = session.selectedAgent
-        let originalModel = session.selectedModelRaw
+        _ = await agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+        let (originalAgent, originalModel) = await AgentSessionActor.run {
+            session.runState = .running
+            return (session.selectedAgent, session.selectedModelRaw)
+        }
 
         do {
             _ = try await agentMode.mcpConfigureRemoteSession(
@@ -1650,8 +1654,11 @@ final class RemoteMutationBehaviorTests: XCTestCase {
                 "Model and effort controls are locked during an active run."
             )
         }
-        XCTAssertEqual(session.selectedAgent, originalAgent)
-        XCTAssertEqual(session.selectedModelRaw, originalModel)
+        let (afterAgent, afterModel) = await AgentSessionActor.run {
+            (session.selectedAgent, session.selectedModelRaw)
+        }
+        XCTAssertEqual(afterAgent, originalAgent)
+        XCTAssertEqual(afterModel, originalModel)
     }
 
     func testRemoteInterviewRejectsCodexControlCommandBeforeSubmission() async throws {
@@ -1660,14 +1667,15 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         let agentMode = window.agentModeViewModel
         let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first?.id)
         let session = await agentMode.ensureSessionReady(tabID: tabID)
-        session.selectedAgent = .codexExec
+        await AgentSessionActor.run { session.selectedAgent = .codexExec }
 
-        let result = agentMode.submitUserTurn(
+        let result = await agentMode.submitUserTurn(
             text: "/goal", tabID: tabID, isLocalComposerInput: false, remoteInterviewFirst: true
         )
 
         XCTAssertEqual(result, .blocked(message: "Interview first requires a message that starts an agent turn."))
-        XCTAssertTrue(session.items.isEmpty)
+        let isEmpty = await AgentSessionActor.run { session.items.isEmpty }
+        XCTAssertTrue(isEmpty)
     }
 
     func testStartCommandSavesConfiguredSessionAndDeliversUploadedFile() async throws {
@@ -1777,7 +1785,8 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         let cleanupCompleted = await window.agentModeViewModel.mcpDiscardSessionTarget(target)
 
         XCTAssertEqual(cleanupCompleted, .complete)
-        XCTAssertNil(window.agentModeViewModel.session(for: target.tabID, createIfNeeded: false))
+        let remainingSession = await window.agentModeViewModel.session(for: target.tabID, createIfNeeded: false)
+        XCTAssertNil(remainingSession)
     }
 
     private func makeWindow() async throws -> WindowState {
@@ -1799,6 +1808,8 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         )
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+        let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: activeWorkspace.id)
+        XCTAssertTrue(adopted)
         return window
     }
 }
@@ -1929,19 +1940,25 @@ final class RemoteProducerParityTests: XCTestCase {
             mcpServerEnabler: { true }
         )
         let tabID = UUID()
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: agentMode, tabID: tabID, name: "Remote live diff"
         )
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
+        let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: tabID) }
         let sessionID = UUID()
-        agentMode.test_installLiveSession(session)
-        _ = try XCTUnwrap(agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
-        session.setItemsSilently([.user("Show the README diff", sequenceIndex: 0), result], reason: .testOverride)
-        session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
-        session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, compact: false)
-        let compacted = try XCTUnwrap(session.transcript.allActivities.first { $0.id == result.id }?.toolExecution?.resultJSON)
+        await agentMode.test_installLiveSession(session)
+        let installedBinding = await agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+        _ = try XCTUnwrap(installedBinding)
+        let compacted = try await AgentSessionActor.run {
+            session.setItemsSilently([.user("Show the README diff", sequenceIndex: 0), result], reason: .testOverride)
+            session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
+            session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, compact: false)
+            return try XCTUnwrap(session.transcript.allActivities.first { $0.id == result.id }?.toolExecution?.resultJSON)
+        }
         XCTAssertTrue(AgentTranscriptToolNormalizer.isSummaryOnly(raw: compacted))
-        XCTAssertEqual(agentMode.rawToolResultPayloadForRendering(tabID: tabID, itemID: result.id), resultJSON)
+        let rawPayload = await AgentSessionActor.run {
+            agentMode.test_runtimeScope.administration.rawToolResultPayloadForRendering(tabID: tabID, itemID: result.id)
+        }
+        XCTAssertEqual(rawPayload, resultJSON)
 
         let service = WindowRemoteReadService(contexts: [(agentMode, workspaceManager)])
         let page = try await service.transcript(
@@ -1964,7 +1981,9 @@ final class RemoteProducerParityTests: XCTestCase {
         let oversizedResult = resultJSON.replacingOccurrences(of: "+new", with: "+" + String(repeating: "界", count: 23000))
         XCTAssertLessThan(oversizedResult.count, 65536)
         XCTAssertGreaterThan(oversizedResult.utf8.count, 65536)
-        session.replaceEphemeralToolResultPayloadMap([result.id: oversizedResult], liveItemIDs: [result.id])
+        await AgentSessionActor.run {
+            session.replaceEphemeralToolResultPayloadMap([result.id: oversizedResult], liveItemIDs: [result.id])
+        }
 
         let boundedPage = try await service.transcript(
             sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
@@ -2265,6 +2284,7 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertEqual(resolved, preferred)
     }
 
+    @AgentSessionActor
     func testAcceptedRunMetadataIsWriteOnceForOriginAndUpdatesLastStart() {
         let firstStart = Date(timeIntervalSinceReferenceDate: 10)
         let secondStart = Date(timeIntervalSinceReferenceDate: 20)
@@ -2363,25 +2383,27 @@ final class RemoteProducerParityTests: XCTestCase {
 
         let firstID = UUID()
         let importedID = UUID()
-        func fixture(_ id: UUID) -> AgentSession {
-            AgentSessionPayloadBuilder.makePayload(
-                session: AgentTabSession(tabID: UUID()),
-                sessionID: id,
-                workspaceID: workspace.id,
-                name: "Saved chat",
-                snapshot: .init(
-                    transcript: .empty,
-                    projectionCounts: .zero,
-                    canonicalVisibleRowCount: 1,
-                    lastUserMessageAt: nil
+        func fixture(_ id: UUID) async -> AgentSession {
+            await AgentSessionActor.run {
+                AgentSessionPayloadBuilder.makePayload(
+                    session: AgentTabSession(tabID: UUID()),
+                    sessionID: id,
+                    workspaceID: workspace.id,
+                    name: "Saved chat",
+                    snapshot: .init(
+                        transcript: .empty,
+                        projectionCounts: .zero,
+                        canonicalVisibleRowCount: 1,
+                        lastUserMessageAt: nil
+                    )
                 )
-            )
+            }
         }
-        let first = try await service.saveAgentSession(fixture(firstID), for: workspace)
+        let first = try await service.saveAgentSession(await fixture(firstID), for: workspace)
         let indexed = try await service.indexedAgentSessionMetadataRecords(for: workspace)
         XCTAssertEqual(indexed.map(\.id), [firstID])
 
-        let incoming = try await service.saveAgentSession(fixture(importedID), for: importWorkspace)
+        let incoming = try await service.saveAgentSession(await fixture(importedID), for: importWorkspace)
         try FileManager.default.copyItem(
             at: incoming,
             to: first.deletingLastPathComponent().appendingPathComponent(incoming.lastPathComponent)
@@ -2400,20 +2422,22 @@ final class RemoteProducerParityTests: XCTestCase {
         let sessionID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000904"))
         let tabID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000905"))
         let startedAt = Date(timeIntervalSinceReferenceDate: 30)
-        let live = AgentTabSession(tabID: tabID)
-        live.recordAcceptedRunMetadata(workflow: AgentWorkflow.deepPlan.definition, startedAt: startedAt)
-        let session = AgentSessionPayloadBuilder.makePayload(
-            session: live,
-            sessionID: sessionID,
-            workspaceID: workspace.id,
-            name: "Durable Remote Metadata",
-            snapshot: .init(
-                transcript: .empty,
-                projectionCounts: .zero,
-                canonicalVisibleRowCount: 1,
-                lastUserMessageAt: nil
+        let session = await AgentSessionActor.run {
+            let live = AgentTabSession(tabID: tabID)
+            live.recordAcceptedRunMetadata(workflow: AgentWorkflow.deepPlan.definition, startedAt: startedAt)
+            return AgentSessionPayloadBuilder.makePayload(
+                session: live,
+                sessionID: sessionID,
+                workspaceID: workspace.id,
+                name: "Durable Remote Metadata",
+                snapshot: .init(
+                    transcript: .empty,
+                    projectionCounts: .zero,
+                    canonicalVisibleRowCount: 1,
+                    lastUserMessageAt: nil
+                )
             )
-        )
+        }
 
         let fileURL = try await service.saveAgentSession(
             session,
@@ -2448,25 +2472,30 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertEqual(entry.lastRunStartedAt, startedAt)
     }
 
-    func testLiveSessionProjectionMatchesSessionIdentityNotOnlyComposeTab() {
+    func testLiveSessionProjectionMatchesSessionIdentityNotOnlyComposeTab() async {
         let tabID = fixedUUID(906)
         let activeSessionID = fixedUUID(907)
         let inactiveSessionID = fixedUUID(908)
-        let live = AgentModeViewModel.TabSession(tabID: tabID)
-        live.testInstallPersistentSessionBinding(sessionID: activeSessionID)
-        live.originWorkflowID = AgentWorkflow.orchestrate.definition.id
+        let live = await AgentSessionActor.run {
+            let live = AgentModeViewModel.TabSession(tabID: tabID)
+            live.testInstallPersistentSessionBinding(sessionID: activeSessionID)
+            live.originWorkflowID = AgentWorkflow.orchestrate.definition.id
+            return live
+        }
 
         let liveByTabID = [tabID: live]
-        XCTAssertTrue(AgentModeRemoteSessionQueryService.matchingLiveSession(
+        let matched = await AgentModeRemoteSessionQueryService.matchingLiveSession(
             entryID: activeSessionID,
             tabID: tabID,
             liveByTabID: liveByTabID
-        ) === live)
-        XCTAssertNil(AgentModeRemoteSessionQueryService.matchingLiveSession(
+        )
+        XCTAssertTrue(matched === live)
+        let unmatched = await AgentModeRemoteSessionQueryService.matchingLiveSession(
             entryID: inactiveSessionID,
             tabID: tabID,
             liveByTabID: liveByTabID
-        ))
+        )
+        XCTAssertNil(unmatched)
     }
 
     func testTranscriptProjectionClassifiesNarrativeAndKeepsRawDetailsOptIn() throws {
@@ -2866,6 +2895,7 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertEqual(attached.resolvedToolCatalog, tools)
     }
 
+    @AgentSessionActor
     func testTabSessionTranscriptMutationRevisionTracksTranscriptChanges() {
         let session = AgentModeViewModel.TabSession(tabID: fixedUUID(945))
         let initial = session.remoteTranscriptMutationRevision
@@ -2954,7 +2984,7 @@ final class RemoteProducerParityTests: XCTestCase {
         )
     }
 
-    private func fixedUUID(_ suffix: Int) -> UUID {
+    private nonisolated func fixedUUID(_ suffix: Int) -> UUID {
         let value = String(format: "%012d", suffix)
         return UUID(uuidString: "00000000-0000-0000-0000-\(value)")!
     }

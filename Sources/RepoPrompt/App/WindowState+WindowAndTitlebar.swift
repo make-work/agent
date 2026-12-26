@@ -365,7 +365,7 @@ extension WindowState {
 
         Task {
             let activeTabID = await MainActor.run { agentModeViewModel.currentTabID }
-            if await MainActor.run(body: { agentModeViewModel.shouldSwallowNewSessionClick(for: activeTabID) }) {
+            if await agentModeViewModel.shouldSwallowNewSessionClickAsync(for: activeTabID) {
                 return
             }
             await agentModeViewModel.openNewAgentComposer()

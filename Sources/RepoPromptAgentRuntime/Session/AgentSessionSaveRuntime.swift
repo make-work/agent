@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Configured creation continues to use AgentTabSession's existing readiness authority.
@@ -15,9 +16,9 @@ package enum AgentSessionCreationSave {
 /// Owns the prepared payload and its durable acknowledgment. The caller supplies storage
 /// placement currency and current display metadata; no provider coordinator or UI object is
 /// needed to build, write, validate configuration, or acknowledge a configured first save.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionSaveRuntime {
-    package typealias CurrentNameProvider = @MainActor () -> String
+    package typealias CurrentNameProvider = @AgentSessionActor () -> String
 
     package struct PreparationFailure: LocalizedError, Sendable {
         package let message: String

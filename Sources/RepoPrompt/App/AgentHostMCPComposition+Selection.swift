@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -10,34 +11,83 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
-    func makeHostFileReadResources(_ lease: AgentHostWorkspaceResources.Lease) -> MCPFileReadResources {
-        .init(workspace: lease, settings: modelRouterSettingsStore, contentEffects: .init(
-            artifact: { [weak self] requested, translated, start, count, _, lookup, worktreeScope in
-                guard let self else { throw MCPFileToolAuthorityFailure.superseded }
-                return try await readHostSelectedGitArtifact(requested: requested, translated: translated, start: start, count: count, lookup: lookup, worktreeScope: worktreeScope)
-            },
-            selectRead: { [weak self] connection, snapshot, validateResources, lookup, reply, path, physical in
-                guard let self, let intent = AutoSliceSelection.readFileSelection(from: reply, fallbackPath: path) else { return nil }
-                let ranges: [LineRange]? = if case let .slice(entry) = intent { entry.ranges } else { nil }
-                return try await applyHostReadSelection(connection, snapshot: snapshot, validateResources: validateResources, lookup: lookup, files: [physical], slices: ranges.map { [physical: $0] } ?? [:])
-            }, selectSearch: { [weak self] connection, snapshot, validateResources, lookup, mode, lines, reply, paths in
-                guard let self, !paths.isEmpty else { return nil }
-                var slices: [String: [LineRange]] = [:]
-                if AutoSliceSelection.shouldSliceFileSearch(mode: mode, contextLines: lines) {
-                    let ranges = Dictionary(uniqueKeysWithValues: AutoSliceSelection.searchEntries(from: reply.contentMatchGroups).map { ($0.path, $0.ranges) })
-                    for path in paths {
-                        let projected = lookup.bindingProjection?.projectedLogicalDisplayPath(forPhysicalPath: path) ?? path
-                        if let lines = ranges[projected] { slices[path] = lines }
+    func makeHostFileReadResources(_ lease: AgentHostWorkspaceResources.Lease) async -> MCPFileReadResources {
+        let route = self.route
+        let settings = modelRouterSettingsStore
+        let hostObjectID = ObjectIdentifier(self)
+        let savedCarrierTab: ComposeTabState? = if let activation = workspaceActivation,
+                                                   let savedSessionID = activation.savedCarrierSessionID,
+                                                   let workspaceID = activation.key.owner.workspaceID,
+                                                   let session = scope.sessions.values.first(where: { $0.activeAgentSessionID == savedSessionID })
+        {
+            activation.executionTab(
+                in: lease.snapshot, workspaceID: workspaceID, tabID: session.tabID, sessionID: savedSessionID
+            )
+        } else {
+            nil
+        }
+        return await MainActor.run {
+            MCPFileReadResources(workspace: lease, settings: settings, contentEffects: .init(
+                artifact: { [weak self] requested, translated, start, count, _, lookup, worktreeScope in
+                    guard let self else { throw MCPFileToolAuthorityFailure.superseded }
+                    return try await readHostSelectedGitArtifact(requested: requested, translated: translated, start: start, count: count, lookup: lookup, worktreeScope: worktreeScope)
+                },
+                selectRead: { [weak self] connection, snapshot, validateResources, lookup, reply, path, physical in
+                    guard let self, let intent = AutoSliceSelection.readFileSelection(from: reply, fallbackPath: path) else { return nil }
+                    let ranges: [LineRange]? = if case let .slice(entry) = intent { entry.ranges } else { nil }
+                    return try await applyHostReadSelection(connection, snapshot: snapshot, validateResources: validateResources, lookup: lookup, files: [physical], slices: ranges.map { [physical: $0] } ?? [:])
+                }, selectSearch: { [weak self] connection, snapshot, validateResources, lookup, mode, lines, reply, paths in
+                    guard let self, !paths.isEmpty else { return nil }
+                    var slices: [String: [LineRange]] = [:]
+                    if AutoSliceSelection.shouldSliceFileSearch(mode: mode, contextLines: lines) {
+                        let ranges = Dictionary(uniqueKeysWithValues: AutoSliceSelection.searchEntries(from: reply.contentMatchGroups).map { ($0.path, $0.ranges) })
+                        for path in paths {
+                            let projected = lookup.bindingProjection?.projectedLogicalDisplayPath(forPhysicalPath: path) ?? path
+                            if let lines = ranges[projected] { slices[path] = lines }
+                        }
                     }
+                    return try await applyHostReadSelection(connection, snapshot: snapshot, validateResources: validateResources, lookup: lookup, files: paths, slices: slices)
                 }
-                return try await applyHostReadSelection(connection, snapshot: snapshot, validateResources: validateResources, lookup: lookup, files: paths, slices: slices)
-            }
-        ), hostExecutionTab: { [weak self] snapshot, connection in
-            guard let self else { return nil }
-            if let discovery = route.discoveryRun(connection) as? AppHostContextBuilderRun, discovery.host === self { return discovery.tab }
-            guard let command = hostFileCommand(connection) else { return nil }
-            return workspaceActivation?.executionTab(in: snapshot, command: command)
-        })
+            ), hostExecutionTab: { snapshot, connection in
+                if let runID = connection.runID,
+                   let discovery = route.contextBuilderRuns[runID] as? AppHostContextBuilderRun,
+                   discovery.hostObjectID == hostObjectID,
+                   discovery.admits(connection.connectionID),
+                   connection.writerAtBinding == discovery.originCommandIdentity
+                {
+                    return discovery.tab
+                }
+                guard snapshot.document.workspaceID == connection.context.workspaceID,
+                      snapshot.health != .removed,
+                      route.fileReadConnectionIsCurrent(connection),
+                      let sessionID = connection.lookupSource.activeAgentSessionID,
+                      connection.runID != nil
+                else { return nil }
+                if let savedCarrierTab {
+                    guard connection.savedCarrierSessionID == savedCarrierTab.activeAgentSessionID,
+                          connection.context.contextID == savedCarrierTab.id,
+                          sessionID == savedCarrierTab.activeAgentSessionID
+                    else { return nil }
+                    let hasContext = snapshot.contexts.contains {
+                        $0.metadata.identity.contextID == savedCarrierTab.id && $0.health != .removed
+                    }
+                    if hasContext { return savedCarrierTab }
+                    guard let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
+                          workspace.composeTabs.contains(where: { $0.id == savedCarrierTab.id })
+                          || workspace.stashedTabs.contains(where: { $0.tab.id == savedCarrierTab.id })
+                    else { return nil }
+                    return savedCarrierTab
+                }
+                guard connection.savedCarrierSessionID == nil else { return nil }
+                let tabID = connection.context.contextID
+                let matches = snapshot.contexts.filter { $0.metadata.identity.contextID == tabID && $0.health != .removed }
+                guard matches.count == 1, let carrier = matches.first,
+                      let tab = try? JSONDecoder().decode(ComposeTabState.self, from: carrier.metadata.documentBytes),
+                      tab.id == tabID, tab.activeAgentSessionID == sessionID
+                else { return nil }
+                return tab
+            })
+        }
     }
 
     func executeHostSelection(
@@ -79,7 +129,7 @@ extension AgentSessionRuntimeHost {
             op: op, mode: mode, strict: args["strict"]?.boolValue == true, to: physical, inputs: input,
             artifacts: artifacts, lookup: lookup, service: .init(store: store)
         ) { paths, _ in "No selection inputs resolved: " + paths.joined(separator: ", ") }
-        let validatesOrigin: @MainActor @Sendable () async -> Bool = {
+        let validatesOrigin: @AgentSessionActor @Sendable () async -> Bool = {
             if let fence = artifacts?.fence, await !fence.isCurrent(in: store, advertisements: advertisements) { return false }
             do { try await origin.requireCurrent()
                 return true
@@ -98,7 +148,8 @@ extension AgentSessionRuntimeHost {
             let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
             let source = try await origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: route.workspaceStorageDirectory)
             let gitContext = source.reviewGitContext.capturingCompleteDiffRoot(source.reviewGitContext.completeDiffRootPath.map(GitRepoRootAuthorization.canonicalPath))
-            rendered = try await origin.copyContext(workspace: workspace).render(
+            let copyContext = try await origin.copyContext(workspace: workspace)
+            rendered = try await copyContext.render(
                 selection: next,
                 prompt: tab.contextOverrides.useOverridePrompt ? tab.contextOverrides.overridePromptText : tab.promptText,
                 tabID: tab.id,
@@ -122,12 +173,14 @@ extension AgentSessionRuntimeHost {
     func commitToolSelection(
         _ selection: StoredSelection,
         origin: HostFileInvocation, in snapshot: DomainWorkspaceSnapshot,
-        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+        validatesOrigin: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async throws -> DomainWorkspaceSnapshot? {
         guard let activation = workspaceActivation else { throw MCPFileToolAuthorityFailure.superseded }
         if let discovery = origin.discovery {
-            guard await validatesOrigin(), discovery.accepts(origin.connection.connectionID), discovery.tab.selection == origin.tab.selection else { throw MCPFileToolAuthorityFailure.superseded }
-            discovery.tab.selection = selection
+            guard await validatesOrigin() else { throw MCPFileToolAuthorityFailure.superseded }
+            try await discovery.commitStagedSelection(
+                selection, replacing: origin.tab.selection, connectionID: origin.connection.connectionID
+            )
             return nil
         }
         return try await activation.commitHostSelection(selection, replacing: origin.tab.selection, in: snapshot, command: origin.command, connectionID: origin.connection.connectionID, validatesOrigin: validatesOrigin)
@@ -157,7 +210,7 @@ extension AgentSessionRuntimeHost {
         }
         let purpose = await ServerNetworkManager.shared.runPurpose(for: connection.connectionID)
         guard AutoSliceSelection.shouldApply(purpose: purpose, hasVirtualContext: true) else { return nil }
-        let validatesOrigin: @MainActor @Sendable () async -> Bool = {
+        let validatesOrigin: @AgentSessionActor @Sendable () async -> Bool = {
             guard await self.hostSelectionOriginIsCurrent(invocation, connection: connection, command: original) else { return false }
             do { try await validateResources() }
             catch { return false }

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,7 +8,7 @@ import RepoPromptMCPServer
 /// Resolves whether a physical-window MCP request targets the window's local scope,
 /// a detached-retained canonical `.independent` host (e.g. after `A -> B` switch or
 /// window close), or another open window's live presenter (which remains strictly isolated).
-@MainActor
+@AgentSessionActor
 enum AgentMCPCanonicalSessionResolver {
     enum LiveTarget {
         case local(AgentSessionRuntimeStore.Writer)
@@ -19,11 +20,11 @@ enum AgentMCPCanonicalSessionResolver {
 
     static func resolveLiveTarget(
         sessionID: UUID,
-        agentModeVM: AgentModeViewModel
+        localScope: AgentSessionRuntimeStore.Scope
     ) -> LiveTarget {
         switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
         case let .unique(writer):
-            if writer.scope === agentModeVM.runtimeSessionStore {
+            if writer.scope === localScope {
                 return .local(writer)
             }
             if isDetachedCanonicalHost(writer), let host = writer.scope.executableHost {
@@ -35,6 +36,14 @@ enum AgentMCPCanonicalSessionResolver {
         case let .unavailable(reason):
             return .unavailable(reason)
         }
+    }
+
+    static func resolveLiveTargetAsync(
+        sessionID: UUID,
+        agentModeVM: AgentModeViewModel
+    ) async -> LiveTarget {
+        let localScope = await W25AppHostMainActorBridge.agentModeRuntimeScope(of: agentModeVM)
+        return resolveLiveTarget(sessionID: sessionID, localScope: localScope)
     }
 
     static func isDetachedCanonicalHost(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
@@ -51,9 +60,20 @@ enum AgentMCPCanonicalSessionResolver {
 
     static func detachedCanonicalWriter(
         sessionID: UUID,
-        agentModeVM: AgentModeViewModel
+        localScope: AgentSessionRuntimeStore.Scope
     ) -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
         guard case let .detachedCanonical(writer, host) = resolveLiveTarget(
+            sessionID: sessionID,
+            localScope: localScope
+        ) else { return nil }
+        return (writer, host)
+    }
+
+    static func detachedCanonicalWriterAsync(
+        sessionID: UUID,
+        agentModeVM: AgentModeViewModel
+    ) async -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
+        guard case let .detachedCanonical(writer, host) = await resolveLiveTargetAsync(
             sessionID: sessionID,
             agentModeVM: agentModeVM
         ) else { return nil }
@@ -64,13 +84,130 @@ enum AgentMCPCanonicalSessionResolver {
     /// Peer-window presenters and conflicting writers never cross-route into another window's scope.
     static func readMCPRuntime(
         sessionID: UUID,
-        agentModeVM: AgentModeViewModel
+        localScope: AgentSessionRuntimeStore.Scope
     ) -> AgentSessionMCPRuntime {
-        switch resolveLiveTarget(sessionID: sessionID, agentModeVM: agentModeVM) {
+        switch resolveLiveTarget(sessionID: sessionID, localScope: localScope) {
         case let .local(writer), let .detachedCanonical(writer, _):
             writer.scope.mcp
         case .otherWindowPresented, .conflicting, .unavailable:
-            agentModeVM.mcpRuntime
+            localScope.mcp
+        }
+    }
+
+    static func readMCPRuntimeAsync(
+        sessionID: UUID,
+        agentModeVM: AgentModeViewModel
+    ) async -> AgentSessionMCPRuntime {
+        let (localScope, fallback) = await W25AppHostMainActorBridge.agentModeReadRuntime(of: agentModeVM)
+        switch resolveLiveTarget(sessionID: sessionID, localScope: localScope) {
+        case let .local(writer), let .detachedCanonical(writer, _):
+            return writer.scope.mcp
+        case .otherWindowPresented, .conflicting, .unavailable:
+            return fallback
+        }
+    }
+
+    static func residentStatusSnapshot(
+        _ session: AgentTabSession,
+        observation: AgentSessionObservationRuntime,
+        sessionID: UUID,
+        title: String
+    ) -> AgentRunMCPSnapshot {
+        if !session.runState.isActive {
+            observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        }
+        let pendingInteraction = residentPendingInteractionKind(for: session)
+        let state = residentLinkStatus(for: session, pendingInteraction: pendingInteraction)
+        let status: AgentRunMCPSnapshot.Status = if state == .awaitingUser {
+            .waitingForInput
+        } else if state == .running {
+            .running
+        } else {
+            switch session.runState == .idle ? session.transcript.turns.last?.terminalState : session.runState {
+            case .failed: .failed
+            case .cancelled: .cancelled
+            default: .completed
+            }
+        }
+        return AgentRunMCPSnapshot(
+            sessionID: sessionID, runID: session.runID, tabID: session.tabID,
+            sessionName: title,
+            agentRaw: session.selectedAgent.rawValue, agentDisplayName: session.selectedAgent.displayName,
+            modelRaw: session.selectedModelRaw, reasoningEffortRaw: session.selectedReasoningEffortRaw,
+            modelParameterSelections: AgentSessionMCPRuntime.snapshotModelParameterSelections(for: session),
+            status: status, statusText: session.runningStatusText,
+            latestAssistantPreview: nil, interaction: nil,
+            hookGate: session.codexHookGateAudit.map { AgentRunMCPSnapshot.HookGate(audit: $0) },
+            transcriptItemCount: max(session.transcriptProjectionCounts.canonicalVisibleRowCount, session.items.count),
+            updatedAt: Date(), parentSessionID: nil,
+            failureReason: session.lastTerminalCommitRevision.flatMap {
+                $0.expectedRunID == session.runID && $0.terminalState.mcpTerminalSnapshotStatus == status ? $0.failureReason : nil
+            },
+            worktreeBindings: [],
+            appActiveWorktreeMerges: session.worktreeMergeOperations.activeWorktreeMergeSummaries,
+            worktreeBindingState: .unknown
+        )
+    }
+
+    static func residentOverseerValue(
+        session: AgentTabSession,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        counts: (idle: Int, running: Int, awaitingUser: Int, unavailable: Int),
+        pendingAttentionCount: Int? = nil
+    ) -> Value {
+        let pendingAttention: Int = if let pendingAttentionCount {
+            pendingAttentionCount
+        } else if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
+        ),
+            let snapshot = writer.scope.linkExecution?.agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID],
+            snapshot.observerEndpoint == endpoint
+        {
+            snapshot.attentionRequests.count
+        } else {
+            0
+        }
+        let pendingInteraction = residentPendingInteractionKind(for: session)
+        let status = residentLinkStatus(for: session, pendingInteraction: pendingInteraction)
+        return .object([
+            "status": .string(status.rawValue),
+            "context": AgentSessionLinkResponseRenderer.contextLoadValue(session.observationContextLoad),
+            "lane_count": .int(counts.idle + counts.running + counts.awaitingUser + counts.unavailable),
+            "lane_states": .object([
+                "idle": .int(counts.idle), "running": .int(counts.running),
+                "awaiting_user": .int(counts.awaitingUser), "unavailable": .int(counts.unavailable)
+            ]),
+            "pending_attention": .int(pendingAttention)
+        ])
+    }
+
+    private static func residentPendingInteractionKind(
+        for session: AgentTabSession
+    ) -> DomainAgentSessionLinkPendingInteractionKind? {
+        if session.pendingApproval != nil { return .approval }
+        if session.pendingPermissionsRequest != nil { return .permission }
+        if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil {
+            return .review
+        }
+        if session.pendingAskUser != nil { return .question }
+        if session.pendingUserInputRequest != nil || session.pendingMCPElicitationRequest != nil {
+            return .input
+        }
+        return nil
+    }
+
+    private static func residentLinkStatus(
+        for session: AgentTabSession,
+        pendingInteraction: DomainAgentSessionLinkPendingInteractionKind?
+    ) -> DomainAgentSessionLinkStatus {
+        if pendingInteraction != nil || session.waitingPrompt != nil { return .awaitingUser }
+        switch session.runState {
+        case .running:
+            return .running
+        case .waitingForUser, .waitingForQuestion, .waitingForApproval:
+            return .awaitingUser
+        case .idle, .completed, .cancelled, .failed:
+            return .idle
         }
     }
 
@@ -91,6 +228,141 @@ enum AgentMCPCanonicalSessionResolver {
         return title.isEmpty ? fallback : title
     }
 
+    static func isExactProviderSwitchOwner(
+        _ session: AgentTabSession,
+        allowDebugCensusFallback: Bool
+    ) -> Bool {
+        guard let id = session.activeAgentSessionID else { return false }
+        if let binding = session.persistentSessionBindingIdentity,
+           case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+               sessionID: id,
+               expectedWorkspaceID: binding.workspaceID
+           ),
+           let host = writer.scope.executableHost,
+           let activation = host.workspaceActivation
+        {
+            return writer.session === session && writer.isCurrent
+                && activation.owns(scope: writer.scope, route: host.route)
+        }
+        #if DEBUG
+            guard allowDebugCensusFallback else { return false }
+            let census = AgentSessionCarrierResolver.capture(
+                windows: SessionAdminWindows.liveWindows(nil),
+                sessionIDs: [id],
+                includeRuntimeOwners: true
+            )
+            return census.isCurrent() && !census.ambiguousSessionIDs.contains(id)
+                && !census.placementConflictSessionIDs.contains(id)
+                && census.uniqueRuntimeOwners[id]?.session === session
+        #else
+            return false
+        #endif
+    }
+
+    static func submitPresentedWindowTurn(
+        window: WindowState,
+        identity: AgentSessionRuntimeStore.WriterIdentity,
+        tabID: UUID,
+        text: String,
+        peerInput: (any AgentPeerComposerInput)?
+    ) async -> AgentModeViewModel.UserTurnSubmissionResult {
+        let windows = await W25AppHostMainActorBridge.liveWindows()
+        let evidence = AgentSessionCarrierResolver.capture(
+            windows: windows,
+            sessionIDs: [identity.sessionID],
+            includeRuntimeOwners: true
+        )
+        guard evidence.agrees(sessionID: identity.sessionID, workspaceID: identity.workspaceID),
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: identity.sessionID),
+              let owner = evidence.presenter(
+                  sessionID: identity.sessionID,
+                  workspaceID: identity.workspaceID,
+                  tabID: tabID
+              ),
+              owner.location.window === window,
+              owner.writer.identity == identity
+        else {
+            return .blocked(message: "Session ownership changed. Reopen the chat before sending.")
+        }
+        guard peerInput?.isCurrent(for: owner.session) != false else {
+            return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
+        }
+        return await owner.submitHumanTurn(text, draftOrigin: .peerWindow, peerInput: peerInput)
+    }
+
+    static func cancelPresentedWindowRun(
+        window: WindowState,
+        identity: AgentSessionRuntimeStore.WriterIdentity,
+        tabID: UUID,
+        target: AgentRunCancelTarget
+    ) async -> Bool {
+        let windows = await W25AppHostMainActorBridge.liveWindows()
+        let evidence = AgentSessionCarrierResolver.capture(
+            windows: windows,
+            sessionIDs: [identity.sessionID],
+            includeRuntimeOwners: true
+        )
+        guard evidence.agrees(sessionID: identity.sessionID, workspaceID: identity.workspaceID),
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: identity.sessionID),
+              let owner = evidence.presenter(
+                  sessionID: identity.sessionID,
+                  workspaceID: identity.workspaceID,
+                  tabID: tabID
+              ),
+              owner.location.window === window,
+              owner.writer.identity == identity
+        else { return false }
+        return await owner.cancelHumanRun(target: target)
+    }
+
+    static func submitRetainedHeadlessTurn(
+        identity: AgentSessionRuntimeStore.WriterIdentity,
+        tabID: UUID,
+        text: String,
+        peerInput: (any AgentPeerComposerInput)?
+    ) async -> AgentModeViewModel.UserTurnSubmissionResult {
+        guard !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: identity.sessionID),
+              case let .unique(current) = AgentSessionRuntimeStore.shared.resolveWriter(
+                  sessionID: identity.sessionID,
+                  expectedWorkspaceID: identity.workspaceID
+              ),
+              current.identity == identity,
+              current.binding.tabID == tabID,
+              current.hasDetachedCanonicalHost,
+              let currentHost = current.currentCanonicalHost,
+              currentHost.workspaceActivation?.retainedCarrierSessionID == identity.sessionID
+        else {
+            return .blocked(message: "Session ownership changed. Reopen the chat before sending.")
+        }
+        switch await AgentHeadlessHumanTurnRunner.submit(
+            text: text, writer: current, host: currentHost, peerInput: peerInput
+        ) {
+        case .submitted:
+            return .submitted
+        case let .blocked(message):
+            return .blocked(message: message)
+        }
+    }
+
+    static func cancelRetainedHeadlessRun(
+        identity: AgentSessionRuntimeStore.WriterIdentity,
+        tabID: UUID,
+        target: AgentRunCancelTarget
+    ) async -> Bool {
+        guard !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: identity.sessionID),
+              case let .unique(current) = AgentSessionRuntimeStore.shared.resolveWriter(
+                  sessionID: identity.sessionID,
+                  expectedWorkspaceID: identity.workspaceID
+              ),
+              current.identity == identity,
+              current.binding.tabID == tabID,
+              current.hasDetachedCanonicalHost,
+              let currentHost = current.currentCanonicalHost,
+              currentHost.workspaceActivation?.retainedCarrierSessionID == identity.sessionID
+        else { return false }
+        return await AgentHeadlessHumanTurnRunner.cancelRun(target: target, writer: current, host: currentHost)
+    }
+
     static func submitDetachedActiveInput(
         writer: AgentSessionRuntimeStore.Writer,
         host: AgentSessionRuntimeHost,
@@ -98,8 +370,8 @@ enum AgentMCPCanonicalSessionResolver {
         text: String,
         workflow: AgentWorkflowDefinition?,
         expectedInstructionID: UUID? = nil,
-        isTargetCurrent: @escaping @MainActor () -> Bool,
-        revalidateTarget: @escaping @MainActor () async throws -> Void
+        isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
+        revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
         try await revalidateTarget()
         let scope = writer.scope
@@ -198,8 +470,8 @@ enum AgentMCPCanonicalSessionResolver {
         attachments: [AgentFileAttachment] = [],
         resident: Bool,
         ownsPendingStart: Bool,
-        isTargetCurrent: @escaping @MainActor () -> Bool,
-        revalidateTarget: @escaping @MainActor () async throws -> Void
+        isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
+        revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
         let scope = writer.scope
         let session = writer.session
@@ -298,6 +570,7 @@ enum AgentMCPCanonicalSessionResolver {
     }
 }
 
+@AgentSessionActor
 extension AgentRunMCPToolService {
     func detachedResidentPoll(
         writer: AgentSessionRuntimeStore.Writer,
@@ -324,10 +597,10 @@ extension AgentRunMCPToolService {
             agentModeVM: agentModeVM,
             metadata: metadata
         )
-        guard !WindowStatesManager.shared.isTerminating,
+        guard !MCPRoutingInventory.shared.snapshot.isTerminating,
               AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
               writer.scope.executableHost === host,
-              AgentModeViewModel.isMCPResidentAppOwned(session),
+              AgentSessionMCPRuntime.isMCPResidentAppOwned(session),
               executor.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
         else {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
@@ -337,13 +610,13 @@ extension AgentRunMCPToolService {
             hasOutboundLinks: hasLinks,
             props: writer.scope.presentation.monitorProps(for: endpoint)
         )
-        let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
+        let snapshot = AgentMCPCanonicalSessionResolver.residentStatusSnapshot(
             session,
             observation: writer.scope.observation,
             sessionID: sessionID,
             title: AgentMCPCanonicalSessionResolver.displayName(for: writer)
         )
-        return (snapshot, AgentModeViewModel.mcpResidentOverseerValue(session: session, endpoint: endpoint, counts: counts))
+        return (snapshot, AgentMCPCanonicalSessionResolver.residentOverseerValue(session: session, endpoint: endpoint, counts: counts))
     }
 
     func executeDetachedRespond(
@@ -360,12 +633,12 @@ extension AgentRunMCPToolService {
         guard let interactions = writer.scope.installedInteractions else {
             throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
         }
-        let isCurrent: @MainActor () -> Bool = {
-            !WindowStatesManager.shared.isTerminating
+        let isCurrent: @AgentSessionActor () -> Bool = {
+            !MCPRoutingInventory.shared.snapshot.isTerminating
                 && command.isCurrent
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
-        let revalidate: @MainActor () async throws -> Void = {
+        let revalidate: @AgentSessionActor () async throws -> Void = {
             guard isCurrent() else {
                 throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
             }
@@ -412,17 +685,17 @@ extension AgentRunMCPToolService {
             on: host.effectiveWorkflowRouteToolSupport,
             sessionPolicy: session.workflowSessionPolicy
         )
-        let isCurrent: @MainActor () -> Bool = {
-            !WindowStatesManager.shared.isTerminating
+        let isCurrent: @AgentSessionActor () -> Bool = {
+            !MCPRoutingInventory.shared.snapshot.isTerminating
                 && command.isCurrent
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
-        let revalidate: @MainActor () async throws -> Void = {
+        let revalidate: @AgentSessionActor () async throws -> Void = {
             guard isCurrent() else {
                 throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
             }
         }
-        if AgentModeViewModel.isMCPResidentAppOwned(session) {
+        if AgentSessionMCPRuntime.isMCPResidentAppOwned(session) {
             let shouldWait = parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
             let frame = AgentMCPResidentTaskEnvelope.frame(text)
@@ -452,7 +725,7 @@ extension AgentRunMCPToolService {
             guard isCurrent() else {
                 throw MCPError.invalidParams(AgentModeViewModel.mcpResidentUnconfirmedError)
             }
-            let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
+            let snapshot = AgentMCPCanonicalSessionResolver.residentStatusSnapshot(
                 session,
                 observation: writer.scope.observation,
                 sessionID: sessionID,
@@ -490,7 +763,8 @@ extension AgentRunMCPToolService {
                     guard isCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
                 }
             )
-            WindowStatesManager.shared.retainChildControl(command, host: host)
+            let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+            coordinator.retainChildControl(command, host: host)
             installed = context
         }
 

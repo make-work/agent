@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -35,13 +36,13 @@ package enum AgentSessionSaveCoreResult {
 /// Owns the save transaction and scheduling independently of optional presentation.
 /// Composition supplies existing carrier/catalog admission, never a callback that saves via a VM.
 /// The prepared-host cutover replaces its UI catalog adapter with the domain catalog adapter.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionPersistenceRuntime {
     package typealias TabSession = AgentTabSession
     package typealias SessionSaveCommitToken = AgentSessionSaveCommitToken
     package typealias RequiredSavePhase = AgentSessionRequiredSavePhase
     package typealias Saver = AgentSessionPayloadWriter.Saver
-    package typealias Debounce = @MainActor () async throws -> Void
+    package typealias Debounce = @AgentSessionActor () async throws -> Void
 
     /// Existing owner saves resolve their writer normally. A command's required write can only
     /// narrow that authority to the claim captured before any queue or preparation suspension.
@@ -59,7 +60,7 @@ package final class AgentSessionPersistenceRuntime {
         }
     }
 
-    package struct Admission {
+    package struct Admission: Sendable {
         package let sessionID: UUID
         package let creation: AgentSessionCreationHandle?
 
@@ -83,15 +84,15 @@ package final class AgentSessionPersistenceRuntime {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     package struct Composition {
-        package typealias WorkspaceLookup = @MainActor () -> (any AgentSessionWorkspaceTarget)?
-        package typealias WorkspaceByIDLookup = @MainActor (UUID) -> (any AgentSessionWorkspaceTarget)?
-        package typealias DisplayNameLookup = @MainActor (UUID) -> String
-        package typealias Flag = @MainActor () -> Bool
-        package typealias SaveAdmissionCheck = @MainActor (AgentTabSession) -> String?
-        package typealias CreationCurrencyCheck = @MainActor (AgentSessionCreationHandle) -> Bool
-        package typealias BindingAdmitter = @MainActor (AgentTabSession) -> Admission?
+        package typealias WorkspaceLookup = @AgentSessionActor () -> (any AgentSessionWorkspaceTarget)?
+        package typealias WorkspaceByIDLookup = @AgentSessionActor (UUID) -> (any AgentSessionWorkspaceTarget)?
+        package typealias DisplayNameLookup = @AgentSessionActor (UUID) -> String
+        package typealias Flag = @AgentSessionActor () -> Bool
+        package typealias SaveAdmissionCheck = @AgentSessionActor (AgentTabSession) -> String?
+        package typealias CreationCurrencyCheck = @AgentSessionActor (AgentSessionCreationHandle) -> Bool
+        package typealias BindingAdmitter = @AgentSessionActor (AgentTabSession) async -> Admission?
         package typealias CanonicalDisplayNameLookup = @Sendable (any AgentSessionWorkspaceTarget, UUID) -> String?
 
         package let workspace: WorkspaceLookup
@@ -188,10 +189,10 @@ package final class AgentSessionPersistenceRuntime {
     }
 
     package struct Presentation {
-        package typealias TabIDLookup = @MainActor () -> UUID?
-        package typealias SessionPredicate = @MainActor (AgentTabSession) -> Bool
-        package typealias SessionAction = @MainActor (AgentTabSession) -> Void
-        package typealias CommitHandler = @MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+        package typealias TabIDLookup = @AgentSessionActor () -> UUID?
+        package typealias SessionPredicate = @AgentSessionActor (AgentTabSession) -> Bool
+        package typealias SessionAction = @AgentSessionActor (AgentTabSession) -> Void
+        package typealias CommitHandler = @AgentSessionActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
 
         package let currentTabID: TabIDLookup
         package let isActivelyPresenting: SessionPredicate
@@ -219,7 +220,7 @@ package final class AgentSessionPersistenceRuntime {
     package var composition: Composition?
     package var presentation: Presentation?
     package var observeRetainedVisibleDrainStorage: Any?
-    package var retainDetachedFinalSaveFailure: (@MainActor (_ message: String, _ writer: AgentSessionRuntimeStore.Writer) -> Void)?
+    package var retainDetachedFinalSaveFailure: (@AgentSessionActor (_ message: String, _ writer: AgentSessionRuntimeStore.Writer) -> Void)?
     private struct DetachedFinalSaveFailure {
         package let writer: AgentSessionRuntimeStore.WriterIdentity
         package let terminal: AgentRunTerminalCommitRevision
@@ -248,7 +249,7 @@ package final class AgentSessionPersistenceRuntime {
     }
 
     #if DEBUG
-        package var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)?
+        package var test_afterConfiguredCreationAcknowledgement: (@AgentSessionActor (AgentSessionCreationHandle) async -> Void)?
     #endif
 
     package var debounce: Debounce = { try await Task.sleep(nanoseconds: 1_000_000_000) }
@@ -477,7 +478,7 @@ package final class AgentSessionPersistenceRuntime {
     @discardableResult
     package func saveSession(
         for tabID: UUID, writer expectation: WriterExpectation = .currentOwner,
-        operationIsCurrent: (() -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
+        operationIsCurrent: (@AgentSessionActor () async -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
     ) async -> AgentSessionSaveResult {
         switch await saveSessionCore(for: tabID, writer: expectation, operationIsCurrent: operationIsCurrent, observingPhase: observingPhase) {
         case .durablySaved:
@@ -496,7 +497,7 @@ package final class AgentSessionPersistenceRuntime {
     package func saveSessionCore(
         for tabID: UUID, creationSave: SessionCreationSave? = nil,
         writer expectation: WriterExpectation = .currentOwner, kind: AgentSessionSaveKind = .required,
-        operationIsCurrent: (() -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
+        operationIsCurrent: (@AgentSessionActor () async -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
     ) async -> AgentSessionSaveCoreResult {
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
@@ -514,10 +515,8 @@ package final class AgentSessionPersistenceRuntime {
             return .notRequired
         }
         var effectiveCreationSave = creationSave
-        /// The canonical read can suspend. Reuse the save owner's admission rules at each
-        /// storage boundary; these are not fresh command admission or cleanup authority.
-        func admissionFailure() -> AgentSessionSaveCoreResult? {
-            guard operationIsCurrent?() != false, permits(expectation, tabID: tabID) else {
+        func synchronousAdmissionFailure() -> AgentSessionSaveCoreResult? {
+            guard sessions[tabID] === session, permits(expectation, tabID: tabID) else {
                 return .deferred("The originating writer changed before persistence.")
             }
             guard composition?.isSuppressed() == false || composition?.bypassesSuppression() == true else {
@@ -544,7 +543,25 @@ package final class AgentSessionPersistenceRuntime {
             }
             return nil
         }
-        if let failure = admissionFailure() { return failure }
+        func operationStillCurrent() async -> Bool {
+            if let operationIsCurrent {
+                return await operationIsCurrent()
+            }
+            return true
+        }
+        /// The canonical read can suspend. Reuse the save owner's admission rules at each
+        /// storage boundary; these are not fresh command admission or cleanup authority.
+        func admissionFailure() async -> AgentSessionSaveCoreResult? {
+            if let failure = synchronousAdmissionFailure() { return failure }
+            if let operationIsCurrent {
+                guard await operationIsCurrent() else {
+                    return .deferred("The originating writer changed before persistence.")
+                }
+                if let failure = synchronousAdmissionFailure() { return failure }
+            }
+            return nil
+        }
+        if let failure = await admissionFailure() { return failure }
         guard session.isDirty || session.activeAgentSessionID == nil else {
             #if DEBUG
                 perfRecorder.event("save.session.skipped", tabID: tabID, fields: ["reason": "clean"])
@@ -555,11 +572,24 @@ package final class AgentSessionPersistenceRuntime {
         if session.activeAgentSessionID == nil, !hasConversationContent {
             return .notRequired
         }
-        guard let admission = composition?.admitBinding(session) else {
+        let originalToken = session.currentRestorationBindingToken
+        guard let admission = await composition?.admitBinding(session) else {
             return .failed(.init(operation: .save, tabID: tabID, message: "A required session binding could not be established."))
         }
         let sessionID = admission.sessionID
         if let creation = admission.creation { effectiveCreationSave = .configured(creation) }
+        defer {
+            // Only a handle minted by this save can be left preparing by an early return.
+            // The payload writer moves it to ready before writing, making this a no-op then.
+            if let creation = admission.creation {
+                session.failCreationPreparation(creation, message: "Initial session persistence was interrupted before configuration.")
+            }
+        }
+        guard session.activeAgentSessionID == sessionID,
+              originalToken == nil || session.currentRestorationBindingToken == originalToken else {
+            return .deferred("The originating writer changed before persistence.")
+        }
+        if let failure = synchronousAdmissionFailure() { return failure }
         session.saveRequestGeneration &+= 1
         let saveQueue = queue
         guard saveQueue.begin(sessionID: sessionID) else {
@@ -582,8 +612,7 @@ package final class AgentSessionPersistenceRuntime {
                 }
             }
         }
-        // Queue admission and its completion owner precede the first suspension, including
-        // required/configured saves which temporarily preserve the owner's debounce task.
+        // Reserve the admitted session's queue before reading its workspace or preparing content.
         guard let membership = scope?.membership(of: session) else {
             return .deferred("The originating writer changed before persistence.")
         }
@@ -602,7 +631,10 @@ package final class AgentSessionPersistenceRuntime {
         guard membership.isCurrent else {
             return .deferred("The originating writer changed before persistence.")
         }
-        if let failure = admissionFailure() { return failure }
+        if let failure = await admissionFailure() { return failure }
+        guard membership.isCurrent else {
+            return .deferred("The originating writer changed before persistence.")
+        }
         guard var workspace = initialWorkspace else {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
@@ -640,7 +672,8 @@ package final class AgentSessionPersistenceRuntime {
             sessionName: String,
             renameGeneration: UInt64
         ) async -> (any AgentSessionWorkspaceTarget)? {
-            guard !Task.isCancelled, membership.isCurrent, admissionFailure() == nil,
+            guard !Task.isCancelled, membership.isCurrent, await admissionFailure() == nil,
+                  !Task.isCancelled, membership.isCurrent,
                   writer.isCurrent, session.isDirty,
                   renameGenerations[sessionID] ?? 0 == renameGeneration,
                   token.matchesIdentity(session, creationHandle: nil),
@@ -659,7 +692,8 @@ package final class AgentSessionPersistenceRuntime {
                       displayName(in: currentWorkspace) == sessionName
                 else { return nil }
             }
-            guard !Task.isCancelled, membership.isCurrent, admissionFailure() == nil,
+            guard !Task.isCancelled, membership.isCurrent, await admissionFailure() == nil,
+                  !Task.isCancelled, membership.isCurrent,
                   writer.isCurrent, session.isDirty,
                   renameGenerations[sessionID] ?? 0 == renameGeneration,
                   token.matchesIdentity(session, creationHandle: nil)
@@ -737,7 +771,7 @@ package final class AgentSessionPersistenceRuntime {
             guard let saveToken = makeSaveCommitToken(for: session, workspace: targetWorkspace, allowsNewerContent: allowsNewerContent),
                   isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
             else {
-                if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
+                if await operationStillCurrent(), permits(expectation, tabID: tabID) {
                     requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                 }
                 return .deferred("The session or its storage location changed before persistence could commit.")
@@ -777,7 +811,7 @@ package final class AgentSessionPersistenceRuntime {
                     token: saveToken,
                     storageIsCurrent: { [self] in
                         guard let current = await composition?.readWorkspace(withID: targetWorkspace.id),
-                              current.id == targetWorkspace.id, admissionFailure() == nil,
+                              current.id == targetWorkspace.id, await admissionFailure() == nil,
                               isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
                         else { return false }
                         guard WorkspaceSessionSidecarMigration.workspaceDirectory(
@@ -809,7 +843,7 @@ package final class AgentSessionPersistenceRuntime {
                     }
                     // A stale exact operation cannot dirty or request a retry through its successor.
                     // Independently queued owner saves still drain through the existing queue defer.
-                    if requestFreshSave, operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
+                    if requestFreshSave, await operationStillCurrent(), permits(expectation, tabID: tabID) {
                         requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                     }
                     return .deferred(message)
@@ -838,7 +872,7 @@ package final class AgentSessionPersistenceRuntime {
                 #endif
                 let durableBindingToken = receipt.binding
                 guard permits(expectation, tabID: tabID), session.currentRestorationBindingToken == durableBindingToken else {
-                    if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
+                    if await operationStillCurrent(), permits(expectation, tabID: tabID) {
                         requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                     }
                     return .deferred("The session binding changed after persistence committed.")
@@ -951,11 +985,16 @@ package final class AgentSessionPersistenceRuntime {
         for tabID: UUID,
         workspaceID: UUID,
         writer requestedExpectation: WriterExpectation = .currentOwner,
-        admissionIsCurrent: (() -> Bool)? = nil, operationIsCurrent: (() -> Bool)? = nil,
+        admissionIsCurrent: (() -> Bool)? = nil, operationIsCurrent: (@AgentSessionActor () async -> Bool)? = nil,
         observingSavePhase: ((RequiredSavePhase) -> Void)? = nil
     ) async -> Result<Void, AgentSessionPersistenceFailure> {
-        guard admissionIsCurrent?() != false, operationIsCurrent?() != false else {
+        guard admissionIsCurrent?() != false else {
             return .failure(.init(operation: .save, tabID: tabID, message: "The target binding changed before required persistence."))
+        }
+        if let operationIsCurrent {
+            guard await operationIsCurrent(), admissionIsCurrent?() != false else {
+                return .failure(.init(operation: .save, tabID: tabID, message: "The target binding changed before required persistence."))
+            }
         }
         let entrySession = sessions[tabID]
         let entryExpectation = requiredSaveExpectation(requestedExpectation, tabID: tabID, workspaceID: workspaceID)
@@ -1027,7 +1066,7 @@ package final class AgentSessionPersistenceRuntime {
     /// ordinary save, never invent a retry on behalf of a stale exact operation.
     private func withPreservedOwnerDebounce<Value>(
         for session: TabSession, writer: AgentSessionRuntimeStore.Writer,
-        operation: @MainActor () async -> Value
+        operation: @AgentSessionActor () async -> Value
     ) async -> Value {
         let binding = session.persistentSessionBindingIdentity
         let hadPendingDebounce = session.saveDebounceRequestID != nil
@@ -1111,7 +1150,7 @@ package final class AgentSessionPersistenceRuntime {
 
     private func finishRequiredSave(
         for tabID: UUID, session capturedSession: TabSession, writer expectation: WriterExpectation,
-        operationIsCurrent: (() -> Bool)?, observingSavePhase: ((RequiredSavePhase) -> Void)?
+        operationIsCurrent: (@AgentSessionActor () async -> Bool)?, observingSavePhase: ((RequiredSavePhase) -> Void)?
     ) async -> Result<Void, AgentSessionPersistenceFailure> {
         let result = await saveSession(for: tabID, writer: expectation, operationIsCurrent: operationIsCurrent, observingPhase: observingSavePhase)
         guard permits(expectation, tabID: tabID) else {

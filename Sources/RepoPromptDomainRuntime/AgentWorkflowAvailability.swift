@@ -26,7 +26,7 @@ package enum AgentWorkflowAvailability: Equatable {
     }
 
     // swiftformat:disable:next redundantSendable
-    package struct SessionPolicy: Sendable {
+    package struct SessionPolicy: Equatable, Sendable {
         package var role: MCPClientTaskRole
         package var isParented: Bool
         package var allowsAgentExternalControlTools: Bool

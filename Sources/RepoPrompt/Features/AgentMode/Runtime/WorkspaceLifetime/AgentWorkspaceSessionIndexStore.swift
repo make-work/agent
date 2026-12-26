@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
@@ -294,13 +295,18 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         case replaced
     }
 
-    weak var delegate: AgentWorkspaceSessionIndexStoreDelegate?
+    weak var delegate: AgentWorkspaceSessionIndexStoreDelegate? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
     var onSessionIndexMembershipChange: (@MainActor (SessionIndexMembershipChange) -> Void)?
 
     private var suppressDelegateNotifications = false
     private var suppressMembershipNotification = false
     private var isApplyingSessionIndexDelta = false
     private var sessionIDsByTabID: [UUID: Set<UUID>] = [:]
+    private var sessionEntriesByTabID: [UUID: [AgentSessionIndexEntry]] = [:]
     #if DEBUG
         var test_metadataRowsVisited = 0
     #endif
@@ -309,15 +315,19 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     @Published private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
+            DelegationDisplayNames.recordSessionTitles(sessionIndex)
             if !isApplyingSessionIndexDelta {
                 sessionIDsByTabID.removeAll(keepingCapacity: true)
+                sessionEntriesByTabID.removeAll(keepingCapacity: true)
                 for entry in sessionIndex.values {
                     sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
+                    sessionEntriesByTabID[entry.tabID, default: []].append(entry)
                 }
                 if !suppressMembershipNotification {
                     onSessionIndexMembershipChange?(.replaced)
                 }
             }
+            syncOffMainSnapshot()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
@@ -332,6 +342,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     @Published private(set) var sessionListCacheReady: Bool = false {
         didSet {
+            syncOffMainSnapshot()
             guard sessionListCacheReady != oldValue else { return }
             if !suppressMembershipNotification {
                 onSessionIndexMembershipChange?(.replaced)
@@ -343,11 +354,103 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     // MARK: - Owner / epoch state
 
+    struct W25SessionIndexSnapshot: Sendable {
+        var latestOwner: SessionIndexOwner?
+        var owner: SessionIndexOwner?
+        var readyOwner: SessionIndexOwner?
+        var sessionListCacheReady: Bool = false
+        var ownerValidatedSessionListCacheReady: Bool = false
+        var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] = [:]
+        let entriesByTabID: [UUID: [AgentSessionIndexEntry]]
+        var isOwnerCurrent: Bool = false
+
+        nonisolated init(
+            latestOwner: SessionIndexOwner? = nil,
+            owner: SessionIndexOwner? = nil,
+            readyOwner: SessionIndexOwner? = nil,
+            sessionListCacheReady: Bool = false,
+            ownerValidatedSessionListCacheReady: Bool = false,
+            ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] = [:],
+            entriesByTabID: [UUID: [AgentSessionIndexEntry]]? = nil,
+            isOwnerCurrent: Bool = false
+        ) {
+            self.latestOwner = latestOwner
+            self.owner = owner
+            self.readyOwner = readyOwner
+            self.sessionListCacheReady = sessionListCacheReady
+            self.ownerValidatedSessionListCacheReady = ownerValidatedSessionListCacheReady
+            self.ownerValidatedSessionIndex = ownerValidatedSessionIndex
+            self.entriesByTabID = entriesByTabID ?? Dictionary(grouping: ownerValidatedSessionIndex.values, by: \.tabID)
+            self.isOwnerCurrent = isOwnerCurrent
+        }
+    }
+
+    private nonisolated let ownerSnapshotLock = OSAllocatedUnfairLock<W25SessionIndexSnapshot>(initialState: W25SessionIndexSnapshot())
+
+    nonisolated func w25_snapshot() -> W25SessionIndexSnapshot {
+        ownerSnapshotLock.withLock { $0 }
+    }
+
+    nonisolated var latestSessionIndexOwnerSnapshot: SessionIndexOwner? {
+        ownerSnapshotLock.withLock { $0.latestOwner }
+    }
+
+    nonisolated var sessionIndexOwnerSnapshot: SessionIndexOwner? {
+        ownerSnapshotLock.withLock { $0.owner }
+    }
+
+    private var snapshotObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    func observeSnapshotChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        signal.onTermination = { [weak self] _ in
+            Task { await self?.removeSnapshotObserver(id) }
+        }
+        snapshotObservers[id] = signal
+        // Include any change between the consumer's first snapshot and registration.
+        signal.yield(())
+        return changes
+    }
+
+    private func removeSnapshotObserver(_ id: UUID) {
+        snapshotObservers[id] = nil
+    }
+
+    private func syncOffMainSnapshot() {
+        let current = sessionIndexOwner
+        let isCurrent = current.map { isOwnerCurrent($0) } ?? false
+        let snapshot = W25SessionIndexSnapshot(
+            latestOwner: latestSessionIndexOwner,
+            owner: current,
+            readyOwner: sessionListCacheReadyOwner,
+            sessionListCacheReady: sessionListCacheReady,
+            ownerValidatedSessionListCacheReady: ownerValidatedSessionListCacheReady,
+            ownerValidatedSessionIndex: isCurrent ? sessionIndex : [:],
+            entriesByTabID: isCurrent ? sessionEntriesByTabID : [:],
+            isOwnerCurrent: isCurrent
+        )
+        ownerSnapshotLock.withLock { $0 = snapshot }
+        for observer in snapshotObservers.values { observer.yield(()) }
+    }
+
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
-    private(set) var latestSessionIndexOwner: SessionIndexOwner?
-    private(set) var sessionIndexOwner: SessionIndexOwner?
+    private(set) var latestSessionIndexOwner: SessionIndexOwner? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
+    private(set) var sessionIndexOwner: SessionIndexOwner? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
     private(set) var sessionListSortDatesOwner: SessionIndexOwner?
-    private(set) var sessionListCacheReadyOwner: SessionIndexOwner?
+    private(set) var sessionListCacheReadyOwner: SessionIndexOwner? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
 
     // MARK: - Local overlay (optimistic upserts/removals before refresh completes)
 
@@ -365,6 +468,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private var sidebarRestoreDeadlineTask: Task<Void, Never>?
 
     deinit {
+        for observer in snapshotObservers.values { observer.finish() }
         sidebarRestoreDeadlineTask?.cancel()
     }
 
@@ -740,8 +844,13 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         if let previous {
             sessionIDsByTabID[previous.tabID]?.remove(entry.id)
             if sessionIDsByTabID[previous.tabID]?.isEmpty == true { sessionIDsByTabID.removeValue(forKey: previous.tabID) }
+            if var list = sessionEntriesByTabID[previous.tabID] {
+                list.removeAll { $0.id == entry.id }
+                sessionEntriesByTabID[previous.tabID] = list.isEmpty ? nil : list
+            }
         }
         sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
+        sessionEntriesByTabID[entry.tabID, default: []].append(entry)
         sessionIndex[entry.id] = entry
         isApplyingSessionIndexDelta = false
         sessionListSortDatesOwner = sessionIndexOwner
@@ -774,14 +883,20 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         }
         sessionIndexLocalUpserts.removeValue(forKey: sessionID)
         sessionIndexLocalRemovals.insert(sessionID)
+        if let existing = sessionIndex[sessionID] {
+            sessionIDsByTabID[existing.tabID]?.remove(sessionID)
+            if sessionIDsByTabID[existing.tabID]?.isEmpty == true {
+                sessionIDsByTabID.removeValue(forKey: existing.tabID)
+            }
+            if var list = sessionEntriesByTabID[existing.tabID] {
+                list.removeAll { $0.id == sessionID }
+                sessionEntriesByTabID[existing.tabID] = list.isEmpty ? nil : list
+            }
+        }
         isApplyingSessionIndexDelta = true
         let removed = sessionIndex.removeValue(forKey: sessionID)
         isApplyingSessionIndexDelta = false
-        if let removed {
-            sessionIDsByTabID[removed.tabID]?.remove(sessionID)
-            if sessionIDsByTabID[removed.tabID]?.isEmpty == true {
-                sessionIDsByTabID.removeValue(forKey: removed.tabID)
-            }
+        if removed != nil {
             if !suppressMembershipNotification {
                 onSessionIndexMembershipChange?(.removed([sessionID]))
             }

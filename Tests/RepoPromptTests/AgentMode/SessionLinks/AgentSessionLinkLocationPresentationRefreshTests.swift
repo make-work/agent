@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -35,21 +36,31 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
     private var previousExactSink: ((Set<DomainAgentSessionLinkEndpointIdentity>) -> Void)?
     private var previousObservedSink: ((UUID?) -> Void)?
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         GlobalSettingsStore.shared.installApplicationEventBridge()
-        previousExactSink = AgentSessionLinkLocationInvalidationSink.refreshExactTargets
-        previousObservedSink = AgentSessionLinkLocationInvalidationSink.refreshObservedTargets
+        let (exact, observed) = await AgentSessionActor.run {
+            (
+                AgentSessionLinkLocationInvalidationSink.refreshExactTargets,
+                AgentSessionLinkLocationInvalidationSink.refreshObservedTargets
+            )
+        }
+        previousExactSink = exact
+        previousObservedSink = observed
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         // Process-wide seam: a leaked recorder would fire inside every later suite that renames a
         // workspace or commits a worktree binding.
-        AgentSessionLinkLocationInvalidationSink.refreshExactTargets = previousExactSink
-        AgentSessionLinkLocationInvalidationSink.refreshObservedTargets = previousObservedSink
+        let exact = previousExactSink
+        let observed = previousObservedSink
+        await AgentSessionActor.run {
+            AgentSessionLinkLocationInvalidationSink.refreshExactTargets = exact
+            AgentSessionLinkLocationInvalidationSink.refreshObservedTargets = observed
+        }
         retained.removeAll()
         retainedManagers.removeAll()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private struct BridgeFixture {
@@ -61,7 +72,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
         let advertisement: ToolAdvertisementRecorder
     }
 
-    private func makeCandidate(
+    private nonisolated func makeCandidate(
         windowID: Int,
         displayName: String,
         locationLabel: String
@@ -91,7 +102,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
 
     /// The same incarnation with a new effective location label, which is exactly what a worktree,
     /// branch, workspace-rename, or global-label edit produces in the target's own window.
-    private func relabeled(
+    private nonisolated func relabeled(
         _ candidate: AgentSessionLinkEndpointCandidate,
         locationLabel: String
     ) -> AgentSessionLinkEndpointCandidate {
@@ -117,6 +128,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
         )
     }
 
+    @AgentSessionActor
     private func makeBridgeFixture() async throws -> BridgeFixture {
         let authority = DomainAgentSessionLinkAuthority(
             identity: DomainRuntimeIdentity(
@@ -161,7 +173,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
         )
     }
 
-    private func makeLiveViewModel(tabID: UUID, workspaceName: String) throws -> AgentModeViewModel {
+    private func makeLiveViewModel(tabID: UUID, workspaceName: String) async throws -> AgentModeViewModel {
         let viewModel = AgentModeViewModel(
             testWindowID: 91,
             testWorkspacePath: FileManager.default.currentDirectoryPath,
@@ -172,17 +184,19 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
             mcpServerEnabler: { true }
         )
         retained.append(viewModel)
-        retainedManagers.append(
-            AgentSessionLinkEndpointTestSupport.installWorkspace(
-                on: viewModel,
-                tabID: tabID,
-                name: workspaceName
-            )
+        let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+            on: viewModel,
+            tabID: tabID,
+            name: workspaceName
         )
-        let session = viewModel.session(for: tabID)
-        session.hasLoadedPersistedState = true
+        retainedManagers.append(manager)
+        let session = await viewModel.session(for: tabID)
+        await AgentSessionActor.run {
+            session.hasLoadedPersistedState = true
+        }
+        let sessionID = await viewModel.test_ensureSessionBoundToTab(session)
         _ = try XCTUnwrap(
-            viewModel.test_ensureSessionBoundToTab(session),
+            sessionID,
             "expected a durable persistent binding"
         )
         return viewModel
@@ -216,17 +230,27 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
 
     // MARK: - Effective label delta
 
+    private func syncSnapshot(for tabID: UUID, on viewModel: AgentModeViewModel) async {
+        if let snapshot = await viewModel.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+            viewModel.w25_applyTabSessionSnapshot(snapshot)
+        }
+    }
+
     /// The trigger contract: worktree label, branch fallback, and workspace-name fallback all change
     /// what an observer renders, and a change that cannot alter the rendered label repaints nothing.
-    func testEffectiveLabelDeltaDrivesTheExactTargetSink() throws {
+    func testEffectiveLabelDeltaDrivesTheExactTargetSink() async throws {
         var notified: [Set<DomainAgentSessionLinkEndpointIdentity>] = []
-        AgentSessionLinkLocationInvalidationSink.refreshExactTargets = { notified.append($0) }
+        await AgentSessionActor.run {
+            AgentSessionLinkLocationInvalidationSink.refreshExactTargets = { endpoints in
+                Task { @MainActor in notified.append(endpoints) }
+            }
+        }
 
         let tabID = UUID()
-        let viewModel = try makeLiveViewModel(tabID: tabID, workspaceName: "Oversight")
+        let viewModel = try await makeLiveViewModel(tabID: tabID, workspaceName: "Oversight")
         let manager = try XCTUnwrap(viewModel.workspaceManager)
-        let session = viewModel.session(for: tabID)
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        let session = await viewModel.session(for: tabID)
+        let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
 
         // Workspace fallback: an unbound session names its workspace, qualified so it cannot read as
         // a worktree that does not exist.
@@ -241,6 +265,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace
         viewModel.notifyAgentSessionLinkLocationChange(forTabID: tabID, from: baseline)
+        try await AsyncTestWait.waitUntil("workspace rename notified") { notified.count == 1 }
         XCTAssertEqual(
             viewModel.agentSessionLinkLocationProjection(forTabID: tabID)?.label,
             "Quarry (main)"
@@ -249,25 +274,38 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
 
         // Branch fallback: a binding with no visual label and no worktree name is named by its branch.
         baseline = viewModel.agentSessionLinkLocationProjection(forTabID: tabID)
-        session.worktreeBindings = [binding(branch: "release-42")]
+        let branchBinding = binding(branch: "release-42")
+        await AgentSessionActor.run {
+            session.worktreeBindings = [branchBinding]
+        }
+        await syncSnapshot(for: tabID, on: viewModel)
         viewModel.notifyAgentSessionLinkLocationChange(forTabID: tabID, from: baseline)
+        try await AsyncTestWait.waitUntil("branch fallback notified") { notified.count == 2 }
         XCTAssertEqual(viewModel.agentSessionLinkLocationProjection(forTabID: tabID)?.label, "release-42")
         XCTAssertEqual(notified.count, 2)
         XCTAssertEqual(notified.last, [endpoint])
 
         // Worktree label: the strongest input wins over the branch.
         baseline = viewModel.agentSessionLinkLocationProjection(forTabID: tabID)
-        session.worktreeBindings = [binding(branch: "release-42", visualLabel: "feature-219")]
+        let labeledBinding = binding(branch: "release-42", visualLabel: "feature-219")
+        await AgentSessionActor.run {
+            session.worktreeBindings = [labeledBinding]
+        }
+        await syncSnapshot(for: tabID, on: viewModel)
         viewModel.notifyAgentSessionLinkLocationChange(forTabID: tabID, from: baseline)
+        try await AsyncTestWait.waitUntil("worktree label notified") { notified.count == 3 }
         XCTAssertEqual(viewModel.agentSessionLinkLocationProjection(forTabID: tabID)?.label, "feature-219")
         XCTAssertEqual(notified.count, 3)
 
         // Color-only edit: the binding changed, the rendered label did not, so nothing repaints.
         baseline = viewModel.agentSessionLinkLocationProjection(forTabID: tabID)
-        session.worktreeBindings = [
-            binding(branch: "release-42", visualLabel: "feature-219", visualColorHex: "#2563EB")
-        ]
+        let coloredBinding = binding(branch: "release-42", visualLabel: "feature-219", visualColorHex: "#2563EB")
+        await AgentSessionActor.run {
+            session.worktreeBindings = [coloredBinding]
+        }
+        await syncSnapshot(for: tabID, on: viewModel)
         viewModel.notifyAgentSessionLinkLocationChange(forTabID: tabID, from: baseline)
+        await AgentSessionActor.run {}
         XCTAssertEqual(notified.count, 3, "a change that cannot alter the label must not repaint")
     }
 
@@ -283,20 +321,27 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
     /// canonical assignment is followed by a workspace save and a *global* workspace-index rebuild,
     /// so exercising it from a unit test would rewrite the developer's real workspace index. Its
     /// decision — the normalized `(main)` fallback comparison — is pinned below instead.
-    func testProductionMutationSitesDriveTheLocationSinks() throws {
+    func testProductionMutationSitesDriveTheLocationSinks() async throws {
         var exact: [Set<DomainAgentSessionLinkEndpointIdentity>] = []
         var observed: [UUID?] = []
-        AgentSessionLinkLocationInvalidationSink.refreshExactTargets = { exact.append($0) }
-        AgentSessionLinkLocationInvalidationSink.refreshObservedTargets = { observed.append($0) }
+        await AgentSessionActor.run {
+            AgentSessionLinkLocationInvalidationSink.refreshExactTargets = { endpoints in
+                Task { @MainActor in exact.append(endpoints) }
+            }
+            AgentSessionLinkLocationInvalidationSink.refreshObservedTargets = { workspaceID in
+                Task { @MainActor in observed.append(workspaceID) }
+            }
+        }
 
         let tabID = UUID()
-        let viewModel = try makeLiveViewModel(tabID: tabID, workspaceName: "Oversight")
-        let session = viewModel.session(for: tabID)
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        let viewModel = try await makeLiveViewModel(tabID: tabID, workspaceName: "Oversight")
+        let session = await viewModel.session(for: tabID)
+        let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         let rootPath = FileManager.default.currentDirectoryPath
 
         // 1. `commitWorktreeBindings` — the single mutation point for a session's worktree bindings.
-        viewModel.test_commitWorktreeBindings([binding(branch: "old-branch")], to: session)
+        _ = await viewModel.test_commitWorktreeBindings([binding(branch: "old-branch")], to: session)
+        try await AsyncTestWait.waitUntil("commitWorktreeBindings notified") { exact.count == 1 }
         XCTAssertEqual(exact, [[endpoint]])
         XCTAssertEqual(
             viewModel.agentSessionLinkLocationProjection(forTabID: tabID)?.label,
@@ -304,10 +349,11 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
         )
 
         // The same site must stay silent for a binding edit that cannot change the rendered label.
-        viewModel.test_commitWorktreeBindings(
+        _ = await viewModel.test_commitWorktreeBindings(
             [binding(branch: "old-branch", visualColorHex: "#2563EB")],
             to: session
         )
+        await AgentSessionActor.run {}
         XCTAssertEqual(exact.count, 1, "A color-only binding edit changes no rendered label.")
 
         // 2. In-app Git branch switch, which becomes the label when nothing stronger names the
@@ -332,6 +378,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
             ),
             currentTabID: tabID
         )
+        try await AsyncTestWait.waitUntil("in-app git branch switch notified") { exact.count == 2 }
         XCTAssertEqual(exact.count, 2)
         XCTAssertEqual(exact.last, [endpoint])
         XCTAssertEqual(
@@ -349,6 +396,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
             worktreeID: worktreeID,
             commit: false
         )
+        try await AsyncTestWait.waitUntil("global worktree label notified") { observed.count == 1 }
         XCTAssertEqual(observed.count, 1)
         XCTAssertNil(observed.last ?? nil, "A global label edit names no tab, so the scan is process-wide.")
 
@@ -358,6 +406,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
             worktreeID: worktreeID,
             commit: false
         )
+        await AgentSessionActor.run {}
         XCTAssertEqual(
             observed.count,
             1,
@@ -378,6 +427,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
 
     // MARK: - Repaint scope
 
+    @AgentSessionActor
     func testTargetLocationRefreshRepaintsObserverOutboundRowsOnly() async throws {
         let fixture = try await makeBridgeFixture()
         let observerEndpoint = fixture.observer.domainEndpoint
@@ -407,6 +457,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
 
     // MARK: - No side effects
 
+    @AgentSessionActor
     func testLocationRefreshTouchesNoAuthorityPromptOrAdvertisementState() async throws {
         let fixture = try await makeBridgeFixture()
         let targetEndpoint = fixture.target.domainEndpoint

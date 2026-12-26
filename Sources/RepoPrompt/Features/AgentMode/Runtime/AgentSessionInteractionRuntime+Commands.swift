@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -81,7 +82,7 @@ enum AgentPendingInteractionResolution {
     case approval(request: AgentApprovalRequest, decision: AgentApprovalDecision)
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionInteractionRuntime {
     /// Membership for observations and composite managed-response checks, not command admission.
     func owns(_ session: AgentTabSession) -> Bool {

@@ -102,8 +102,17 @@ extension AgentTranscriptPaneView {
         content
             .onAppear {
                 if let currentTabID {
-                    agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: showCompressedHistory)
-                    agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
+                    if transcriptPresentation.tabID == currentTabID {
+                        if showCompressedHistory != transcriptPresentation.isCompressedHistoryRevealed {
+                            showCompressedHistory = transcriptPresentation.isCompressedHistoryRevealed
+                        }
+                        if isTranscriptWindowExpanded != transcriptPresentation.isTranscriptWindowExpanded {
+                            isTranscriptWindowExpanded = transcriptPresentation.isTranscriptWindowExpanded
+                        }
+                    } else {
+                        agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: showCompressedHistory)
+                        agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
+                    }
                 }
                 debugLog("onAppear", details: "visibleBlocks=\(visibleTranscriptBlocks.count) rows=\(renderedTranscriptRows.count)")
                 syncTranscriptBlockExpansion(for: visibleTranscriptBlocks)
@@ -833,21 +842,24 @@ extension AgentTranscriptPaneView {
         DelegationApprovalSlot(
             windowID: windowID,
             tabID: currentTabID,
-            sessionID: currentTabID.flatMap { agentModeVM.sessions[$0]?.activeAgentSessionID },
+            sessionID: currentTabID.flatMap { agentModeVM.w25_tabSessionSnapshotsByTabID[$0]?.activeAgentSessionID },
             runtime: AgentSessionLinkRuntimeBridge.shared.delegationScopes
         )
+        let activeTabSnapshot = currentTabID.flatMap { agentModeVM.w25_tabSessionSnapshotsByTabID[$0] }
+        let activeSessionID = activeTabSnapshot?.activeAgentSessionID ?? runInteractionSnapshot.activeAgentSessionID
         if let request = runInteractionSnapshot.pendingCodexHookReview {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
             CodexHookReviewCard(
                 request: request,
                 isStrictModeEnabled: {
-                    command.map { runtime.isCodexHookApprovalStrictModeEnabled(for: $0.writer.session) } ?? true
+                    agentModeVM.isCodexHookApprovalStrictModeEnabled()
                 },
                 onDecision: { decision in
-                    guard let command else { throw AgentCodexHookReviewResolutionError.staleWriter }
-                    try await runtime.submitCodexHookReviewDecision(
-                        command: command,
+                    guard let activeSessionID else { throw AgentCodexHookReviewResolutionError.staleWriter }
+                    try await host.w25_submitCodexHookReviewDecision(
+                        sessionID: activeSessionID,
+                        approvalStore: approvalStore,
                         requestID: request.id,
                         decision: decision
                     )
@@ -856,92 +868,124 @@ extension AgentTranscriptPaneView {
             .id("pendingCodexHookReview")
             .transition(.opacity)
         } else if let review = runInteractionSnapshot.pendingApplyEditsReview {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
             AgentApplyEditsReviewCard(
                 review: review,
                 onAccept: {
-                    guard let command else { return }
-                    Task { await runtime.submitApplyEditsReviewDecision(command: command, reviewID: review.id, decision: .accept) }
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitApplyEditsReviewDecision(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            reviewID: review.id,
+                            decision: .accept
+                        )
+                    }
                 },
                 onReject: { reason in
-                    guard let command else { return }
-                    Task { await runtime.submitApplyEditsReviewDecision(command: command, reviewID: review.id, decision: .reject(reason: reason)) }
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitApplyEditsReviewDecision(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            reviewID: review.id,
+                            decision: .reject(reason: reason)
+                        )
+                    }
                 }
             )
             .id("pendingApplyEditsReview")
             .transition(.opacity)
         } else if let mergeReview = runInteractionSnapshot.pendingWorktreeMergeReview {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
             AgentWorktreeMergeReviewCard(
                 review: mergeReview,
                 onAccept: {
-                    guard let command else { return }
-                    runtime.submitWorktreeMergeReviewDecision(
-                        command: command,
-                        reviewID: mergeReview.id,
-                        decision: .accept
-                    )
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitWorktreeMergeReviewDecision(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            reviewID: mergeReview.id,
+                            decision: .accept
+                        )
+                    }
                 },
                 onCancel: { reason in
-                    guard let command else { return }
-                    runtime.submitWorktreeMergeReviewDecision(
-                        command: command,
-                        reviewID: mergeReview.id,
-                        decision: .reject(reason: reason)
-                    )
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitWorktreeMergeReviewDecision(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            reviewID: mergeReview.id,
+                            decision: .reject(reason: reason)
+                        )
+                    }
                 }
             )
             .id("pendingWorktreeMergeReview")
             .transition(.opacity)
         } else if let approval = runInteractionSnapshot.pendingApproval {
-            let session = agentModeVM.activeSession
-            let command = session?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
-            let allowsRememberedDecision: Bool = if let session, session.permissionProfile != .mcpSafeDefaults,
-                                                    let decision = approval.rememberedDecision
-            {
-                AgentSessionInteractionRuntime.allowsApprovalDecision(decision, request: approval, session: session, rememberExplicitSessionApproval: true)
-            } else {
-                false
-            }
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
+            let allowsRememberedDecision = activeTabSnapshot?.allowsRememberedApprovalDecision == true
             AgentApprovalCard(
                 request: approval,
                 allowsRememberedDecision: allowsRememberedDecision,
                 onDecision: { decision in
-                    guard let command else { return }
-                    runtime.submitApprovalDecision(
-                        command: command, requestID: approval.id, decision: decision, rememberExplicitSessionApproval: true
-                    )
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitApprovalDecision(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            requestID: approval.id,
+                            decision: decision
+                        )
+                    }
                 }
             )
             .id("pendingApproval")
             .transition(.opacity)
         } else if let request = runInteractionSnapshot.pendingPermissionsRequest {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
             AgentPermissionsApprovalCard(request: request, onDecision: { decision in
-                guard let command else { return }
-                runtime.submitPermissionsDecision(command: command, requestID: request.id, decision: decision)
+                guard let activeSessionID else { return }
+                Task {
+                    await host.w25_submitPermissionsDecision(
+                        sessionID: activeSessionID,
+                        approvalStore: approvalStore,
+                        requestID: request.id,
+                        decision: decision
+                    )
+                }
             })
             .id("pendingPermissions")
             .transition(.opacity)
         } else if let request = runInteractionSnapshot.pendingMCPElicitationRequest {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
             AgentMCPElicitationCard(
                 request: request,
                 onResponse: { response in
-                    guard let command else { return }
-                    runtime.submitMCPElicitationResponse(command: command, requestID: request.id, response: response)
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitMCPElicitationResponse(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            requestID: request.id,
+                            response: response
+                        )
+                    }
                 }
             )
             .id("pendingMCPElicitation")
             .transition(.opacity)
         } else if let request = runInteractionSnapshot.pendingUserInputRequest {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
             let cancelTarget = runInteractionSnapshot.pendingUserInputCancelTarget
             AgentRequestUserInputCard(
                 request: request,
@@ -949,8 +993,15 @@ extension AgentTranscriptPaneView {
                 pendingFocusStore: runInteractionUI,
                 pendingFocusTabID: currentTabID,
                 onSubmit: { response in
-                    guard let command else { return }
-                    runtime.submitUserInputResponse(command: command, requestID: request.id, response: response)
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_submitUserInputResponse(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            requestID: request.id,
+                            response: response
+                        )
+                    }
                 },
                 onStop: {
                     guard let cancelTarget else { return }
@@ -962,41 +1013,69 @@ extension AgentTranscriptPaneView {
             .id("pendingUserInputRequest")
             .transition(.opacity)
         } else if let pendingAskUser = runInteractionSnapshot.pendingAskUser {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
-            let runtime = agentModeVM.interactionRuntime
+            let host = agentModeVM.runtimeHost
+            let approvalStore = agentModeVM.applyEditsApprovalStore
+            let capturedTabID = currentTabID
             AgentAskUserWizardCard(
                 pending: pendingAskUser,
                 onDraftChange: { questionID, draft in
-                    guard let command else { return }
-                    runtime.updateAskUserDraft(
-                        command: command,
-                        interactionID: pendingAskUser.interaction.id,
-                        questionID: questionID,
-                        draft: draft
-                    )
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_updateAskUserDraft(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            interactionID: pendingAskUser.interaction.id,
+                            questionID: questionID,
+                            draft: draft
+                        )
+                    }
                 },
                 onQuestionIndexChange: { index in
-                    guard let command else { return }
-                    runtime.updateAskUserQuestionIndex(
-                        command: command,
-                        interactionID: pendingAskUser.interaction.id,
-                        index: index
-                    )
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_updateAskUserQuestionIndex(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            interactionID: pendingAskUser.interaction.id,
+                            index: index
+                        )
+                    }
                 },
                 onSubmit: {
-                    guard let command else { return }
-                    _ = try? runtime.resolveAskUserResponse(command: command, interactionID: pendingAskUser.interaction.id, skipAll: false)
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_resolveAskUserResponse(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            interactionID: pendingAskUser.interaction.id,
+                            skipAll: false
+                        )
+                    }
                 },
                 onSkipAll: {
-                    guard let command else { return }
-                    runtime.skipAskUser(command: command, interactionID: pendingAskUser.interaction.id)
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_resolveAskUserResponse(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            interactionID: pendingAskUser.interaction.id,
+                            skipAll: true
+                        )
+                    }
                 },
                 onUserActivity: {
-                    guard let command else { return }
-                    runtime.noteAskUserCardActivity(command: command, interactionID: pendingAskUser.interaction.id)
+                    guard let activeSessionID else { return }
+                    Task {
+                        await host.w25_noteAskUserCardActivity(
+                            sessionID: activeSessionID,
+                            approvalStore: approvalStore,
+                            interactionID: pendingAskUser.interaction.id
+                        )
+                    }
                 },
                 latestDraft: { questionID in
-                    guard let latest = command?.writer.session.pendingAskUser,
+                    guard let capturedTabID,
+                          let latest = host.w25_cachedTabInteraction(for: capturedTabID)?.pendingAskUser,
                           latest.interaction.id == pendingAskUser.interaction.id else { return nil }
                     return latest.draftsByQuestionID[questionID]
                 },

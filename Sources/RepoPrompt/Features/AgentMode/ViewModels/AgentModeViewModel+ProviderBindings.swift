@@ -17,79 +17,98 @@ extension AgentModeViewModel {
             return
         }
         // Saved sessions must finish restoration before accepting a manual mutation.
-        if interactionRuntime.setAutoEditEnabled(enabled, for: session(for: tabID)) == nil {
-            syncAllActiveUIState()
+        let host = runtimeHost
+        let approvalStore = applyEditsApprovalStore
+        Task { @MainActor [weak self] in
+            guard let self, runtimeHost === host else { return }
+            _ = await session(for: tabID)
+            let applied = await host.w25_setAutoEditEnabled(enabled, tabID: tabID, approvalStore: approvalStore)
+            guard runtimeHost === host else { return }
+            if !applied {
+                syncAllActiveUIState()
+            }
         }
     }
 
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
-        let providerID = providerBindingService.setPermissionLevel(id)
-        // Secure Antigravity writes refresh every window through the store notification.
-        guard providerID != .antigravity || providerBindingService.preferences.securePermissions == nil else { return }
-        providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
+        let host = runtimeHost
+        Task { @MainActor [weak self] in
+            let update = await host.w25_setProviderPermissionLevel(id)
+            // Secure Antigravity writes refresh every window through the store notification.
+            guard let self, runtimeHost === host, update.shouldNotifyChange else { return }
+            providerPreferenceDidChange(update.providerID, bumpProviderBindingRevision: false)
+        }
     }
 
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        providerBindingService.applyCodexToolSettingMutation(mutation)
-        providerPreferenceDidChange(.codex, bumpProviderBindingRevision: false)
+        Task { @MainActor [weak self] in
+            await self?.applyCodexToolSettingMutationAsync(mutation)
+        }
+    }
+
+    func applyCodexToolSettingMutationAsync(_ mutation: CodexToolSettingMutation) async {
+        let host = runtimeHost
+        await host.w25_applyCodexToolSettingMutation(mutation)
+        guard runtimeHost === host else { return }
+        await providerPreferenceDidChangeAsync(.codex, bumpProviderBindingRevision: false)
     }
 
     func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        providerBindingService.applyClaudeToolSettingMutation(mutation)
-        providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
+        let host = runtimeHost
+        Task { @MainActor [weak self] in
+            await host.w25_applyClaudeToolSettingMutation(mutation)
+            guard let self, runtimeHost === host else { return }
+            providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
+        }
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
-        if let tabID = currentTabID {
-            switch runtimeSessionStore.administration.setClaudeEffortLevel(
-                level,
-                tabID: tabID,
-                providerBindingService: providerBindingService,
-                claudeCoordinator: claudeCoordinator
-            ) {
-            case let .applied(session):
-                updateBindingsFromSession(session)
+        let host = runtimeHost
+        let tabID = currentTabID
+        Task { @MainActor [weak self] in
+            let result = await host.w25_setClaudeEffortLevel(level, tabID: tabID)
+            guard let self, runtimeHost === host else { return }
+            switch result {
+            case let .applied(appliedTabID):
+                if let session = sessions[appliedTabID] {
+                    updateBindingsFromSession(session)
+                }
             case .unsupported:
                 return
             case .notClaudeSession:
-                providerBindingService.setClaudeEffortLevel(level)
+                break
             }
-        } else {
-            providerBindingService.setClaudeEffortLevel(level)
+            syncAllActiveUIState()
         }
-        syncAllActiveUIState()
-    }
-
-    func restoreClaudeEffort(from persisted: AgentSession, to session: TabSession) {
-        runtimeSessionStore.administration.restoreClaudeEffort(
-            from: persisted,
-            to: session,
-            claudeCoordinator: claudeCoordinator
-        )
     }
 
     func providerPreferenceDidChange(
         _ providerID: AgentProviderBindingID,
         bumpProviderBindingRevision: Bool = true
     ) {
-        if bumpProviderBindingRevision {
-            providerBindingService.bumpRevision(for: providerID)
+        Task { @MainActor [weak self] in
+            await self?.providerPreferenceDidChangeAsync(
+                providerID,
+                bumpProviderBindingRevision: bumpProviderBindingRevision
+            )
         }
-        if providerBindingService.preferences.securePermissions == nil {
-            runtimeHost.applyProviderPermissionPreferenceChange(providerID)
-        }
-        providerBindingService.providerPreferenceChanged(
-            providerID: providerID,
-            sessions: Array(sessions.values),
-            currentTabID: currentTabID,
-            codexCoordinator: codexCoordinator,
-            scheduleSave: { [weak self] tabID in
-                self?.persistenceRuntime.scheduleSave(for: tabID)
-            },
-            updateActiveBindings: { [weak self] session in
-                self?.updateBindingsFromSession(session)
-            }
+    }
+
+    func providerPreferenceDidChangeAsync(
+        _ providerID: AgentProviderBindingID,
+        bumpProviderBindingRevision: Bool = true
+    ) async {
+        let host = runtimeHost
+        let tabID = currentTabID
+        let updatedActiveTabID = await host.w25_providerPreferenceDidChange(
+            providerID,
+            bumpProviderBindingRevision: bumpProviderBindingRevision,
+            currentTabID: tabID
         )
+        guard runtimeHost === host else { return }
+        if let updatedActiveTabID, let session = sessions[updatedActiveTabID] {
+            updateBindingsFromSession(session)
+        }
         syncAllActiveUIState()
     }
 }

@@ -1148,7 +1148,7 @@ extension ServerNetworkManager {
             signalRunRouteChanged(runID: runID)
         }
         if policy.purpose == .discoverRun, let receipt = policy.cleanupReceipt, let owner = receipt.routeOwner {
-            await MainActor.run { owner.contextBuilderRuns[receipt.runID]?.didCommit(connectionID: connectionID, receipt: receipt) }
+            await owner.didCommitDiscoveryRun(runID: receipt.runID, connectionID: connectionID, receipt: receipt)
         }
         if let pendingPolicyRunIDMappingToken {
             schedulePendingPolicyConnectionReplacement(
@@ -1612,13 +1612,11 @@ extension ServerNetworkManager {
         if let registration, let owner = registration.routeOwner, owner.identity.kind == .independent {
             let runID = registration.runID
             let policyID = registration.policyID
-            let parentage = await MainActor.run { () -> Bool? in
-                let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: nil, windowID: owner.identity.routeID)
-                guard owner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == policyID,
-                      owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID),
-                      let origin = owner.canonicalHostInvocation(metadata) else { return nil }
-                return origin.command.writer.session.workflowSessionPolicy.isParented
-            }
+            let parentage = await owner.canonicalHostWorkflowIsParented(
+                connectionID: connectionID,
+                runID: runID,
+                policyID: policyID
+            )
             if let parentage, runIDByConnectionID[connectionID] == runID,
                runCleanupOwnershipByConnectionID[connectionID]?.policyID == policyID
             {

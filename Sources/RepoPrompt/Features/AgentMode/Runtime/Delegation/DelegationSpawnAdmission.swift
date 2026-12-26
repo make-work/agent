@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -28,7 +29,7 @@ import RepoPromptDomainRuntime
 /// access none of this delegated accounting applies: no guardrail, joining count, reservation, auto-join stamp, scope-move
 /// refusal, or creator placement proof stands between a routed creator and its creation surface. Structural
 /// invariants (a lane is never re-parented under itself or an unresolvable ancestry) hold in both modes.
-@MainActor
+@AgentSessionActor
 enum DelegationSpawnAdmission {
     struct Admission: Equatable {
         let creatorSessionID: UUID
@@ -256,22 +257,25 @@ enum DelegationSpawnAdmission {
         _ admission: Admission?,
         newSessionID: UUID,
         viewModel: AgentModeViewModel,
-        scopes: DelegationScopeRuntime = AgentSessionLinkRuntimeBridge.shared.delegationScopes,
+        scopes: DelegationScopeRuntime? = nil,
         creationHandle: AgentSessionCreationHandle? = nil
     ) async -> Bool {
+        let scopes = scopes ?? AgentSessionLinkRuntimeBridge.shared.delegationScopes
         guard let admission, let scopeID = admission.stampScopeID, let lease = admission.stampLease,
               scopes.isCurrent(lease)
         else { return false }
         if let creationHandle {
-            return (try? viewModel.stageCreationDelegationPlacementIfUnplaced(
+            return (try? await viewModel.stageCreationDelegationPlacementIfUnplaced(
                 creationHandle: creationHandle,
                 sessionID: newSessionID,
                 creatorSessionID: admission.creatorSessionID,
                 delegationScopeID: scopeID
             )) ?? false
         }
-        guard let commit = try? viewModel.stampDelegationPlacementIfUnplaced(
-            sessionID: newSessionID, creatorSessionID: admission.creatorSessionID, delegationScopeID: scopeID
+        guard let commit = try? await viewModel.stampDelegationPlacementIfUnplaced(
+            sessionID: newSessionID,
+            creatorSessionID: admission.creatorSessionID,
+            delegationScopeID: scopeID
         )
         else { return false }
         do {

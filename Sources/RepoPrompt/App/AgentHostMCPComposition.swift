@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -118,11 +119,18 @@ extension MCPHostRouteResources {
                 guard case let .agentSession(session) = origin else { return try await refuseSupersededOrigin() }
                 let host = session.host
                 if fileTools.contains(name) {
-                    guard let lease = await host.workspaceActivation?.catalogFileLease else { throw MCPFileToolAuthorityFailure.unavailable }
+                    guard let connection = try? fileReadConnection(metadata: invocation.metadata),
+                          await host.hostFileCommand(connection) != nil,
+                          let lease = await host.workspaceActivation?.catalogFileLease
+                    else { throw MCPFileToolAuthorityFailure.unavailable }
                     guard let binding = await host.makeHostFileReadResources(lease).binding(named: name, route: self) else {
                         throw MCPFileToolAuthorityFailure.unavailable
                     }
-                    return try await binding(args)
+                    let reply = try await binding(args)
+                    guard await host.hostFileCommand(connection) != nil else {
+                        return try MCPFileToolProvider.authorityFailureValue(toolName: name, args: args, failure: .superseded)
+                    }
+                    return reply
                 }
                 guard let tool = MCPIndependentHostCapabilities.HostTool(rawValue: name) else {
                     throw MCPError.invalidRequest("Tool \(name) is not available through this independent Agent route")
@@ -203,18 +211,17 @@ extension MCPHostRouteResources {
     /// Nil when the caller may not ask questions.
     private func hostQuestionTimeout(_ metadata: MCPRequestMetadata) async -> TimeInterval? {
         if let discovery = discoveryRun(metadata) as? HostContextBuilderRun {
-            return discovery.toolSupport.supports(toolName: MCPWindowToolName.askUser)
-                ? discovery.authority.configuration.runBehavior.questionTimeoutSeconds : nil
+            return await W25AppHostMainActorBridge.discoveryQuestionTimeout(discovery)
         }
         guard let origin = canonicalHostInvocation(metadata),
               await origin.host.hostInteractionCommand(metadata) != nil else { return nil }
-        return origin.host.hostQuestionTimeout()
+        return await origin.host.hostQuestionTimeout()
     }
 
     /// Shows the question in the chat of `command`, and waits for the answer.
     func askUser(
         _ args: [String: Value], invocation: ToolInvocationContext, defaultTimeout: TimeInterval, comesFromItsRun: Bool = true,
-        in command: @escaping @MainActor () async -> AgentSessionRuntimeStore.Command?
+        in command: @escaping @AgentSessionActor () async -> AgentSessionRuntimeStore.Command?
     ) async throws -> Value {
         guard let asked = await command(), let interactions = asked.writer.scope.installedInteractions else {
             throw MCPError.invalidParams("The originating Agent question owner is unavailable")
@@ -231,7 +238,9 @@ extension MCPHostRouteResources {
                   ) else { throw MCPFileToolAuthorityFailure.superseded }
             return try await interactions.askUser(command: asked, interaction: parsed.interaction, comesFromItsRun: comesFromItsRun)
         }
-        return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
+        return await W25AppHostMainActorBridge.askUserResponseValue(
+            result, includeLegacyResponse: parsed.includeLegacyResponse
+        )
     }
 }
 
@@ -239,8 +248,16 @@ extension AgentSessionRuntimeHost {
     /// Preserve managed-lane forwarding without carrying child-only arguments or picking a window.
     func forwardHostAgentRunSteer(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
         try Task.checkCancellation()
-        try AgentRunMCPToolService.requireOversightSteerArguments(args)
-        guard ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink) else {
+        let allowedKeys: Set = ["op", "session_id", "message", "idempotency_key", "wait"]
+        if let rejected = args.keys.sorted().first(where: {
+            !allowedKeys.contains($0) || ($0 == "wait" && args[$0] != .bool(false))
+        }) {
+            throw MCPError.invalidParams(
+                "Managed lane steering uses agent_session_link steer. Rejected argument '\(rejected)': only op, session_id, message, idempotency_key, and literal wait=false are supported. Nothing was delivered."
+            )
+        }
+        let disabledTools = await ToolAvailability.disabledTools()
+        guard !disabledTools.contains(MCPWindowToolName.agentSessionLink) else {
             throw MCPError.invalidParams("Oversight steering is disabled. Enable agent_session_link in tool settings, then use its steer operation under a Manage link.")
         }
         var forwarded: [String: Value] = [
@@ -262,10 +279,11 @@ extension AgentSessionRuntimeHost {
         switch operation {
         case .listWorkflows:
             guard args["roles_only"] == nil else { throw MCPError.invalidParams("roles_only applies to list_agents.") }
+            let disabledTools = await ToolAvailability.disabledTools()
             return AgentManageMCPToolService.listWorkflows(
-                AgentWorkflowStore.shared.allWorkflows, routeToolSupport: effectiveWorkflowRouteToolSupport,
+                AgentWorkflowStore.sharedAllWorkflowsSnapshot(), routeToolSupport: effectiveWorkflowRouteToolSupport,
                 sessionPolicy: command.writer.session.workflowSessionPolicy,
-                disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools
+                disabledToolNames: disabledTools
             )
         case .listAgents:
             return try await listHostAgents(args, invocation: invocation, command: command)
@@ -287,9 +305,12 @@ extension AgentSessionRuntimeHost {
         let captured = try await captureStartupResources(for: command)
         let workspaceID = command.identity.workspaceID
         let root = try captured.workspace.resolve(bindings: command.writer.session.worktreeBindings)
+        let restrictedDiscovery = await W25AppHostMainActorBridge.restrictMCPAgentDiscoveryToRoleLabels(
+            store: modelRouterSettingsStore, workspaceID: workspaceID
+        )
         let reply = try await AgentManageMCPToolService.listAgents(
             availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: root,
-            rolesOnly: rolesOnly, restrictedDiscovery: modelRouterSettingsStore.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
+            rolesOnly: rolesOnly, restrictedDiscovery: restrictedDiscovery
         )
         guard await captured.validate(), await hostInteractionCommand(invocation.metadata)?.identity == command.identity else {
             throw MCPFileToolAuthorityFailure.superseded
@@ -297,15 +318,21 @@ extension AgentSessionRuntimeHost {
         return reply
     }
 
-    func hostQuestionTimeout() -> TimeInterval {
-        modelRouterSettingsStore.contextBuilderBehaviorSettings().questionTimeoutSeconds
+    func hostQuestionTimeout() async -> TimeInterval {
+        await W25AppHostMainActorBridge.contextBuilderQuestionTimeoutSeconds(store: modelRouterSettingsStore)
     }
 }
 
 extension AgentSessionRuntimeHost {
     func hostInteractionCommand(_ metadata: MCPRequestMetadata) async -> AgentSessionRuntimeStore.Command? {
-        if let discovery = route.discoveryRun(metadata) as? AppHostContextBuilderRun, discovery.host === self, discovery.toolSupport.supports(toolName: MCPWindowToolName.askUser),
-           await (try? discovery.origin.requireCurrent()) != nil { return discovery.origin.command }
+        if let discovery = route.discoveryRun(metadata) as? AppHostContextBuilderRun,
+           discovery.hostObjectID == ObjectIdentifier(self),
+           let origin = hostDiscoveryOrigin(for: discovery.runID),
+           await W25AppHostMainActorBridge.validateDiscoveryToolSupport(discovery, toolName: MCPWindowToolName.askUser),
+           await (try? origin.requireCurrent()) != nil
+        {
+            return origin.command
+        }
         guard let connectionID = metadata.connectionID,
               let connection = try? route.fileReadConnection(metadata: metadata),
               let original = hostFileCommand(connection),
@@ -362,7 +389,7 @@ extension AgentSessionRuntimeHost {
             nil
         }
         let tabID = session.tabID
-        let validatesOrigin: @MainActor @Sendable () async -> Bool = { [weak self] in
+        let validatesOrigin: @AgentSessionActor @Sendable () async -> Bool = { [weak self] in
             guard let self,
                   await ServerNetworkManager.shared.validateToolInvocationContext(
                       invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
@@ -390,7 +417,7 @@ extension AgentSessionRuntimeHost {
             case let .applied(snapshot, name):
                 appliedName = name
                 if let snapshot {
-                    WindowStatesManager.shared.publishCanonicalOversightMetadata([snapshot])
+                    await W25AppHostMainActorBridge.publishCanonicalOversightMetadata([snapshot])
                 } else if let endpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) {
                     AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged([endpoint])
                 }
@@ -423,8 +450,9 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostSelf(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        try await AgentSelfMCPToolService.execute(
-            args: args, isEnabled: { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSelf) }
+        let isAgentSelfEnabled = await !ToolAvailability.disabledTools().contains(MCPWindowToolName.agentSelf)
+        return try await AgentSelfMCPToolService.execute(
+            args: args, isEnabled: { isAgentSelfEnabled }
         ) {
             guard let origin = AgentSelfMCPCallOrigin.current,
                   let endpoint = await hostObserverEndpoint(invocation.metadata), endpoint == origin.endpoint,
@@ -438,7 +466,8 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostAskUser(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        try await route.askUser(args, invocation: invocation, defaultTimeout: hostQuestionTimeout()) { [weak self] in
+        let timeout = await hostQuestionTimeout()
+        return try await route.askUser(args, invocation: invocation, defaultTimeout: timeout) { [weak self] in
             await self?.hostInteractionCommand(invocation.metadata)
         }
     }
@@ -451,42 +480,46 @@ extension AgentSessionRuntimeHost {
             resolveObserverEndpoint: { _, _ in nil }, scopes: { bridge.delegationScopes },
             administration: { bridge.sessionAdministrationFrontDoor },
             openWorkspace: { [self] selector, endpoint, _, metadata in
-                guard let opener = workspaceOpener(invocation) else { return OverseerWorkspaceOpen.ineligible }
-                return try await opener.execute(selector: selector, endpoint: endpoint, metadata: metadata)
+                try await executeHostWorkspaceOpen(
+                    invocation: invocation, selector: selector, endpoint: endpoint, metadata: metadata
+                )
             },
             resolveCanonicalObserverEndpoint: { [weak self] in await self?.hostObserverEndpoint($0) }
         ).execute(args: args)
     }
 
-    private func workspaceOpener(_ invocation: ToolInvocationContext) -> OverseerWorkspaceOpen? {
+    private func executeHostWorkspaceOpen(
+        invocation: ToolInvocationContext,
+        selector: SessionAdminMCPToolService.WorkspaceSelector,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        metadata: MCPRequestMetadata
+    ) async throws -> Value {
         guard let ownsOrigin = route.captureWorkspaceOpenOrigin(invocation),
+              let originConnection = try? route.fileReadConnection(metadata: invocation.metadata),
               let origin = route.canonicalHostInvocation(invocation.metadata), origin.host === self,
-              let activation = workspaceActivation, let attempt = origin.command.writer.session.activeRunAttemptID
-        else { return nil }
+              let activation = workspaceActivation,
+              let attempt = origin.command.writer.session.activeRunAttemptID
+        else { return await W25AppHostMainActorBridge.overseerWorkspaceOpenIneligible() }
         let session = origin.command.writer.session
         let stopGeneration = session.stopState.cancellationGeneration
+        guard !scope.isRetiring, route.hasCurrentModelCatalogRoute, ownsOrigin(endpoint),
+              scope.sessions[endpoint.tabID] === session, scope.executableHost === self,
+              session.activeRunAttemptID == attempt, session.runState.isActive,
+              session.stopState.cancellationGeneration == stopGeneration,
+              !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
+        else { return await W25AppHostMainActorBridge.overseerWorkspaceOpenIneligible() }
         let attachment = scope.presentation.admissionAttachment(for: session)
-        let window = attachment.flatMap { attachment in
-            WindowStatesManager.shared.allWindows.first {
-                !$0.isClosing && $0.nsWindow != nil && $0.agentModeViewModel.presentsRuntimeScope(scope)
-                    && $0.agentModeViewModel.runPresentationAttachments[ObjectIdentifier(session)] == attachment
-            }
-        }
-        return OverseerWorkspaceOpen(
-            route: route, window: window, client: activation.authority,
-            callerIsCurrent: { [self] endpoint in
-                !scope.isRetiring && route.hasCurrentModelCatalogRoute && ownsOrigin(endpoint)
-                    && scope.sessions[endpoint.tabID] === session && scope.executableHost === self
-                    && session.activeRunAttemptID == attempt && session.runState.isActive
-                    && session.stopState.cancellationGeneration == stopGeneration
-                    && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
-            },
-            presentationIsCurrent: { [self] in
-                guard let window, let attachment else { return false }
-                return window.agentModeViewModel.presentsRuntimeScope(scope)
-                    && window.agentModeViewModel.runPresentationAttachments[ObjectIdentifier(session)] == attachment
-                    && scope.presentation.admissionAttachment(for: session) == attachment
-            }
+        return try await W25AppHostMainActorBridge.executeWorkspaceOpen(
+            route: route,
+            scope: scope,
+            scopeID: scope.id,
+            sessionObjectID: ObjectIdentifier(session),
+            attachment: attachment,
+            authority: activation.authority,
+            originConnection: originConnection,
+            selector: selector,
+            endpoint: endpoint,
+            metadata: metadata
         )
     }
 

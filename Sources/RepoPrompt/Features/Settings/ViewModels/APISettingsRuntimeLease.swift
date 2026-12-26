@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A lease on the caller-supplied live settings authority, not a settings snapshot or a window
 /// election. App composition can supply that same owner before any presentation is constructed.
@@ -6,6 +7,11 @@ import Foundation
 final class APISettingsRuntimeLease {
     let settings: APISettingsViewModel
     private(set) var isReleased = false
+    private nonisolated let releasedLock = OSAllocatedUnfairLock(initialState: false)
+
+    nonisolated var isReleasedSnapshot: Bool {
+        releasedLock.withLock { $0 }
+    }
 
     private init(settings: APISettingsViewModel) {
         self.settings = settings
@@ -22,6 +28,7 @@ final class APISettingsRuntimeLease {
     func release() {
         guard !isReleased else { return }
         isReleased = true
+        releasedLock.withLock { $0 = true }
         settings.releaseManagedRuntime()
     }
 }

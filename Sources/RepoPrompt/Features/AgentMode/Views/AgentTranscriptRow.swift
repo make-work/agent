@@ -557,17 +557,22 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
         })
         .contextMenu {
             Button("Copy Text") {
-                let text: String = if inputs.chunk.isLastChunk {
-                    inputs.footerCopyText
-                } else if let tabID = inputs.tabID,
-                          let full = agentModeVM.sessions[tabID]?.items.first(where: { $0.id == inputs.itemID })?.text
-                {
-                    full
+                if inputs.chunk.isLastChunk {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(inputs.footerCopyText, forType: .string)
+                } else if let tabID = inputs.tabID {
+                    let host = agentModeVM.runtimeHost
+                    let itemID = inputs.itemID
+                    let fallbackText = inputs.chunk.slice.text
+                    Task { @MainActor in
+                        let text = await host.w25_transcriptItemText(tabID: tabID, itemID: itemID) ?? fallbackText
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
                 } else {
-                    inputs.chunk.slice.text
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(inputs.chunk.slice.text, forType: .string)
                 }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
             }
             .disabled(inputs.chunk.slice.text.isEmpty && inputs.footerCopyText.isEmpty)
         }

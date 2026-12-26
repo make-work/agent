@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptProcess
@@ -107,9 +108,8 @@ private enum CodexNativeFeatureGate: Hashable {
 enum CodexGoalSupport {
     static let disabledMessage = "Codex goal support is turned off. Re-enable Codex Goals in settings or set app_settings key 'agent_mode.codex_goal_support_enabled' to true to use /goal."
 
-    @MainActor
-    static var isEnabled: Bool {
-        GlobalSettingsStore.shared.codexGoalSupportEnabled()
+    nonisolated static var isEnabled: Bool {
+        isEnabled(persistedValue: GlobalSettingsStore.sharedSessionSettings().codexGoalSupportEnabledStored)
     }
 
     static func isEnabled(defaults: UserDefaults) -> Bool {
@@ -162,18 +162,18 @@ enum CodexComputerUseWorkflow {
 
     static let checkingRuntimeMessage = "Checking the Codex runtime for Computer Use. Wait for the check to finish, then retry."
 
-    @MainActor
+    @AgentSessionActor
     static var configuredRuntimeUnavailableMessage: String? {
         admissionPreflight.startIfNeeded()
         return admissionPreflight.cachedMessage
     }
 
-    @MainActor
+    @AgentSessionActor
     static func checkConfiguredRuntimeRequirement() async -> String? {
         await admissionPreflight.check()
     }
 
-    @MainActor
+    @AgentSessionActor
     private static let admissionPreflight = RuntimeAdmissionPreflight()
 
     /// Match the app-server's captured launch environment, not the GUI process PATH.
@@ -198,7 +198,7 @@ enum CodexComputerUseWorkflow {
     /// Cache successful admission for the immutable launch selection. Failed checks
     /// retry only on explicit arming; synchronous UI reads never probe or hash files.
     /// Spawn independently revalidates the executable even after cached admission.
-    @MainActor
+    @AgentSessionActor
     final class RuntimeAdmissionPreflight {
         private let load: @Sendable () async -> String?
         private var pending: Task<String?, Never>?
@@ -238,9 +238,8 @@ enum CodexComputerUseWorkflow {
         }
     }
 
-    @MainActor
     static var isEnabled: Bool {
-        GlobalSettingsStore.shared.codexComputerUseEnabled()
+        isEnabled(persistedValue: GlobalSettingsStore.sharedSessionSettings().codexComputerUseEnabledStored)
     }
 
     static func isEnabled(defaults: UserDefaults) -> Bool {

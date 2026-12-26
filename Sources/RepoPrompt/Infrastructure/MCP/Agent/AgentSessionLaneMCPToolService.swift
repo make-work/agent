@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -7,29 +8,53 @@ import RepoPromptDomainRuntime
 enum AgentSessionLaneMCPToolService {
     typealias Destination = AgentSessionLaneDestination
 
+    // Stays @MainActor at W4 — reads physical WindowState properties directly.
     @MainActor
     static func resolveDestination(workspaceSelector: String?, callerWindow: WindowState) -> Destination? {
-        resolveDestination(
+        let candidates = WindowStatesManager.shared.allWindows.compactMap { window -> Destination? in
+            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace else { return nil }
+            return Destination(windowID: window.windowID, workspaceID: workspace.id, workspaceName: workspace.name)
+        }
+        return selectDestinationResult(
+            candidates: candidates,
             workspaceSelector: workspaceSelector,
             callerWindowID: callerWindow.windowID,
             callerWorkspaceID: callerWindow.workspaceManager.activeWorkspaceID
         ).destination
     }
 
-    @MainActor
+    // W4 `@AgentSessionActor` flip target.
+    @AgentSessionActor
     static func resolveDestination(
         workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,
         observer: DomainAgentSessionLinkEndpointIdentity? = nil
     ) -> AgentSessionLaneDestinationResolution {
-        let owners = WindowStatesManager.shared
+        let inventory = MCPRoutingInventory.shared.snapshot
         let selectorID = workspaceSelector.flatMap(UUID.init(uuidString:))
         let isNamedSelector = workspaceSelector != nil && selectorID == nil
         var canonicalNamedDestination: Destination?
         let requiredWorkspaceID: UUID?
         if let observer, selectorID == nil || selectorID == observer.workspaceID,
-           owners.independentLinkRuntime(for: observer) != nil
+           !inventory.isTerminating,
+           case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+               sessionID: observer.sessionID, expectedWorkspaceID: observer.workspaceID
+           ),
+           let linkRuntime = writer.scope.linkExecution,
+           let observerHost = writer.scope.executableHost,
+           observerHost.isCanonicalIndependentHost,
+           observerHost.routeID == observer.windowID,
+           observerHost.workspaceActivation?.isCurrent == true,
+           linkRuntime.admit(endpoint: observer) != nil
         {
-            if let host = owners.canonicalLaneHost(routeID: observer.windowID, workspaceID: observer.workspaceID),
+            let matchingHosts = AgentSessionRuntimeStore.shared.retainedExecutionHosts.filter { host in
+                guard host.routeID == observer.windowID, let activation = host.workspaceActivation,
+                      activation.key.owner.workspaceID == observer.workspaceID, activation.retainedCarrierSessionID == nil,
+                      activation.workspaceLease?.snapshot.document.metadata.isEphemeral == false,
+                      activation.owns(scope: host.scope, route: host.route), !host.scope.isRetiring
+                else { return false }
+                return true
+            }
+            if matchingHosts.count == 1, let host = matchingHosts.first,
                let activation = host.workspaceActivation,
                let workspace = activation.workspaceLease?.snapshot.document.metadata
             {
@@ -46,8 +71,8 @@ enum AgentSessionLaneMCPToolService {
         } else {
             requiredWorkspaceID = nil
         }
-        var candidates = owners.allWindows.compactMap { window -> Destination? in
-            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace,
+        var candidates = inventory.windows.compactMap { window -> Destination? in
+            guard !window.isClosing, let workspace = window.activeWorkspace,
                   requiredWorkspaceID == nil || workspace.id == requiredWorkspaceID else { return nil }
             return Destination(windowID: window.windowID, workspaceID: workspace.id, workspaceName: workspace.name)
         }

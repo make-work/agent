@@ -27,16 +27,16 @@ extension AgentModeViewModel {
     @MainActor
     func buildHandoffPayload(upToItemID: UUID?) async -> String {
         guard let sourceTabID = currentTabID,
-              let sourceSession = sessions[sourceTabID],
-              let sourceTranscript = resolvedHandoffSourceTranscript(
-                  for: sourceSession,
+              let source = await runtimeHost.w25_handoffPayloadSource(
+                  tabID: sourceTabID,
                   upToItemID: upToItemID
               ) else { return "" }
 
         return await buildHandoffPayload(
             sourceTabID: sourceTabID,
-            sourceSession: sourceSession,
-            sourceTranscript: sourceTranscript,
+            sourceAgent: source.agent,
+            sourceModelRaw: source.modelRaw,
+            sourceTranscript: source.transcript,
             upToItemID: upToItemID
         )
     }
@@ -44,7 +44,8 @@ extension AgentModeViewModel {
     @MainActor
     private func buildHandoffPayload(
         sourceTabID: UUID,
-        sourceSession: TabSession,
+        sourceAgent: AgentProviderKind,
+        sourceModelRaw: String,
         sourceTranscript: AgentTranscript,
         upToItemID: UUID?
     ) async -> String {
@@ -55,13 +56,13 @@ extension AgentModeViewModel {
         }
         let sourceSelection = workspaceManager.composeTab(with: sourceTabID)?.selection ?? StoredSelection()
         let sourceTabName = workspaceManager.composeTabName(with: sourceTabID) ?? "Session"
-        let sourceAgentName = sourceSession.selectedAgent.displayName
+        let sourceAgentName = sourceAgent.displayName
         let sourceModelName = modelDisplayName(
-            rawModel: sourceSession.selectedModelRaw,
-            agentKind: sourceSession.selectedAgent
+            rawModel: sourceModelRaw,
+            agentKind: sourceAgent
         )
         let transcriptXML = buildForkTranscriptXML(from: sourceTranscript, upToItemID: upToItemID)
-        let lookupContext = await agentWorkspaceLookupContext(tabID: sourceTabID, session: sourceSession)
+        let lookupContext = await agentWorkspaceLookupContext(tabID: sourceTabID, session: sessions[sourceTabID])
         let fileContentsBlock = await buildForkFileContentsBlock(
             selection: sourceSelection,
             tokenCap: 60000,
@@ -112,8 +113,8 @@ extension AgentModeViewModel {
     func resolvedHandoffSourceTranscript(
         for session: TabSession,
         upToItemID: UUID?
-    ) -> AgentTranscript? {
-        handoffRuntime.resolvedHandoffSourceTranscript(for: session, upToItemID: upToItemID)
+    ) async -> AgentTranscript? {
+        await runtimeHost.w25_resolvedHandoffSourceTranscript(for: session, upToItemID: upToItemID)
     }
 
     /// Build transcript items prefix for the destination session (copies items up through upToItemID,
@@ -159,54 +160,39 @@ extension AgentModeViewModel {
         inheritOversightLinks: Bool = true,
         missingImagePolicy: AgentSessionAttachmentStore.HandoffMissingImagePolicy = .strict,
         onImagesOmitted: (@MainActor (Int) -> Void)? = nil,
-        isStillAuthorized: (@MainActor () -> Bool)? = nil,
+        isStillAuthorized: (@Sendable () async -> Bool)? = nil,
         onConfiguredDestination: (@MainActor (AgentSessionRuntimeStore.WriterIdentity) -> Void)? = nil
     ) async throws -> UUID {
         guard let promptManager,
               let workspaceManager,
               let sourceTabID = explicitSourceTabID ?? currentTabID,
-              let sourceSession = sessions[sourceTabID]
+              let sourceWorkspaceID = workspaceManager.activeWorkspaceID
         else {
             throw AgentSessionError.noActiveWorkspace
         }
-
-        if let message = sourceSession.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        guard let sourceWorkspaceID = workspaceManager.activeWorkspaceID else {
-            throw AgentSessionError.noActiveWorkspace
-        }
         let sourceHost = runtimeHost
-        let sourceBindingToken = sourceSession.currentRestorationBindingToken
+        let sourceSnapshot = try await sourceHost.w25_captureHandoffSourceSnapshot(
+            sourceTabID: sourceTabID,
+            upToItemID: upToItemID,
+            worktreeBindingState: { [weak self] sessionID, tabID in
+                guard let self else { return .unavailable }
+                return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            }
+        )
+        let sourceBindingToken = sourceSnapshot.bindingToken
         let sourceOracle = oracleViewModel
         let sourceChatID = workspaceManager.activeChatSessionID(forTabID: sourceTabID)
         let sourceChats = sourceOracle?.sessions(forTabID: sourceTabID).filter {
-            $0.workspaceID == sourceWorkspaceID && ($0.agentModeSessionID == nil || $0.agentModeSessionID == sourceSession.activeAgentSessionID)
+            $0.workspaceID == sourceWorkspaceID && ($0.agentModeSessionID == nil || $0.agentModeSessionID == sourceSnapshot.activeAgentSessionID)
         } ?? []
         let sourceTabName = workspaceManager.composeTabName(with: sourceTabID) ?? "Session"
-        let sourceAgent = sourceSession.selectedAgent
-        let sourceModel = sourceSession.selectedModelRaw
-        let sourceParameters = sourceSession.acpModelParameterSelections
-        let sourceAutoEditEnabled = sourceSession.autoEditEnabled
-        // Capture the exact parent incarnation before the first suspension. If it cannot be resolved,
-        // Handoff continues normally but inheritance is skipped; the parent is never rediscovered by
-        // session UUID after async payload/tab work.
-        let parentLinkEndpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID)
-
-        guard let sourceTranscript = resolvedHandoffSourceTranscript(
-            for: sourceSession,
-            upToItemID: upToItemID
-        ) else {
-            throw AgentSessionError.invalidHandoffCutoff
-        }
-
-        // Capture the source's execution authority before the first suspension so the destination
-        // receives the same mappings the payload describes. Unknown authority fails before any tab
-        // exists; an unbound source keeps today's primary-checkout behavior.
-        let sourceWorktreeSnapshot = try captureHandoffSourceWorktreeSnapshot(
-            sourceTabID: sourceTabID,
-            sourceSession: sourceSession
-        )
+        let sourceAgent = sourceSnapshot.agent
+        let sourceModel = sourceSnapshot.modelRaw
+        let sourceParameters = sourceSnapshot.parameters
+        let sourceAutoEditEnabled = sourceSnapshot.autoEditEnabled
+        let parentLinkEndpoint = sourceSnapshot.parentLinkEndpoint
+        let sourceTranscript = sourceSnapshot.transcript
+        let sourceWorktreeSnapshot = sourceSnapshot.worktreeSnapshot
         // Pin attachment authority alongside the transcript before payload/tab preparation can
         // suspend or the window can switch workspaces.
         let handoffLocation = workspaceManager.activeWorkspace.map {
@@ -222,7 +208,8 @@ extension AgentModeViewModel {
         // 1) Build the handoff payload from the same transcript universe used for migration.
         let payload = await buildHandoffPayload(
             sourceTabID: sourceTabID,
-            sourceSession: sourceSession,
+            sourceAgent: sourceAgent,
+            sourceModelRaw: sourceModel,
             sourceTranscript: sourceTranscript,
             upToItemID: upToItemID
         )
@@ -239,27 +226,31 @@ extension AgentModeViewModel {
         // Capture the destination through the actual creation owner, before a visible tab can
         // suspend in Oracle cloning or activation. Never claim its later occupant by tab UUID.
         guard runtimeHost === sourceHost,
-              workspaceManager.activeWorkspaceID == sourceWorkspaceID,
-              sessions[sourceTabID] === sourceSession,
-              sourceSession.currentRestorationBindingToken == sourceBindingToken,
-              sourceSession.operationAdmissionFailureMessage == nil
+              workspaceManager.activeWorkspaceID == sourceWorkspaceID
         else {
             throw PersistentBindingMutationError.staleTransition
         }
-        let destinationClaim = AgentSessionCreationClaim(workspaceID: sourceWorkspaceID)
+        let destinationClaim = try await sourceHost.w25_validateHandoffSourceAndMakeCreationClaim(
+            sourceTabID: sourceTabID,
+            expectedSessionObjectID: sourceSnapshot.sessionObjectID,
+            expectedBindingToken: sourceBindingToken,
+            workspaceID: sourceWorkspaceID
+        )
         var destinationCreation: FreshSessionCreation?
-        guard isStillAuthorized?() ?? true else { throw SessionAdminHostError.authorityEnded }
+        if let isStillAuthorized {
+            guard await isStillAuthorized() else { throw SessionAdminHostError.authorityEnded }
+        }
         guard let destTab = await promptManager.createBackgroundForkComposeTab(
             sourceTabID: sourceTabID,
             named: "\(sourceTabName) (handoff)",
             schedulesWorkspaceSave: false,
             isMutationContextCurrent: isStillAuthorized,
             onCreated: { [self] tab in
-                destinationCreation = captureFreshSessionCreation(tab: tab, claim: destinationClaim)
+                destinationCreation = await captureFreshSessionCreation(tab: tab, claim: destinationClaim)
                 return destinationCreation != nil
             }
         ) else {
-            if isStillAuthorized?() == false {
+            if let isStillAuthorized, await isStillAuthorized() == false {
                 throw SessionAdminHostError.authorityEnded
             }
             throw AgentSessionError.emptySession
@@ -278,6 +269,7 @@ extension AgentModeViewModel {
             )
         }
         let destSession = destinationCreation.session
+        let destSessionObjectID = ObjectIdentifier(destSession)
         let expectedChildBindingToken = destinationCreation.bindingToken
         defer {
             // Only an unfinished preparation is failed. A pinned retry or acknowledged payload
@@ -292,7 +284,7 @@ extension AgentModeViewModel {
             // Storage placement can change without rebinding the tab. Copied paths must still
             // belong to the destination's current root at every later preparation boundary.
             runtimeHost === sourceHost && self.workspaceManager === workspaceManager
-                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost.scope, manager: workspaceManager, handoff: true)
+                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost, manager: workspaceManager, handoff: true)
                 && (localAttachments.isEmpty || sessionAttachmentsRootURL() == handoffAttachmentStore?.rootURL)
         }
         #if DEBUG
@@ -360,8 +352,9 @@ extension AgentModeViewModel {
             }
         }
         // Configure only the captured fresh destination.
-        handoffRuntime.configureHandoffDestinationSession(
-            destSession,
+        guard await sourceHost.w25_configureHandoffDestination(
+            destTabID: destTabID,
+            expectedSessionObjectID: destSessionObjectID,
             destinationAgent: destinationAgent,
             destinationModelRaw: destinationModelRaw,
             destinationReasoningEffortRaw: destinationReasoningEffortRaw,
@@ -372,8 +365,7 @@ extension AgentModeViewModel {
             migratedItems: migratedItems,
             payload: payload,
             upToItemID: upToItemID
-        )
-        guard destinationIsCurrent() else {
+        ), destinationIsCurrent() else {
             throw SessionAdminPartialForkError(
                 sessionID: destinationClaim.sessionID, code: "target_changed",
                 detail: "The fork was created, but its binding changed before its first save."
@@ -382,16 +374,23 @@ extension AgentModeViewModel {
 
         // Canonical worktree admission requires the durable tab binding. Publish it only
         // after saving the transcript with the same send blocker as delegated forks.
-        let needsDurableExecutionGate = !sourceWorktreeSnapshot.bindings.isEmpty
-            && (sourceHost.workspaceActivation != nil || isStillAuthorized != nil)
+        let needsDurableExecutionGate = await sourceHost.w25_stageHandoffDurableExecutionGateIfNeeded(
+            destTabID: destTabID,
+            expectedSessionObjectID: destSessionObjectID,
+            hasWorktreeBindings: !sourceWorktreeSnapshot.bindings.isEmpty,
+            hasAuthorizationCheck: isStillAuthorized != nil
+        )
         if needsDurableExecutionGate {
             // Save the recovery marker before awaiting mapping installation. If installation or a
             // later write fails, the last acknowledged record already blocks sends after restart.
-            handoffRuntime.stageHandoffDestinationDurableExecutionGate(on: destSession)
-            let stagedSave = await persistenceRuntime.saveSessionCore(for: destTabID, creationSave: .recovery(destinationCreation))
+            let stagedSave = await sourceHost.w25_saveSessionCore(for: destTabID, creationSave: .recovery(destinationCreation))
             guard case let .durablySaved(token) = await publishCreationIfSaved(destinationCreation, result: stagedSave),
                   token == expectedChildBindingToken,
-                  destSession.currentRestorationBindingToken == expectedChildBindingToken,
+                  await sourceHost.w25_handoffDestinationBindingTokenMatches(
+                      destTabID: destTabID,
+                      expectedSessionObjectID: destSessionObjectID,
+                      expectedToken: expectedChildBindingToken
+                  ),
                   destinationIsCurrent()
             else {
                 throw SessionAdminPartialForkError(
@@ -413,16 +412,39 @@ extension AgentModeViewModel {
             // The background tab is visible, so also hold the existing initial-worktree send gate:
             // the destination must not start a provider turn on the primary checkout mid-install.
             do {
-                try await handoffRuntime.withHandoffWorktreeInstallGate(on: destSession) {
-                    try await installHandoffDestinationWorktreeBindings(
-                        sourceWorktreeSnapshot,
-                        sourceTabID: sourceTabID,
-                        sourceSession: sourceSession,
-                        destinationTabID: destTabID,
-                        destinationSession: destSession,
-                        creationHandle: destinationCreation
-                    )
-                }
+                let beforeInstall: (@MainActor @Sendable () async -> Void)?
+                #if DEBUG
+                    if test_beforeHandoffDestinationWorktreeInstall != nil {
+                        beforeInstall = { @MainActor @Sendable [weak self] in
+                            await self?.test_beforeHandoffDestinationWorktreeInstall?()
+                        }
+                    } else {
+                        beforeInstall = nil
+                    }
+                #else
+                    beforeInstall = nil
+                #endif
+                try await sourceHost.w25_installHandoffDestinationWorktreeBindings(
+                    sourceWorktreeSnapshot,
+                    sourceTabID: sourceTabID,
+                    sourceSessionObjectID: sourceSnapshot.sessionObjectID,
+                    destinationTabID: destTabID,
+                    destinationSessionObjectID: destSessionObjectID,
+                    worktreeBindingState: { [weak self] sessionID, tabID in
+                        guard let self else { return .unavailable }
+                        return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+                    },
+                    transitionBindings: { [weak self] installBindings, destinationSessionID in
+                        guard let self else { throw AgentSessionWorktreeRuntime.TransitionError.stale }
+                        _ = try await transitionWorktreeBindings(
+                            installBindings,
+                            forSessionID: destinationSessionID,
+                            intent: .initialSend,
+                            creationHandle: destinationCreation
+                        )
+                    },
+                    beforeInstall: beforeInstall
+                )
             } catch {
                 throw SessionAdminPartialForkError(
                     sessionID: expectedChildBindingToken.bindingIdentity.sessionID, code: "worktree_install_failed",
@@ -440,7 +462,10 @@ extension AgentModeViewModel {
         if needsDurableExecutionGate {
             // The creation owner remains the runtime gate. A previously acknowledged recovery
             // record keeps restart blocked until this complete payload replaces it atomically.
-            handoffRuntime.clearHandoffDestinationDurableExecutionGate(on: destSession)
+            await sourceHost.w25_clearHandoffDurableExecutionGate(
+                destTabID: destTabID,
+                expectedSessionObjectID: destSessionObjectID
+            )
         }
         guard !Task.isCancelled else {
             throw SessionAdminPartialForkError(
@@ -470,16 +495,18 @@ extension AgentModeViewModel {
             // Return the exact creation receipt, not a tab ID that an awaiting administrator
             // could later resolve to a replacement. Query the writer without admitting new work:
             // retirement or late cancellation cannot undo an acknowledged configured save.
-            guard let writer = try? runtimeWriter(sessionID: destinationClaim.sessionID),
-                  writer.scope === runtimeSessionStore, writer.session === destSession,
-                  writer.restoration == expectedChildBindingToken
-            else {
+            guard let writerIdentity = await sourceHost.w25_handoffConfiguredDestinationWriterIdentity(
+                sessionID: destinationClaim.sessionID,
+                destTabID: destTabID,
+                expectedSessionObjectID: destSessionObjectID,
+                expectedBindingToken: expectedChildBindingToken
+            ) else {
                 throw SessionAdminPartialForkError(
                     sessionID: destinationClaim.sessionID, code: "target_changed",
                     detail: "The fork was saved, but its exact destination writer changed before acknowledgement."
                 )
             }
-            onConfiguredDestination(writer.identity)
+            onConfiguredDestination(writerIdentity)
         }
         // Acknowledged configured durability cannot be undone by late cancellation. Keep the
         // saved session and omit optional inheritance/focus changes when its caller has ended.
@@ -493,8 +520,10 @@ extension AgentModeViewModel {
             clonedActiveChatSessionID = await sourceOracle.cloneChatSessions(
                 sourceChats, activeID: sourceChatID, toTabID: destTabID
             ) {
-                !Task.isCancelled && destinationIsCurrent() && oracleViewModel === sourceOracle
-                    && sessions[sourceTabID] === sourceSession && sourceSession.currentRestorationBindingToken == sourceBindingToken
+                let sourceSnap = sourceHost.w25_cachedTabSnapshot(for: sourceTabID)
+                return !Task.isCancelled && destinationIsCurrent() && oracleViewModel === sourceOracle
+                    && sourceSnap?.sessionObjectID == sourceSnapshot.sessionObjectID
+                    && sourceSnap?.currentRestorationBindingToken == sourceBindingToken
                     && workspaceManager.activeChatSessionID(forTabID: sourceTabID) == sourceChatID
                     && workspaceManager.activeChatSessionID(forTabID: destTabID) == nil
             }
@@ -510,7 +539,7 @@ extension AgentModeViewModel {
             )
         }
         if Task.isCancelled { return destTabID }
-        let childEndpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: destTabID)
+        let childEndpoint = await sourceHost.w25_observerEndpoint(tabID: destTabID)
 
         // Only the canonical user Handoff/Fork path invokes inheritance. It settles before the tab
         // switch and therefore before a destination composer can claim its first provider turn.
@@ -558,56 +587,6 @@ extension AgentModeViewModel {
     /// the exact source incarnation so later revalidation never rediscovers bindings from another one.
     typealias HandoffSourceWorktreeSnapshot = AgentModeHandoffSourceWorktreeSnapshot
 
-    private func captureHandoffSourceWorktreeSnapshot(
-        sourceTabID: UUID,
-        sourceSession: TabSession
-    ) throws -> HandoffSourceWorktreeSnapshot {
-        try handoffRuntime.captureHandoffSourceWorktreeSnapshot(
-            sourceTabID: sourceTabID,
-            sourceSession: sourceSession,
-            worktreeBindingState: { [self] sessionID, tabID in
-                worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
-            }
-        )
-    }
-
-    /// Installs the captured source mappings on a fresh, never-activated Handoff destination through
-    /// the established initial-start transition, which materializes the destination's own projection
-    /// ownership before publishing its bindings.
-    private func installHandoffDestinationWorktreeBindings(
-        _ snapshot: HandoffSourceWorktreeSnapshot,
-        sourceTabID: UUID,
-        sourceSession: TabSession,
-        destinationTabID: UUID,
-        destinationSession: TabSession,
-        creationHandle: AgentSessionCreationHandle
-    ) async throws {
-        #if DEBUG
-            let beforeInstall = test_beforeHandoffDestinationWorktreeInstall
-        #else
-            let beforeInstall: AgentSessionHandoffRuntime.BeforeInstallHook? = nil
-        #endif
-        try await handoffRuntime.installHandoffDestinationWorktreeBindings(
-            snapshot,
-            sourceTabID: sourceTabID,
-            sourceSession: sourceSession,
-            destinationTabID: destinationTabID,
-            destinationSession: destinationSession,
-            worktreeBindingState: { [self] sessionID, tabID in
-                worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
-            },
-            transitionBindings: { [self] installBindings, destinationSessionID in
-                _ = try await transitionWorktreeBindings(
-                    installBindings,
-                    forSessionID: destinationSessionID,
-                    intent: .initialSend,
-                    creationHandle: creationHandle
-                )
-            },
-            beforeInstall: beforeInstall
-        )
-    }
-
     /// Builds a handoff transcript XML from the resolved source transcript using the shared
     /// priority-based budgeting policy from `AgentTranscriptIO.buildForkTranscriptXML`.
     /// Tool calls are dropped first, then intermediate assistant narration, then
@@ -621,30 +600,6 @@ extension AgentModeViewModel {
         AgentTranscriptIO.buildForkTranscriptXML(
             from: transcript,
             upToRowID: upToItemID,
-            maxTranscriptItems: maxTranscriptItems,
-            maxToolArgsCharacters: maxToolArgsCharacters
-        )
-    }
-
-    /// Compatibility wrapper for callers with a session; resolves historical rows against
-    /// the structured transcript rather than the mutable working suffix.
-    private func buildForkTranscriptXML(
-        from source: TabSession,
-        upToItemID: UUID? = nil,
-        maxTranscriptItems: Int = 200,
-        maxToolArgsCharacters: Int = 2000
-    ) -> String {
-        guard let transcript = resolvedHandoffSourceTranscript(for: source, upToItemID: upToItemID) else {
-            return AgentTranscriptIO.buildForkTranscriptXML(
-                from: .empty,
-                upToRowID: nil,
-                maxTranscriptItems: maxTranscriptItems,
-                maxToolArgsCharacters: maxToolArgsCharacters
-            )
-        }
-        return buildForkTranscriptXML(
-            from: transcript,
-            upToItemID: upToItemID,
             maxTranscriptItems: maxTranscriptItems,
             maxToolArgsCharacters: maxToolArgsCharacters
         )

@@ -217,8 +217,8 @@ private struct OperatorPresenceCommands: Commands {
         CommandGroup(after: .appSettings) {
             if presence.isActive {
                 Menu("Operator Presence") {
-                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { presence.perform(.here) }
-                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { presence.perform(.away) }
+                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { presence.performUIAction(.here) }
+                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { presence.performUIAction(.away) }
                 }
             }
         }

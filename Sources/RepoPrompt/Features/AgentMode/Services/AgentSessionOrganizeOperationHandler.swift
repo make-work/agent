@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -42,14 +43,14 @@ struct AgentSessionAdminEarlyResult: Error {
 }
 
 /// Handlers that can turn a request with no explicit targets into the targets it acts on.
-@MainActor
+@AgentSessionActor
 protocol AgentSessionAdministrationTargetDeriving: AnyObject {
     /// `nil` when the operation does not derive targets.
     func derivedTargets(for request: AgentSessionAdministrationRequest) throws -> [UUID]?
 }
 
 /// Handlers whose calls can be undone with an `undo_token`.
-@MainActor
+@AgentSessionActor
 protocol AgentSessionAdministrationUndoing: AnyObject {
     typealias UndoEntry = DomainAgentSessionAdministrationUndoLedger<AgentSessionOrganizeUndoPayload>.Entry
     func redeemUndo(token: String, granteeSessionID: UUID) -> DomainAgentSessionAdministrationUndoLedger<AgentSessionOrganizeUndoPayload>.Redeem
@@ -62,7 +63,7 @@ protocol AgentSessionAdministrationUndoing: AnyObject {
 ///
 /// Every effect is derived from `request.arguments`. Each mutation re-checks its target's scope lease
 /// immediately before it runs. Archive and unarchive also recheck at their asynchronous boundaries.
-@MainActor
+@AgentSessionActor
 final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOperationHandler,
     AgentSessionAdministrationTargetDeriving, AgentSessionAdministrationUndoing
 {
@@ -72,22 +73,22 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
     ]
 
     private let backend: any AgentSessionOrganizingBackend
-    private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
-    private let isGroupOrderLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
+    private let isLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool
+    private let isGroupOrderLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool
     /// Whether the scope is still live and its whole chain holds `control`, for targets that turned
     /// out not to be idle when re-read.
-    private let holdsControl: @MainActor (DomainDelegationScopeRecord) -> Bool
-    private let holdsObserve: @MainActor (DomainDelegationScopeRecord) -> Bool
+    private let holdsControl: @AgentSessionActor (DomainDelegationScopeRecord) -> Bool
+    private let holdsObserve: @AgentSessionActor (DomainDelegationScopeRecord) -> Bool
     private let now: @Sendable () -> Date
     private let makeToken: () -> String
     private var undoLedger: DomainAgentSessionAdministrationUndoLedger<AgentSessionOrganizeUndoPayload>
 
     init(
         backend: any AgentSessionOrganizingBackend,
-        isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
-        holdsControl: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool,
-        holdsObserve: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool = { _ in false },
-        isGroupOrderLeaseCurrent: (@MainActor (DomainDelegationScopeLease) -> Bool)? = nil,
+        isLeaseCurrent: @escaping @AgentSessionActor (DomainDelegationScopeLease) -> Bool,
+        holdsControl: @escaping @AgentSessionActor (DomainDelegationScopeRecord) -> Bool,
+        holdsObserve: @escaping @AgentSessionActor (DomainDelegationScopeRecord) -> Bool = { _ in false },
+        isGroupOrderLeaseCurrent: (@AgentSessionActor (DomainDelegationScopeLease) -> Bool)? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         makeToken: @escaping () -> String = { UUID().uuidString },
         undoLifetime: TimeInterval = 15 * 60
@@ -177,7 +178,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             // A complete request for unknown names is discovery too: organize authority over
             // carriers does not grant observe over their current names or the wider scope chain.
             guard holdsObserve(batch.scope) else {
-                return try SessionAdminMCPToolService.deniedValue(.capabilityMissing(.observe), sessionID: nil)
+                return try W25SessionAdminValues.deniedValue(.capabilityMissing(.observe), sessionID: nil)
             }
             return recovery(request, workspaceID: workspaceID, order: current, expected: current, code: "groups_not_found")
         }
@@ -288,19 +289,19 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let args = batch.request.arguments
         switch batch.request.operation {
         case .adminRename:
-            return try finish(context, payload: rename(context, name: Self.validatedRenameName(args)))
+            return try await finish(context, payload: rename(context, name: Self.validatedRenameName(args)))
         case .adminSetPin:
             guard let pinned = try AgentSessionAdminArguments.bool(args, "pinned") else {
                 throw AgentSessionAdminArguments.invalid("set_pin requires pinned (boolean).")
             }
-            return finish(context, payload: setPin(context, pinned: pinned))
+            return await finish(context, payload: setPin(context, pinned: pinned))
         case .adminReorderPins:
-            return try reorderPins(context, args: args)
+            return try await reorderPins(context, args: args)
         case .adminSetGroup:
             guard args.keys.contains("group") else {
                 throw AgentSessionAdminArguments.invalid("set_group requires group (a name, or an empty string to ungroup).")
             }
-            return try finish(context, payload: setGroup(context, group: normalizedGroupArgument(args)))
+            return try await finish(context, payload: setGroup(context, group: normalizedGroupArgument(args)))
         case .adminReorderGroups:
             return try await reorderGroups(context, args: args)
         case .adminArchive:
@@ -314,18 +315,18 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     // MARK: - Ops
 
-    @MainActor
+    @AgentSessionActor
     private final class Context {
         let batch: AgentSessionAdministrationAuthorizedBatch
         let leases: [UUID: DomainDelegationScopeLease]
-        let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
+        let isLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool
         var items: [AgentSessionAdminItemResult] = []
         var extra: [String: Value] = [:]
 
         init(
             batch: AgentSessionAdministrationAuthorizedBatch,
             leases: [UUID: DomainDelegationScopeLease],
-            isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool
+            isLeaseCurrent: @escaping @AgentSessionActor (DomainDelegationScopeLease) -> Bool
         ) {
             self.batch = batch
             self.leases = leases
@@ -391,9 +392,9 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         }
     }
 
-    private func rename(_ context: Context, name: String) -> AgentSessionOrganizeUndoPayload? {
+    private func rename(_ context: Context, name: String) async -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.name == name })
-        let changed = backend.rename(states.map(\.sessionID), to: name)
+        let changed = await backend.rename(states.map(\.sessionID), to: name)
         let after = backend.states(of: Array(changed))
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.compactMap { state in
@@ -404,9 +405,9 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         })
     }
 
-    private func setPin(_ context: Context, pinned: Bool) -> AgentSessionOrganizeUndoPayload? {
+    private func setPin(_ context: Context, pinned: Bool) async -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.isPinned == pinned })
-        let changed = states.isEmpty ? [] : backend.setPinned(pinned, sessionIDs: states.map(\.sessionID))
+        let changed = states.isEmpty ? [] : await backend.setPinned(pinned, sessionIDs: states.map(\.sessionID))
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
             AgentSessionOrganizeFieldRestore(
@@ -416,7 +417,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         })
     }
 
-    private func reorderPins(_ context: Context, args: [String: Value]) throws -> Value {
+    private func reorderPins(_ context: Context, args: [String: Value]) async throws -> Value {
         guard let order = try AgentSessionAdminArguments.uuids(args, "order"),
               let expected = try AgentSessionAdminArguments.uuids(args, "expected_order")
         else { throw AgentSessionAdminArguments.invalid("reorder_pins requires order and expected_order.") }
@@ -456,7 +457,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         guard order.allSatisfy(context.isCurrent) else {
             return Self.scopeNoLongerCurrent(context.batch.request.operation)
         }
-        let changed = writes.isEmpty ? [] : backend.setPinnedRanks(writes.mapValues { Optional($0) })
+        let changed = writes.isEmpty ? [] : await backend.setPinnedRanks(writes.mapValues { Optional($0) })
         let named = Set(order)
         for id in order {
             context.add(id, changed.contains(id) ? .changed : .unchanged)
@@ -472,7 +473,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         }))
     }
 
-    private func setGroup(_ context: Context, group: String?) throws -> AgentSessionOrganizeUndoPayload? {
+    private func setGroup(_ context: Context, group: String?) async throws -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.sidebarGroup == group })
         var changed: Set<UUID> = []
         var writtenOrder: [UUID: Int?] = [:]
@@ -488,7 +489,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             for id in ids {
                 writtenOrder[id] = order
             }
-            changed.formUnion(backend.setGroup(group, order: order, sessionIDs: ids))
+            changed.formUnion(await backend.setGroup(group, order: order, sessionIDs: ids))
         }
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
@@ -826,17 +827,17 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             return true
         }
         let currentNames = names.filter { isCurrent($0.key) }
-        if !currentNames.isEmpty { changed.formUnion(backend.rename(currentNames)) }
+        if !currentNames.isEmpty { changed.formUnion(await backend.rename(currentNames)) }
         for pinned in [false, true] {
             let ids = (pins[pinned] ?? []).filter(isCurrent)
-            if !ids.isEmpty { changed.formUnion(backend.setPinned(pinned, sessionIDs: ids)) }
+            if !ids.isEmpty { changed.formUnion(await backend.setPinned(pinned, sessionIDs: ids)) }
         }
         let restoredRanks = ranksAfterPin.filter { changed.contains($0.key) && isCurrent($0.key) }
-        if !restoredRanks.isEmpty { _ = backend.setPinnedRanks(restoredRanks) }
+        if !restoredRanks.isEmpty { _ = await backend.setPinnedRanks(restoredRanks) }
         let currentRanks = pinRanks.filter { isCurrent($0.key) }
-        if !currentRanks.isEmpty { changed.formUnion(backend.setPinnedRanks(currentRanks)) }
+        if !currentRanks.isEmpty { changed.formUnion(await backend.setPinnedRanks(currentRanks)) }
         let currentGroups = groups.filter { isCurrent($0.key) }
-        if !currentGroups.isEmpty { changed.formUnion(backend.setGroups(currentGroups)) }
+        if !currentGroups.isEmpty { changed.formUnion(await backend.setGroups(currentGroups)) }
         let currentOrders = groupOrders.filter { isCurrent($0.key) }
         if !currentOrders.isEmpty {
             let byWorkspace = Dictionary(grouping: Array(currentOrders.keys), by: { states[$0]?.workspaceID })

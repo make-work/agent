@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Shared, app-presented facts the structural handlers need beyond the core's authorized batch.
@@ -7,12 +8,12 @@ import RepoPromptDomainRuntime
 /// Membership of *additional* sessions an operation names (a link observer, a re-parent
 /// destination) is proven exactly like a target's: one projector proof per scope on the caller's
 /// chain, validated by `DomainDelegationScopeAuthority.isValid`. It is never taken from arguments.
-@MainActor
+@AgentSessionActor
 struct SessionAdminHandlerContext {
     let scopes: DelegationScopeRuntime
     let projector: any DelegationMembershipProjector
     /// Presentation-only session titles for card items.
-    var displayName: @MainActor (UUID) -> String? = { _ in nil }
+    var displayName: @Sendable (UUID) -> String? = { _ in nil }
 
     /// The write-time checkpoint for one target (`OverseerAuthorizationEngine.checkpointTarget`).
     func isStillAuthorized(
@@ -62,7 +63,7 @@ struct SessionAdminHandlerContext {
     /// Requires the operation to be permitted to reach `sessionID`, else the uniform denial.
     func requireMember(_ sessionID: UUID, of batch: AgentSessionAdministrationAuthorizedBatch) throws {
         guard permitsMember(sessionID, ofChainFrom: batch.scope) else {
-            throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+            throw W25SessionAdminValues.denialError(sessionID: sessionID)
         }
     }
 

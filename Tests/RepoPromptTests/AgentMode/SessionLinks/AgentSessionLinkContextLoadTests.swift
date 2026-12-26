@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -9,10 +10,10 @@ import XCTest
 /// The link snapshot's `context` load is the usage the target's context ring already shows, for the
 /// providers whose usage RepoPrompt actually records, and only the figures the current provider's own
 /// live usage report produced. Everything else is unknown (`nil`).
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkContextLoadTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
     }
 
@@ -37,13 +38,17 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         )
     }
 
-    private func makeViewModel() -> AgentModeViewModel {
-        AgentModeViewModel(
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Context-load tests must not start a Codex session")
-            }
-        )
+    private func makeViewModel() async -> AgentModeViewModel {
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Context-load tests must not start a Codex session")
+                }
+            )
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        return viewModel
     }
 
     private func usage(
@@ -76,7 +81,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         return AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0))
     }
 
-    func testClaudeSessionWithKnownUsagePublishesExactContextLoad() throws {
+    func testClaudeSessionWithKnownUsagePublishesExactContextLoad() async throws {
         let context = try XCTUnwrap(snapshot(agent: .claudeCode, usage: usage(175_000, 200_000)).context)
         XCTAssertEqual(context.usedTokens, 175_000)
         XCTAssertEqual(context.windowTokens, 200_000)
@@ -87,7 +92,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// The exported label says how the report that vouched the count obtained it: a prompt-count
     /// fallback is `best_effort`, a reported occupancy count is `exact` even when it re-confirms a
     /// figure the ring shows as rebuilt, and a rebuilt figure no live report confirmed is not exported.
-    func testTheExportedLabelDescribesTheVouchingReport() throws {
+    func testTheExportedLabelDescribesTheVouchingReport() async throws {
         let tabID = UUID()
         let fallback = AgentModeViewModel.TabSession(tabID: tabID)
         fallback.selectedAgent = .claudeCode
@@ -114,7 +119,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(rebuiltOnly.context?.confidence)
     }
 
-    func testNoRecordedUsageIsUnknownNotZero() {
+    func testNoRecordedUsageIsUnknownNotZero() async {
         XCTAssertNil(snapshot(agent: .claudeCode, usage: nil).context)
         XCTAssertNil(snapshot(agent: .codexExec, usage: nil).context)
         XCTAssertNil(
@@ -125,7 +130,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// Restored figures may belong to another provider or predate a compaction, so a relaunched
     /// target reports unknown until its provider reports live usage again.
-    func testRestoredFiguresWithoutALiveReportAreUnknown() {
+    func testRestoredFiguresWithoutALiveReportAreUnknown() async {
         let restored = snapshot(
             agent: .claudeCode,
             usage: usage(120_000, 200_000, confidence: .bestEffort, source: .persistedTurns),
@@ -136,7 +141,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// After a compaction signal the recorded count still predates the compaction, so only the
     /// window is reported until the next usage report.
-    func testCompactionSignalReportsTheWindowButNotThePreCompactionCount() throws {
+    func testCompactionSignalReportsTheWindowButNotThePreCompactionCount() async throws {
         let context = try XCTUnwrap(
             snapshot(
                 agent: .claudeCode,
@@ -151,8 +156,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// Through the real usage handler: after Claude Code -> Kimi, Kimi's output-only first report
     /// leaves the estimator carrying Claude's count forward. Neither that count nor Claude's window
     /// may be reported as Kimi's load, and Claude's capacity never judges Kimi's own readings.
-    func testProviderSwitchNeverRelabelsThePreviousProvidersFigures() {
-        let viewModel = makeViewModel()
+    func testProviderSwitchNeverRelabelsThePreviousProvidersFigures() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -160,7 +165,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
-        XCTAssertTrue(viewModel.usageRuntime.ingestNonCodexUsageReport(
+        XCTAssertTrue(viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         ))
@@ -172,7 +177,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported())
 
         // An output-only report carries Claude's 180k forward in the estimator.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: 500, contextUsedTokens: nil,
             modelContextWindow: nil, session: session
         )
@@ -180,7 +185,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported(), "Claude's count and window are never reported as Kimi's")
 
         // 250k exceeds Claude's 200k window, but that capacity is Claude's, so Kimi's own reading stands.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 250_000,
             modelContextWindow: nil, session: session
         )
@@ -188,7 +193,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.windowTokens, "Claude's window is not Kimi's")
 
         // Kimi's own billed prompt count is Kimi's figure (labelled best effort), still without a window.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 240_000, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: nil, session: session
         )
@@ -197,7 +202,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.windowTokens, "Claude's window is not Kimi's")
 
         // Kimi reports its own window.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 245_000, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 262_144, session: session
         )
@@ -208,8 +213,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported(), "Switching back does not revive figures from before the switch")
     }
 
-    func testCompactionAndClearingInvalidateTheCountUntilTheNextReport() {
-        let viewModel = makeViewModel()
+    func testCompactionAndClearingInvalidateTheCountUntilTheNextReport() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -217,7 +222,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 190_000,
             modelContextWindow: 200_000, session: session
         )
@@ -228,13 +233,13 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertEqual(reported()?.windowTokens, 200_000, "The window is unchanged by a compaction")
 
         // Output-only usage carries no new count, so the carried-forward count stays unvouched.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: 500, contextUsedTokens: nil,
             modelContextWindow: nil, session: session
         )
         XCTAssertNil(reported()?.usedTokens)
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 9000,
             modelContextWindow: nil, session: session
         )
@@ -249,8 +254,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// A same-provider report that conflicts with the stored count (here one the estimator rejects
     /// against the known window and replaces with the carried-forward count) withdraws the count, and
     /// any later write with a different value is not vouched for either.
-    func testConflictingReportsAndUnvouchedWritesAreNotReported() {
-        let viewModel = makeViewModel()
+    func testConflictingReportsAndUnvouchedWritesAreNotReported() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -258,13 +263,13 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
         XCTAssertEqual(reported()?.usedTokens, 180_000)
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 250_000,
             modelContextWindow: nil, session: session
         )
@@ -272,7 +277,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.usedTokens, "A conflicting report withdraws the count")
         XCTAssertEqual(reported()?.windowTokens, 200_000)
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 150_000,
             modelContextWindow: nil, session: session
         )
@@ -286,8 +291,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// but no window; `message_stop` carries the window from `result.modelUsage` plus the aggregate
     /// billed prompt count and no context count. Together they report the full load, and the billed
     /// aggregate never becomes the context count.
-    func testClaudeStreamCountAndMessageStopWindowTogetherReportTheLoad() throws {
-        let viewModel = makeViewModel()
+    func testClaudeStreamCountAndMessageStopWindowTogetherReportTheLoad() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -297,14 +302,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.activeNonCodexTurnTokenAccumulator = AgentModeViewModel.NonCodexTurnTokenAccumulator()
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 3, completionTokens: nil, contextUsedTokens: 150_000,
             modelContextWindow: nil, session: session
         )
         XCTAssertEqual(reported()?.usedTokens, 150_000)
         XCTAssertNil(reported()?.windowTokens, "Stream usage carries no window")
 
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 2_400_000, completionTokens: 8000, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
@@ -316,8 +321,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// Every live report re-evaluates provenance, even one that leaves the stored snapshot
     /// byte-identical, and a rejected context count is never replaced by the smaller prompt count.
-    func testEveryReportReevaluatesProvenanceAndRejectedCountsAreNotBackfilled() {
-        let viewModel = makeViewModel()
+    func testEveryReportReevaluatesProvenanceAndRejectedCountsAreNotBackfilled() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -325,7 +330,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 150_000, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
@@ -333,7 +338,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
         // Rejected against the window; the estimator keeps an identical snapshot, yet the
         // conflicting report still withdraws the count.
-        XCTAssertFalse(viewModel.usageRuntime.ingestNonCodexUsageReport(
+        XCTAssertFalse(viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 250_000,
             modelContextWindow: nil, session: session
         ), "Precondition: the snapshot is unchanged")
@@ -342,14 +347,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         // An identical report from a newly selected provider vouches for its own figure.
         session.selectedAgent = .kimiCode
         XCTAssertNil(reported())
-        XCTAssertFalse(viewModel.usageRuntime.ingestNonCodexUsageReport(
+        XCTAssertFalse(viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 150_000, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: nil, session: session
         ), "Precondition: the snapshot is unchanged")
         XCTAssertEqual(reported()?.usedTokens, 150_000)
 
         // Kimi reports its own window, which then bounds its readings.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 150_000, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
@@ -357,7 +362,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
         // An over-window context count is rejected, and the estimator does not backfill it with the
         // input-only prompt count; the conflicting report still withdraws the count.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 2000, completionTokens: nil, contextUsedTokens: 250_000,
             modelContextWindow: nil, session: session
         )
@@ -365,8 +370,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.usedTokens)
     }
 
-    func testModelChangeAndLateCodexReportsAreNotReportedAsCurrentLoad() {
-        let viewModel = makeViewModel()
+    func testModelChangeAndLateCodexReportsAreNotReportedAsCurrentLoad() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -374,7 +379,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 120_000,
             modelContextWindow: 200_000, session: session
         )
@@ -382,7 +387,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.selectedModelRaw = session.selectedModelRaw + "-other"
         XCTAssertNil(reported(), "A different model can have a different window")
 
-        viewModel.usageRuntime.applyCodexNativeContextUsage(
+        viewModel.test_usage.applyCodexNativeContextUsage(
             AgentContextUsage(modelContextWindow: 1_000_000, lastTotalTokens: 400_000, totalTotalTokens: 400_000),
             session: session
         )
@@ -390,15 +395,15 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     }
 
     /// Codex's live `thread/tokenUsage` path vouches for its figures; a compaction does not.
-    func testCodexNativeUsageIsReportedAndCompactionDropsTheCount() throws {
-        let viewModel = makeViewModel()
+    func testCodexNativeUsageIsReportedAndCompactionDropsTheCount() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .codexExec
         session.codexContextWindowSelection = .tokens1M
         let candidate = makeCandidate(tabID: tabID)
 
-        viewModel.usageRuntime.applyCodexNativeContextUsage(
+        viewModel.test_usage.applyCodexNativeContextUsage(
             AgentContextUsage(modelContextWindow: 500_000, lastTotalTokens: 400_000, totalTotalTokens: 900_000),
             session: session
         )
@@ -411,7 +416,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         // What `markCodexContextCompacted` does: stamp the compaction, then re-derive the snapshot
         // from the pre-compaction figures.
         session.contextCompactedAt = Date()
-        viewModel.usageRuntime.refreshCodexContextUsageSnapshot(for: session)
+        viewModel.test_usage.refreshCodexContextUsageSnapshot(for: session)
         let compacted = AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         XCTAssertNil(compacted?.usedTokens)
         XCTAssertEqual(compacted?.windowTokens, 500_000)
@@ -419,7 +424,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A stored ACP figure is reported only while the current provider's own live report vouches
     /// for it. A restored or carried-forward value with no live report stays unknown.
-    func testACPProvidersReportOnlyLiveVouchedUsage() {
+    func testACPProvidersReportOnlyLiveVouchedUsage() async {
         for agent in [AgentProviderKind.openCode, .cursor, .devin, .grokBuild, .antigravity] {
             XCTAssertNil(
                 snapshot(agent: agent, usage: usage(90000, 200_000), liveReport: false).context,
@@ -430,14 +435,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// An ACP `usage_update` (`used` = occupancy, `size` = window) is the provider's own occupancy
     /// report, so it is exported as `exact`. It also populates the context ring's store.
-    func testACPUsageUpdateReportsExactContextLoad() {
+    func testACPUsageUpdateReportsExactContextLoad() async {
         for agent in [AgentProviderKind.openCode, .cursor, .devin, .grokBuild, .antigravity] {
-            let viewModel = makeViewModel()
+            let viewModel = await makeViewModel()
             let tabID = UUID()
             let session = AgentModeViewModel.TabSession(tabID: tabID)
             session.selectedAgent = agent
 
-            XCTAssertTrue(viewModel.usageRuntime.ingestNonCodexUsageReport(
+            XCTAssertTrue(viewModel.test_usage.ingestNonCodexUsageReport(
                 promptTokens: nil, completionTokens: nil, contextUsedTokens: 90000,
                 modelContextWindow: 200_000, session: session
             ), "\(agent): the usage update should produce a snapshot")
@@ -456,13 +461,13 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     }
 
     /// A `usage_update` carrying only a window reports the window alone.
-    func testACPWindowOnlyUsageUpdateReportsTheWindow() throws {
-        let viewModel = makeViewModel()
+    func testACPWindowOnlyUsageUpdateReportsTheWindow() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .openCode
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 272_000, session: session
         )
@@ -477,8 +482,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// Prompt-response usage is billed per-call input (possibly a per-turn total), not a sampled
     /// occupancy: the ring shows it as `best_effort`, but oversight never exports it as the count.
-    func testACPTurnFinalizationKeepsBilledCountsInTheRingOnly() {
-        let viewModel = makeViewModel()
+    func testACPTurnFinalizationKeepsBilledCountsInTheRingOnly() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -487,7 +492,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .grokBuild
 
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -503,8 +508,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// never replaces a same-turn `usage_update` occupancy figure. The declined billed report is
     /// a different quantity, not a contradiction, so the vouched occupancy figure stays exported
     /// through the idle period after the turn — exactly when an overseer polls.
-    func testACPBilledCountNeverReplacesASameTurnOccupancyReport() {
-        let viewModel = makeViewModel()
+    func testACPBilledCountNeverReplacesASameTurnOccupancyReport() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -513,14 +518,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
         XCTAssertEqual(reported()?.usedTokens, 180_000)
         XCTAssertEqual(reported()?.confidence, .exact)
 
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -539,8 +544,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// context count at all. With no `usage_update` this turn, the declined report stands alone:
     /// it cannot vouch the kept occupancy figure, so the count leaves the export until the next
     /// occupancy report.
-    func testACPOverWindowBilledCountIsNotStoredAsContext() {
-        let viewModel = makeViewModel()
+    func testACPOverWindowBilledCountIsNotStoredAsContext() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -549,14 +554,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
         // A new turn clears the same-turn occupancy protection, so this billed count is evaluated
         // on its own — and rejected against the window.
-        viewModel.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "next")
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "next")
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 340_000, completionTokens: 9000, contextUsedTokens: 340_000,
             modelContextWindow: nil, session: session
         )
@@ -567,8 +572,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A rejected billed count also discredits a stored count from the same billed series: once a
     /// billed report provably exceeds the window, the earlier billed figure was cumulative too.
-    func testACPDiscreditedBilledSeriesDropsTheStoredBilledCount() {
-        let viewModel = makeViewModel()
+    func testACPDiscreditedBilledSeriesDropsTheStoredBilledCount() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -578,11 +583,11 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.selectedAgent = .grokBuild
 
         // A window-only `usage_update` gives a bound without an occupancy claim.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -593,14 +598,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.confidence)
 
         // A size-only update carries the billed count forward without relabelling it.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
         XCTAssertEqual(session.contextUsageSnapshot?.source, .turnFinalization)
 
-        viewModel.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "next")
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "next")
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 340_000, completionTokens: 9000, contextUsedTokens: 340_000,
             modelContextWindow: nil, session: session
         )
@@ -611,8 +616,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// Occupancy protection is per-turn: once a new turn begins, a billed count is the best
     /// available figure again and is reported as `best_effort`.
-    func testACPBilledCountAcceptedAgainAfterANewTurnBegins() {
-        let viewModel = makeViewModel()
+    func testACPBilledCountAcceptedAgainAfterANewTurnBegins() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -621,14 +626,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
         XCTAssertEqual(reported()?.confidence, .exact)
 
-        viewModel.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "next")
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "next")
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -643,8 +648,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// Occupancy protection is consumed by the finalization that ends the turn, so a steering
     /// prompt inside the same run — a second turn without a `beginTurn` call — evaluates its own
     /// billed count normally rather than inheriting the previous prompt's occupancy claim.
-    func testACPBilledCountAcceptedOnASteeringTurnAfterFinalization() {
-        let viewModel = makeViewModel()
+    func testACPBilledCountAcceptedOnASteeringTurnAfterFinalization() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -653,17 +658,17 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
         XCTAssertEqual(reported()?.usedTokens, 180_000, "Same-turn billed count stays suppressed")
 
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 60000, completionTokens: 4000, contextUsedTokens: 60000,
             modelContextWindow: nil, session: session
         )
@@ -676,8 +681,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A fresh window reported inside a finalization bounds a held occupancy figure too: a
     /// count that no longer fits is dropped rather than exported over 100%.
-    func testACPShrinkingWindowInFinalizationDropsTheHeldCount() {
-        let viewModel = makeViewModel()
+    func testACPShrinkingWindowInFinalizationDropsTheHeldCount() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -686,11 +691,11 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 150_000,
             modelContextWindow: 200_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 100_000, session: session
         )
@@ -703,8 +708,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     /// A window-only `usage_update` carries no occupancy claim, so the turn's hold survives it:
     /// the billed count stays suppressed and the earlier occupancy figure keeps its vouch. The ring
     /// relabels it best_effort, but oversight keeps `exact`: nothing refuted the reported occupancy.
-    func testACPWindowOnlyUpdateKeepsTheOccupancyHold() {
-        let viewModel = makeViewModel()
+    func testACPWindowOnlyUpdateKeepsTheOccupancyHold() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -713,15 +718,15 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -733,8 +738,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// The occupancy marker is stamped with the epoch that resets the session's vouches, so a
     /// figure reported under one model can never be re-vouched under another selection.
-    func testACPModelSwitchCannotReuseThePreviousModelsOccupancy() {
-        let viewModel = makeViewModel()
+    func testACPModelSwitchCannotReuseThePreviousModelsOccupancy() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -743,14 +748,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 90000,
             modelContextWindow: 200_000, session: session
         )
         XCTAssertEqual(reported()?.usedTokens, 90000)
 
         session.selectedModelRaw = "other-model"
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: nil, session: session
         )
@@ -760,8 +765,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// An occupancy-carrying `usage_update` that reports no usable count — including an explicit
     /// `used: 0` — releases the turn's hold, so the billed count evaluates on its own.
-    func testACPZeroOccupancyUpdateReleasesTheOccupancyHold() {
-        let viewModel = makeViewModel()
+    func testACPZeroOccupancyUpdateReleasesTheOccupancyHold() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -770,15 +775,15 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .devin
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 0,
             modelContextWindow: nil, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -790,8 +795,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     }
 
     /// A finalization carrying no usable figure must not relabel a better snapshot.
-    func testACPNoInfoTurnFinalizationKeepsTheExactLabel() {
-        let viewModel = makeViewModel()
+    func testACPNoInfoTurnFinalizationKeepsTheExactLabel() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -800,11 +805,11 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .openCode
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: nil, session: session
         )
@@ -815,8 +820,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A fresh `usage_update` window that no longer fits the carried count drops the count rather
     /// than reporting impossible occupancy.
-    func testACPFreshWindowDropsAnOversizedCarriedCount() {
-        let viewModel = makeViewModel()
+    func testACPFreshWindowDropsAnOversizedCarriedCount() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -825,13 +830,13 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .openCode
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 150_000,
             modelContextWindow: 200_000, session: session
         )
         XCTAssertEqual(reported()?.usedTokens, 150_000)
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 128_000, session: session
         )
@@ -845,8 +850,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
     }
 
     /// An ACP tab that never receives usage reports stays unknown rather than reporting a fallback.
-    func testACPSessionWithoutUsageReportsStaysUnknown() {
-        let viewModel = makeViewModel()
+    func testACPSessionWithoutUsageReportsStaysUnknown() async {
+        _ = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .cursor
@@ -859,8 +864,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A provider switch to an ACP kind cannot inherit the previous provider's figures; the ACP
     /// provider's own first report is what gets reported.
-    func testACPSwitchRequiresTheACPProvidersOwnReport() {
-        let viewModel = makeViewModel()
+    func testACPSwitchRequiresTheACPProvidersOwnReport() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -868,7 +873,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
@@ -879,7 +884,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
         // A window-only ACP report carries the foreign count forward in the store, but nothing
         // vouches it, so only the new window is exported.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 256_000, session: session
         )
@@ -887,14 +892,14 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertEqual(reported()?.windowTokens, 256_000)
 
         // A declined billed count cannot vouch the carried foreign figure either.
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 300_000, completionTokens: 9000, contextUsedTokens: 300_000,
             modelContextWindow: nil, session: session
         )
         XCTAssertNil(reported()?.usedTokens, "A declined report cannot vouch a foreign count")
 
         // A plausible billed count becomes the best-effort figure.
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -904,7 +909,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.usedTokens)
         XCTAssertNil(reported()?.confidence)
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 40000,
             modelContextWindow: 256_000, session: session
         )
@@ -915,17 +920,17 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// ACP usage capture is telemetry-only: it must not write persisted per-turn usage rows or
     /// consume the pending user-token queue (no accounting estimator for ACP providers).
-    func testACPUsageCaptureDoesNotPersistTurnRows() {
-        let viewModel = makeViewModel()
+    func testACPUsageCaptureDoesNotPersistTurnRows() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .openCode
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 90000,
             modelContextWindow: 200_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 4000, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -938,18 +943,18 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// Claude's end-of-turn rebuild relabels the snapshot `bestEffort` without changing its figures;
     /// oversight keeps the label the count was vouched with, so an idle target still reads `exact`.
-    func testClaudeIdleCountKeepsTheLabelItWasVouchedWith() throws {
-        let viewModel = makeViewModel()
+    func testClaudeIdleCountKeepsTheLabelItWasVouchedWith() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .claudeCode
         session.activeNonCodexTurnTokenAccumulator = AgentModeViewModel.NonCodexTurnTokenAccumulator()
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: 3, completionTokens: nil, contextUsedTokens: 152_500,
             modelContextWindow: nil, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 2_400_000, completionTokens: 8000, contextUsedTokens: nil,
             modelContextWindow: 200_000, session: session
         )
@@ -964,17 +969,17 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// `used` is required in `usage_update`, so `used: 0` is a real report: the previous count is no
     /// longer current in the ring or in oversight.
-    func testACPExplicitZeroOccupancyDropsThePreviousCount() throws {
-        let viewModel = makeViewModel()
+    func testACPExplicitZeroOccupancyDropsThePreviousCount() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .openCode
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 180_000,
             modelContextWindow: 200_000, session: session
         )
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 0,
             modelContextWindow: 200_000, session: session
         )
@@ -989,12 +994,12 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(context.confidence)
 
         // Also without a window in the same report.
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 150_000,
             modelContextWindow: nil, session: session
         )
         XCTAssertEqual(session.contextUsageSnapshot?.used, 150_000)
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 0,
             modelContextWindow: nil, session: session
         )
@@ -1003,22 +1008,22 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A vouch appearing or disappearing changes the export even on an otherwise idle target, so it
     /// republishes, once per change; a vouch moving between figures rides the report that wrote them.
-    func testVouchPresenceChangesRepublishTheSnapshotOnce() {
-        let viewModel = makeViewModel()
+    func testVouchPresenceChangesRepublishTheSnapshotOnce() async {
+        let viewModel = await makeViewModel()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         var signals = 0
         let subscription = session.monitorObservationSignal.sink { signals += 1 }
         defer { subscription.cancel() }
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 90000,
             modelContextWindow: nil, session: session
         )
         XCTAssertNotNil(session.vouchedContextCount)
         XCTAssertEqual(signals, 1, "Establishing a vouch republishes")
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -1035,7 +1040,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// The same figure re-vouched by a different kind of report changes only the exported label, and
     /// that alone republishes.
-    func testALabelOnlyChangeRepublishes() throws {
+    func testALabelOnlyChangeRepublishes() async throws {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .claudeCode
@@ -1056,8 +1061,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A figure restored at launch is not current; a live report confirming the identical figure
     /// leaves the stored snapshot unchanged but makes it current, and that alone republishes.
-    func testReconfirmingAnUnchangedRestoredFigureRepublishes() {
-        let viewModel = makeViewModel()
+    func testReconfirmingAnUnchangedRestoredFigureRepublishes() async {
+        _ = await makeViewModel()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .codexExec
         session.contextUsageSnapshot = usage(400_000, 1_000_000, source: .codexNativeUsage)
@@ -1073,7 +1078,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertEqual(signals, 1, "Count and window established together republish once")
     }
 
-    func testClearingBothVouchesRepublishesOnce() {
+    func testClearingBothVouchesRepublishesOnce() async {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         session.contextUsageSnapshot = usage(90000, 200_000)
@@ -1091,22 +1096,22 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// A window-only `usage_update` relabels the ring's carried count `best_effort`; the occupancy the
     /// provider reported is still what oversight exports, as `exact`.
-    func testACPWindowOnlyUpdateCannotDowngradeTheExportedOccupancyLabel() throws {
-        let viewModel = makeViewModel()
+    func testACPWindowOnlyUpdateCannotDowngradeTheExportedOccupancyLabel() async throws {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .devin
-        viewModel.usageRuntime.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "turn")
+        viewModel.test_usage.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "turn")
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 100_000,
             modelContextWindow: 200_000, session: session
         )
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: nil,
             modelContextWindow: 250_000, session: session
         )
-        viewModel.ingestNonCodexTurnFinalization(
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 120_000, completionTokens: 900, contextUsedTokens: 120_000,
             modelContextWindow: nil, session: session
         )
@@ -1120,8 +1125,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// The same figure can move between a ring-only billed count and an exported occupancy count
     /// without the stored snapshot's number changing; either move republishes.
-    func testASameFigureMovingBetweenBilledAndOccupancyRepublishes() {
-        let viewModel = makeViewModel()
+    func testASameFigureMovingBetweenBilledAndOccupancyRepublishes() async {
+        let viewModel = await makeViewModel()
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
@@ -1133,8 +1138,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let subscription = session.monitorObservationSignal.sink { signals += 1 }
         defer { subscription.cancel() }
 
-        viewModel.usageRuntime.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "one")
-        viewModel.ingestNonCodexTurnFinalization(
+        viewModel.test_usage.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "one")
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 400, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -1143,7 +1148,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(reported()?.usedTokens)
         let afterBilled = signals
 
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -1151,8 +1156,8 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertEqual(reported()?.confidence, .exact)
         XCTAssertEqual(signals, afterBilled + 1, "Occupancy confirming the same figure republishes")
 
-        viewModel.usageRuntime.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "two")
-        viewModel.ingestNonCodexTurnFinalization(
+        viewModel.test_usage.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "two")
+        _ = viewModel.test_usage.ingestNonCodexTurnFinalization(
             promptTokens: 95000, completionTokens: 400, contextUsedTokens: 95000,
             modelContextWindow: nil, session: session
         )
@@ -1163,11 +1168,11 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
 
     /// The per-turn ACP occupancy marker lives on the session, so a new session object can never
     /// inherit another's hold.
-    func testACPOccupancyMarkerBelongsToItsSession() {
-        let viewModel = makeViewModel()
+    func testACPOccupancyMarkerBelongsToItsSession() async {
+        let viewModel = await makeViewModel()
         let first = AgentModeViewModel.TabSession(tabID: UUID())
         first.selectedAgent = .devin
-        _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
+        _ = viewModel.test_usage.ingestNonCodexUsageReport(
             promptTokens: nil, completionTokens: nil, contextUsedTokens: 120_000,
             modelContextWindow: 200_000, session: first
         )
@@ -1176,13 +1181,13 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let second = AgentModeViewModel.TabSession(tabID: UUID())
         second.selectedAgent = .devin
         XCTAssertNil(second.acpOccupancyReportThisTurn)
-        XCTAssertFalse(viewModel.usageRuntime.acpContextUsageEstimator.hasOccupancyReportThisTurn(session: second))
+        XCTAssertFalse(viewModel.test_usage.acpContextUsageEstimator.hasOccupancyReportThisTurn(session: second))
 
-        viewModel.usageRuntime.acpContextUsageEstimator.beginTurn(session: first, initialMessage: "next")
+        viewModel.test_usage.acpContextUsageEstimator.beginTurn(session: first, initialMessage: "next")
         XCTAssertNil(first.acpOccupancyReportThisTurn)
     }
 
-    func testConfidenceIsNullWheneverNoCountIsKnown() {
+    func testConfidenceIsNullWheneverNoCountIsKnown() async {
         XCTAssertNil(DomainAgentSessionContextLoad(usedTokens: nil, windowTokens: 200_000, confidence: .inferred)?.confidence)
         XCTAssertEqual(
             DomainAgentSessionContextLoad(usedTokens: 1, windowTokens: nil, confidence: .inferred)?.confidence,

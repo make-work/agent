@@ -11,7 +11,7 @@ package typealias CodexHookTrustMutationExecutor = @Sendable (
     _ deadline: TimeInterval
 ) async throws -> CodexHookTrustMutationSettlement
 
-package struct CodexHookTrustService {
+package struct CodexHookTrustService: Sendable {
     package typealias RequestExecutor = @Sendable (
         _ method: String,
         _ params: [String: Any]?,
@@ -21,7 +21,7 @@ package struct CodexHookTrustService {
         case unsupportedMethod
     }
 
-    private enum ShieldedWriteOutcome {
+    private enum ShieldedWriteOutcome: @unchecked Sendable {
         case response([String: Any])
         case recovered(CodexHookInventory)
         case failure(Error)

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -31,7 +32,7 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeFixture() throws -> Fixture {
+    private func makeFixture() async throws -> Fixture {
         let tabID = UUID()
         let fileManager = WorkspaceFilesViewModel()
         let keyManager = KeyManager(
@@ -76,25 +77,32 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
         retainedViewModels.append(viewModel)
         viewModel.workspaceManager = manager
         viewModel.test_setCurrentTabIDOverride(tabID)
+        await viewModel.test_ensureRuntimeBootstrapped()
 
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
+        let session = await viewModel.session(for: tabID)
+        await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+        }
+        let rawSessionID = await viewModel.test_ensureSessionBoundToTab(session)
         let sessionID = try XCTUnwrap(
-            viewModel.test_ensureSessionBoundToTab(session),
+            rawSessionID,
             "expected a durable persistent binding"
         )
-        session.appendItem(AgentChatItem.user("first request", sequenceIndex: session.nextSequenceIndex))
-        session.appendItem(
-            AgentChatItem.assistant("first response", sequenceIndex: session.nextSequenceIndex)
+        await AgentSessionActor.run {
+            session.appendItem(AgentChatItem.user("first request", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(
+                AgentChatItem.assistant("first response", sequenceIndex: session.nextSequenceIndex)
+            )
+        }
+        let rawCandidate = viewModel.agentSessionLinkCandidate(
+            tabID: tabID,
+            sessionID: sessionID,
+            tabName: "Build API",
+            isWindowClosing: false
         )
         let candidate = try XCTUnwrap(
-            viewModel.agentSessionLinkCandidate(
-                tabID: tabID,
-                sessionID: sessionID,
-                tabName: "Build API",
-                isWindowClosing: false
-            ),
+            rawCandidate,
             "expected a live oversight endpoint candidate"
         )
         return Fixture(
@@ -111,20 +119,23 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
         _ fixture: Fixture,
         candidate: AgentSessionLinkEndpointCandidate? = nil
     ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkTranscriptPage(
-            for: candidate ?? fixture.candidate,
-            anchor: nil,
-            direction: .tail,
-            maxItems: 30,
-            maxOutputBytes: 8000,
-            readerSessionID: UUID()
-        )
+        let targetCandidate = candidate ?? fixture.candidate
+        return await Task { @AgentSessionActor in
+            await fixture.viewModel.test_linkExecution.agentSessionLinkTranscriptPage(
+                for: targetCandidate,
+                anchor: nil,
+                direction: .tail,
+                maxItems: 30,
+                maxOutputBytes: 8000,
+                readerSessionID: UUID()
+            )
+        }.value
     }
 
     // MARK: - Tests
 
     func testTheGrantedIncarnationStillReads() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let result = await page(fixture)
         guard case let .success(value) = result else {
             return XCTFail("expected a page, got \(result)")
@@ -135,18 +146,24 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
     /// Regression: an in-place rebind keeps `(tabID, activeAgentSessionID)` but advances the binding
     /// generations. The page must refuse rather than serve the replacement incarnation.
     func testReadRefusesAfterAnInPlaceRebindOfTheSameSessionUUID() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
 
-        let generation = fixture.session.beginPersistentBindingTransition()
-        fixture.session.finishPersistentBindingTransition(generation: generation)
+        let (activeID, reboundEndpoint) = await AgentSessionActor.run {
+            let generation = fixture.session.beginPersistentBindingTransition()
+            fixture.session.finishPersistentBindingTransition(generation: generation)
+            return (
+                fixture.session.activeAgentSessionID,
+                fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID)
+            )
+        }
 
         XCTAssertEqual(
-            fixture.session.activeAgentSessionID,
+            activeID,
             fixture.candidate.sessionID,
             "The weaker (tabID, sessionID) pair is deliberately still equal in this scenario"
         )
         XCTAssertNotEqual(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID),
+            reboundEndpoint,
             fixture.candidate.domainEndpoint,
             "...while the exact incarnation has changed"
         )
@@ -158,20 +175,19 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
         XCTAssertEqual(reason, .endpointInvalidated)
 
         // The replacement incarnation reads on its own authority, so nothing is permanently broken.
-        let rebound = try XCTUnwrap(
-            fixture.viewModel.agentSessionLinkCandidate(
-                tabID: fixture.tabID,
-                sessionID: fixture.sessionID,
-                tabName: "Build API",
-                isWindowClosing: false
-            )
+        let rawRebound = fixture.viewModel.agentSessionLinkCandidate(
+            tabID: fixture.tabID,
+            sessionID: fixture.sessionID,
+            tabName: "Build API",
+            isWindowClosing: false
         )
+        let rebound = try XCTUnwrap(rawRebound)
         guard case .success = await page(fixture, candidate: rebound) else {
             return XCTFail("the current incarnation must still be readable through its own candidate")
         }
     }
 
-    /// Regression: the read materializes the canonical projection **off** the `@MainActor`, so an
+    /// Regression: the read materializes the canonical projection **off** the `@AgentSessionActor`, so an
     /// in-place rebind can land inside that suspension point rather than before it.
     ///
     /// The read proves the exact incarnation twice with one shared predicate — once to take the
@@ -195,11 +211,15 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
     /// two rows out of this same fixture undisturbed — so the gate withholds a page rather than having
     /// broken `read`.
     func testReadRefusesWhenTheEndpointIsReboundWhileTheOffActorPageIsInFlight() async throws {
-        let fixture = try makeFixture()
-        fixture.viewModel.linkExecutionRuntime.test_afterSessionLinkTranscriptPageMaterialized = {
-            @MainActor [session = fixture.session] in
-            let generation = session.beginPersistentBindingTransition()
-            session.finishPersistentBindingTransition(generation: generation)
+        let fixture = try await makeFixture()
+        await AgentSessionActor.run {
+            fixture.viewModel.test_linkExecution.test_afterSessionLinkTranscriptPageMaterialized = {
+                @MainActor [session = fixture.session] in
+                await AgentSessionActor.run {
+                    let generation = session.beginPersistentBindingTransition()
+                    session.finishPersistentBindingTransition(generation: generation)
+                }
+            }
         }
 
         let result = await page(fixture)
@@ -211,32 +231,49 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
         // Non-vacuity: the hook is the only thing in this test that rebinds, and it is called from
         // exactly one place in the read. An unchanged endpoint here would mean the window was never
         // entered and the refusal came from somewhere else.
+        let endpointAfter = await AgentSessionActor.run {
+            fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID)
+        }
         XCTAssertNotEqual(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID),
+            endpointAfter,
             fixture.candidate.domainEndpoint,
             "the rebind must have been applied while the read held its materialized page"
         )
     }
 
     func testReadRefusesWhenTheSameEndpointReacquiresItsWriterDuringMaterialization() async throws {
-        let fixture = try makeFixture()
-        let runtime = fixture.viewModel.linkExecutionRuntime
-        let original = try runtime.transcriptWriter(for: fixture.candidate).get()
-        defer { runtime.test_afterSessionLinkTranscriptPageMaterialized = nil }
-        runtime.test_afterSessionLinkTranscriptPageMaterialized = {
-            original.scope.replaceSessions([:])
-            original.scope.replaceSessions([fixture.tabID: fixture.session])
+        let fixture = try await makeFixture()
+        let originalIdentity: AgentSessionRuntimeStore.WriterIdentity = try await AgentSessionActor.run {
+            let runtime = fixture.viewModel.test_linkExecution
+            let original = try runtime.transcriptWriter(for: fixture.candidate).get()
+            runtime.test_afterSessionLinkTranscriptPageMaterialized = { @MainActor in
+                await AgentSessionActor.run {
+                    original.scope.replaceSessions([:])
+                    original.scope.replaceSessions([fixture.tabID: fixture.session])
+                }
+            }
+            return original.identity
+        }
+        defer {
+            Task { @AgentSessionActor in
+                fixture.viewModel.test_linkExecution.test_afterSessionLinkTranscriptPageMaterialized = nil
+            }
         }
 
         let result = await page(fixture)
         guard case .failure(.endpointInvalidated) = result else {
             return XCTFail("A completed page cannot transfer to a reacquired writer")
         }
-        XCTAssertEqual(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID), fixture.candidate.domainEndpoint)
-        let current = try runtime.transcriptWriter(for: fixture.candidate).get()
-        XCTAssertTrue(current.session === original.session)
-        XCTAssertNotEqual(current.identity, original.identity)
-        runtime.test_afterSessionLinkTranscriptPageMaterialized = nil
+        let (endpointAfter, sameSession, currentIdentity) = try await AgentSessionActor.run {
+            let runtime = fixture.viewModel.test_linkExecution
+            let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID)
+            let current = try runtime.transcriptWriter(for: fixture.candidate).get()
+            runtime.test_afterSessionLinkTranscriptPageMaterialized = nil
+            return (endpoint, current.session === fixture.session, current.identity)
+        }
+        XCTAssertEqual(endpointAfter, fixture.candidate.domainEndpoint)
+        XCTAssertTrue(sameSession)
+        XCTAssertNotEqual(currentIdentity, originalIdentity)
         guard case let .success(rows) = await page(fixture) else {
             return XCTFail("A fresh read must succeed under the current writer")
         }
@@ -244,14 +281,17 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
     }
 
     /// The routing conversion used by tool advertisement and projection addressing must be exact.
-    func testObserverEndpointRoutingIsExactAndFailsClosed() throws {
-        let fixture = try makeFixture()
-        XCTAssertEqual(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID),
-            fixture.candidate.domainEndpoint
-        )
+    func testObserverEndpointRoutingIsExactAndFailsClosed() async throws {
+        let fixture = try await makeFixture()
+        let (routed, unrouted) = await AgentSessionActor.run {
+            (
+                fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.tabID),
+                fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: UUID())
+            )
+        }
+        XCTAssertEqual(routed, fixture.candidate.domainEndpoint)
         XCTAssertNil(
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: UUID()),
+            unrouted,
             "An unrouted tab must yield no endpoint rather than an invented one"
         )
     }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptInstrumentation
@@ -343,7 +344,7 @@ final class CodexAppServerFramingTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testLargeResumeSettlesWithRestoredStateAndTokenReplayAcrossChunkings() async throws {
         for includesTurnID in [true, false] {
             for chunkSize in [31 * 1024 * 1024, 9 * 1024 * 1024, 65537] {
@@ -359,8 +360,8 @@ final class CodexAppServerFramingTests: XCTestCase {
                     await client.debugIngestStdoutChunk(Data("{\"id\":\(id),\"result\":{}}\n".utf8), generation: generation)
                     _ = try await request.value
                 }
-                let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
-                let session = harness.host.session(for: UUID())
+                let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+                let session = await harness.host.session(for: UUID())
                 session.selectedAgent = .codexExec
                 session.hasLoadedPersistedState = true
                 session.runState = .running

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -40,8 +41,8 @@ final class AgentSessionLinkTurnBudgetRuntimeTests: XCTestCase {
         XCTAssertGreaterThan(lateReset[0].revision, debitedRecord.revision)
     }
 
-    @MainActor
-    func testRetainedLocalComposerSettlementFiresResetSinkExactlyOnce() {
+    @AgentSessionActor
+    func testRetainedLocalComposerSettlementFiresResetSinkExactlyOnce() async {
         let lock = NSLock()
         nonisolated(unsafe) var settled: [(UUID, UUID)] = []
         let previousSink = AgentSessionLinkTurnBudgetLocalResetSink.setHandler { sessionID, token in
@@ -89,8 +90,8 @@ final class AgentSessionLinkTurnBudgetRuntimeTests: XCTestCase {
         XCTAssertEqual(settled.count, 1)
     }
 
-    @MainActor
-    func testMixedBatchAllowedMessageSourceDefersNonPayingPeerAndPreservesDebitOnStrip() throws {
+    @AgentSessionActor
+    func testMixedBatchAllowedMessageSourceDefersNonPayingPeerAndPreservesDebitOnStrip() async throws {
         let observerID = UUID()
         let peerB = UUID()
         let peerC = UUID()

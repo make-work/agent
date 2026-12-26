@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptVCS
 
@@ -37,7 +38,7 @@ extension AgentSessionInteractionRuntime {
                 )
                 if timeoutSeconds > 0 {
                     let reviewID = review.id
-                    wait.timeoutTask = Task { @MainActor [weak self, weak session] in
+                    wait.timeoutTask = Task { @AgentSessionActor [weak self, weak session] in
                         do {
                             try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                         } catch {
@@ -61,7 +62,7 @@ extension AgentSessionInteractionRuntime {
                 }
             }
         } onCancel: { [weak self, weak session] in
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 guard let self, let session else { return }
                 // Settle only this wait; an old caller cannot cancel a replacement review.
                 _ = self.settleWorktreeMergeReview(session: session, reviewID: reviewID, decision: .cancelled(reason: "Worktree merge request was cancelled."))

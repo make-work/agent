@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 
 /// Exact saved-carrier lookup, independent of window/prompt/workspace view models.
 /// The result is evidence, not a writer or permission. The host revalidates it at
 /// mutation admission and supplies live metadata without retaining a census across IO.
-@MainActor
+@AgentSessionActor
 enum AgentSavedSessionTargetLoader {
     enum Failure: Error, Equatable {
         case missing, ambiguous, changed, unreadable, catalogIncomplete, providerSettingsUnavailable

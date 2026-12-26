@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,15 +12,15 @@ import RepoPromptSettingsCore
 /// delivery, claim accounting and wake reservations retain their existing, disjoint owners.
 /// Commands are required composition inputs, not optional presentation callbacks. The legacy
 /// adapter still supplies run-start/placement admission until the independent host cutover.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkExecutionRuntime {
     typealias TabSession = AgentTabSession
     typealias AgentComposerSubmitClaim = AgentSessionComposerSubmitClaim
     typealias ProviderSwitchSendPreparation = AgentProviderSwitchSendPreparation
-    typealias MainRead<Value> = @MainActor () -> Value
-    typealias MainSessionRead<Value> = @MainActor (AgentTabSession) -> Value
+    typealias MainRead<Value> = @AgentSessionActor () -> Value
+    typealias MainSessionRead<Value> = @AgentSessionActor (AgentTabSession) -> Value
     typealias MainAsyncVoid = @MainActor () async -> Void
-    typealias SendCommitAuthorization = @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    typealias SendCommitAuthorization = @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
 
     struct Commands {
         /// Command-owner lifetime, not link consent or endpoint currency. During the legacy
@@ -32,16 +33,26 @@ final class AgentSessionLinkExecutionRuntime {
         let workspacePaths: MainRead<[String]>
         /// Nil command is reserved for the existing unbound local-draft recovery path.
         /// Canonical hosts require the supplied command and never elect a replacement writer.
-        let inputWorkspace: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        let inputWorkspace: @AgentSessionActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @AgentSessionActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
         let modelDisplayName: MainSessionRead<String>
-        let start: @MainActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+        let start: @AgentSessionActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
         /// Capture resource currency from the writer's own host at managed Steer admission.
         var managedInputEnvironment: MainSessionRead<ManagedInputEnvironment?> = { _ in nil }
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .afterSkillExpansion
     }
 
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
+    private nonisolated let w25ScopeMirrorBox: W25WeakScopeBox
+
+    private final class W25WeakScopeBox: @unchecked Sendable {
+        weak var scope: AgentSessionRuntimeStore.Scope?
+        init(_ scope: AgentSessionRuntimeStore.Scope) { self.scope = scope }
+    }
+
+    nonisolated func w25LiveSessionMirror(forTabID tabID: UUID) -> AgentTabSession.LiveProjectionMirror? {
+        w25ScopeMirrorBox.scope?.liveSessionMirror(forTabID: tabID)
+    }
     struct PendingSendEffect {
         let sessionIdentity: ObjectIdentifier
         let task: Task<Void, Never>
@@ -63,22 +74,27 @@ final class AgentSessionLinkExecutionRuntime {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     weak var codexCoordinator: CodexAgentModeCoordinator?
     /// Required host-owned drain probe. Absence blocks terminal dispatch.
-    var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
+    var activeMCPToolProbe: (@AgentSessionActor (UUID) -> Bool)?
 
     private var automaticWakePauseObservation: AnyCancellable?
     private var automaticLinkTurnLimitObservation: AnyCancellable?
 
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
         self.scope = scope
+        w25ScopeMirrorBox = W25WeakScopeBox(scope)
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
-        automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
+        automaticWakePauseObservation = GlobalSettingsStore.addSharedAutomaticWakePauseObserver { [weak self] paused in
+            Task { @AgentSessionActor [weak self] in
+                self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
+            }
         }
-        automaticLinkTurnLimitObservation = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
-            guard let self else { return }
-            AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
+        automaticLinkTurnLimitObservation = GlobalSettingsStore.addSharedAutomaticLinkTurnLimitObserver { [weak self] limit in
+            Task { @AgentSessionActor [weak self] in
+                guard let self else { return }
+                AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
+            }
         }
     }
 
@@ -87,14 +103,32 @@ final class AgentSessionLinkExecutionRuntime {
     }
 
     var agentSessionLinkPromptInventoryBySessionID: [UUID: AgentSessionLinkPublishedPromptInventory] = [:]
-    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:]
+    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:] {
+        didSet {
+            let projection = agentSessionLinkRunCatalogProjectionByEndpoint
+            scope?.executableHost?.w25SnapshotCache.withLock {
+                $0.linkRunCatalogProjectionByEndpoint = projection
+            }
+        }
+    }
     var agentSessionLinkPromptInventoryHoldsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold] = [:]
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
-    var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
+    var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:] {
+        didSet {
+            let notices = agentSessionLinkPassiveNoticesBySessionID
+            let changedSessionIDs = Set(oldValue.keys).union(notices.keys).filter { oldValue[$0] != notices[$0] }
+            scope?.executableHost?.w25SnapshotCache.withLock { cache in
+                cache.passiveNoticesBySessionID = notices
+                if !changedSessionIDs.isEmpty {
+                    cache.pendingUpdatesByEndpoint = cache.pendingUpdatesByEndpoint.filter { !changedSessionIDs.contains($0.key.sessionID) }
+                }
+            }
+        }
+    }
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
     private(set) var customOperatorPresenceOwner: MainRead<OperatorPresenceCoordinator?>?
     var operatorPresenceOwner: MainRead<OperatorPresenceCoordinator?> {
-        get { customOperatorPresenceOwner ?? { WindowStatesManager.shared.operatorPresenceIndex } }
+        get { customOperatorPresenceOwner ?? { nil } }
         set { customOperatorPresenceOwner = newValue }
     }
 
@@ -122,8 +156,8 @@ final class AgentSessionLinkExecutionRuntime {
         var test_agentSessionLinkLocalInputDecoration: ((AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration?)?
         var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)?
         var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
-        var test_agentSessionLinkOverseerMessageProof: (@MainActor (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
-        var test_agentSessionLinkMembershipProof: (@MainActor (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
+        var test_agentSessionLinkOverseerMessageProof: (@AgentSessionActor (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
+        var test_agentSessionLinkMembershipProof: (@AgentSessionActor (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
     #endif
 
     func agentSessionLinkObserverEndpoint(tabID: UUID) -> DomainAgentSessionLinkEndpointIdentity? {
@@ -179,7 +213,12 @@ final class AgentSessionLinkExecutionRuntime {
               let session = scope.sessions[endpoint.tabID],
               scope.presentation.storeMonitorProjection(props, for: endpoint)
         else { return }
-        operatorPresenceOwner()?.outboundLinksChanged(props, endpoint: endpoint)
+        if let customOwner = customOperatorPresenceOwner {
+            let coordinator = customOwner()
+            Task { await MainActor.run { coordinator?.outboundLinksChanged(props, endpoint: endpoint) } }
+        } else {
+            Task { await MainActor.run { WindowStatesManager.shared.operatorPresenceIndex.outboundLinksChanged(props, endpoint: endpoint) } }
+        }
         scope.presentation.oversightProjectionChanged(session)
     }
 

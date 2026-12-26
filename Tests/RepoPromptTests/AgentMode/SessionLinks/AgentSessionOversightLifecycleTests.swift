@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -9,7 +10,7 @@ import XCTest
 /// These are the paths where a mistake is invisible until the next launch: a saved relationship
 /// silently deleted by the window-close cascade that quitting produces, or a deleted transcript
 /// still reachable through a grant because the tab had not torn down yet.
-@MainActor
+@AgentSessionActor
 final class AgentSessionOversightLifecycleTests: XCTestCase {
     // MARK: - Fixture
 
@@ -31,19 +32,17 @@ final class AgentSessionOversightLifecycleTests: XCTestCase {
 
     private var directory: URL!
 
-    override func setUpWithError() throws {
-        try super.setUpWithError()
+    override func setUp() async throws {
         directory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("oversight-lifecycle-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         AgentSessionDeletionRegistry.shared.test_reset()
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
         AgentSessionDeletionRegistry.shared.test_reset()
-        try super.tearDownWithError()
     }
 
     private func makeCandidate(windowID: Int, displayName: String) -> AgentSessionLinkEndpointCandidate {
@@ -342,7 +341,7 @@ final class AgentSessionOversightLifecycleTests: XCTestCase {
             await fence.enterAndWait()
         }
 
-        let addTask = Task { @MainActor in await add(fixture) }
+        let addTask = Task { @AgentSessionActor in await add(fixture) }
         await fence.waitUntilEntered()
         let attempt = try AgentSessionDeletionRegistry.shared
             .beginDurableDeletion(sessionID: fixture.target.sessionID)

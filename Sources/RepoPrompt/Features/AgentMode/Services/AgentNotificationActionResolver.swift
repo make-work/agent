@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -17,7 +18,7 @@ struct AgentNotificationActionRequest: Equatable {
 /// Identity of an agent session's latest turn: transcript turn count plus the latest user row.
 /// Any newer turn (user-sent or system-initiated) changes it.
 enum AgentNotificationTurnMarker {
-    @MainActor
+    @AgentSessionActor
     static func make(from session: AgentTabSession) -> String {
         let lastUserItemID = session.items.last(where: { $0.kind == .user })?.id.uuidString ?? "-"
         return "\(session.transcript.turns.count):\(lastUserItemID)"
@@ -37,7 +38,7 @@ enum AgentNotificationActionOutcome: Equatable {
 /// Capability surface the resolver uses. `AgentModeViewModel` conforms by forwarding to the same
 /// id-checked APIs its interaction cards use, so a notification answer is indistinguishable from an
 /// in-app one.
-@MainActor
+@AgentSessionActor
 protocol AgentNotificationActionTarget: AnyObject {
     func notificationSession(tabID: UUID) -> AgentTabSession?
     func notificationSessionIsMCPControlled(tabID: UUID) -> Bool
@@ -61,7 +62,7 @@ protocol AgentNotificationActionTarget: AnyObject {
 enum AgentNotificationActionResolver {
     static let emptyReplyMessage = "Reply was empty — nothing was sent."
 
-    @MainActor
+    @AgentSessionActor
     static func resolve(
         _ request: AgentNotificationActionRequest,
         target: AgentNotificationActionTarget,
@@ -106,7 +107,7 @@ enum AgentNotificationActionResolver {
         return apply(action, live: live, request: request, session: session, target: target)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func apply(
         _ action: AgentNotificationAction,
         live: AgentPendingInteractionDescriptor,
@@ -167,7 +168,7 @@ enum AgentNotificationActionResolver {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func resolveTurnCompleteReply(
         _ request: AgentNotificationActionRequest,
         session: AgentTabSession,
@@ -192,7 +193,7 @@ enum AgentNotificationActionResolver {
         return target.notificationSubmitInstruction(tabID: request.tabID, text: text) ? .applied : .stale
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func submitAskUser(
         tabID: UUID,
         interactionID: UUID,

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -107,22 +108,22 @@ enum AgentSessionLinkPairMutationOutcome: Equatable {
 
 /// Cohesive owner for preparing, committing, and unlinking directional session link pairs
 /// through the existing `DomainAgentSessionLinkAuthority` and `AgentSessionOversightIntentStore`.
-@MainActor
+@AgentSessionActor
 enum AgentSessionLinkPairTransaction {
     #if DEBUG
         /// Deterministic test seam invoked immediately before live pair commit (after seeding)
         /// so tests can inject activation failures or endpoint drift and verify durable consistency.
-        static var test_beforeLivePairActivation: (@MainActor () async -> Void)?
+        static var test_beforeLivePairActivation: (@AgentSessionActor () async -> Void)?
         /// Deterministic test seam invoked immediately after Phase 4's `store.pairReview` await
         /// and before the final `disclosuresStillMatch` check so tests can verify post-store-await
         /// Full Access and independent scope drift is rejected before live commit.
-        static var test_afterPhase4StoreReviewBeforeDisclosureCheck: (@MainActor () async -> Void)?
+        static var test_afterPhase4StoreReviewBeforeDisclosureCheck: (@AgentSessionActor () async -> Void)?
         /// Deterministic test seam invoked immediately after live `commitPairEdit` and before
         /// `store.confirmPair` so tests can inject a mid-commit window close or store drift.
-        static var test_afterLivePairCommitBeforeStore: (@MainActor () async -> Void)?
+        static var test_afterLivePairCommitBeforeStore: (@AgentSessionActor () async -> Void)?
         /// Deterministic test seam invoked immediately after `store.confirmPair` and before
         /// final bookkeeping/post-commit verification so tests can inject a window close during save.
-        static var test_afterStoreConfirmBeforeBookkeeping: (@MainActor () async -> Void)?
+        static var test_afterStoreConfirmBeforeBookkeeping: (@AgentSessionActor () async -> Void)?
     #endif
 
     /// Outcome of evaluating a legacy Oversee shortcut inside the serialized pair establishment lane.
@@ -862,7 +863,7 @@ enum AgentSessionLinkPairTransaction {
                     await test_afterLivePairCommitBeforeStore?()
                 #endif
 
-                @MainActor
+                @AgentSessionActor
                 func additionsRemainLive() async -> Bool {
                     guard !bridge.isFrozenForTermination,
                           bridge.host === host,
@@ -877,13 +878,13 @@ enum AgentSessionLinkPairTransaction {
                     return provisionalAdditions.allSatisfy { liveRefs.contains($0.reference) }
                 }
 
-                @MainActor
+                @AgentSessionActor
                 func isAnyEndpointPermanentlyDeleted() -> Bool {
                     AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: first.sessionID)
                         || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: second.sessionID)
                 }
 
-                @MainActor
+                @AgentSessionActor
                 func revokeProvisionalAndSettleRemovals(
                     stillObserving: Set<EndpointPair> = [],
                     clearsAutoWakeSelection: Bool = true
@@ -905,7 +906,7 @@ enum AgentSessionLinkPairTransaction {
                     )
                 }
 
-                @MainActor
+                @AgentSessionActor
                 func restoreStillAuthorizedPriorGrantsIfLive() async {
                     // Restore ONLY exact displaced prior LIVE USER grants (never scoped grants,
                     // never dormant saved slots, never synthesizing independent Messages).

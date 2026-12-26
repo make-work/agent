@@ -579,8 +579,9 @@ package final class AgentSessionDirectory {
         for entry in entries {
             map[entry.key] = entry
         }
+        let snapshot = map
         let shouldSchedule = mailbox.withLock { state -> Bool in
-            state.fullReplacement = map
+            state.fullReplacement = snapshot
             state.upserts.removeAll(keepingCapacity: false)
             state.removals.removeAll(keepingCapacity: false)
             state.removedScopeIDs.removeAll(keepingCapacity: false)

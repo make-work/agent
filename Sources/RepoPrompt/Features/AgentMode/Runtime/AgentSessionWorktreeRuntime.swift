@@ -1,16 +1,18 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 /// Execution-location transactions belong to the exact writer, not its presenting tab. The host
 /// supplies resource/protocol adapters; this owner sequences preparation, effects and persistence.
-@MainActor
+@AgentSessionActor
 final class AgentSessionWorktreeRuntime {
     enum Confirmation: Equatable {
         case startedThreadRestart
@@ -63,17 +65,17 @@ final class AgentSessionWorktreeRuntime {
         let storageDirectory: URL?
         private let retainedRoots: AgentHostWorkspaceResources.Lease?
         /// Hydrating a saved session does not imply its workspace roots have finished loading.
-        let awaitRootReadiness: @MainActor () async throws -> Void
-        let validatePlacement: (@MainActor () async throws -> Void)?
-        let isCurrent: @MainActor () -> Bool
+        let awaitRootReadiness: @AgentSessionActor () async throws -> Void
+        let validatePlacement: (@AgentSessionActor () async throws -> Void)?
+        let isCurrent: @AgentSessionActor () -> Bool
 
         init(
             store: WorkspaceFileContextStore?, fallbackWorkspacePath: String?,
             declaredRepoPaths: [String], storageDirectory: URL? = nil,
             retainedRoots: AgentHostWorkspaceResources.Lease? = nil,
-            awaitRootReadiness: @escaping @MainActor () async throws -> Void,
-            validatePlacement: (@MainActor () async throws -> Void)? = nil,
-            isCurrent: @escaping @MainActor () -> Bool
+            awaitRootReadiness: @escaping @AgentSessionActor () async throws -> Void,
+            validatePlacement: (@AgentSessionActor () async throws -> Void)? = nil,
+            isCurrent: @escaping @AgentSessionActor () -> Bool
         ) {
             self.store = store
             self.fallbackWorkspacePath = fallbackWorkspacePath
@@ -85,7 +87,7 @@ final class AgentSessionWorktreeRuntime {
             self.isCurrent = isCurrent
         }
 
-        @MainActor
+        @AgentSessionActor
         func logicalRoots() async throws -> [WorkspaceRootRef] {
             try await awaitRootReadiness()
             if let retainedRoots { return retainedRoots.roots }
@@ -93,7 +95,7 @@ final class AgentSessionWorktreeRuntime {
             return await store.rootRefs(scope: .visibleWorkspace)
         }
 
-        @MainActor
+        @AgentSessionActor
         func lookup(
             for source: AgentWorkspaceLookupContextSource
         ) async throws -> (context: WorkspaceLookupContext, roots: [WorkspaceRootRef], mappings: [DomainMutationPhysicalRootMapping]) {
@@ -110,7 +112,7 @@ final class AgentSessionWorktreeRuntime {
             return (lookup, roots, mappings)
         }
 
-        @MainActor
+        @AgentSessionActor
         func makeBindingMaterializer() -> WorkspaceRootBindingProjectionMaterializer? {
             store.map(WorkspaceRootBindingProjectionMaterializer.init(store:))
         }
@@ -128,7 +130,7 @@ final class AgentSessionWorktreeRuntime {
 
     /// Call-scoped provenance captured before repository discovery, authorization or creation awaits.
     /// Never store this on a session: the command retains its originating session.
-    @MainActor
+    @AgentSessionActor
     struct Admission {
         let command: AgentSessionRuntimeStore.Command
         let resources: Resources
@@ -178,11 +180,11 @@ final class AgentSessionWorktreeRuntime {
     }
 
     struct Effects {
-        let drainOracle: @MainActor (AgentTabSession) async -> Bool
-        let cancelRun: @MainActor (AgentTabSession) async -> Void
-        let stageRecovery: @MainActor (AgentSessionRuntimeStore.Command) async -> AgentSessionHandoffRuntime.RecoveryResult
+        let drainOracle: @AgentSessionActor (AgentTabSession) async -> Bool
+        let cancelRun: @AgentSessionActor (AgentTabSession) async -> Void
+        let stageRecovery: @AgentSessionActor (AgentSessionRuntimeStore.Command) async -> AgentSessionHandoffRuntime.RecoveryResult
         /// Must detach synchronously before its first await and retire only captured instances.
-        let retireProvider: @MainActor (AgentTabSession) async -> Void
+        let retireProvider: @AgentSessionActor (AgentTabSession) async -> Void
     }
 
     struct WorktreeBindingsChange: Equatable, Sendable {
@@ -245,16 +247,16 @@ final class AgentSessionWorktreeRuntime {
 
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
     /// Host-composed launcher; the runtime worker never depends on a presenting VM.
-    var terminalContinuationLauncher: (@MainActor (AgentSessionRuntimeStore.Command, String, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder) async -> Void)?
-    var captureResources: (@MainActor (AgentSessionRuntimeStore.Command) -> Resources?)?
+    var terminalContinuationLauncher: (@AgentSessionActor (AgentSessionRuntimeStore.Command, String, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder) async -> Void)?
+    var captureResources: (@AgentSessionActor (AgentSessionRuntimeStore.Command) -> Resources?)?
     var effects: Effects?
     var presentation: Presentation?
     private(set) var pendingTransitions = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     var mergeOwners: [UUID: UUID] = [:]
     #if DEBUG
-        var test_beforeCanonicalAdmissionCapture: (@MainActor () async -> Void)?
-        var test_afterCanonicalAdmissionCapture: (@MainActor () async -> Void)?
+        var test_beforeCanonicalAdmissionCapture: (@AgentSessionActor () async -> Void)?
+        var test_afterCanonicalAdmissionCapture: (@AgentSessionActor () async -> Void)?
     #endif
 
     func beginPendingOperation() {
@@ -289,10 +291,10 @@ final class AgentSessionWorktreeRuntime {
         intent: Intent,
         startupContext: WorktreeStartupContext? = nil,
         initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = [:],
-        beforeCommit: (@MainActor () async throws -> Void)? = nil,
-        revalidateAuthority: (@MainActor () async throws -> Void)? = nil,
-        commitAuthority: (@MainActor (@MainActor () throws -> Void) throws -> Void)? = nil,
-        afterCommit: (@MainActor () -> Void)? = nil
+        beforeCommit: (@AgentSessionActor () async throws -> Void)? = nil,
+        revalidateAuthority: (@AgentSessionActor () async throws -> Void)? = nil,
+        commitAuthority: (@AgentSessionActor (@AgentSessionActor () throws -> Void) throws -> Void)? = nil,
+        afterCommit: (@AgentSessionActor () -> Void)? = nil
     ) async throws -> [AgentSessionWorktreeBinding] {
         guard let scope, command.writer.scope === scope, command.isCurrent else { throw TransitionError.stale }
         try Task.checkCancellation()
@@ -314,10 +316,10 @@ final class AgentSessionWorktreeRuntime {
         intent: Intent,
         startupContext: WorktreeStartupContext? = nil,
         initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = [:],
-        beforeCommit: (@MainActor () async throws -> Void)? = nil,
-        revalidateAuthority: (@MainActor () async throws -> Void)? = nil,
-        commitAuthority: (@MainActor (@MainActor () throws -> Void) throws -> Void)? = nil,
-        afterCommit: (@MainActor () -> Void)? = nil
+        beforeCommit: (@AgentSessionActor () async throws -> Void)? = nil,
+        revalidateAuthority: (@AgentSessionActor () async throws -> Void)? = nil,
+        commitAuthority: (@AgentSessionActor (@AgentSessionActor () throws -> Void) throws -> Void)? = nil,
+        afterCommit: (@AgentSessionActor () -> Void)? = nil
     ) async throws -> [AgentSessionWorktreeBinding] {
         let command = admission.command
         guard let scope, command.writer.scope === scope else { throw TransitionError.stale }
@@ -551,7 +553,7 @@ final class AgentSessionWorktreeRuntime {
             try await revalidate()
             try Task.checkCancellation()
             guard !executionRootsChanged || !session.runState.isActive else { throw TransitionError.stale }
-            let publish: @MainActor () throws -> Void = {
+            let publish: @AgentSessionActor () throws -> Void = {
                 try requireCurrent()
                 try Task.checkCancellation()
                 try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(desiredBindings)
@@ -561,12 +563,7 @@ final class AgentSessionWorktreeRuntime {
             bindingsPublished = true
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
-            if let before = previousCanonicalLocation,
-               let after = links?.canonicalOversightLocationProjection(forTabID: session.tabID),
-               before.endpoint == after.endpoint, before.label != after.label
-            {
-                AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
-            }
+            invalidateChangedLocation(previousCanonicalLocation, tabID: session.tabID)
             afterCommit?()
             let change = WorktreeBindingsChange(
                 tabID: session.tabID,
@@ -633,6 +630,12 @@ final class AgentSessionWorktreeRuntime {
         }
     }
 
+    private func invalidateChangedLocation(_ before: AgentSessionLinkLocationProjection?, tabID: UUID) {
+        guard let before, let after = scope?.linkExecution?.canonicalOversightLocationProjection(forTabID: tabID),
+              before.endpoint == after.endpoint, before.label != after.label else { return }
+        AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
+    }
+
     @discardableResult
     func commitBindings(
         _ bindings: [AgentSessionWorktreeBinding],
@@ -640,7 +643,9 @@ final class AgentSessionWorktreeRuntime {
     ) -> CommitBindingsResult? {
         let previous = session.worktreeBindings
         guard previous != bindings else { return nil }
+        let location = scope?.linkExecution?.canonicalOversightLocationProjection(forTabID: session.tabID)
         session.worktreeBindings = bindings
+        invalidateChangedLocation(location, tabID: session.tabID)
         session.isDirty = true
         scope?.persistence.scheduleSave(for: session)
         return CommitBindingsResult(
@@ -699,20 +704,42 @@ final class AgentSessionWorktreeRuntime {
         )
     }
 
+    private static func resolvedWorktreeIndicator(
+        for summary: AgentSessionWorktreeBindingSummary,
+        sessionSettings: AgentSessionSettingsSnapshot = GlobalSettingsStore.sharedSessionSettings()
+    ) -> AgentWorktreeIndicator {
+        let resolvedIdentity = sessionSettings.resolvedWorktreeVisualIdentity(
+            repositoryID: summary.repositoryID,
+            worktreeID: summary.worktreeID,
+            fallbackLabel: summary.visualLabel
+        )
+        let trimmed = summary.worktreeRootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var isDirectory: ObjCBool = false
+        let isAvailable = !trimmed.isEmpty
+            && FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+        return AgentWorktreeIndicator.make(
+            summary: summary,
+            resolvedIdentity: resolvedIdentity,
+            isAvailable: isAvailable
+        )
+    }
+
     func primaryExecutionWorktreeIndicator(
         forTabID tabID: UUID,
         fallbackWorkspacePath: String?,
         fallbackSummaries: [AgentSessionWorktreeBindingSummary]
     ) -> AgentWorktreeIndicator? {
+        let sessionSettings = GlobalSettingsStore.sharedSessionSettings()
         if let session = scope?.sessions[tabID],
            let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
                in: session.worktreeBindings,
                fallbackWorkspacePath: fallbackWorkspacePath
            )
         {
-            return AgentWorktreeIndicatorResolver.indicator(for: binding.summary)
+            return Self.resolvedWorktreeIndicator(for: binding.summary, sessionSettings: sessionSettings)
         }
-        let indicators = AgentWorktreeIndicatorResolver.indicators(for: fallbackSummaries)
+        let indicators = fallbackSummaries.map { Self.resolvedWorktreeIndicator(for: $0, sessionSettings: sessionSettings) }
         let primaryWorkspacePath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(fallbackWorkspacePath)
         return primaryWorkspacePath.flatMap { primaryPath in
             indicators.first { AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.logicalRootPath) == primaryPath }

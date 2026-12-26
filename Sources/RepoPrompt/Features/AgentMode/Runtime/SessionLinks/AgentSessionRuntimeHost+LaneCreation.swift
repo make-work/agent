@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -10,7 +11,7 @@ extension AgentSessionRuntimeHost {
         workspaceID: UUID, creatorSessionID: UUID, sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
         workflow: AgentWorkflowDefinition? = nil,
-        authorizesPublication: @escaping @MainActor () async -> Bool
+        authorizesPublication: @escaping @AgentSessionActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard let activation = workspaceActivation, let workspace = activation.workspaceLease?.snapshot,
               activation.retainedCarrierSessionID == nil, workspace.document.workspaceID == workspaceID,
@@ -19,7 +20,7 @@ extension AgentSessionRuntimeHost {
         else { throw AgentSessionLaneDestinationFailure.destinationChanged }
 
         func workflowAvailability() -> AgentWorkflowAvailability {
-            AgentWorkflowAvailability.current(workflow, routeToolSupport: effectiveWorkflowRouteToolSupport)
+            W25WorkflowAvailability.currentSync(workflow, routeToolSupport: effectiveWorkflowRouteToolSupport)
         }
         func ownsDestination() -> Bool {
             activation.owns(scope: scope, route: route) && !scope.isRetiring && !Task.isCancelled
@@ -77,7 +78,7 @@ extension AgentSessionRuntimeHost {
             guard command.isCurrent, ownsDestination() else { return incomplete }
             return .created(sessionID: allocation.sessionID, tabID: session.tabID, bindingToken: command.writer.restoration)
         } catch {
-            lane.retainIncompleteLane(message: "This lane did not finish its initial configuration. Create a new lane.")
+            await lane.retainIncompleteLane(message: "This lane did not finish its initial configuration. Create a new lane.")
             return incomplete
         }
     }

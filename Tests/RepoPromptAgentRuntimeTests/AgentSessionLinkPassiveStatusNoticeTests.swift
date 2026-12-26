@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -1764,8 +1765,8 @@ extension AgentSessionLinkPassiveStatusNoticeTests {
         }
     }
 
-    @MainActor
-    func testRetainedMessageRequiresTheExactEligibleObserverAtClaim() {
+    @AgentSessionActor
+    func testRetainedMessageRequiresTheExactEligibleObserverAtClaim() async {
         var reducer = makeReducer()
         let source = sample(0, status: .idle)
         reducer.enable(samples: [source], linkSetRevision: 1)

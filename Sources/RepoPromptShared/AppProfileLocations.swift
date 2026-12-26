@@ -3,6 +3,27 @@
 import Darwin
 import Foundation
 
+/// Hosted XCTest can load the app, and SwiftPM workers can omit the configuration variable.
+package enum XCTestProcessEnvironment {
+    package static var isUnitTestProcess: Bool {
+        let process = ProcessInfo.processInfo
+        if process.processName == "xctest"
+            || process.arguments.first?.split(separator: "/").contains(where: { $0.hasSuffix(".xctest") }) == true
+            || NSClassFromString("XCTestCase") != nil
+        {
+            return true
+        }
+        // In Release, only process-intrinsic checks count; inherited Xcode environment variables
+        // must never redirect production storage into an ephemeral XCTest directory.
+        #if DEBUG
+            return process.environment["XCTestConfigurationFilePath"] != nil
+                || process.environment["XCInjectBundleInto"] != nil
+        #else
+            return false
+        #endif
+    }
+}
+
 /// Application-state locations, not repository editing authority. Build flavor is
 /// compiled into the product; an environment variable/profile path cannot elevate it.
 public struct AppProfileLocations: Sendable {
@@ -33,6 +54,84 @@ public struct AppProfileLocations: Sendable {
     }
 
     public static let current = AppProfileLocations(identity: .current)
+
+    package static let currentDomainRuntimeStorageDirectory = domainRuntimeStorageDirectory(
+        defaultDirectory: current.applicationSupportRoot
+    )
+
+    package static let currentDomainRuntimeWorkspaceDirectory = currentDomainRuntimeStorageDirectory
+        .appendingPathComponent("Workspaces", isDirectory: true)
+
+    // Normalize the existing temp parent before appending the unique child. Foundation may
+    // retain /var; policy resolves the physical root and rejects symlinks below that root.
+    private static let xctestRuntimeStorageDirectory = FileManager.default.temporaryDirectory
+        .resolvingSymlinksInPath()
+        .appendingPathComponent("RepoPrompt-DomainRuntime-XCTest-\(UUID().uuidString)", isDirectory: true)
+
+    package static let testSandboxEnvironmentKey = "REPOPROMPT_TEST_SANDBOX_ROOT"
+    private static let testSandboxMarkerFileName = ".issue944-test-sandbox"
+
+    /// Whether `directory` already lives inside a verified test sandbox (`REPOPROMPT_TEST_SANDBOX_ROOT`
+    /// with its sandbox marker) or a macOS temporary directory (`/tmp`, `/private/tmp`, or Darwin user
+    /// temp `/var/folders/<bucket>/<id>/T`).
+    package static func isSandboxedTestStorageDirectory(
+        _ directory: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard directory.isFileURL, directory.path.hasPrefix("/") else { return false }
+        let resolved = directory.standardizedFileURL.resolvingSymlinksInPath()
+        if let rawSandbox = environment[testSandboxEnvironmentKey],
+           !rawSandbox.isEmpty,
+           rawSandbox.hasPrefix("/")
+        {
+            let sandbox = URL(fileURLWithPath: rawSandbox, isDirectory: true)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+            if sandbox.path != "/",
+               resolved.pathComponents.count > sandbox.pathComponents.count,
+               resolved.pathComponents.starts(with: sandbox.pathComponents),
+               FileManager.default.fileExists(
+                   atPath: sandbox.appendingPathComponent(testSandboxMarkerFileName).path
+               )
+            {
+                return true
+            }
+        }
+        return isTemporaryDirectoryDescendant(resolved)
+    }
+
+    private static func isTemporaryDirectoryDescendant(_ resolvedURL: URL) -> Bool {
+        let components = resolvedURL.path.split(separator: "/")
+        guard !components.isEmpty, !components.contains("..") else { return false }
+        let start = components.first == "private" ? 1 : 0
+        let suffix = components.dropFirst(start)
+        if suffix.first == "tmp" {
+            return suffix.count > 1
+        }
+        return suffix.starts(with: ["var", "folders"])
+            && suffix.count > 5
+            && suffix.dropFirst(4).first == "T"
+    }
+
+    /// Resolve only implicit runtime roots. Explicit profiles and workspace storage selections
+    /// keep their existing paths; the in-process fallback is shared by all default consumers.
+    /// When XCTest already runs inside a sandboxed or temporary `HOME`, keep `defaultDirectory`
+    /// unmodified so domain runtime storage stays unified with default workspace and session
+    /// storage. Unsandboxed XCTest processes still isolate to a process-local temporary root.
+    package static func domainRuntimeStorageDirectory(
+        defaultDirectory: URL,
+        overrideDirectory: URL? = nil,
+        isUnitTestProcess: Bool = XCTestProcessEnvironment.isUnitTestProcess,
+        testDirectory: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let overrideDirectory { return overrideDirectory }
+        guard isUnitTestProcess else { return defaultDirectory }
+        if isSandboxedTestStorageDirectory(defaultDirectory, environment: environment) {
+            return defaultDirectory
+        }
+        return testDirectory ?? xctestRuntimeStorageDirectory
+    }
 
     public var profileIdentifier: String {
         profileName

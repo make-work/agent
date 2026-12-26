@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -17,7 +18,7 @@ import RepoPromptDomainRuntime
 ///   `confirmation_status`.
 ///
 /// All batch-card and projector usage for the organizing ops is localized here.
-@MainActor
+@AgentSessionActor
 final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationService {
     static let maxRetainedResults = 256
 
@@ -26,7 +27,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     private let projector: any DelegationMembershipProjector
     private let inventory: any AgentSessionInventorySource
     /// The session a tab is explicitly bound to right now, or `nil` when unbound or ambiguous.
-    private let liveBoundSession: @MainActor (UUID) -> UUID?
+    private let liveBoundSession: @AgentSessionActor (UUID) -> UUID?
     private var handlers: [DomainAgentSessionTargetOperation: any AgentSessionAdministrationOperationHandler] = [:]
     private var organizingBackend: (any AgentSessionOrganizingBackend)?
     private weak var undoer: (any AgentSessionAdministrationUndoing)?
@@ -98,7 +99,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         scopes: DelegationScopeRuntime,
         projector: any DelegationMembershipProjector,
         inventory: any AgentSessionInventorySource,
-        liveBoundSession: @escaping @MainActor (UUID) -> UUID?
+        liveBoundSession: @escaping @AgentSessionActor (UUID) -> UUID?
     ) {
         self.core = core
         self.scopes = scopes
@@ -112,9 +113,8 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     static func liveExplicitBinding(
         forTab tabID: UUID, in windows: [WindowState]? = nil
     ) -> UUID? {
-        DelegationScopeRuntime.loadedPresentation(
-            forTab: tabID, in: windows ?? WindowStatesManager.shared.allWindows
-        )?.sessionID
+        let resolvedWindows = windows ?? WindowStatesManager.liveWindowsSnapshot()
+        return DelegationScopeRuntime.loadedPresentation(forTab: tabID, in: resolvedWindows)?.sessionID
     }
 
     static func production(
@@ -141,11 +141,11 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         organizingBackend = backend
         let scopes = scopes
         let context = SessionAdminHandlerContext(scopes: scopes, projector: projector)
-        let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool = { lease in
+        let isLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool = { lease in
             guard let scope = scopes.record(id: lease.scopeID) else { return false }
             return context.isStillAuthorized(lease, scope: scope)
         }
-        let isReadLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool = { lease in
+        let isReadLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool = { lease in
             guard let scope = scopes.record(id: lease.scopeID) else { return false }
             return context.isStillAuthorized(lease, scope: scope, requiresMutationOwner: false)
         }
@@ -157,7 +157,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
             },
             isLeaseCurrent: isReadLeaseCurrent
         ))
-        let holdsControl: @MainActor (DomainDelegationScopeRecord) -> Bool = { [weak self] scope in
+        let holdsControl: @AgentSessionActor (DomainDelegationScopeRecord) -> Bool = { [weak self] scope in
             self?.holdsControl(scope) ?? false
         }
         register(AgentSessionOrganizeOperationHandler(
@@ -268,7 +268,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         }
 
         if inherentSelfRename {
-            let outcome = try performInherentSelfRename(request, callerSessionID: callerSessionID)
+            let outcome = try await performInherentSelfRename(request, callerSessionID: callerSessionID)
             if case let .completed(value) = outcome, let directKey, Self.changedSomething(value) {
                 idempotency.record(
                     granteeSessionID: callerSessionID, idempotencyKey: directKey, fingerprint: fingerprint, result: value
@@ -423,7 +423,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     private func performInherentSelfRename(
         _ request: AgentSessionAdministrationRequest,
         callerSessionID: UUID
-    ) throws -> AgentSessionAdministrationOutcome {
+    ) async throws -> AgentSessionAdministrationOutcome {
         guard request.confirmationID == nil else {
             throw AgentSessionAdminArguments.invalid("unscoped self-rename does not use confirmation_id.")
         }
@@ -462,7 +462,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         if let inactive {
             result = inactive
         } else {
-            let changed = backend.rename([callerSessionID], to: name).contains(callerSessionID)
+            let changed = await backend.rename([callerSessionID], to: name).contains(callerSessionID)
             result = .init(
                 sessionID: callerSessionID, status: changed ? .changed : .failed,
                 reason: changed ? nil : "mutation_rejected"
@@ -580,7 +580,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
             case let .completed(value):
                 result = value
             case let .denied(denial, sessionID):
-                result = (try? SessionAdminMCPToolService.deniedValue(denial, sessionID: sessionID))
+                result = (try? W25SessionAdminValues.deniedValue(denial, sessionID: sessionID))
                     ?? .object(["result": .string("denied")])
             default:
                 result = .object(["result": .string("not_applied")])

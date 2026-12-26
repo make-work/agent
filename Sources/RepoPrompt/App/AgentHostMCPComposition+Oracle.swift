@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -12,7 +13,7 @@ extension AgentSessionRuntimeHost {
         let ticket: OracleHistoryAdmission.Ticket? = if name == MCPWindowToolName.askOracle, try OracleBackgroundContract.operation(args, read: false) == "send",
                                                         let workspaceID = workspaceActivation?.key.owner.workspaceID
         {
-            try OracleHistoryAdmission.shared.capture(workspaceID: workspaceID)
+            try await W25AppHostMainActorBridge.captureOracleHistoryAdmission(workspaceID: workspaceID)
         } else { nil }
         let origin = try await captureHostFileInvocation(invocation)
         guard let settings = workspaceActivation?.providerSettings,
@@ -31,7 +32,7 @@ extension AgentSessionRuntimeHost {
             sessionID: origin.command.identity.sessionID,
             runID: runID
         )
-        let control = history.backgroundControl(store: AppDomainRuntimeComposition.shared.oracleConversationStore)
+        let control = await W25AppHostMainActorBridge.backgroundControl(for: history)
         let caller: OracleBackgroundCaller? = session.persistentSessionBindingIdentity.map { binding in
             .init(
                 session: session,
@@ -40,10 +41,10 @@ extension AgentSessionRuntimeHost {
                 bindingTransitionGeneration: session.bindingTransitionGeneration,
                 stopFence: .init(session: session), settled: { [weak scope] in
                     scope?.noteSettlementChanged()
-                    WindowStatesManager.shared.schedulePreparedOversightCleanup()
+                    Task { await W25AppHostMainActorBridge.schedulePreparedOversightCleanup() }
                 }
             ) { [weak self] in
-                !WindowStatesManager.shared.isTerminating
+                !MCPRoutingInventory.shared.snapshot.isTerminating
                     && !session.bindingTransitionInProgress && !session.worktreeBindingTransitionInProgress
                     && !session.isChangingExecutionLocation
                     && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: binding.sessionID)
@@ -62,10 +63,10 @@ extension AgentSessionRuntimeHost {
                 var logArgs = args
                 logArgs.removeValue(forKey: "op")
                 try MCPOracleToolService.validateChatLog(logArgs)
-                result = try await .object(history.readLog(
+                result = try await .object(W25AppHostMainActorBridge.readOracleLog(
+                    history: history,
                     args: logArgs,
-                    store: AppDomainRuntimeComposition.shared.oracleConversationStore,
-                    revalidate: { try await origin.requireCurrent() }
+                    revalidate: origin.requireCurrent
                 ))
             }
             try await origin.requireCurrent()
@@ -77,55 +78,54 @@ extension AgentSessionRuntimeHost {
         } else {
             nil
         }
-        let resolver = OracleExecutionResolver(
-            resolveModel: AIModel.fromModelName,
-            isModelAvailable: settings.oracleModelIsAvailable,
-            capturePromptConfiguration: { preset, mode in
-                try OraclePromptPackaging.configuration(preset: preset, mode: mode, workspace: workspace, chatSelection: chatSelection)
-            }
+        let executionAdapter = await HostOracleExecutionAdapter.make(
+            workspace: workspace,
+            chatSelection: chatSelection,
+            settings: settings,
+            history: history,
+            files: origin.lease.resources.files,
+            requireCurrent: origin.requireCurrent,
+            requireRetained: { _ = try await origin.requireRetainedWorkspace() }
         )
-        let runtime = OracleHeadlessRuntime(aiQueriesService: settings.aiQueriesService)
-        func execution(_ validate: @escaping @MainActor @Sendable () async throws -> Void) -> OracleConversationExecution {
-            .init(store: AppDomainRuntimeComposition.shared.oracleConversationStore, groupRuntime: AppDomainRuntimeComposition.shared.oracleGroupRuntime, history: history, resolver: resolver, runtime: runtime, files: origin.lease.resources.files, requireCurrent: validate)
+        let routeID = self.routeID
+        let tool = await MainActor.run {
+            MCPAgentOracleTool(
+                capture: { [self] request in
+                    try await settings.awaitInitialCLIAvailability()
+                    try await origin.requireCurrent()
+                    var context = try await captureHostOracleContext(origin: origin, workspace: workspace, runID: runID, mode: request.mode, requests: request.attachments, invocation: request.invocation)
+                    context.historyTicket = ticket
+                    let destination = try request.exportResponse ? GeneratedOracleExportFileWriter.makeOracleExportDestination(
+                        workspaceID: workspace.id, repoPaths: origin.lease.snapshot.document.metadata.canonicalLoadableRepoPaths, windowID: routeID, tabID: origin.tab.id, lookupContext: origin.lookup
+                    ) : nil
+                    return (context, destination)
+                },
+                sendChat: { try await executionAdapter.send($0, context: $1) },
+                unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
+                backgroundCaller: { _, _, _ in caller }, admitsStart: { await $0.admitsStart() },
+                backgroundControl: { args, _, cancel in
+                    try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
+                },
+                startBackground: { args, context, caller, id, publicationHandoff in
+                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
+                        try await executionAdapter.prepareBackground(args, context: context)
+                    })
+                },
+                busyContinuation: control.backgroundBusyContinuation,
+                busyAfterClaim: control.backgroundBusyAfterClaim,
+                sendStageProgress: { connection, tool, stage, message in
+                    guard let connection else { return }
+                    await ServerNetworkManager.shared.sendProgress(for: connection, tool: tool, kind: .stage, stage: stage, message: message)
+                },
+                withHeartbeat: { connection, tool, stage, message, operation in
+                    try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
+                },
+                export: { request in
+                    try await origin.requireCurrent()
+                    return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
+                }
+            )
         }
-        let foreground = execution(origin.requireCurrent)
-        let retained = execution { _ = try await origin.requireRetainedWorkspace() }
-        let tool = MCPAgentOracleTool(
-            capture: { [self] request in
-                try await settings.awaitInitialCLIAvailability()
-                try await origin.requireCurrent()
-                var context = try await captureHostOracleContext(origin: origin, workspace: workspace, runID: runID, mode: request.mode, requests: request.attachments, invocation: request.invocation)
-                context.historyTicket = ticket
-                let destination = try request.exportResponse ? GeneratedOracleExportFileWriter.makeOracleExportDestination(
-                    workspaceID: workspace.id, repoPaths: origin.lease.snapshot.document.metadata.canonicalLoadableRepoPaths, windowID: routeID, tabID: origin.tab.id, lookupContext: origin.lookup
-                ) : nil
-                return (context, destination)
-            },
-            sendChat: { try await foreground.send($0, context: $1) },
-            unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
-            backgroundCaller: { _, _, _ in caller }, admitsStart: { $0.admitsStart() },
-            backgroundControl: { args, _, cancel in
-                try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
-            },
-            startBackground: { args, context, caller, id, publicationHandoff in
-                try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
-                    try await foreground.prepareBackground(args, context: context, worker: retained)
-                })
-            },
-            busyContinuation: control.backgroundBusyContinuation,
-            busyAfterClaim: control.backgroundBusyAfterClaim,
-            sendStageProgress: { connection, tool, stage, message in
-                guard let connection else { return }
-                await ServerNetworkManager.shared.sendProgress(for: connection, tool: tool, kind: .stage, stage: stage, message: message)
-            },
-            withHeartbeat: { connection, tool, stage, message, operation in
-                try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
-            },
-            export: { request in
-                try await origin.requireCurrent()
-                return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
-            }
-        )
         let result = try await tool.executeAskOracle(args: args, invocationContext: invocation)
         try await origin.requireCurrent()
         return result
@@ -166,7 +166,7 @@ extension AgentSessionRuntimeHost {
         if !requests.isEmpty, let configuration = scope.attachments.configuration, let location = configuration.location(session),
            await configuration.locationIsCurrent(location, session)
         {
-            paths = AgentModeViewModel.oracleAuthorizedAttachmentPaths(session: session, agentSessionID: sessionID, location: location)
+            paths = Self.hostOracleAuthorizedAttachmentPaths(session: session, agentSessionID: sessionID, location: location)
         }
         let attachments = try await MCPOracleToolService.loadOracleImages(requests, store: origin.lease.resources.files, lookupContext: origin.lookup, sessionAttachmentPaths: paths)
         try await origin.requireCurrent()
@@ -183,8 +183,42 @@ extension AgentSessionRuntimeHost {
         context.toolSettlement = scope.execution?.oracleToolSettlementCallbacks(session: session, invocationID: invocation.invocationID, toolName: MCPWindowToolName.askOracle, isOwnerCurrent: {
             origin.command.isCurrent
         })
-        context.worktreeScopeIsCurrent = origin.worktreeScopeIsCurrent
+        context.worktreeScopeIsCurrent = W25AppHostMainActorBridge.wrapMainActorAsyncBool(origin.worktreeScopeIsCurrent)
         return context
+    }
+
+    private static func hostOracleAuthorizedAttachmentPaths(
+        session: AgentTabSession,
+        agentSessionID: UUID,
+        location: AgentSessionAttachmentLocation
+    ) -> [String] {
+        let storagePrefix = AgentAttachmentStore.managedStorageRootURL(for: location.workspaceDirectory).path + "/"
+        let retainedStore = location.retainedRoot.map { AgentSessionAttachmentStore(rootURL: $0) }
+        var candidates: [AgentFileAttachment] = []
+        switch session.attachmentTurnState {
+        case .idle:
+            break
+        case let .reserved(_, attachments), let .consumed(_, attachments):
+            candidates.append(contentsOf: attachments)
+        }
+        candidates.append(contentsOf: session.attachmentsPendingProviderConsumptionCleanup)
+        for item in session.items where item.kind == .user {
+            candidates.append(contentsOf: item.attachments)
+        }
+        var seen: Set<String> = []
+        var paths: [String] = []
+        for attachment in candidates {
+            guard case let .localFile(path) = attachment.source else { continue }
+            let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+            let isManagedTemporaryFile = standardized.hasPrefix(storagePrefix)
+                && !standardized.dropFirst(storagePrefix.count).contains("/")
+            let isRetainedSessionFile = retainedStore?.isRetainedPath(standardized, sessionID: agentSessionID) == true
+            guard isManagedTemporaryFile || isRetainedSessionFile,
+                  seen.insert(standardized).inserted
+            else { continue }
+            paths.append(standardized)
+        }
+        return paths
     }
 }
 
@@ -220,6 +254,7 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
     }
 }
 
+@AgentSessionActor
 extension OracleBackgroundCaller {
     init(
         session: AgentTabSession,
@@ -227,11 +262,11 @@ extension OracleBackgroundCaller {
         runID: UUID,
         bindingTransitionGeneration: UInt64,
         stopFence: AgentRunStartStopFence,
-        settled: @escaping @MainActor @Sendable () -> Void = {},
-        validate: @escaping @MainActor () -> Bool
+        settled: @escaping @AgentSessionActor @Sendable () -> Void = {},
+        validate: @escaping @AgentSessionActor @Sendable () -> Bool
     ) {
         let attempt = session.activeRunAttemptID
-        let current: @MainActor () -> Bool = {
+        let current: @AgentSessionActor @Sendable () -> Bool = {
             validate() && session.runID == runID && session.activeRunAttemptID == attempt && stopFence.permitsStart(of: session)
         }
         self.init(owner: owner, runID: runID, validate: current, bindingIsCurrent: validate, admitsStart: {

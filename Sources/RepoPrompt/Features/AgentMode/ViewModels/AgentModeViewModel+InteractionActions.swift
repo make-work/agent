@@ -1,15 +1,14 @@
 import Foundation
-import RepoPromptDomainRuntime
 
 @MainActor
 extension AgentModeViewModel {
     func isCodexHookApprovalStrictModeEnabled() -> Bool {
-        guard let session = activeSession else { return true }
-        return interactionRuntime.isCodexHookApprovalStrictModeEnabled(for: session)
+        AgentSessionRuntimeHost.w25IsCodexHookApprovalStrictModeEnabled(
+            workspaceID: currentTabID.flatMap { sessionDirectory.entry(scopeID: runtimeSessionStore.id, tabID: $0)?.workspaceID }
+        )
     }
 
     func codexRememberedApprovalAllowed(for tabID: UUID?) -> Bool {
-        guard let tabID else { return true }
-        return sessions[tabID]?.codexControllerFeatureState?.computerUseEnabled != true
+        tabID.flatMap { w25_tabSessionSnapshotsByTabID[$0] }?.codexComputerUseEnabled != true
     }
 }

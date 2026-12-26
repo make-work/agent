@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -7,7 +9,7 @@ import RepoPromptSecureStorage
 import RepoPromptShared
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     func testExternalInputMetadataSurvivesCanonicalDiskSaveAndReload() async throws {
         let fixture = try Fixture(canonicalOnly: true)
@@ -101,7 +103,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     }
 
     /// A chat whose agent is running, and the messages in every save of it.
-    @MainActor
+    @AgentSessionActor
     private final class RunningChat {
         let f: Fixture
         var written: [[String]] = []
@@ -135,7 +137,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             }
             let workspace = f.placement.workspace
             persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { [unowned self] _ in
-                await MainActor.run { self.onWorkspaceRead() }
+                await AgentSessionActor.run { self.onWorkspaceRead() }
                 return workspace
             }
             persistence.composition?.saveAdmission = { [unowned self] _ in onAdmission() }
@@ -220,18 +222,23 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     }
 
     /// The test holds the main thread, so a read that needs it can only time out.
-    func testSaveDecodesTheNewestWorkspaceOffTheMainThread() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        let older = try f.placement.snapshot()
-        f.placement.workspace.name = "Renamed during the first decode"
-        let newer = try f.placement.snapshot()
+    @MainActor
+    func testSaveDecodesTheNewestWorkspaceOffTheMainThread() async throws {
+        let (f, older, newer, workspaceID) = try await AgentSessionActor.run {
+            let f = try Fixture()
+            let older = try f.placement.snapshot()
+            f.placement.workspace.name = "Renamed during the first decode"
+            let newer = try f.placement.snapshot()
+            return (f, older, newer, f.placement.workspace.id)
+        }
+        addTeardownBlock {
+            await AgentSessionActor.run { f.cleanUp() }
+        }
         let reads = Reads()
         let storage = AgentSessionPersistenceRuntime.CanonicalStorage(
-            workspaceID: f.placement.workspace.id, snapshot: { @Sendable _ in reads.next() == 1 ? older : newer }
+            workspaceID: workspaceID, snapshot: { @Sendable _ in reads.next() == 1 ? older : newer }
         )
         let done = DispatchSemaphore(value: 0)
-        let workspaceID = f.placement.workspace.id
         Task.detached {
             reads.name = await storage.readWorkspace(workspaceID)?.name
             done.signal()
@@ -330,10 +337,6 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     }
 
     #if DEBUG
-        @MainActor private final class Counter {
-            var value = 0
-        }
-
         /// Output arrives after the save has waited for the background refresh, as it does when an
         /// agent never pauses. A message must not be missing from a save that no longer queues it.
         func testPeriodicSaveOfARunningChatLeavesNewOutputForTheNextSave() async throws {
@@ -349,9 +352,9 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                     }
                     return nil
                 }
-                let mainThreadBuilds = Counter()
+                let mainThreadBuilds = OSAllocatedUnfairLock(initialState: 0)
                 AgentTranscriptDebugInstrumentation.configure(.init(projectionIdentityHandler: { _ in
-                    if Thread.isMainThread { MainActor.assumeIsolated { mainThreadBuilds.value += 1 } }
+                    if Thread.isMainThread { mainThreadBuilds.withLock { $0 += 1 } }
                 }))
                 defer { AgentTranscriptDebugInstrumentation.reset() }
 
@@ -359,7 +362,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 try await chat.f.settleSaves()
 
                 XCTAssertTrue(arrived)
-                XCTAssertEqual(mainThreadBuilds.value, 0)
+                XCTAssertEqual(mainThreadBuilds.withLock { $0 }, 0)
                 let first = try XCTUnwrap(chat.written.first)
                 XCTAssertTrue(first.contains("Output"))
                 XCTAssertEqual(first.contains("Late"), kind == .user)
@@ -601,7 +604,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             scope.replaceSessions([session.tabID: session])
             let approvals = ApplyEditsApprovalStore()
             let interactions = scope.interactions(routeID: 42, approvalStore: approvals)
-            addTeardownBlock { @MainActor in
+            addTeardownBlock { @AgentSessionActor in
                 await interactions.teardownApprovalSync(for: session, cleanupScope: true)
                 session.saveDebounceTask?.cancel()
                 try? FileManager.default.removeItem(at: root)
@@ -903,7 +906,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 defer { f.cleanUp() }
                 let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
                 let entered = expectation(description: "Canonical workspace read \(heldRead)")
-                @MainActor
+                @AgentSessionActor
                 final class CanonicalReadGate {
                     let entered: XCTestExpectation
                     var reads = 0
@@ -1157,36 +1160,47 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertFalse(f.scope.hasReleasedWriterClaims)
         XCTAssertEqual(f.store.retainedDrains.count, 1)
         XCTAssertFalse(f.session.runState.isActive)
-        XCTAssertTrue(AppDelegate.hasUnsettledAgentExecution(store: f.store), "A failed final save still owns process lifetime")
-        let windowManager = WindowStatesManager.makeForTesting(
-            windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
-        )
+        let hasUnsettledBeforeRecovery = await MainActor.run { AppDelegate.hasUnsettledAgentExecution(store: f.store) }
+        XCTAssertTrue(hasUnsettledBeforeRecovery, "A failed final save still owns process lifetime")
+        let windowManager = await MainActor.run {
+            WindowStatesManager.makeForTesting(
+                windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
+            )
+        }
         let visitID = try XCTUnwrap(f.session.activeAgentSessionID)
-        var productionVisitCount = 0
-        var scheduledResume: (@MainActor () async -> Void)?
-        windowManager.test_scheduleCanonicalVisitResume = { scheduledResume = $0 }
-        XCTAssertTrue(windowManager.hasPreparedRuntime(visitID))
-        let older = windowManager.beginRuntimeVisitIntent(visitID)
-        let queued = windowManager.beginRuntimeVisitIntent(visitID)
-        XCTAssertTrue(windowManager.claimPreparedRuntimeVisit(visitID))
-        XCTAssertNil(windowManager.beginRuntimeVisitIntent(visitID), "A visit blocked by an active handoff must preserve its intent")
-        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
-        windowManager.finishPreparedRuntimeVisit(visitID)
+        let productionVisitCount = OSAllocatedUnfairLock(initialState: 0)
+        let scheduledResumeBox = OSAllocatedUnfairLock<(@MainActor () async -> Void)?>(initialState: nil)
+        let (older, queued) = await MainActor.run {
+            windowManager.test_scheduleCanonicalVisitResume = { resume in
+                scheduledResumeBox.withLock { $0 = resume }
+            }
+            XCTAssertTrue(windowManager.hasPreparedRuntime(visitID))
+            let older = windowManager.beginRuntimeVisitIntent(visitID)
+            let queued = windowManager.beginRuntimeVisitIntent(visitID)
+            XCTAssertTrue(windowManager.claimPreparedRuntimeVisit(visitID))
+            XCTAssertNil(windowManager.beginRuntimeVisitIntent(visitID), "A visit blocked by an active handoff must preserve its intent")
+            XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
+            windowManager.finishPreparedRuntimeVisit(visitID)
+            return (older, queued)
+        }
         let released = await windowManager.releasePreparedOversightOwnerForVisit(sessionID: visitID)
         XCTAssertFalse(released, "Visit admission must use the same runtime store as the drain lookup")
-        windowManager.queuePreparedRuntimeVisit(visitID, intent: queued) {
-            XCTAssertTrue(f.scope.hasReleasedWriterClaims)
-            productionVisitCount += 1
+        await MainActor.run {
+            windowManager.queuePreparedRuntimeVisit(visitID, intent: queued) {
+                let claimsReleased = await AgentSessionActor.run { f.scope.hasReleasedWriterClaims }
+                XCTAssertTrue(claimsReleased)
+                productionVisitCount.withLock { $0 += 1 }
+            }
+            windowManager.queuePreparedRuntimeVisit(visitID, intent: older) { XCTFail("An older in-flight visit must not replace the latest visit") }
+            XCTAssertTrue(windowManager.preparedOversightPendingVisits.isEmpty, "Canonical visits must not enter legacy cleanup")
         }
-        windowManager.queuePreparedRuntimeVisit(visitID, intent: older) { XCTFail("An older in-flight visit must not replace the latest visit") }
-        XCTAssertTrue(windowManager.preparedOversightPendingVisits.isEmpty, "Canonical visits must not enter legacy cleanup")
-        XCTAssertEqual(productionVisitCount, 0)
+        XCTAssertEqual(productionVisitCount.withLock { $0 }, 0)
         XCTAssertNil(f.scope.sessions[cleanSibling.tabID], "A failed sibling save does not withhold this exact clean release")
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released)
         f.scope.noteSettlementChanged()
         XCTAssertEqual(writes, 2, "Observation cannot retry a failed save")
         try FileManager.default.removeItem(at: url)
-        let prefix = WindowStatesManager.agentHostRecoveryWarningPrefix
+        let prefix = await MainActor.run { WindowStatesManager.agentHostRecoveryWarningPrefix }
         await windowManager.retryRetainedAgentHostDrain(warningID: prefix + UUID().uuidString)
         XCTAssertEqual(writes, 2, "An unrelated warning cannot retry the retained writer")
         await windowManager.retryRetainedAgentHostDrain(warningID: prefix + drain.recoveryID.uuidString)
@@ -1194,19 +1208,22 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertEqual(result, .released)
         XCTAssertEqual(writes, 3)
         XCTAssertEqual(resumedVisits, 1)
-        let oldResume = try XCTUnwrap(scheduledResume, "A released drain schedules the latest queued visit")
-        XCTAssertFalse(windowManager.hasPreparedRuntime(visitID))
-        windowManager.queuePreparedRuntimeVisit(visitID, intent: nil) { XCTFail("Passive readiness must not enqueue a visit") }
-        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
-        let direct = windowManager.beginRuntimeVisitIntent(visitID)
-        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: direct))
+        let oldResume = try XCTUnwrap(scheduledResumeBox.withLock { $0 }, "A released drain schedules the latest queued visit")
+        await MainActor.run {
+            XCTAssertFalse(windowManager.hasPreparedRuntime(visitID))
+            windowManager.queuePreparedRuntimeVisit(visitID, intent: nil) { XCTFail("Passive readiness must not enqueue a visit") }
+            XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
+            let direct = windowManager.beginRuntimeVisitIntent(visitID)
+            XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: direct))
+        }
         await oldResume()
-        XCTAssertEqual(productionVisitCount, 0, "A newer direct visit supersedes the scheduled resume")
+        XCTAssertEqual(productionVisitCount.withLock { $0 }, 0, "A newer direct visit supersedes the scheduled resume")
         XCTAssertEqual(reentrantVisits, 1, "Withdrawal must still apply to a visit queued for dispatch")
         XCTAssertFalse(f.session.isDirty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         XCTAssertTrue(f.store.retainedDrains.isEmpty)
-        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: f.store))
+        let hasUnsettledAfterRecovery = await MainActor.run { AppDelegate.hasUnsettledAgentExecution(store: f.store) }
+        XCTAssertFalse(hasUnsettledAfterRecovery)
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released, "Recovery preserves the original exact sibling acknowledgement")
     }
 
@@ -1228,9 +1245,11 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
                 finishProvider: { _ in await provider.value() }, probe: { _, current in current() }
             ))
-            let manager = WindowStatesManager.makeForTesting(
-                windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
-            )
+            let manager = await MainActor.run {
+                WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
+                )
+            }
             let start = ContinuousClock.now
 
             await manager.shutdownAllAgentSessions(oracleInvocations: OracleBackgroundInvocationRegistry())
@@ -1289,8 +1308,10 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         f.session.isDirty = true
         let saving = Task { _ = await f.scope.persistence.saveSession(for: f.session.tabID) }
         await write.waitUntilEntered()
-        window.renameSession(tabID: f.session.tabID, to: "First new name")
-        window.renameSession(tabID: f.session.tabID, to: "Last new name")
+        await MainActor.run {
+            window.renameSession(tabID: f.session.tabID, to: "First new name")
+            window.renameSession(tabID: f.session.tabID, to: "Last new name")
+        }
         f.session.appendItem(.user("Sent after the rename"))
         write.release()
         await saving.value
@@ -1352,14 +1373,17 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         defer { f.cleanUp() }
         try await f.saveNow()
         let window = await openWindow(on: f)
-        let manager = try XCTUnwrap(window.workspaceManager)
+        let manager = try await MainActor.run { try XCTUnwrap(window.workspaceManager) }
         let other = WorkspaceModel(name: "Other workspace", repoPaths: [], customStoragePath: f.directory.appendingPathComponent("Other"))
         try await renameClosedChat(f, from: window, to: "Renamed before switching") {
-            manager.workspaces.append(other)
-            manager.activeWorkspace = other
+            await MainActor.run {
+                manager.workspaces.append(other)
+                manager.activeWorkspace = other
+            }
             f.scope.replaceSessions([f.session.tabID: f.session])
         }
-        XCTAssertEqual(manager.activeWorkspace?.id, other.id)
+        let activeWorkspaceID = await MainActor.run { manager.activeWorkspace?.id }
+        XCTAssertEqual(activeWorkspaceID, other.id)
         try await f.assertSaved(name: "Renamed before switching", messages: ["Persist me without a window", "A real saved response"])
     }
 
@@ -1384,12 +1408,16 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         ))
         let payload = try XCTUnwrap(prepared)
 
-        window.renameSession(tabID: session.tabID, to: "Renamed while loading")
+        await MainActor.run {
+            window.renameSession(tabID: session.tabID, to: "Renamed while loading")
+        }
+        await window.test_waitForPendingRenames()
         await session.saveDebounceTask?.value
         XCTAssertFalse(session.isDirty, "Unsaved changes would stop the chat from loading")
+        let availability = await MainActor.run { AgentModelCatalog.AvailabilityContext.current }
         let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
             payload, attempt: attempt,
-            selection: AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil),
+            selection: AgentSessionHydrationRuntime.selection(for: payload, availability: availability, codexDynamicModels: nil),
             codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
             indexedPlacement: nil, usage: f.scope.usage
         ))
@@ -1413,15 +1441,22 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             return XCTFail("This case needs two live owners")
         }
         let messages = ["Persist me without a window", "A real saved response"]
-        window.renameSession(tabID: f.session.tabID, to: "Renamed while shared")
-        XCTAssertEqual(window.workspaceManager?.composeTab(with: f.session.tabID)?.name, "Renamed while shared")
+        let renamedTabName = await MainActor.run {
+            window.renameSession(tabID: f.session.tabID, to: "Renamed while shared")
+            return window.workspaceManager?.composeTab(with: f.session.tabID)?.name
+        }
+        await window.test_waitForPendingRenames()
+        XCTAssertEqual(renamedTabName, "Renamed while shared")
         XCTAssertFalse(f.session.isDirty, "A rename cannot choose between two owners")
         XCTAssertFalse(duplicate.isDirty)
         try await f.assertSaved(name: "Headless persistence", messages: messages)
 
         // The remaining owner is not told the earlier name, but takes the next one.
         other.replaceSessions([:])
-        window.renameSession(tabID: f.session.tabID, to: "Renamed after sharing")
+        await MainActor.run {
+            window.renameSession(tabID: f.session.tabID, to: "Renamed after sharing")
+        }
+        await window.test_waitForPendingRenames()
         try await f.settleSaves()
         try await f.assertSaved(name: "Renamed after sharing", messages: messages)
     }
@@ -1522,37 +1557,41 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
 
     /// Exercises value-backed storage inputs, save, reload, and hydration while main is blocked.
     /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
-    func testValueStorageInputsSaveAndHydrationCompleteWhileMainThreadIsBlocked() throws {
+    @MainActor
+    func testValueStorageInputsSaveAndHydrationCompleteWhileMainThreadIsBlocked() async throws {
         guard ProcessInfo.processInfo.environment["REPOPROMPT_RUN_OFF_MAIN_SESSION_TESTS"] == "1" else {
             throw XCTSkip("Skipped until W4 switches session persistence and hydration from @MainActor to @AgentSessionActor.")
         }
-        let f = try Fixture(canonicalOnly: true)
-        defer { f.cleanUp() }
-        let workspace = f.placement.workspace
-        let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
-        let tabID = f.session.tabID
         let customWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Off-Main Workflow")
         let queued = AgentQueuedDraft(text: "Survives off-main roundtrip", tags: [], workflow: customWorkflow)
-        f.session.composerState.recoveredQueue = [queued]
-        f.session.isDirty = true
+        let (f, workspace, sessionID, tabID, persistence, scope, store, initialPerformanceSnapshot) = try await AgentSessionActor.run {
+            let f = try Fixture(canonicalOnly: true)
+            let workspace = f.placement.workspace
+            let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+            let tabID = f.session.tabID
+            f.session.composerState.recoveredQueue = [queued]
+            f.session.isDirty = true
 
-        let storage = AgentSessionStorageInputs(
-            workspace: workspace,
-            displayName: "Off-main storage",
-            isSuppressed: false,
-            attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory
-        )
-        f.scope.persistence.composition = storage.persistenceComposition(
-            scope: f.scope,
-            canonicalStorage: .init(workspaceID: workspace.id) { id in
-                id == workspace.id ? workspace : nil
-            }
-        )
-
-        let persistence = f.scope.persistence
-        let scope = f.scope
-        let store = f.store
-        let initialPerformanceSnapshot = f.session.transcriptPerformanceSnapshot
+            let storage = AgentSessionStorageInputs(
+                workspace: workspace,
+                displayName: "Off-main storage",
+                isSuppressed: false,
+                attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory
+            )
+            f.scope.persistence.composition = storage.persistenceComposition(
+                scope: f.scope,
+                canonicalStorage: .init(workspaceID: workspace.id) { id in
+                    id == workspace.id ? workspace : nil
+                }
+            )
+            return (
+                f, workspace, sessionID, tabID, f.scope.persistence, f.scope, f.store,
+                f.session.transcriptPerformanceSnapshot
+            )
+        }
+        addTeardownBlock {
+            await AgentSessionActor.run { f.cleanUp() }
+        }
         final class RoundtripBox: @unchecked Sendable {
             var saveResult: Result<Void, AgentSessionPersistenceFailure>?
             var restoredWorkflowID: String?
@@ -1590,7 +1629,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertEqual(box.restoredQueueTexts, ["Survives off-main roundtrip"])
     }
 
-    /// Runs on the session actor (`@MainActor` until W4 flips to `@AgentSessionActor`), never `MainActor.run`.
+    /// Runs on the session actor (`@AgentSessionActor`), never `MainActor.run`.
     private static func hydrateSessionActorHelper(
         payload: AgentSessionHydrationPayload,
         selection: AgentSessionHydrationRuntime.Selection,
@@ -1622,7 +1661,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     /// Closes the chat, renames it from `window`, and runs `change` after the rename has read the
     /// file but before it writes. Returns once the new name is in the file.
     private func renameClosedChat(
-        _ f: Fixture, from window: AgentModeViewModel, to name: String, during change: @MainActor () async throws -> Void
+        _ f: Fixture, from window: AgentModeViewModel, to name: String, during change: @AgentSessionActor () async throws -> Void
     ) async throws {
         f.scope.replaceSessions([:])
         f.scope.persistence.debounce = {}
@@ -1634,7 +1673,9 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             await read.enterAndWait()
         }
         addTeardownBlock { await AgentSessionDataService.shared.test_setBeforeLoadRepairWriteHook(nil) }
-        window.renameSession(tabID: f.session.tabID, to: name)
+        await MainActor.run {
+            window.renameSession(tabID: f.session.tabID, to: name)
+        }
         await read.waitUntilEntered()
         try await change()
         read.release()
@@ -1648,36 +1689,44 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
 
     /// Another window that shows the chat's tab but has no live copy of the chat.
     private func openWindow(on f: Fixture) async -> AgentModeViewModel {
-        var workspace = f.placement.workspace
-        workspace.composeTabs = [ComposeTabState(
-            id: f.session.tabID, name: f.placement.tabName, activeAgentSessionID: f.session.activeAgentSessionID
-        )]
-        workspace.activeComposeTabID = f.session.tabID
-        let files = WorkspaceFilesViewModel()
-        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let api = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
-        let prompt = PromptViewModel(fileManager: files, apiSettingsViewModel: api, windowID: -1, settingsManager: WindowSettingsManager(windowID: -1))
-        let manager = WorkspaceManagerViewModel(fileManager: files, promptViewModel: prompt, performInitialWorkspaceActivation: false)
-        await manager.awaitInitialized()
-        manager.workspaces = [workspace]
-        manager.activeWorkspace = workspace
-        prompt.loadComposeTabsFromWorkspace(workspace)
-        let vm = AgentModeViewModel(
-            testWindowID: -1406,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("A rename must not launch a provider") }
-        )
-        vm.workspaceManager = manager
-        vm.promptManager = prompt
-        XCTAssertNil(vm.sessions[f.session.tabID])
-        // The view model holds the manager weakly, so teardown also keeps it alive for the test.
-        addTeardownBlock { @MainActor in
-            await vm.test_retireAndCancelFixture()
-            manager.prepareForWindowClose()
-        }
+        let tabID = f.session.tabID
+        let tabName = f.placement.tabName
+        let sessionID = f.session.activeAgentSessionID
+        let baseWorkspace = f.placement.workspace
+        let vm = await Task { @MainActor in
+            var workspace = baseWorkspace
+            workspace.composeTabs = [ComposeTabState(
+                id: tabID, name: tabName, activeAgentSessionID: sessionID
+            )]
+            workspace.activeComposeTabID = tabID
+            let files = WorkspaceFilesViewModel()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let api = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+            let prompt = PromptViewModel(fileManager: files, apiSettingsViewModel: api, windowID: -1, settingsManager: WindowSettingsManager(windowID: -1))
+            let manager = WorkspaceManagerViewModel(fileManager: files, promptViewModel: prompt, performInitialWorkspaceActivation: false)
+            await manager.awaitInitialized()
+            manager.workspaces = [workspace]
+            manager.activeWorkspace = workspace
+            prompt.loadComposeTabsFromWorkspace(workspace)
+            let vm = AgentModeViewModel(
+                testWindowID: -1406,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("A rename must not launch a provider") }
+            )
+            vm.workspaceManager = manager
+            vm.promptManager = prompt
+            await vm.test_ensureRuntimeBootstrapped()
+            // The view model holds the manager weakly, so teardown also keeps it alive for the test.
+            self.addTeardownBlock { @MainActor in
+                await vm.test_retireAndCancelFixture()
+                manager.prepareForWindowClose()
+            }
+            return vm
+        }.value
+        XCTAssertNil(vm.test_session(for: tabID))
         return vm
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Placement {
         var workspace: WorkspaceModel
         var refusal: String?
@@ -1707,7 +1756,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("M9Persistence-\(UUID())")
         let root: URL
@@ -1758,7 +1807,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
 
         func settleSaves() async throws {
             let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-            try await AsyncTestWait.waitUntil("the owner's saves settle") { @MainActor [self] in
+            try await AsyncTestWait.waitUntil("the owner's saves settle") { @AgentSessionActor [self] in
                 session.saveDebounceTask == nil && !scope.persistence.queue.hasPendingSave(sessionID: sessionID)
             }
         }

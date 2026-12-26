@@ -1,29 +1,30 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// `inventory`, `get`, `tree`, and `links` (scope `observe`).
 ///
 /// Inventory spans every workspace through the history index; only sessions the scope covers are
 /// ever listed. Membership comes from persisted provenance in the snapshot, never from arguments.
-@MainActor
+@AgentSessionActor
 final class AgentSessionInventoryOperationHandler: AgentSessionAdministrationOperationHandler {
     static let maxTreeDepth = 32
 
     let operations: Set<DomainAgentSessionTargetOperation> = [.adminInventory, .adminGet, .adminTree, .adminLinks]
 
     private let source: any AgentSessionInventorySource
-    private let scopeChain: @MainActor (UUID) -> [DomainDelegationScopeRecord]
+    private let scopeChain: @AgentSessionActor (UUID) -> [DomainDelegationScopeRecord]
     /// Whether the scope is still the live generation the batch was authorized under.
-    private let isScopeCurrent: @MainActor (DomainDelegationScopeRecord) -> Bool
-    private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
+    private let isScopeCurrent: @AgentSessionActor (DomainDelegationScopeRecord) -> Bool
+    private let isLeaseCurrent: @AgentSessionActor (DomainDelegationScopeLease) -> Bool
     private let now: @Sendable () -> Date
 
     init(
         source: any AgentSessionInventorySource,
-        scopeChain: @escaping @MainActor (UUID) -> [DomainDelegationScopeRecord],
-        isScopeCurrent: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool,
-        isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
+        scopeChain: @escaping @AgentSessionActor (UUID) -> [DomainDelegationScopeRecord],
+        isScopeCurrent: @escaping @AgentSessionActor (DomainDelegationScopeRecord) -> Bool,
+        isLeaseCurrent: @escaping @AgentSessionActor (DomainDelegationScopeLease) -> Bool,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.source = source

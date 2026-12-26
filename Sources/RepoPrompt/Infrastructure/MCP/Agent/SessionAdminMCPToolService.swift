@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -20,15 +21,16 @@ protocol SessionAdminStructuredRefusal: Error {
     func refusalValue(op: String, targets: [UUID]) -> Value
 }
 
-@MainActor
+@AgentSessionActor
 struct SessionAdminMCPToolService {
     typealias Endpoint = DomainAgentSessionLinkEndpointIdentity
     typealias ObserverEndpointResolver = AgentSessionTargetOperationGuard.ObserverEndpointResolver
 
-    static let maxTargets = 256
-    static let maxIdempotencyKeyUTF8Bytes = 200
+    nonisolated static let maxTargets = 256
+    nonisolated static let maxIdempotencyKeyUTF8Bytes = 200
 
     let captureRequestMetadata: () async -> MCPRequestMetadata
+    // Stays @MainActor at W4 — reads physical WindowState.
     let requireTargetWindow: @MainActor () throws -> WindowState
     let resolveObserverEndpoint: ObserverEndpointResolver
     let scopes: () -> DelegationScopeRuntime
@@ -57,21 +59,22 @@ struct SessionAdminMCPToolService {
         }
     }
 
+    // Stays @MainActor at W4 — opens physical workspace windows via OverseerWorkspaceOpen.
     typealias WorkspaceOpener = @MainActor (WorkspaceSelector, Endpoint, WindowState?, MCPRequestMetadata) async throws -> Value
     var openWorkspace: WorkspaceOpener?
 
     var resolveCanonicalObserverEndpoint: ((MCPRequestMetadata) async -> Endpoint?)?
     var now: @Sendable () -> Date = { Date() }
-    var isToolEnabled: AgentDispatchCondition = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin) }
+    var isToolEnabled: AgentDispatchCondition?
 
     /// Identical for every unavailable caller, so the hidden tool reveals nothing when named.
-    static let unavailableError = MCPError.invalidParams(
+    nonisolated static let unavailableError = MCPError.invalidParams(
         "session_admin is not available for this session on this exact route. For one target, call become_overseer with session_id and optional message now: one exact-target approval automatically continues preparation, link and dispatch. session_admin scope_status discovers operations and grants when available. If already enabled, retry from the original requesting session; use request_scope for missing authority. A grant never substitutes for a current routed session."
     )
 
-    static let inventoryGuidance = "Use covering grants directly. If authority is missing for cleanup or organizing, request observe together with needed mutation capabilities, then use inventory to select targets. A workspace scope covers only that workspace; history is not a scope inventory."
+    nonisolated static let inventoryGuidance = "Use covering grants directly. If authority is missing for cleanup or organizing, request observe together with needed mutation capabilities, then use inventory to select targets. A workspace scope covers only that workspace; history is not a scope inventory."
 
-    private static let lifecycleKeys: [String: Set<String>] = [
+    nonisolated private static let lifecycleKeys: [String: Set<String>] = [
         "request_scope": ["op", "kind", "workspace", "session_id", "capabilities", "guardrails", "reason", "idempotency_key"],
         "scope_status": ["op", "scope_id", "request_id"],
         "release_scope": ["op", "scope_id", "request_id"],
@@ -80,7 +83,7 @@ struct SessionAdminMCPToolService {
     ]
 
     /// Target selectors a scope-level operation reads (never authorized per target).
-    private static let scopeLevelSelectorKeys: [String: Set<String>] = [
+    nonisolated private static let scopeLevelSelectorKeys: [String: Set<String>] = [
         "inventory": ["filter"],
         "tree": ["session_id"],
         "worktree_inventory": ["session_id"],
@@ -88,7 +91,12 @@ struct SessionAdminMCPToolService {
     ]
 
     func execute(args: [String: Value]) async throws -> Value {
-        guard isToolEnabled() else { throw MCPError.invalidParams("session_admin is disabled.") }
+        let toolEnabled: Bool = if let isToolEnabled {
+            isToolEnabled()
+        } else {
+            await !ToolAvailability.disabledTools().contains(MCPWindowToolName.sessionAdmin)
+        }
+        guard toolEnabled else { throw MCPError.invalidParams("session_admin is disabled.") }
         guard let op = AgentMCPToolHelpers.normalizedString(args["op"])?.lowercased(),
               MCPDomainSessionAdminToolDefinition.operations.contains(op)
         else {
@@ -134,9 +142,13 @@ struct SessionAdminMCPToolService {
             }
             return (endpoint, nil)
         }
-        let window = try requireTargetWindow()
-        guard !window.isClosing,
-              let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
+        let requireTargetWindow = self.requireTargetWindow
+        let window = try await MainActor.run {
+            let window = try requireTargetWindow()
+            guard !window.isClosing else { throw Self.unavailableError }
+            return window
+        }
+        guard let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
                   metadata: metadata,
                   targetWindow: window,
                   resolveObserverEndpoint: resolveObserverEndpoint
@@ -539,12 +551,12 @@ struct SessionAdminMCPToolService {
 
     // MARK: - Rendering
 
-    static func notImplemented(_ op: String) -> MCPError {
+    nonisolated static func notImplemented(_ op: String) -> MCPError {
         MCPError.invalidParams("not_implemented: session_admin '\(op)' is not implemented yet in this build.")
     }
 
     /// Recoverable denials carry their stable code; every other denial is the uniform error.
-    static func deniedValue(_ denial: DomainDelegationScopeDenial, sessionID: UUID?) throws -> Value {
+    nonisolated static func deniedValue(_ denial: DomainDelegationScopeDenial, sessionID: UUID?) throws -> Value {
         guard let code = denial.publicCode else {
             if let sessionID { throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID) }
             // The caller is already resolved, so "not available on this route" would be false.
@@ -591,7 +603,7 @@ struct SessionAdminMCPToolService {
 
     /// Discovery is derived from the same operation identities used by authorization. It grants
     /// nothing; scope_status returns the caller's own grants beside this target-independent catalog.
-    static func operationCatalog(canOpenWorkspace: Bool = true) -> Value {
+    nonisolated static func operationCatalog(canOpenWorkspace: Bool = true) -> Value {
         let operations = MCPDomainSessionAdminToolDefinition.advertisedOperations.filter {
             canOpenWorkspace || $0 != "open_workspace"
         }
@@ -666,7 +678,7 @@ struct SessionAdminMCPToolService {
         return .array(rows)
     }
 
-    static func scopeSelectionRequiredValue(_ scopeIDs: [UUID]) -> Value {
+    nonisolated static func scopeSelectionRequiredValue(_ scopeIDs: [UUID]) -> Value {
         var value: [String: Value] = [
             "result": .string(scopeIDs.isEmpty ? "no_live_scope" : "scope_id_required"),
             "scope_ids": .array(scopeIDs.map { .string($0.uuidString) })
@@ -679,7 +691,7 @@ struct SessionAdminMCPToolService {
         return .object(value)
     }
 
-    static func requestValue(_ request: DelegationScopeRequest) -> [String: Value] {
+    nonisolated static func requestValue(_ request: DelegationScopeRequest) -> [String: Value] {
         var guardrails = guardrailsValue(request.guardrails)
         if let seconds = request.expiresInSeconds, case var .object(object) = guardrails {
             object["expires_in_seconds"] = .int(seconds)
@@ -697,7 +709,7 @@ struct SessionAdminMCPToolService {
         return value
     }
 
-    static func scopeValue(_ record: DomainDelegationScopeRecord, now: Date, ending: OverseerScopeEnding? = nil) -> Value {
+    nonisolated static func scopeValue(_ record: DomainDelegationScopeRecord, now: Date, ending: OverseerScopeEnding? = nil) -> Value {
         let expired = record.isActive && record.grant.guardrails.isExpired(at: now)
         var value: [String: Value] = [
             "scope_id": .string(record.id.uuidString),
@@ -768,11 +780,11 @@ struct SessionAdminMCPToolService {
         return SessionAdminAdoptCardProjection.agentCardValue(card, rendered: .object(value))
     }
 
-    private static func capabilitiesValue(_ capabilities: Set<DomainDelegationScopeCapability>) -> Value {
+    nonisolated private static func capabilitiesValue(_ capabilities: Set<DomainDelegationScopeCapability>) -> Value {
         .array(DomainDelegationScopeCapability.allCases.filter(capabilities.contains).map { .string($0.rawValue) })
     }
 
-    private static func guardrailsValue(_ guardrails: DomainDelegationScopeGuardrails) -> Value {
+    nonisolated private static func guardrailsValue(_ guardrails: DomainDelegationScopeGuardrails) -> Value {
         var value: [String: Value] = [
             "bulk_confirmation_threshold": .int(guardrails.bulkConfirmationThreshold)
         ]
@@ -787,7 +799,7 @@ struct SessionAdminMCPToolService {
 
     // MARK: - Parsing
 
-    static func parseCapabilities(
+    nonisolated static func parseCapabilities(
         _ value: Value?,
         kind: DomainDelegationScopeKind
     ) throws -> Set<DomainDelegationScopeCapability> {
@@ -811,7 +823,7 @@ struct SessionAdminMCPToolService {
 
     /// Parses proposed guardrails. The lifetime stays relative (`expires_in_seconds`) until the user
     /// approves, so an identical retry matches and a slow approval does not shorten the scope.
-    static func parseGuardrails(_ value: Value?) throws -> (DomainDelegationScopeGuardrails, Int?) {
+    nonisolated static func parseGuardrails(_ value: Value?) throws -> (DomainDelegationScopeGuardrails, Int?) {
         guard let value else { return (DomainDelegationScopeGuardrails(), nil) }
         guard let object = value.objectValue else {
             throw MCPError.invalidParams("session_admin guardrails must be an object.")
@@ -846,7 +858,7 @@ struct SessionAdminMCPToolService {
     }
 
     /// `preview` must be a real boolean: a malformed value must never silently become a live call.
-    static func parsePreview(_ value: Value?) throws -> Bool {
+    nonisolated static func parsePreview(_ value: Value?) throws -> Bool {
         guard let value else { return false }
         guard let flag = value.boolValue else {
             throw MCPError.invalidParams("session_admin preview must be a boolean.")
@@ -854,7 +866,7 @@ struct SessionAdminMCPToolService {
         return flag
     }
 
-    static func parseReason(_ value: Value?) throws -> String? {
+    nonisolated static func parseReason(_ value: Value?) throws -> String? {
         guard let value else { return nil }
         guard let text = value.stringValue else {
             throw MCPError.invalidParams("session_admin reason must be a string.")
@@ -866,7 +878,7 @@ struct SessionAdminMCPToolService {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    static func parseIdempotencyKey(_ value: Value?, required: Bool) throws -> String? {
+    nonisolated static func parseIdempotencyKey(_ value: Value?, required: Bool) throws -> String? {
         guard let value else {
             if required { throw MCPError.invalidParams("session_admin idempotency_key is required.") }
             return nil
@@ -880,7 +892,7 @@ struct SessionAdminMCPToolService {
         return key
     }
 
-    static func parseUUID(_ value: Value?, field: String) throws -> UUID? {
+    nonisolated static func parseUUID(_ value: Value?, field: String) throws -> UUID? {
         guard let value else { return nil }
         guard let text = value.stringValue, let uuid = UUID(uuidString: text) else {
             throw MCPError.invalidParams("session_admin \(field) must be a UUID string.")
@@ -888,7 +900,7 @@ struct SessionAdminMCPToolService {
         return uuid
     }
 
-    static func parseTargets(_ args: [String: Value], selfSessionID: UUID? = nil) throws -> [UUID] {
+    nonisolated static func parseTargets(_ args: [String: Value], selfSessionID: UUID? = nil) throws -> [UUID] {
         if args["session_id"] != nil, args["targets"] != nil {
             throw MCPError.invalidParams("session_admin takes session_id or targets, not both.")
         }

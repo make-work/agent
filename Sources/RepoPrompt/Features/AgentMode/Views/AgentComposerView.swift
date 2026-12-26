@@ -91,7 +91,9 @@ struct AgentComposerView: View, Equatable {
         }
         let store = viewModel.ui.runInteraction
         store.clearPendingCardFocus()
-        guard viewModel.hasPendingQuestionForFocus(tabID: tabID) else {
+        // First show can precede the normal interaction callback. Focus the card we publish.
+        viewModel.syncRunInteractionUIState()
+        guard store.snapshot.currentTabID == tabID, store.snapshot.pendingQuestionFocusKey != nil else {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
@@ -244,7 +246,7 @@ struct AgentComposerView: View, Equatable {
         if let viewModel, let tabID = currentTabID {
             // Cancel releases admission immediately, even if the old backend call is settling.
             return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
-                || viewModel.sessions[tabID]?.activeComposerSubmitAttempt != nil
+                || viewModel.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID != nil
         }
         return submissionLatch.isLatched(for: currentTabID)
             || pendingSubmissionStore.hasPendingSubmission(tabID: currentTabID)
@@ -253,7 +255,7 @@ struct AgentComposerView: View, Equatable {
     func retireUnownedSubmissionLatch() {
         guard let viewModel, let tabID = currentTabID,
               !isSubmissionPending, let attempt = submissionLatch.activeAttemptsByTabID[tabID],
-              viewModel.sessions[tabID]?.activeComposerSubmitAttempt?.id != attempt.id else { return }
+              viewModel.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID != attempt.id else { return }
         submissionLatch.cancel(attempt)
     }
 
@@ -784,19 +786,25 @@ struct AgentComposerView: View, Equatable {
     }
 
     private func queueComposerMessageFromEditor() -> Bool {
-        guard let target = renderedSubmitTarget, !isSubmissionPending else { return false }
+        guard props.canQueueWhileRunning, let target = renderedSubmitTarget, !isSubmissionPending else { return false }
         let tabID = target.tabID
         let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))
         guard native?.hasMarkedText != true else { return true }
         let liveText = native?.text ?? localInputText
+        guard !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || hasPendingAttachments || props.hasSelectedWorkflow
+        else { return false }
         setLocalInputText(liveText)
         actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        return queueComposerSnapshot(target, text: liveText, delivery: .afterTurn)
+        Task { @MainActor in
+            _ = await queueComposerSnapshot(target, text: liveText, delivery: .afterTurn)
+        }
+        return true
     }
 
-    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, delivery: AgentQueuedComposerTurn.Delivery) -> Bool {
+    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, delivery: AgentQueuedComposerTurn.Delivery) async -> Bool {
         let revision = submissionLatch.inputRevision
-        switch actions.queueMessage(target, text, delivery) {
+        switch await actions.queueMessage(target, text, delivery) {
         case .queued:
             if delivery == .steerWhenReady { displayedPresence(for: target.tabID)?.setHere(true) }
             if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
@@ -824,15 +832,19 @@ struct AgentComposerView: View, Equatable {
 
     private func cancelQueuedMessage(_ id: UUID) {
         guard let tabID = currentTabID else { return }
-        _ = actions.cancelQueuedMessage(tabID, id)
+        Task { @MainActor in
+            _ = await actions.cancelQueuedMessage(tabID, id)
+        }
     }
 
     private func promoteQueuedMessage(_ id: UUID) {
         guard let tabID = currentTabID else { return }
-        let result = actions.promoteQueuedMessage(tabID, id)
-        if case .submitted = result { displayedPresence(for: tabID)?.setHere(true) }
-        if case let .blocked(message) = result, !message.isEmpty {
-            showSteeringUnsupportedNotice(message)
+        Task { @MainActor in
+            let result = await actions.promoteQueuedMessage(tabID, id)
+            if case .submitted = result { displayedPresence(for: tabID)?.setHere(true) }
+            if case let .blocked(message) = result, !message.isEmpty {
+                showSteeringUnsupportedNotice(message)
+            }
         }
     }
 }

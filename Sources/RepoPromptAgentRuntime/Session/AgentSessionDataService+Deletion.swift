@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -178,7 +179,7 @@ package extension AgentSessionDataService {
     func deleteOwnedSubagents(
         _ sessionIDs: [UUID], ownerID: UUID, workspace: some AgentSessionWorkspaceTarget,
         deadline: ContinuousClock.Instant,
-        commitIsCurrent: @escaping @MainActor @Sendable (UUID) throws -> Bool = { _ in true },
+        commitIsCurrent: @escaping @AgentSessionActor @Sendable (UUID) throws -> Bool = { _ in true },
         canUnlink: @escaping @Sendable (UUID) async throws -> Bool
     ) async throws -> OwnedSubagentDeletionResult {
         var result = OwnedSubagentDeletionResult()
@@ -245,7 +246,7 @@ package extension AgentSessionDataService {
         sessionID: UUID, fileURL: URL, location: WorkspaceSessionLocation?, origin: AgentSessionDeletionOrigin = .current,
         expectedTabID: UUID? = nil, exactOwner: UUID? = nil,
         deadline: ContinuousClock.Instant? = nil,
-        commitIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil,
+        commitIsCurrent: (@AgentSessionActor @Sendable () throws -> Bool)? = nil,
         idleOnly: (@Sendable () async throws -> Bool)? = nil
     ) async throws {
         #if DEBUG
@@ -274,7 +275,7 @@ package extension AgentSessionDataService {
                       await !diskWriter.hasPendingWrite(for: fileURL),
                       attachmentFileTasksByFileURL[fileURL]?.isEmpty != false
                 else { throw AgentSessionDestructiveCommitRefused() }
-                guard await MainActor.run(body: { hooks.isOracleIdleForDeletion(sessionID) }) else {
+                guard await AgentSessionActor.run(body: { hooks.isOracleIdleForDeletion(sessionID) }) else {
                     throw OwnedSubagentBecameActive()
                 }
             } else {
@@ -284,7 +285,7 @@ package extension AgentSessionDataService {
                 for operation in attachmentOperations {
                     await operation.value
                 }
-                let oracleDrain = await MainActor.run {
+                let oracleDrain = await AgentSessionActor.run {
                     hooks.closeAllOracleInvocations(sessionID)
                 }
                 await oracleDrain.value
@@ -303,7 +304,7 @@ package extension AgentSessionDataService {
                 guard header.id == sessionID, header.workspaceID == location.workspaceID,
                       header.ownedSubagentOf == exactOwner else { throw AgentSessionDestructiveCommitRefused() }
                 if header.pendingComposerQueueRecovery?.isEmpty == false { throw OwnedSubagentBecameActive() }
-                try await MainActor.run {
+                try await AgentSessionActor.run {
                     try Task.checkCancellation()
                     guard try commitIsCurrent(), ContinuousClock().now < deadline else {
                         throw AgentSessionDestructiveCommitRefused()
@@ -351,7 +352,7 @@ package extension AgentSessionDataService {
         }
         await hooks.didCommitDurableDeletion(attempt, fileRemoved)
         let idleOnlyDeletion = exactOwner != nil
-        await MainActor.run {
+        await AgentSessionActor.run {
             if idleOnlyDeletion {
                 hooks.removeIdleDeletedOracleSession(sessionID)
             } else {

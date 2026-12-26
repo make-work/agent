@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,13 +8,13 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
-    @MainActor
+    @AgentSessionActor
     final class HostSelectionCommitReceipt {
         var snapshot: DomainWorkspaceSnapshot?
         var selection: StoredSelection?
     }
 
-    @MainActor
+    @AgentSessionActor
     struct HostFileInvocation {
         let lease: AgentHostWorkspaceResources.Lease
         let tab: ComposeTabState
@@ -22,20 +23,54 @@ extension AgentSessionRuntimeHost {
         let connection: MCPHostRouteResources.FileReadConnection
         var discovery: AppHostContextBuilderRun?
         var savedContextRevision: UInt64 = 0
-        let requireRetainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
+        let requireRetainedWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot
         let selectionCommit: HostSelectionCommitReceipt
-        let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
-        var worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)?
+        let currentWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot
+        var worktreeScopeIsCurrent: (@AgentSessionActor @Sendable () async -> Bool)?
 
-        var requireCurrent: @MainActor @Sendable () async throws -> Void {
+        var requireCurrent: @AgentSessionActor @Sendable () async throws -> Void {
             let read = currentWorkspace
             return { _ = try await read() }
         }
     }
 
+    func captureDiscoveryFileInvocation(
+        _ discovery: AppHostContextBuilderRun,
+        invocation: ToolInvocationContext
+    ) async throws -> HostFileInvocation {
+        guard let origin = hostDiscoveryOrigin(for: discovery.runID) else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        let connection = try route.fileReadConnection(metadata: invocation.metadata)
+        let route = self.route
+        func validate() async throws -> DomainWorkspaceSnapshot {
+            let snapshot = try await origin.currentWorkspace()
+            let accepted = await W25AppHostMainActorBridge.discoveryAccepts(discovery, connectionID: connection.connectionID)
+            guard await ServerNetworkManager.shared.validateToolInvocationContext(
+                invocation, expectedWindowID: route.identity.routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
+            ), accepted, route.fileReadConnectionIsCurrent(connection)
+            else { throw MCPFileToolAuthorityFailure.superseded }
+            return snapshot
+        }
+        let snapshot = try await validate()
+        let lease = try await origin.lease.capture(workspaceID: connection.context.workspaceID, authority: .canonical) { $0 == snapshot }
+        let stagedTab = await W25AppHostMainActorBridge.discoveryTab(discovery)
+        return .init(
+            lease: lease,
+            tab: stagedTab,
+            lookup: origin.lookup,
+            command: origin.command,
+            connection: connection,
+            discovery: discovery,
+            requireRetainedWorkspace: validate,
+            selectionCommit: .init(),
+            currentWorkspace: validate
+        )
+    }
+
     func captureHostFileInvocation(_ invocation: ToolInvocationContext) async throws -> HostFileInvocation {
         if let discovery = route.discoveryRun(invocation.metadata) as? AppHostContextBuilderRun {
-            return try await discovery.fileInvocation(invocation)
+            return try await captureDiscoveryFileInvocation(discovery, invocation: invocation)
         }
         guard let activation = workspaceActivation, let base = activation.catalogFileLease else {
             throw MCPFileToolAuthorityFailure.unavailable
@@ -86,7 +121,7 @@ extension AgentSessionRuntimeHost {
         let requiresActiveCatalog = frozenOrigin || isFileAction
         let requiresWritableWorkspace = isFileAction || lease.snapshot.health.acceptsMutations
         let stopFence = AgentRunStartStopFence(session: command.writer.session)
-        let worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof in
+        let worktreeScopeIsCurrent: (@AgentSessionActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof in
             { [weak self] in
                 guard let self,
                       connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
@@ -111,7 +146,7 @@ extension AgentSessionRuntimeHost {
                     && connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings
             }
         }
-        let validate: @MainActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
+        let validate: @AgentSessionActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
             try Task.checkCancellation()
             guard let self else { throw MCPFileToolAuthorityFailure.superseded }
             if isBoundWorktreeScope,
@@ -194,8 +229,8 @@ extension AgentSessionRuntimeHost {
             else { throw MCPFileToolAuthorityFailure.superseded }
             return current
         }
-        let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(true) }
-        let retainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(false) }
+        let currentWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(true) }
+        let retainedWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(false) }
         _ = try await currentWorkspace()
         return .init(lease: lease, tab: tab, lookup: lookup, command: command, connection: connection, savedContextRevision: savedContextRevision, requireRetainedWorkspace: retainedWorkspace, selectionCommit: selectionCommit, currentWorkspace: currentWorkspace, worktreeScopeIsCurrent: worktreeScopeIsCurrent)
     }

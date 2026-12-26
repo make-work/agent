@@ -245,7 +245,7 @@ struct SettingsView: View {
             // Overview (formerly "Behavior") is the top-level entry point that
             // deep-links into each of the other Agent Mode settings surfaces, so
             // it sits first in the sidebar.
-            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .contextBuilder, .operatorPresence]
+            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .contextBuilder, .automaticWakes, .operatorPresence]
         case .mcp:
             [.mcp, .mcpTools, .permissions, .modelPresets]
         case .api:
@@ -403,6 +403,9 @@ struct SettingsView: View {
                 onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .automaticWakes:
+            AutomaticWakesSettingsView()
+                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .operatorPresence:
             OperatorPresenceSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -469,9 +472,11 @@ struct SettingsView: View {
                 agentModeVM.providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
             },
             claudeEffortLevelProvider: { [weak agentModeVM] in
-                guard let agentModeVM, let session = agentModeVM.activeSession,
-                      session.selectedAgent.usesClaudeTooling else { return nil }
-                return agentModeVM.claudeCoordinator.displayedClaudeEffortLevel(for: session)
+                guard let agentModeVM,
+                      let tabID = agentModeVM.currentTabID,
+                      let snapshot = agentModeVM.composerSessionSnapshot(for: tabID),
+                      snapshot.selectedAgent.usesClaudeTooling else { return nil }
+                return snapshot.claudeEffortLevel
             },
             // Settings and the composer edit the same active conversation's effort.
             onClaudeEffortLevelChanged: { [weak agentModeVM] level in
@@ -592,6 +597,7 @@ enum SettingsTab: String, CaseIterable {
     case copyPresets // Copy presets management (legacy deep-link → workflowPresets with Copy scope)
     case chatPresets // Chat presets management (legacy deep-link → workflowPresets with Chat scope)
     case contextBuilder // Context builder settings
+    case automaticWakes
     case operatorPresence
     case agentMode // Agent Mode "Overview" tab (formerly labeled "Agent Mode Behavior")
     case agentModels // NEW: Unified model config shell (Phase 1 IA scaffolding)
@@ -623,6 +629,7 @@ enum SettingsTab: String, CaseIterable {
         case .copyPresets: "Copy Presets"
         case .chatPresets: "Chat Presets"
         case .contextBuilder: "Context Builder"
+        case .automaticWakes: "Automatic Wakes"
         case .operatorPresence: "Operator Presence"
         case .agentMode: "Overview"
         case .agentModels: "Agent Models"
@@ -656,6 +663,7 @@ enum SettingsTab: String, CaseIterable {
         case .copyPresets: "doc.on.clipboard"
         case .chatPresets: "bubble.left.and.bubble.right"
         case .contextBuilder: "sparkles"
+        case .automaticWakes: "alarm"
         case .operatorPresence: "person.wave.2"
         case .agentMode: "brain.head.profile"
         case .agentModels: "brain"
@@ -672,6 +680,7 @@ enum SettingsTab: String, CaseIterable {
              .agentPermissions,
              .agentWorkflows,
              .contextBuilder,
+             .automaticWakes,
              .operatorPresence,
              .agentMode:
             .agentMode
@@ -1131,6 +1140,23 @@ enum SettingsTab: String, CaseIterable {
                 "custom instructions",
                 "ui runs",
                 "mcp runs"
+            ]
+        case .automaticWakes:
+            [
+                "automatic wakes",
+                "wake settings",
+                "auto-wake",
+                "auto wake",
+                "keep-alive",
+                "keep alive",
+                "pause all automatic wakes",
+                "automatic turns per linked pair",
+                "turn limit",
+                "linked pair",
+                "self wake",
+                "wake schedule",
+                "claude compaction",
+                "context compaction"
             ]
         case .operatorPresence:
             [

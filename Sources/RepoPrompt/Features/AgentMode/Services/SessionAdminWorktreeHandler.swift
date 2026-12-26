@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -13,7 +14,7 @@ import RepoPromptDomainRuntime
 /// - `worktree_release` unbinds and marks the worktree stale for human cleanup, always behind a batch
 ///   card. Nothing here removes or prunes a worktree; that is human-only.
 /// - `merge_apply` goes through the existing user merge-review prompt in the target's tab.
-@MainActor
+@AgentSessionActor
 final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHandler, AgentSessionAdministrationTargetDeriving {
     let operations: Set<DomainAgentSessionTargetOperation> = [
         .adminWorktreeCreate, .adminWorktreeBind, .adminWorktreeUnbind, .adminWorktreeRelease,
@@ -177,7 +178,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
         case .adminWorktreeInventory: try await inventory(batch)
         case .adminMergePreview: try await mergePreview(batch)
         case .adminMergeApply: try await mergeApply(batch)
-        default: throw SessionAdminMCPToolService.notImplemented(batch.request.operation.rawValue)
+        default: throw W25SessionAdminValues.notImplemented(batch.request.operation.rawValue)
         }
         guard case var .object(reply) = value else { return value }
         reply["ownership_continuity_save_state"] = .string(ownership.saveState)
@@ -215,7 +216,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
             records, creator: caller, operation: .adminWorktreeCreate, scopes: context.scopes, projector: context.projector
         )
         if let denial = evaluation.denial {
-            let refusal = try SessionAdminMCPToolService.deniedValue(denial, sessionID: nil)
+            let refusal = try W25SessionAdminValues.deniedValue(denial, sessionID: nil)
             guard var fields = refusal.objectValue else { return refusal }
             fields["subreason"] = fields["guardrail"] ?? .string("usage_evidence_unavailable")
             return .object(SessionAdminReply.diagnostic(
@@ -463,7 +464,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
         scope: DomainDelegationScopeRecord,
         worktree: String,
         repoRoot: String?,
-        onCommitted: @escaping @MainActor (Set<String>) -> Void = { _ in }
+        onCommitted: @escaping @AgentSessionActor (Set<String>) -> Void = { _ in }
     ) async throws -> SessionAdminWorktreeInfo {
         let context = context
         var reservations: [DelegationScopeReservation] = []
@@ -532,7 +533,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
         scope: DomainDelegationScopeRecord
     ) async {
         let context = context
-        let isStillAuthorized: @MainActor () -> Bool = { context.isStillAuthorized(lease, scope: scope, operation: .adminWorktreeBind) }
+        let isStillAuthorized: @AgentSessionActor () -> Bool = { context.isStillAuthorized(lease, scope: scope, operation: .adminWorktreeBind) }
         for _ in 0 ..< Self.maxDeferredAttempts {
             await host.waitForIdleBoundary(sessionID: pending.sessionID)
             guard !Task.isCancelled, pendingBinds[pending.sessionID]?.id == pending.id else { return }

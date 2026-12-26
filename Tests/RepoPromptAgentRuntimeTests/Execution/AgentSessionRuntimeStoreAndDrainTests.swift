@@ -1,17 +1,18 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 private enum AgentSessionHostDrainTestEffects {
     static var empty: AgentSessionHostDrainRuntime.EffectJoin {
         .init(hasPending: { _ in false }, drain: { _ in }, hasPendingInScope: { false }, drainScope: {})
     }
 }
 
-@MainActor
+@AgentSessionActor
 private func controlWriterIdentity(
     for session: AgentTabSession,
     scope: AgentSessionRuntimeStore.Scope
@@ -30,11 +31,11 @@ private func checkoutBinding(_ name: String) -> AgentSessionWorktreeBinding {
     )
 }
 
-@MainActor
+@AgentSessionActor
 private func waitUntil(
     _ description: String,
     timeout: Duration = .seconds(5),
-    condition: @MainActor () -> Bool
+    condition: @AgentSessionActor () -> Bool
 ) async throws {
     let deadline = ContinuousClock.now.advanced(by: timeout)
     while !condition() {
@@ -45,9 +46,9 @@ private func waitUntil(
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
-    func testWriterRunStateFollowsOnlyUniqueLiveCarrier() throws {
+    func testWriterRunStateFollowsOnlyUniqueLiveCarrier() async throws {
         var deletion: AgentSessionDeletionStatus = .live
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in deletion }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
@@ -94,7 +95,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNil(read())
     }
 
-    func testALoadedChatPublishesEveryChangeOfItsCheckout() {
+    func testALoadedChatPublishesEveryChangeOfItsCheckout() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let tab = UUID(), id = UUID(), workspace = UUID()
@@ -147,7 +148,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let session = scope.makeSession(tabID: UUID())
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: opened, workspaceID: workspace))
         let raced = await store.loadCheckout(of: opened, in: workspace) {
-            await MainActor.run {
+            await AgentSessionActor.run {
                 scope.replaceSessions([session.tabID: session])
                 session.worktreeBindings = [checkoutBinding("loaded")]
                 session.hasLoadedPersistedState = true
@@ -258,7 +259,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
     }
 
-    func testLegacyPreparedReleaseDoesNotAdoptDormantHostPolicyOrRequireWakeups() {
+    func testLegacyPreparedReleaseDoesNotAdoptDormantHostPolicyOrRequireWakeups() async {
         let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -581,7 +582,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(store.retainedDrains.isEmpty)
     }
 
-    func testPersistentWriterReceiptCannotRetainOrAdoptAnOwner() throws {
+    func testPersistentWriterReceiptCannotRetainOrAdoptAnOwner() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let sessionID = UUID(), workspaceID = UUID()
         weak var weakScope: AgentSessionRuntimeStore.Scope?
@@ -616,7 +617,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertEqual(receipt.disposition(for: AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })), .claimLost)
     }
 
-    func testWriterLookupTracksLegacyClaimsAcrossMigrationAndRescoping() {
+    func testWriterLookupTracksLegacyClaimsAcrossMigrationAndRescoping() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let source = store.makeScope(), destination = store.makeScope()
         let original = UUID(), migrated = UUID(), workspace = UUID(), other = UUID()
@@ -651,7 +652,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
     }
 
-    func testBindingChangesAndDuplicateClaimsStayIndexedWithoutPresentation() {
+    func testBindingChangesAndDuplicateClaimsStayIndexedWithoutPresentation() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let first = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let second = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
@@ -672,7 +673,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNil(second.persistentSessionBindingDidChange)
     }
 
-    func testMembershipTracksUnboundIncarnationsWithoutAdmittingAPersistentWriter() throws {
+    func testMembershipTracksUnboundIncarnationsWithoutAdmittingAPersistentWriter() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
@@ -713,7 +714,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(scope.liveSessionTabIDs(for: sessionID).isEmpty)
     }
 
-    func testMembershipRefusesConflictsWithoutLosingItsOriginatingCleanupReceipt() throws {
+    func testMembershipRefusesConflictsWithoutLosingItsOriginatingCleanupReceipt() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope(), competing = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
@@ -740,7 +741,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(bound.isCurrent)
     }
 
-    func testRetiredCallbackCannotChangeReplacementIndex() throws {
+    func testRetiredCallbackCannotChangeReplacementIndex() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let tabID = UUID(), oldID = UUID(), newID = UUID()
         let old = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
@@ -764,7 +765,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(store.liveSessionTabIDs(for: newID).isEmpty)
     }
 
-    func testBindingCallbackDoesNotRetainStoreOrSession() throws {
+    func testBindingCallbackDoesNotRetainStoreOrSession() async throws {
         var store: AgentSessionRuntimeStore.Scope? = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         var session: AgentTabSession? = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         weak let weakStore = store
@@ -779,7 +780,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         callback?(false)
     }
 
-    func testWriterResolutionPinsWorkspaceObjectAndIncarnation() {
+    func testWriterResolutionPinsWorkspaceObjectAndIncarnation() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let workspaceID = UUID(), sessionID = UUID()
@@ -805,7 +806,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
     }
 
-    func testUnscopedBindingCannotAdmitWriterAndLeaseRetainsScope() throws {
+    func testUnscopedBindingCannotAdmitWriterAndLeaseRetainsScope() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()
         weak let retainedScope = scope
@@ -831,7 +832,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
     }
 
-    func testConflictingScopesAreNotElectedAndRetiredScopesDoNotLeaveClaims() {
+    func testConflictingScopesAreNotElectedAndRetiredScopesDoNotLeaveClaims() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let first = store.makeScope()
         var second: AgentSessionRuntimeStore.Scope? = store.makeScope()
@@ -855,7 +856,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertFalse(writer.isCurrent)
     }
 
-    func testCommandCapabilityRejectsConflictsAndSameIdentityRebind() throws {
+    func testCommandCapabilityRejectsConflictsAndSameIdentityRebind() async throws {
         let workspaceID = UUID()
         let claim = AgentSessionCreationClaim(workspaceID: workspaceID)
         var deletionInProgress = false
@@ -917,7 +918,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNotEqual(reacquired.identity.incarnationID, replaced.identity.incarnationID)
     }
 
-    func testSameObjectInTwoScopesRemainsConflictingAcrossRebind() {
+    func testSameObjectInTwoScopesRemainsConflictingAcrossRebind() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let first = store.makeScope(), second = store.makeScope()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
@@ -935,7 +936,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertEqual(second.liveSessionTabIDs(for: oldID), [session.tabID])
     }
 
-    func testRetirementBlocksSuccessorButPreservesOriginatingWriterUntilAcknowledgedDrain() {
+    func testRetirementBlocksSuccessorButPreservesOriginatingWriterUntilAcknowledgedDrain() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope(), successor = store.makeScope()
         let workspaceID = UUID(), sessionID = UUID()
@@ -975,7 +976,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(scope.sessions.isEmpty, "A released scope cannot resurrect its old writer")
     }
 
-    func testPerSessionReleaseRequiresRetirementAndPreservesBusySiblingIdentity() throws {
+    func testPerSessionReleaseRequiresRetirementAndPreservesBusySiblingIdentity() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let workspaceID = UUID()
@@ -1057,7 +1058,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(scope.releaseWriterClaim(for: sibling))
     }
 
-    func testSettlementSeparatesLiveWorkDrainEffectsAndDurability() {
+    func testSettlementSeparatesLiveWorkDrainEffectsAndDurability() async {
         let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let session = scope.makeSession(tabID: UUID())
         let sessionID = UUID()
@@ -1101,44 +1102,69 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertEqual(scope.settlement(for: session).blockers, [.notInstalled])
     }
 
-    func testLaneArchiveAndWorkspaceAdoptionUpdateDirectorySnapshot() {
+    func testLaneArchiveAndWorkspaceAdoptionUpdateDirectorySnapshot() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let directory = store.directory
         let scope = store.makeScope()
         let otherScope = store.makeScope()
+        let scopeID = scope.id
+        let otherScopeID = otherScope.id
         let workspaceID = UUID()
         let sessionID = UUID()
         let parentID = UUID()
         let session = scope.makeSession(tabID: UUID())
+        let tabID = session.tabID
         scope.appHooks.retainedCarrierSessionID = { sessionID }
-        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
         session.parentSessionID = parentID
         scope.installSession(session)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertEqual(
-            store.directory.foreignParent(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID, excluding: otherScope.id),
-            parentID
-        )
+        var lastRevision: UInt64 = 0
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertEqual(
+                directory.foreignParent(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, excluding: otherScopeID),
+                parentID
+            )
+            return directory.revision
+        }
 
-        let target = AgentSessionLaneArchiveTarget(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID)
+        let target = AgentSessionLaneArchiveTarget(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
         let admission = store.makeLaneArchiveAdmission([target])
         XCTAssertTrue(admission.acquire())
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertEqual(store.directory.entry(scopeID: scope.id, tabID: session.tabID)?.isLaneArchiving, true)
-        XCTAssertNil(
-            store.directory.foreignParent(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID, excluding: otherScope.id)
-        )
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertEqual(directory.entry(scopeID: scopeID, tabID: tabID)?.isLaneArchiving, true)
+            XCTAssertNil(
+                directory.foreignParent(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, excluding: otherScopeID)
+            )
+            return directory.revision
+        }
 
         admission.release()
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertEqual(store.directory.entry(scopeID: scope.id, tabID: session.tabID)?.isLaneArchiving, false)
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertEqual(directory.entry(scopeID: scopeID, tabID: tabID)?.isLaneArchiving, false)
+            return directory.revision
+        }
 
         scope.setWorkspaceAdoptionPending(true)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertEqual(store.directory.entry(scopeID: scope.id, tabID: session.tabID)?.isAwaitingWorkspaceAdoption, true)
-        XCTAssertNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID))
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertEqual(directory.entry(scopeID: scopeID, tabID: tabID)?.isAwaitingWorkspaceAdoption, true)
+            XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID))
+            return directory.revision
+        }
 
         scope.setWorkspaceAdoptionPending(false)
-        XCTAssertTrue(store.directory.flushPendingBatch())
-        XCTAssertNotNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID))
+        _ = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
+            XCTAssertNotNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID))
+            return directory.revision
+        }
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -54,31 +55,31 @@ final class AgentSessionLinkStopRouteCleanupTests: XCTestCase {
         retainedFixtures.append((viewModel, manager))
         viewModel.workspaceManager = manager
         viewModel.test_setCurrentTabIDOverride(tabID)
+        viewModel.w25_pushWorkspaceInputs()
+        await viewModel.test_ensureRuntimeBootstrapped()
         viewModel.test_setAgentSessionSaver { _, _, _ in
             URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).json")
         }
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
-        // Stop targets an existing restored run, not an unfinished creation.
+        let session = await viewModel.session(for: tabID)
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        XCTAssertTrue(session.permitsBoundOperationAndSave)
-        let candidate = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID, sessionID: sessionID, tabName: "Stop route target", isWindowClosing: false
-        ))
-
+        )
+        _ = try XCTUnwrap(installedBinding)
         let stoppedRunID = UUID()
         let unrelatedRunID = UUID()
         let routes = StopRoutePolicyStore()
         await routes.installUnrelated(unrelatedRunID)
-        session.runState = .running
-        session.installRunID(stoppedRunID)
-        let ownership = session.beginRunAttempt(source: "stop-route-reuse")
-        session.claudeController = MonitorFakeNativeController()
+        await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+            // Stop targets an existing restored run, not an unfinished creation.
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertTrue(session.permitsBoundOperationAndSave)
+        }
+        let candidate = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
+            tabID: tabID, sessionID: sessionID, tabName: "Stop route target", isWindowClosing: false
+        ))
         let lease = MCPBootstrapLease(
             spec: MCPBootstrapLeaseSpec(
                 runID: stoppedRunID, gateID: UUID(), windowID: 1, tabID: tabID,
@@ -96,38 +97,46 @@ final class AgentSessionLinkStopRouteCleanupTests: XCTestCase {
         let routeInitiallyInstalled = await routes.contains(stoppedRunID)
         XCTAssertTrue(acquired)
         XCTAssertTrue(routeInitiallyInstalled)
-        session.installRunAttemptTerminalResources(ownership: ownership) { _ in
-            {
-                await ClaudeIntegratedAgentModeRunner.cancelAttemptLease(
-                    lease, session: session, runID: stoppedRunID
-                )
-            }
-        }
         let observer = DomainAgentSessionLinkEndpointIdentity(
             windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
             persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
         )
-        let outcome = await viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
-            to: candidate,
-            request: AgentSessionLinkStopRequest(
-                requestID: UUID(), linkID: UUID(), linkGeneration: 1,
-                observerEndpoint: observer, observerDisplayName: "Overseer"
-            ),
-            liveness: { AgentSessionLinkSendLiveness(
-                observerEndpointIsLive: true, targetEndpointIsLive: true,
-                targetWindowIsClosing: false
-            ) },
-            queueHasCommittedDrain: { false },
-            withdrawInbound: { true },
-            commitAuthorization: { .committed },
-            teardownDeadlineSeconds: 1,
-            auditDeadlineSeconds: 1
-        )
+        let outcome = await Task { @AgentSessionActor in
+            session.runState = .running
+            session.installRunID(stoppedRunID)
+            let ownership = session.beginRunAttempt(source: "stop-route-reuse")
+            session.claudeController = MonitorFakeNativeController()
+            session.installRunAttemptTerminalResources(ownership: ownership) { _ in
+                {
+                    await ClaudeIntegratedAgentModeRunner.cancelAttemptLease(
+                        lease, session: session, runID: stoppedRunID
+                    )
+                }
+            }
+            return await viewModel.test_linkExecution.agentSessionLinkPerformStop(
+                to: candidate,
+                request: AgentSessionLinkStopRequest(
+                    requestID: UUID(), linkID: UUID(), linkGeneration: 1,
+                    observerEndpoint: observer, observerDisplayName: "Overseer"
+                ),
+                liveness: { AgentSessionLinkSendLiveness(
+                    observerEndpointIsLive: true, targetEndpointIsLive: true,
+                    targetWindowIsClosing: false
+                ) },
+                queueHasCommittedDrain: { false },
+                withdrawInbound: { true },
+                commitAuthorization: { .committed },
+                teardownDeadlineSeconds: 1,
+                auditDeadlineSeconds: 1
+            )
+        }.value
         guard case let .settled(receipt) = outcome else { return XCTFail("expected Stop receipt") }
         XCTAssertEqual(receipt.result, .stopped)
         XCTAssertEqual(receipt.teardownCompleted, true)
-        XCTAssertEqual(session.runState, .cancelled)
-        XCTAssertNil(session.claudeController, "Stop detaches the reused controller before attempt cleanup")
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.runState, .cancelled)
+            XCTAssertNil(session.claudeController, "Stop detaches the reused controller before attempt cleanup")
+        }
         let stoppedRouteRemains = await routes.hasRoute(stoppedRunID)
         let stoppedPolicyRemains = await routes.hasPolicy(stoppedRunID)
         let unrelatedRouteRemains = await routes.hasRoute(unrelatedRunID)
@@ -185,7 +194,7 @@ private actor StopRoutePolicyStore {
 
 // MARK: - Deferred ACP transport recovery
 
-@MainActor
+@AgentSessionActor
 final class ACPDeferredRouteRecoveryTests: XCTestCase {
     private enum Scenario { case dropped, absent, wrongPolicy, superseded, stoppedWithoutEvidence, openTool }
 
@@ -218,8 +227,8 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: ["ACP_LOAD": "1"])
-        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
-        let session = try harness.makeBoundSession(agent: .antigravity)
+        let harness = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        let session = try await harness.makeBoundSession(agent: .antigravity)
         let command = try harness.startCommand(for: session)
         let writer = command.identity
         let owner = try XCTUnwrap(command.writer.scope.executableHost?.route)

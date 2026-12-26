@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
@@ -7,8 +8,8 @@ extension AgentSessionRuntimeHost {
         execution: AgentModeRunService,
         links: AgentSessionLinkExecutionRuntime,
         interactions: AgentSessionInteractionRuntime,
-        environment: @escaping @MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String
+        environment: @escaping @AgentSessionActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String
     ) {
         let codex = codexCoordinator
         let claude = claudeCoordinator

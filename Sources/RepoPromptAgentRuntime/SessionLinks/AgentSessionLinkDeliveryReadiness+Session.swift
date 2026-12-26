@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
-package typealias AgentSessionLinkMainPredicate = @MainActor () -> Bool
-package typealias AgentSessionLinkMainVoid = @MainActor () -> Void
-package typealias AgentSessionLinkDeadlineSleep = @MainActor (TimeInterval) async -> Void
+package typealias AgentSessionLinkMainPredicate = @AgentSessionActor () -> Bool
+package typealias AgentSessionLinkMainVoid = @AgentSessionActor () -> Void
+package typealias AgentSessionLinkDeadlineSleep = @AgentSessionActor (TimeInterval) async -> Void
 
-@MainActor
+@AgentSessionActor
 package extension AgentSessionLinkDeliveryReadiness {
     static func providerSwitchHasOwnedCarryingAttempt(_ session: AgentTabSession) -> Bool {
         guard let delivery = session.pendingHandoff.providerSwitchDelivery,

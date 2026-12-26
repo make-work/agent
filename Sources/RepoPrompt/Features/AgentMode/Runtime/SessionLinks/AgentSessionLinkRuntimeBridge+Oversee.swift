@@ -278,10 +278,12 @@ extension AgentSessionLinkRuntimeBridge {
         do {
             // Only an approved continuation may materialize a saved writer. The session scope
             // needs authoritative placement even when the target has no loaded UI index.
-            let owners = WindowStatesManager.shared
-            owners.beginPreparedOversightPreparation(targetSessionID)
-            defer { owners.endPreparedOversightPreparation(targetSessionID) }
-            let prepared = await owners.prepareSavedOversightTarget(targetSessionID, isStillAuthorized: consentIsCurrent)
+            let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+            coordinator.beginPreparedOversightPreparation(targetSessionID)
+            defer { coordinator.endPreparedOversightPreparation(targetSessionID) }
+            let prepared = await coordinator.prepareSavedOversightTarget(targetSessionID, isStillAuthorized: {
+                !Task.isCancelled && scopes.isScopeActiveSnapshot(scopeID)
+            })
             guard consentIsCurrent(), await revalidateObserver(endpoint: observer), consentIsCurrent() else {
                 finish(interruptionCode(), subreason: "after_preparation", detail: "The exact caller or consent changed before linking. Nothing was delivered.")
                 return

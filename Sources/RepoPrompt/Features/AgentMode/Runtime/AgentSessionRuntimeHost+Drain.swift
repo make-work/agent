@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -21,7 +22,7 @@ extension AgentSessionRuntimeHost {
     /// Confirmed deletion must join exact detached owners too. A timeout does not transfer
     /// authority to remove storage while an originating provider or writer is still draining.
     static func drainRetainedHostsForWorkspaceDeletion(
-        workspaceID: UUID, until deadline: ContinuousClock.Instant, isAdmitted: @MainActor () -> Bool
+        workspaceID: UUID, until deadline: ContinuousClock.Instant, isAdmitted: @AgentSessionActor () -> Bool
     ) async -> Bool {
         func canContinue() -> Bool {
             !Task.isCancelled && ContinuousClock.now < deadline && isAdmitted()
@@ -63,7 +64,7 @@ extension AgentSessionRuntimeHost {
 
     func beginCommittedLaneArchive(
         _ writer: AgentSessionRuntimeStore.Writer,
-        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
+        retireDedicatedHost: @AgentSessionActor (AgentSessionRuntimeHost, UUID) -> Void
     ) {
         guard writer.scope === scope, writer.ownsPersistentClaim,
               AgentSessionRuntimeStore.shared.hasLaneArchiveClaim(.init(
@@ -99,9 +100,55 @@ extension AgentSessionRuntimeHost {
         return drain
     }
 
+    private struct CancellationParticipant: Sendable {
+        let session: AgentTabSession
+        let membership: AgentSessionRuntimeStore.Membership?
+        let runID: UUID?
+        let attemptID: UUID?
+        let agentTask: Task<Void, Never>?
+        let context: AgentMCPControlContext?
+    }
+
+    private func cancelRetirementParticipant(_ participant: CancellationParticipant) async {
+        let session = participant.session
+        guard let membership = participant.membership else { return }
+        let current = {
+            self.scope.holds(membership.identity, for: session)
+                && session.runID == participant.runID && session.activeRunAttemptID == participant.attemptID
+        }
+        guard current() else { return }
+        session.cancelEphemeralRuntimeState()
+        let interactions = scope.installedInteractions
+        let oracleDrain = interactions?.closeOracleBackground(for: session)
+        interactions?.cancelPendingQuestion(for: session)
+        interactions?.cancelPendingApproval(for: session)
+        AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+        if session.runState.isActive {
+            await scope.execution?.cancelRun(
+                tabID: session.tabID, session: session, intent: .runtimeShutdown,
+                completion: .terminalTeardownCompleted, origin: .internalLifecycle
+            )
+        }
+        await participant.agentTask?.value
+        await oracleDrain?.value
+        if current() { await interactions?.teardownApprovalSync(for: session, cleanupScope: true) }
+        // Control cleanup consumes the captured registration, not a fresh run
+        // admission: cancellation can clear the original process run ID.
+        if scope.holds(membership.identity, for: session), session.activeRunAttemptID == participant.attemptID,
+           let context = participant.context, let interactions
+        {
+            _ = await scope.mcp.deactivateControlContext(
+                session: session, expectedContext: context,
+                approvalStore: interactions.approvalStore, cleanupRegistration: true
+            )
+        }
+        // Provider/terminal receipts, original effects, required save and explicit
+        // route/root/settings release remain the drain's job after this producer.
+    }
+
     private func prepareCancellation(drain: AgentSessionHostDrainRuntime, sessions: [AgentTabSession]) {
         let participants = sessions.map { session in
-            (
+            CancellationParticipant(
                 session: session,
                 membership: scope.membership(of: session),
                 runID: session.runID,
@@ -127,41 +174,8 @@ extension AgentSessionRuntimeHost {
         }) { [self] in
             await withTaskGroup(of: Void.self) { group in
                 for participant in participants {
-                    group.addTask { @MainActor [self] in
-                        let session = participant.session
-                        guard let membership = participant.membership else { return }
-                        let current = {
-                            self.scope.holds(membership.identity, for: session)
-                                && session.runID == participant.runID && session.activeRunAttemptID == participant.attemptID
-                        }
-                        guard current() else { return }
-                        session.cancelEphemeralRuntimeState()
-                        let interactions = scope.installedInteractions
-                        let oracleDrain = interactions?.closeOracleBackground(for: session)
-                        interactions?.cancelPendingQuestion(for: session)
-                        interactions?.cancelPendingApproval(for: session)
-                        AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
-                        if session.runState.isActive {
-                            await scope.execution?.cancelRun(
-                                tabID: session.tabID, session: session, intent: .runtimeShutdown,
-                                completion: .terminalTeardownCompleted, origin: .internalLifecycle
-                            )
-                        }
-                        await participant.agentTask?.value
-                        await oracleDrain?.value
-                        if current() { await interactions?.teardownApprovalSync(for: session, cleanupScope: true) }
-                        // Control cleanup consumes the captured registration, not a fresh run
-                        // admission: cancellation can clear the original process run ID.
-                        if scope.holds(membership.identity, for: session), session.activeRunAttemptID == participant.attemptID,
-                           let context = participant.context, let interactions
-                        {
-                            _ = await scope.mcp.deactivateControlContext(
-                                session: session, expectedContext: context,
-                                approvalStore: interactions.approvalStore, cleanupRegistration: true
-                            )
-                        }
-                        // Provider/terminal receipts, original effects, required save and explicit
-                        // route/root/settings release remain the drain's job after this producer.
+                    group.addTask {
+                        await self.cancelRetirementParticipant(participant)
                     }
                 }
             }

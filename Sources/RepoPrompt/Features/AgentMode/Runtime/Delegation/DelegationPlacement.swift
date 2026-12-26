@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// Per-session serialization of writer-owned placement flushes. Only the durable write is queued;
 /// the admitted writer applies in-memory placement synchronously before scheduling it.
-@MainActor
+@AgentSessionActor
 enum DelegationPlacementWriteQueue {
     private static var tails: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
 
@@ -11,15 +12,15 @@ enum DelegationPlacementWriteQueue {
     /// so writes run in the order their placements were applied (last applied, last written).
     static func schedule(
         _ sessionID: UUID,
-        _ body: @escaping @MainActor () async throws -> Void
+        _ body: @escaping @AgentSessionActor () async throws -> Void
     ) -> Task<Void, Error> {
         let previous = tails[sessionID]?.task
-        let work = Task { @MainActor () throws in
+        let work = Task { @AgentSessionActor () throws in
             await previous?.value
             try await body()
         }
         let token = UUID()
-        let tail = Task { @MainActor in
+        let tail = Task { @AgentSessionActor in
             _ = await work.result
             if tails[sessionID]?.token == token { tails.removeValue(forKey: sessionID) }
         }

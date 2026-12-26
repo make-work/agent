@@ -1,4 +1,6 @@
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -9,10 +11,16 @@ import RepoPromptWorkspaceCore
 
 /// App composition for a saved Agent carrier. Dependencies describe app authority, not an
 /// active presenter. Runtime publication still happens only through the canonical store.
-@MainActor
+@AgentSessionActor
 enum AppSavedAgentSessionExecution {
+    private static let workspaceActivationLog = Logger(subsystem: "com.repoprompt.agents", category: "WorkspaceActivation")
+
     typealias Target = AgentSavedSessionTargetLoader.Target
-    typealias InstallRoute = @MainActor (AgentSessionRuntimeHost) async throws -> Void
+    typealias InstallRoute = @AgentSessionActor (AgentSessionRuntimeHost) async throws -> Void
+
+    static func liveProviderResources() async -> AgentRunProviderComposition {
+        .live()
+    }
 
     struct ApprovedLinkOrigin {
         let observer: DomainAgentSessionLinkEndpointIdentity
@@ -89,6 +97,20 @@ enum AppSavedAgentSessionExecution {
         var claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?
         var mcpTransport: MCPService?
         var modelRouterSettings: GlobalSettingsStore?
+
+        nonisolated init(
+            resources: AgentRunProviderComposition,
+            settings: APISettingsViewModel,
+            claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
+            mcpTransport: MCPService? = nil,
+            modelRouterSettings: GlobalSettingsStore? = nil
+        ) {
+            self.resources = resources
+            self.settings = settings
+            self.claudeControllerFactory = claudeControllerFactory
+            self.mcpTransport = mcpTransport
+            self.modelRouterSettings = modelRouterSettings
+        }
     }
 
     struct Lookup {
@@ -98,7 +120,7 @@ enum AppSavedAgentSessionExecution {
 
     static func resolve(
         _ sessionID: UUID, domain: MCPDomainRuntime, workspaceID: UUID? = nil,
-        isStillAuthorized: @MainActor () -> Bool
+        isStillAuthorized: @AgentSessionActor () -> Bool
     ) async throws -> Lookup {
         try await resolve(sessionID, store: domain.workspaceStore, workspaceID: workspaceID, isStillAuthorized: isStillAuthorized)
     }
@@ -107,7 +129,7 @@ enum AppSavedAgentSessionExecution {
     /// lookup still requires a complete catalog before it can rule out duplicate targets.
     static func resolve(
         _ sessionID: UUID, store: DomainWorkspaceStore, workspaceID: UUID? = nil,
-        isStillAuthorized: @MainActor () -> Bool
+        isStillAuthorized: @AgentSessionActor () -> Bool
     ) async throws -> Lookup {
         let snapshots: [DomainWorkspaceSnapshot]
         let catalogRevision: UInt64?
@@ -142,7 +164,7 @@ enum AppSavedAgentSessionExecution {
             isAvailable: { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID) },
             isCurrent: { _ in isStillAuthorized() }
         ).get()
-        let validate: @MainActor (Target) async -> Bool = { candidate in
+        let validate: @AgentSessionActor (Target) async -> Bool = { candidate in
             let current: DomainWorkspaceSnapshot?
             if let catalogRevision {
                 // A temporary folder can return without a catalog revision change. Re-prove
@@ -177,7 +199,7 @@ enum AppSavedAgentSessionExecution {
 
     static func hydrateOriginal(
         _ writer: AgentSessionRuntimeStore.Writer, lookup: Lookup,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping @AgentSessionActor () -> Bool
     ) async throws -> AgentSavedSessionTargetLoader.RuntimeLoad {
         guard let host = writer.scope.executableHost, !host.route.isClosing,
               writer.identity.workspaceID == lookup.target.workspace.id else { throw AgentSavedSessionTargetLoader.Failure.changed }
@@ -187,10 +209,10 @@ enum AppSavedAgentSessionExecution {
             displayName: { _ in lookup.target.entry.name }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
-        let availability = if let available = host.workspaceActivation?.modelAvailability {
+        let availability: AgentModelCatalog.AvailabilityContext = if let available = host.workspaceActivation?.modelAvailability {
             available
         } else {
-            try await makeProviderSettings().agentModeAvailabilityContext
+            await W25AppHostMainActorBridge.agentModeAvailabilityContext(settings: try await makeProviderSettings())
         }
         try Task.checkCancellation()
         guard isStillAuthorized(), writer.isCurrent, !host.route.isClosing else {
@@ -207,7 +229,7 @@ enum AppSavedAgentSessionExecution {
     static func compose(
         target: Target, catalog: AgentSavedSessionTargetLoader.Catalog,
         domain: MCPDomainRuntime, installRoute: InstallRoute, providerEnvironment: ProviderEnvironment?,
-        rootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?, isStillAuthorized: @escaping @MainActor () -> Bool
+        rootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?, isStillAuthorized: @escaping @AgentSessionActor () -> Bool
     ) async throws -> AgentSavedSessionTargetLoader.RuntimeLoad {
         try Task.checkCancellation()
         guard isStillAuthorized(), !AppLaunchConfiguration.current.suppressesAgentSessionPersistence else {
@@ -216,7 +238,7 @@ enum AppSavedAgentSessionExecution {
 
         let workspace = target.workspace
         let loadablePaths = StandardizedPath.canonicalWorkspaceRootPaths(
-            WorkspaceManagerViewModel.loadableRepoPaths(for: workspace)
+            await W25AppHostMainActorBridge.loadableRepoPaths(for: workspace)
         )
         if !loadablePaths.isEmpty {
             let failure = try await WorkspaceRootDirectoryProbe().run(paths: loadablePaths, attemptID: UUID(), checkpoint: rootProbeCheckpoint)
@@ -227,8 +249,9 @@ enum AppSavedAgentSessionExecution {
         let providerSettings = if let providerEnvironment { providerEnvironment.settings } else { try await makeProviderSettings() }
         try Task.checkCancellation()
         guard isStillAuthorized() else { throw AgentSavedSessionTargetLoader.Failure.changed }
+        let routeIdentity = await W25AppHostMainActorBridge.allocateHostRouteIdentity()
         let owner = MCPHostRouteResources.LeaseOwner(
-            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: domain.routingCoordinator, runtime: domain
+            identity: routeIdentity, coordinator: domain.routingCoordinator, runtime: domain
         )
         guard let routeLease = owner.acquire(.execution) else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let route = owner.route
@@ -261,18 +284,17 @@ enum AppSavedAgentSessionExecution {
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         host.scope.persistence.composition = storage.persistenceComposition(scope: host.scope, canonicalStorage: canonicalStorage)
-        let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: domain)
+        let registry = await W25AppHostMainActorBridge.workspaceRuntimeRegistry(for: domain)
         let resources = await AgentHostWorkspaceResources.attach(
             workspaceID: workspace.id, rootPaths: workspace.repoPaths, registry: registry, contexts: domain.contextStore
         )
         let files = resources.files
-        let index = AgentWorkspaceSessionIndexStore()
-        index.receiveWorkspaceSwitchNotification(workspace)
+        let index = await W25AppHostMainActorBridge.makeSessionIndexStore(workspace: workspace)
         let loaded: AgentSavedSessionTargetLoader.RuntimeLoad
         var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
         do {
             guard isStillAuthorized() else { throw AgentSavedSessionTargetLoader.Failure.changed }
-            guard let settingsLease = APISettingsRuntimeLease.acquire(from: providerSettings) else {
+            guard let settingsLease = await W25AppHostMainActorBridge.acquireAPISettingsLease(from: providerSettings) else {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
             do {
@@ -281,7 +303,7 @@ enum AppSavedAgentSessionExecution {
                     resources: resources, settings: settingsLease, savedTarget: target
                 ), attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory, suppressesAttachmentPersistence: false)
             } catch {
-                settingsLease.release()
+                await W25AppHostMainActorBridge.releaseAPISettingsLease(settingsLease)
                 throw error
             }
             let fileSystemSettings = settings.fileSystemSettingsSnapshot()
@@ -308,7 +330,12 @@ enum AppSavedAgentSessionExecution {
             }
             pendingRetentions.removeAll()
             guard isStillAuthorized(), !Task.isCancelled else { throw AgentSavedSessionTargetLoader.Failure.changed }
-            try host.installHostRunExecution(sessionTitle: { [weak activation] _ in activation?.savedTitle ?? target.entry.name }, settings: settings, perf: perf, diagnostics: diagnostics)
+            let skillCatalogEntries = await W25AppHostMainActorBridge.sharedSkillCatalogEntries()
+            try host.installHostRunExecution(
+                sessionTitle: { [weak activation] _ in activation?.savedTitle ?? target.entry.name },
+                settings: settings, perf: perf, diagnostics: diagnostics,
+                skillCatalogEntries: skillCatalogEntries
+            )
             try await installRoute(host)
             var catalog = catalog
             let validateCatalog = catalog.validateCanonicalTarget
@@ -344,32 +371,183 @@ enum AppSavedAgentSessionExecution {
         return loaded
     }
 
-    @MainActor
-    private static func resolveModelRouterSettings(_ providerEnvironment: ProviderEnvironment?) async -> GlobalSettingsStore {
-        providerEnvironment?.modelRouterSettings ?? GlobalSettingsStore.shared
+    static func prepareVisibleAgentHost(
+        workspace: WorkspaceModel,
+        owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner,
+        activations: AgentWorkspaceSessionIndexStore,
+        resourcesWithContexts: AgentHostWorkspaceResources,
+        settingsLease: APISettingsRuntimeLease,
+        settingsStore: GlobalSettingsStore,
+        runtime: MCPDomainRuntime,
+        providerResources: AgentRunProviderComposition?,
+        claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?,
+        installExecutionAndCatalog: @Sendable (AgentSessionRuntimeHost, AgentHostWorkspaceResources.Lease) async throws -> Void
+    ) async throws -> AgentSessionRuntimeHost {
+        let routeIdentity = await W25AppHostMainActorBridge.allocateHostRouteIdentity()
+        let leases = MCPHostRouteResources.LeaseOwner(
+            identity: routeIdentity, coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        guard let executionLease = leases.acquire(.execution) else {
+            workspaceActivationLog.error("Execution route lease refused. epoch=\(owner.activationEpoch)")
+            await W25AppHostMainActorBridge.releaseAPISettingsLease(settingsLease)
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        let route = leases.route
+        let authority = route.workspaceAuthority
+        let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
+            StandardizedPath.canonicalWorkspaceRootPaths(
+                workspace.isSystemWorkspace ? [] : workspace.repoPaths
+            ).first
+        }
+        let host = AgentSessionRuntimeHost(
+            route: route, executionRouteLease: executionLease,
+            workspacePath: paths.sessionWorkspacePath, runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
+            connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
+            modelRouterSettingsStore: settingsStore, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
+            perfRecorder: AppAgentModePerfRecorder(), providerResources: providerResources,
+            claudeControllerFactory: claudeControllerFactory
+        )
+        // This physical route is exclusive to the activation; the UI attaches to the scope,
+        // not the route. Disposal now waits for the one execution lease's acknowledgement.
+        await leases.requestTerminalDisposal()
+        var stage = "check presenter epoch"
+        do {
+            try Task.checkCancellation()
+            guard await W25AppHostMainActorBridge.isLatestSessionIndexOwner(owner, in: activations) else {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
+            if !workspace.isEphemeral, await authority.canonicalWorkspaceSnapshot(workspace.id) == nil {
+                stage = "bootstrap canonical workspace store"
+                _ = await runtime.workspaceStore.snapshot()
+                try Task.checkCancellation()
+                guard await W25AppHostMainActorBridge.isLatestSessionIndexOwner(owner, in: activations) else {
+                    throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+                }
+            }
+            stage = "compose workspace activation"
+            let activation = try AgentSessionHostWorkspaceActivation(
+                windowID: host.routeID, authority: authority, activations: activations,
+                resources: resourcesWithContexts, settings: settingsLease
+            )
+            stage = "install workspace activation"
+            try await host.installWorkspaceActivation(
+                activation, attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory,
+                suppressesAttachmentPersistence: AppLaunchConfiguration.current.suppressesAgentSessionPersistence
+            )
+            try Task.checkCancellation()
+            stage = "check installed presenter currency"
+            guard activation.isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+            stage = "prepare Agent workspace resources"
+            let workspaceLease = try await activation.prepareVisibleWorkspace(
+                fileSystemSettings: settingsStore.fileSystemSettingsSnapshot()
+            )
+            stage = "install execution and model catalog"
+            try await installExecutionAndCatalog(host, workspaceLease)
+            stage = "validate composed host"
+            let current = await authority.canonicalWorkspaceSnapshot(workspace.id)
+            try Task.checkCancellation()
+            let checks = [
+                ("workspace present", current.map { $0.health != .removed } == true),
+                ("workspace paths match", current?.document.metadata.canonicalLoadableRepoPaths == workspaceLease.snapshot.document.metadata.canonicalLoadableRepoPaths),
+                ("presenter current", activation.isPresenterCurrent),
+                ("workspace resources current", workspaceLease.rootsAreCurrent),
+                ("no sessions admitted", host.scope.sessions.isEmpty),
+                ("execution installed", host.scope.execution != nil),
+                ("link execution installed", host.scope.linkExecution != nil),
+                ("interactions installed", host.scope.installedInteractions != nil),
+                ("persistence installed", host.scope.persistence.composition != nil),
+                ("model catalog route current", route.hasCurrentModelCatalogRoute)
+            ]
+            let failedChecks = checks.filter { !$0.1 }.map(\.0)
+            guard failedChecks.isEmpty else {
+                stage = "validate composed host: \(failedChecks.joined(separator: ", "))"
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
+            if let current { _ = activation.acceptOversightMetadata(current) }
+            return host
+        } catch {
+            let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }
+                ?? String(describing: type(of: error))
+            workspaceActivationLog.error(
+                "Host preparation failed. route=\(host.routeID) epoch=\(owner.activationEpoch) stage=\(stage, privacy: .public) failure=\(failure, privacy: .public)"
+            )
+            await host.discardUnpublishedVisibleCandidate()
+            if host.workspaceActivation == nil { await W25AppHostMainActorBridge.releaseAPISettingsLease(settingsLease) }
+            throw error
+        }
     }
 
-    @MainActor
+    static func installVisibleExecution(
+        _ host: AgentSessionRuntimeHost, workspaceLease: AgentHostWorkspaceResources.Lease,
+        settings: GlobalSettingsStore, service: MCPService
+    ) async throws {
+        guard let activation = host.workspaceActivation, activation.workspaceLease === workspaceLease,
+              let workspace = try? WorkspaceModel.sessionWorkspace(from: workspaceLease.snapshot.document)
+        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        let storage = AgentSessionStorageInputs(
+            workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
+            displayName: { _ in AgentSessionRestoreSupport.normalizedSessionTitle(nil) }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
+            attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
+        )
+        var persistence = storage.persistenceComposition(
+            scope: host.scope,
+            canonicalStorage: .init(workspaceID: workspace.id, snapshot: activation.authority.canonicalWorkspaceSnapshot)
+        )
+        persistence.canonicalDisplayName = { workspace, tabID in
+            guard let workspace = workspace as? WorkspaceModel else { return nil }
+            let tab = workspace.composeTabs.first { $0.id == tabID }
+                ?? workspace.stashedTabs.first { $0.tab.id == tabID }?.tab
+            return tab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) }
+        }
+        host.scope.persistence.composition = persistence
+        host.scope.persistence.observeRetainedVisibleDrain = { drain in
+            Task { await W25AppHostMainActorBridge.observeAgentHostDrainRecovery(drain) }
+        }
+        let perf = AppAgentModePerfRecorder()
+        host.scope.persistence.perfRecorder = perf
+        let skillCatalogEntries = await W25AppHostMainActorBridge.sharedSkillCatalogEntries()
+        try host.installHostRunExecution(
+            sessionTitle: { [weak activation, weak host] session in
+                if let activation,
+                   let endpoint = host?.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+                   let title = activation.executionSessionTitle(for: endpoint)
+                {
+                    return title
+                }
+                return persistence.displayName(for: session.tabID, in: workspace)
+            }, settings: settings,
+            perf: perf, diagnostics: AppAgentSessionLinkCatalogEventSink(),
+            skillCatalogEntries: skillCatalogEntries
+        )
+        host.scope.mcp.codexCoordinator = host.codexCoordinator
+        host.scope.mcp.claudeCoordinator = host.claudeCoordinator
+        _ = host.scope.interactions(routeID: host.routeID, approvalStore: .shared)
+        try await host.registerHostCatalog(service: service)
+    }
+
+    private static func resolveModelRouterSettings(_ providerEnvironment: ProviderEnvironment?) async -> GlobalSettingsStore {
+        if let configured = providerEnvironment?.modelRouterSettings {
+            return configured
+        }
+        return await W25AppHostMainActorBridge.sharedGlobalSettingsStore()
+    }
+
     private static func makeProviderSettings() async throws -> APISettingsViewModel {
-        let keys = WindowStatesManager.shared.keyManager
-        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys)
-        // An approved delivery can dispatch as soon as the writer is published. Ready the app
-        // settings before then; a stuck load must not hold the requester, route or writer.
-        let ready = await settings.awaitInitialAgentProviderSettings(until: .now.advanced(by: .seconds(8)))
-        try Task.checkCancellation()
-        guard ready else { throw AgentSavedSessionTargetLoader.Failure.providerSettingsUnavailable }
-        return settings
+        try await W25AppHostMainActorBridge.makeSavedSessionProviderSettings()
     }
 }
 
 extension AgentSessionRuntimeHost {
+    private static let fallbackSkillCatalogEntries = AgentSkillCatalog.Entries()
+
     /// Shared execution composition for app-resident canonical hosts. Installation needs no
     /// session, window, or presenter; each request supplies its original host resources.
     func installHostRunExecution(
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String, settings: GlobalSettingsStore,
-        perf: any AgentModePerfRecording, diagnostics: any AgentSessionLinkCatalogEventSink
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String, settings: GlobalSettingsStore,
+        perf: any AgentModePerfRecording, diagnostics: any AgentSessionLinkCatalogEventSink,
+        skillCatalogEntries: AgentSkillCatalog.Entries? = nil
     ) throws {
-        let skillCatalog = AgentSkillCatalog(sharing: AppDomainRuntimeComposition.shared.skillCatalogEntries)
+        let skillCatalog = AgentSkillCatalog(sharing: skillCatalogEntries ?? Self.fallbackSkillCatalogEntries)
         let links = try installCanonicalLinkExecution(skillCatalog: skillCatalog, perfRecorder: perf, diagnostics: diagnostics)
         scope.mcp.installRunRoute(id: routeID, bindings: route.runRouteBindings)
         let enable: AgentRunExecutionContracts.MCPServerEnabler = { [route] in await route.ensureHostProviderTransport() }

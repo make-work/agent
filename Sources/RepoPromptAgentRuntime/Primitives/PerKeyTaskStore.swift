@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
-@MainActor
+@AgentSessionActor
 package final class PerKeyTaskStore<Key: Hashable> {
     private var tasks: [Key: Task<Void, Never>] = [:]
 
-    package init() {}
+    package nonisolated init() {}
 
     package func hasTask(for key: Key) -> Bool {
         tasks[key] != nil

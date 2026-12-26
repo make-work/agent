@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -576,7 +577,11 @@ package actor ACPAgentSessionController {
     var suppressSessionLoadReplayUpdates = false
     var fallbackResumeSessionIDForPromptClearing: String?
     var autoApproveAllToolPermissions: Bool
-    let antigravityFullAccessAuthority = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+    struct AntigravityFullAccessAuthorityBox: Sendable {
+        var provider: (@Sendable () -> Bool)?
+    }
+
+    let antigravityFullAccessAuthority = OSAllocatedUnfairLock(initialState: AntigravityFullAccessAuthorityBox(provider: nil))
     var antigravityPermissionChange: (id: UUID, modeID: String, yoloMayBeActive: Bool)?
     var configuredAntigravityPermissionModeID: String?
     var expectedMCPRunID: UUID?
@@ -798,17 +803,17 @@ package actor ACPAgentSessionController {
     package nonisolated func updateAntigravityFullAccessAuthority(
         _ permitsFullAccess: @escaping @Sendable () -> Bool, allowPrivilegeIncrease: Bool = true
     ) {
-        antigravityFullAccessAuthority.withLock { authority in
-            if allowPrivilegeIncrease || authority?() == true {
-                authority = permitsFullAccess
+        antigravityFullAccessAuthority.withLock { box in
+            if allowPrivilegeIncrease || box.provider?() == true {
+                box.provider = permitsFullAccess
             } else {
-                authority = { false }
+                box.provider = { false }
             }
         }
     }
 
     var antigravityFullAccessIsCurrent: Bool {
-        antigravityFullAccessAuthority.withLock { $0?() ?? true }
+        antigravityFullAccessAuthority.withLock { $0.provider?() ?? true }
     }
 
     var antigravityPromptRequiresFullAccess: Bool {
@@ -830,7 +835,7 @@ package actor ACPAgentSessionController {
         _ modeID: String,
         yolo: Bool,
         allowPrivilegeIncrease: Bool = true,
-        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+        isCurrent: (@AgentSessionActor @Sendable () -> Bool)? = nil
     ) async throws {
         guard provider.providerID == .antigravity, await isCurrent?() != false,
               !yolo || antigravityFullAccessIsCurrent,
@@ -875,7 +880,7 @@ package actor ACPAgentSessionController {
     }
 
     func applyAntigravityPermissionModeSerialized(
-        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@MainActor @Sendable () -> Bool)?
+        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@AgentSessionActor @Sendable () -> Bool)?
     ) async throws {
         guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID,
               !yolo || antigravityFullAccessIsCurrent else { return }
@@ -980,7 +985,7 @@ package actor ACPAgentSessionController {
         openCodeLimitGrace = grace
     }
 
-    package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
+    package func bootstrap(permitsLaunch: (@AgentSessionActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
         guard state == .idle, admitUnlessRetiring() else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
@@ -1229,7 +1234,7 @@ package actor ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@AgentSessionActor @Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
             try Task.checkCancellation()

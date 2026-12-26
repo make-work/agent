@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// A managed lane can be retired while its workspace has no presenter. A command owns the
 /// live incarnation. The workspace authority owns the active-to-archived carrier transition.
-@MainActor
+@AgentSessionActor
 struct AgentSessionLaneRetirement {
     private struct Plan {
         let baseline: DomainWorkspaceSnapshot
@@ -26,13 +27,13 @@ struct AgentSessionLaneRetirement {
     let command: AgentSessionRuntimeStore.Command
     let host: AgentSessionRuntimeHost
     private let activation: AgentSessionHostWorkspaceActivation
-    private let reservePresentation: @MainActor (Set<UUID>) -> Bool
-    private let editorsMatch: @MainActor ([UUID: ComposeTabState]) -> Bool
+    private let reservePresentation: @Sendable (Set<UUID>) async -> Bool
+    private let editorsMatch: @Sendable ([UUID: ComposeTabState]) async -> Bool
 
     init?(
         runtime: AgentSessionLinkExecutionRuntime, endpoint: DomainAgentSessionLinkEndpointIdentity,
-        reservePresentation: @escaping @MainActor (Set<UUID>) -> Bool,
-        editorsMatch: @escaping @MainActor ([UUID: ComposeTabState]) -> Bool
+        reservePresentation: @escaping @Sendable (Set<UUID>) async -> Bool,
+        editorsMatch: @escaping @Sendable ([UUID: ComposeTabState]) async -> Bool
     ) {
         guard let command = runtime.admit(endpoint: endpoint),
               let host = command.writer.scope.executableHost,
@@ -62,7 +63,7 @@ struct AgentSessionLaneRetirement {
         scope.liveLaneChildRetirementRecords()
     }
 
-    func hasBlockingPersistedDescendant(live: @MainActor () -> [AgentSessionLaneChildRetirementRecord]) async -> Bool {
+    func hasBlockingPersistedDescendant(live: @AgentSessionActor () -> [AgentSessionLaneChildRetirementRecord]) async -> Bool {
         let catalog = await activation.authority.snapshot()
         guard ownsWorkspace, let disk = try? await persistedChildRecords(catalog), ownsWorkspace else { return true }
         return AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
@@ -72,10 +73,10 @@ struct AgentSessionLaneRetirement {
     }
 
     func run(
-        commit: Bool, live: @escaping @MainActor () -> [AgentSessionLaneChildRetirementRecord],
-        isStillRetirable: @escaping @MainActor () -> Bool,
-        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void,
-        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
+        commit: Bool, live: @escaping @AgentSessionActor () -> [AgentSessionLaneChildRetirementRecord],
+        isStillRetirable: @escaping @AgentSessionActor () -> Bool,
+        didArchive: @AgentSessionActor (WorkspaceModel, [StashedTab], UInt64) -> Void,
+        retireDedicatedHost: @AgentSessionActor (AgentSessionRuntimeHost, UUID) -> Void
     ) async -> Bool {
         for _ in 0 ..< 3 {
             guard isReady, isStillRetirable(), let plan = await prepare(live: live, isStillRetirable: isStillRetirable) else { return false }
@@ -93,8 +94,8 @@ struct AgentSessionLaneRetirement {
     }
 
     private func prepare(
-        live: @MainActor () -> [AgentSessionLaneChildRetirementRecord],
-        isStillRetirable: @MainActor () -> Bool
+        live: @AgentSessionActor () -> [AgentSessionLaneChildRetirementRecord],
+        isStillRetirable: @AgentSessionActor () -> Bool
     ) async -> Plan? {
         let catalog = await activation.authority.snapshot()
         let workspaceID = command.identity.workspaceID
@@ -115,7 +116,7 @@ struct AgentSessionLaneRetirement {
         let tabIDs = Set(targets.map(\.tabID))
         // Reserve every archive target before a required save can suspend. An unrelated tab may
         // stay presented or change selection without interfering with the archive.
-        guard isReady, isStillRetirable(), reservePresentation(tabIDs) else { return nil }
+        guard isReady, isStillRetirable(), await reservePresentation(tabIDs) else { return nil }
 
         var writers: [AgentSessionRuntimeStore.Writer] = []
         let store = AgentSessionRuntimeStore.shared
@@ -143,11 +144,11 @@ struct AgentSessionLaneRetirement {
               let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation
               .decode([rebased]).models[workspaceID],
               workspace.id == workspaceID, !workspace.composeTabsDecodeWasLossy,
-              isReady, isStillRetirable(), reservePresentation(tabIDs)
+              isReady, isStillRetirable(), await reservePresentation(tabIDs)
         else { return nil }
         let archiveRows = workspace.composeTabs.filter { tabIDs.contains($0.id) }
         let editorTabs = Dictionary(archiveRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        guard archiveRows.count == tabIDs.count, editorTabs.count == tabIDs.count, editorsMatch(editorTabs) else { return nil }
+        guard archiveRows.count == tabIDs.count, editorTabs.count == tabIDs.count, await editorsMatch(editorTabs) else { return nil }
         let plan = Plan(
             baseline: rebased, inventory: latest, workspace: workspace, targets: targets, editorTabs: editorTabs,
             disk: disk, descendants: descendants, writers: writers
@@ -174,10 +175,10 @@ struct AgentSessionLaneRetirement {
     }
 
     private func archive(
-        _ plan: Plan, live: @escaping @MainActor () -> [AgentSessionLaneChildRetirementRecord],
-        isStillRetirable: @escaping @MainActor () -> Bool,
-        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void,
-        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
+        _ plan: Plan, live: @escaping @AgentSessionActor () -> [AgentSessionLaneChildRetirementRecord],
+        isStillRetirable: @escaping @AgentSessionActor () -> Bool,
+        didArchive: @AgentSessionActor (WorkspaceModel, [StashedTab], UInt64) -> Void,
+        retireDedicatedHost: @AgentSessionActor (AgentSessionRuntimeHost, UUID) -> Void
     ) async -> ArchiveOutcome {
         let tabIDs = Set(plan.targets.map(\.tabID))
         var projected = plan.workspace
@@ -199,13 +200,13 @@ struct AgentSessionLaneRetirement {
         let origin = DomainCommandOrigin.appMCP(connectionID: nil)
         let working = await authority.store.replaceWorkingAgentCarrier(
             document: document, workspaceRevision: plan.baseline.revisions.workingRevision,
-            origin: origin, operationID: UUID(), validatesOrigin: { @MainActor in
+            origin: origin, operationID: UUID(), validatesOrigin: { @AgentSessionActor in
                 let current = await authority.snapshot()
                 guard Self.sameStorage(in: current, as: plan.inventory),
                       await canCheckDescendants(in: current),
                       Self.carrierTargets(plan.descendants.union([command.identity.sessionID]), in: current, workspaceID: command.identity.workspaceID) == plan.targets,
-                      ownsWorkspace, Self.writersStillMatch(plan), reservePresentation(tabIDs),
-                      editorsMatch(plan.editorTabs)
+                      ownsWorkspace, Self.writersStillMatch(plan), await reservePresentation(tabIDs),
+                      await editorsMatch(plan.editorTabs)
                 else { return false }
                 let records = AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: plan.disk)
                 let sessionID = command.identity.sessionID

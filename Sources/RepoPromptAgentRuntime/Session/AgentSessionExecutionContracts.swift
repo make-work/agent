@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
 /// Value input captured by the session host for one ACP dispatch. Request assembly cannot
@@ -47,7 +48,7 @@ package enum AgentSessionRemovalReason: Equatable {
 }
 
 /// Dispatch and cleanup both consult live session state on the main actor.
-package typealias AgentDispatchCondition = @MainActor () -> Bool
+package typealias AgentDispatchCondition = @AgentSessionActor () -> Bool
 
 /// Ephemeral proof over existing command and resource authorities, not another admission store.
 package final class AgentProviderInputAdmission: Equatable {
@@ -78,7 +79,7 @@ package enum AgentSessionDeletionStatus: Equatable {
 }
 
 /// Narrow runtime contract for an in-flight composer submit cancellation held on a session.
-@MainActor
+@AgentSessionActor
 package protocol AgentComposerStartCancelling: AnyObject {
     var attemptID: UUID { get }
     var isWithdrawn: Bool { get }

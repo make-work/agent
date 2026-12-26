@@ -1,4 +1,6 @@
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
@@ -289,25 +291,30 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
 
     func testScopeFallbackPostsOutcomesAndAttentionWithoutTouchingAttachedSink() async throws {
         let coordinator = makeCoordinator()
-        let scope = AgentSessionRuntimeStore().makeScope()
-        let session = scope.makeSession(tabID: UUID())
         let sessionID = UUID(), workspaceID = UUID()
-        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
-        scope.replaceSessions([session.tabID: session])
-        scope.installDetachedNotificationSink(routeID: 7, coordinator: coordinator, displayName: { _ in "Detached task" })
-        var presentedCompletions = 0
-        let sink = AgentSessionPresentationRuntime.Sink(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in presentedCompletions += 1 }, turnFailed: { _, _ in }
-        )
-        let old = scope.presentation.attach(session, sink: sink)
-        let hooks = scope.presentation.makeRunHooks()
-        hooks.notifyAgentTurnComplete(session)
+        let presentedCompletions = OSAllocatedUnfairLock(initialState: 0)
+        let (scope, session, sink, old, hooks) = await AgentSessionActor.run {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = scope.makeSession(tabID: UUID())
+            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+            scope.replaceSessions([session.tabID: session])
+            scope.installDetachedNotificationSink(routeID: 7, coordinator: coordinator, displayName: { _ in "Detached task" })
+            let sink = AgentSessionPresentationRuntime.Sink(
+                activityChanged: { _, _ in }, refresh: { _, _, _ in },
+                turnComplete: { _ in presentedCompletions.withLock { $0 += 1 } }, turnFailed: { _, _ in }
+            )
+            let old = scope.presentation.attach(session, sink: sink)
+            let hooks = scope.presentation.makeRunHooks()
+            hooks.notifyAgentTurnComplete(session)
+            return (scope, session, sink, old, hooks)
+        }
         await coordinator.waitForIdleForTesting()
-        XCTAssertEqual(presentedCompletions, 1)
+        XCTAssertEqual(presentedCompletions.withLock { $0 }, 1)
         XCTAssertTrue(center.addedRequests.isEmpty, "Attached sinks keep the existing notification policy")
-        scope.presentation.detach(old)
-        hooks.notifyAgentTurnComplete(session)
+        await AgentSessionActor.run {
+            scope.presentation.detach(old)
+            hooks.notifyAgentTurnComplete(session)
+        }
         await coordinator.waitForIdleForTesting()
         XCTAssertEqual(center.addedRequests.count, 1)
         let completion = try XCTUnwrap(center.addedRequests.last)
@@ -315,17 +322,21 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
         XCTAssertEqual(completion.payload?.route?.sessionID, sessionID)
         XCTAssertEqual(completion.payload?.route?.workspaceID, workspaceID)
         let interactionID = UUID()
-        session.pendingAskUser = AgentAskUserPendingState(interaction: AgentAskUserInteraction(
-            id: interactionID, questions: [AgentAskUserQuestion(id: "q1", question: "Proceed?", options: [])]
-        ))
-        scope.presentation.interactionChanged(session)
+        await AgentSessionActor.run {
+            session.pendingAskUser = AgentAskUserPendingState(interaction: AgentAskUserInteraction(
+                id: interactionID, questions: [AgentAskUserQuestion(id: "q1", question: "Proceed?", options: [])]
+            ))
+            scope.presentation.interactionChanged(session)
+        }
         coordinator.removeWindow(7)
         await coordinator.waitForIdleForTesting()
         XCTAssertEqual(center.addedRequests.last?.identifier, AppNotificationIdentifier.interaction(interactionID))
         XCTAssertEqual(center.badgeCounts.last, 1, "A removed window must not erase detached attention")
-        XCTAssertEqual(presentedCompletions, 1)
-        _ = scope.presentation.attach(session, sink: sink)
-        scope.presentation.detach(old)
+        XCTAssertEqual(presentedCompletions.withLock { $0 }, 1)
+        await AgentSessionActor.run {
+            _ = scope.presentation.attach(session, sink: sink)
+            scope.presentation.detach(old)
+        }
         await coordinator.waitForIdleForTesting()
         XCTAssertEqual(center.badgeCounts.last, 0, "Reattachment withdraws only the detached projection")
         XCTAssertTrue(center.removedDeliveredIdentifiers.contains(AppNotificationIdentifier.interaction(interactionID)))
@@ -337,25 +348,45 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
             testWindowID: 7,
             codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Idle close must not launch a provider") }
         )
-        let session = AgentTabSession(tabID: UUID())
-        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
-        vm.test_installLiveSession(session)
-        let identity = try controlWriterIdentity(for: session)
-        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: identity.sessionID) else {
+        await vm.test_ensureRuntimeBootstrapped()
+        let session = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: UUID())
+            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+            return session
+        }
+        await vm.test_installLiveSession(session)
+        let (writer, hooks) = try await AgentSessionActor.run {
+            let identity = try controlWriterIdentity(for: session)
+            let resolvedWriter: AgentSessionRuntimeStore.Writer?
+            if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: identity.sessionID) {
+                writer.scope.removeDetachedNotificationSink()
+                writer.scope.installDetachedNotificationSink(routeID: 7, coordinator: coordinator)
+                resolvedWriter = writer
+            } else {
+                resolvedWriter = nil
+            }
+            let hooks = vm.test_runtimeScope.presentation.makeRunHooks()
+            return (resolvedWriter, hooks)
+        }
+        guard let writer else {
+            await vm.test_retireAndCancelFixture()
             return XCTFail("Expected the legacy fixture's exact writer")
         }
-        writer.scope.removeDetachedNotificationSink()
-        writer.scope.installDetachedNotificationSink(routeID: 7, coordinator: coordinator)
-        let hooks = vm.runtimeSessionStore.presentation.makeRunHooks()
         await vm.prepareForWindowClose()
-        XCTAssertNil(writer.scope.presentation.detachedSink)
+        let sinkAfterClose = await AgentSessionActor.run { writer.scope.presentation.detachedSink != nil }
+        XCTAssertFalse(sinkAfterClose)
         XCTAssertNil(coordinator.liveState(tabID: session.tabID))
-        hooks.notifyAgentTurnFailed(session, "late failure after legacy close")
-        hooks.notifyAgentTurnComplete(session)
+        await AgentSessionActor.run {
+            hooks.notifyAgentTurnFailed(session, "late failure after legacy close")
+            hooks.notifyAgentTurnComplete(session)
+        }
         await coordinator.waitForIdleForTesting()
         XCTAssertTrue(center.addedRequests.isEmpty)
-        vm.test_installLiveSession(session)
-        XCTAssertNil(writer.scope.presentation.detachedSink, "A late map publication cannot reinstall fallback after close")
+        await vm.test_installLiveSession(session)
+        let sinkAfterReinstall = await AgentSessionActor.run {
+            writer.scope.presentation.detachedSink != nil
+        }
+        XCTAssertFalse(sinkAfterReinstall, "A late map publication cannot reinstall fallback after close")
         await vm.test_retireAndCancelFixture()
     }
 

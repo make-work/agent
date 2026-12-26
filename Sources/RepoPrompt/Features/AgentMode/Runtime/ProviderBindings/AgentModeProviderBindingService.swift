@@ -4,15 +4,15 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 
-@MainActor
+@AgentSessionActor
 final class AgentModeProviderBindingService {
     let preferences: AgentProviderPreferenceSnapshotStore
 
-    convenience init() {
+    nonisolated convenience init() {
         self.init(preferences: AgentProviderPreferenceSnapshotStore())
     }
 
-    init(preferences: AgentProviderPreferenceSnapshotStore) {
+    nonisolated init(preferences: AgentProviderPreferenceSnapshotStore) {
         self.preferences = preferences
     }
 
@@ -142,8 +142,8 @@ final class AgentModeProviderBindingService {
         sessions: [AgentTabSession],
         currentTabID: UUID?,
         codexCoordinator: CodexAgentModeCoordinator,
-        scheduleSave: @escaping @MainActor (UUID) -> Void,
-        updateActiveBindings: @escaping @MainActor @Sendable (AgentTabSession) -> Void
+        scheduleSave: @escaping @AgentSessionActor (UUID) -> Void,
+        updateActiveBindings: @escaping @AgentSessionActor @Sendable (AgentTabSession) -> Void
     ) {
         var shouldRefreshActiveBindings = false
 
@@ -179,7 +179,7 @@ final class AgentModeProviderBindingService {
 
     private func applyLiveACPPermissionPreferences(
         to session: AgentTabSession, currentTabID: UUID?,
-        updateActiveBindings: @escaping @MainActor @Sendable (AgentTabSession) -> Void
+        updateActiveBindings: @escaping @AgentSessionActor @Sendable (AgentTabSession) -> Void
     ) {
         guard session.runState.isActive, let controller = session.acpController else { return }
         let agent = session.selectedAgent
@@ -188,17 +188,17 @@ final class AgentModeProviderBindingService {
         let attempt = session.activeRunAttemptID
         let binding = session.bindingTransitionGeneration
         let runID = session.runID
-        let ownsRun: @MainActor @Sendable () -> Bool = { [weak session, weak controller] in
+        let ownsRun: @AgentSessionActor @Sendable () -> Bool = { [weak session, weak controller] in
             guard let session, let controller else { return false }
             return session.runState.isActive && session.acpController === controller
                 && session.activeRunAttemptID == attempt && session.runID == runID
                 && session.bindingTransitionGeneration == binding && session.selectedAgent == agent
         }
-        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak session] in
+        let isCurrent: @AgentSessionActor @Sendable () -> Bool = { [weak self, weak session] in
             guard let self, let session, !Task.isCancelled, ownsRun() else { return false }
             return session.permissionProfile == profile && runtimePermission(for: agent, profile: profile) == runtime
         }
-        Task { @MainActor in
+        Task { @AgentSessionActor in
             guard isCurrent() else { return }
             do {
                 if agent == .openCode {
@@ -216,7 +216,7 @@ final class AgentModeProviderBindingService {
                         guard case .acp = request.requestID else { continue }
                         let approvalID = request.id
                         let requestDisplayValue = request.requestID.displayValue
-                        let canRespond: @MainActor @Sendable () -> Bool = {
+                        let canRespond: @AgentSessionActor @Sendable () -> Bool = {
                             isCurrent()
                                 && session.pendingApproval(matching: approvalID)?.requestID.displayValue == requestDisplayValue
                         }
@@ -263,7 +263,7 @@ final class AgentModeProviderBindingService {
         )
         let updateID = UUID()
         session.antigravityPermissionUpdateID = updateID
-        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak scope, weak session, weak controller] in
+        let isCurrent: @AgentSessionActor @Sendable () -> Bool = { [weak self, weak scope, weak session, weak controller] in
             guard let self, let scope, let session, let controller,
                   scope.holds(membership, for: session),
                   session.antigravityPermissionUpdateID == updateID,
@@ -278,7 +278,7 @@ final class AgentModeProviderBindingService {
             }
             return true
         }
-        Task { @MainActor in
+        Task { @AgentSessionActor in
             do {
                 try await controller.applyAntigravityPermissionMode(
                     sessionModeID, yolo: runtime.autoApproveAllACPToolPermissions,

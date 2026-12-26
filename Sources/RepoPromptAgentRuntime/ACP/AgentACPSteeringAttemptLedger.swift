@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// In-memory, attempt-scoped owner for ACP active steering readiness, single in-flight batch
@@ -7,12 +8,12 @@ import RepoPromptDomainRuntime
 ///
 /// Installed synchronously on `AgentTabSession` before `.running` is published. Never persisted,
 /// never mirrors controller terminal state, and never owns queue or claim storage.
-@MainActor
+@AgentSessionActor
 package final class AgentACPSteeringAttemptLedger {
     /// The startup task owns this input after installation. Only a completed producer
     /// and its physical write receipt can distinguish an unwritten prompt from an
     /// uncertain send. Stop cannot replay it just because no reply arrived.
-    @MainActor
+    @AgentSessionActor
     package final class InitialDelivery {
         package private(set) var installed = false
         package var receipt: ACPAgentSessionController.PromptWriteReceipt?
@@ -91,7 +92,7 @@ package final class AgentACPSteeringAttemptLedger {
     private var latestConfirmedWriteBatchID: UUID?
     package private(set) var predecessorProvenance: PredecessorProvenance
 
-    package typealias Callback = @MainActor () -> Void
+    package typealias Callback = @AgentSessionActor () -> Void
 
     /// One-shot callback fired when `.starting` transitions to `.ready` (both consumer installed
     /// and initial prompt A written to wire).

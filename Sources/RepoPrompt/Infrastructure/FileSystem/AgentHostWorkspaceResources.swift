@@ -280,28 +280,27 @@ struct AgentHostWorkspaceResources {
         }
     }
 
-    @MainActor
-    final class Lease {
+    final class Lease: @unchecked Sendable {
         private struct Holdings {
             var isReleased = false
+            var isInvalidated = false
             var gitData: (root: WorkspaceRootRef, retention: WorkspaceFileContextStore.RootRetention)?
         }
 
-        nonisolated let resources: AgentHostWorkspaceResources
-        nonisolated let snapshot: DomainWorkspaceSnapshot
-        nonisolated let snapshotAuthority: SnapshotAuthority
-        nonisolated let roots: [WorkspaceRootRef]
-        nonisolated let fileAccess: AgentWorkspaceFileAccess
-        private nonisolated let retention: WorkspaceFileContextStore.RootRetention?
-        private nonisolated let rootOwner: Lease?
-        private nonisolated let holdings = OSAllocatedUnfairLock(initialState: Holdings())
-        private var isInvalidated = false
+        let resources: AgentHostWorkspaceResources
+        let snapshot: DomainWorkspaceSnapshot
+        let snapshotAuthority: SnapshotAuthority
+        let roots: [WorkspaceRootRef]
+        let fileAccess: AgentWorkspaceFileAccess
+        private let retention: WorkspaceFileContextStore.RootRetention?
+        private let rootOwner: Lease?
+        private let holdings = OSAllocatedUnfairLock(initialState: Holdings())
 
-        nonisolated var isReleased: Bool {
+        var isReleased: Bool {
             holdings.withLock { $0.isReleased }
         }
 
-        fileprivate nonisolated init(
+        fileprivate init(
             resources: AgentHostWorkspaceResources,
             snapshot: DomainWorkspaceSnapshot,
             snapshotAuthority: SnapshotAuthority,
@@ -321,12 +320,12 @@ struct AgentHostWorkspaceResources {
 
         /// Root lifetime revocation is independently readable after any actor hop. Context
         /// document currency remains the domain authority's async check, never a local mirror.
-        nonisolated var rootsAreCurrent: Bool {
+        var rootsAreCurrent: Bool {
             !isReleased && (retention?.rootLifetimesAreCurrent ?? true) && (rootOwner?.rootsAreCurrent ?? true)
         }
 
         /// False while a project folder is missing.
-        nonisolated var hasEveryFolder: Bool {
+        var hasEveryFolder: Bool {
             Set(roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
                 == snapshot.document.metadata.canonicalLoadableRepoPathSet
         }
@@ -342,13 +341,13 @@ struct AgentHostWorkspaceResources {
 
         /// The same retained roots can outlive a presentation/document revision. Mutation
         /// callers must prove their canonical carrier separately, never reacquire replacement roots.
-        nonisolated func retainedRootsAreCurrent() async -> Bool {
+        func retainedRootsAreCurrent() async -> Bool {
             guard rootsAreCurrent else { return false }
             if let retention, await !resources.files.isRootRetentionCurrent(retention) { return false }
             return rootsAreCurrent
         }
 
-        nonisolated func lookupContext(for source: AgentWorkspaceLookupContextSource) async throws -> WorkspaceLookupContext {
+        func lookupContext(for source: AgentWorkspaceLookupContextSource) async throws -> WorkspaceLookupContext {
             guard fileAccess.permitsWorkspaceFiles else { throw Failure.workspaceFilesUnavailable }
             guard await retainedRootsAreCurrent() else { throw Failure.rootsChanged }
             let lookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
@@ -362,29 +361,33 @@ struct AgentHostWorkspaceResources {
         /// captured. An overlay or exact lease never uses it.
         func isCurrent(
             requiresExactSnapshot: Bool = false,
-            matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil
+            matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
+            isolation _: isolated (any Actor)? = #isolation
         ) async -> Bool {
             let matchesSnapshot = snapshotAuthority == .canonical ? matchesSnapshot : nil
-            guard !isInvalidated, rootsAreCurrent,
+            let alreadyInvalidated = holdings.withLock { $0.isInvalidated }
+            guard !alreadyInvalidated, rootsAreCurrent,
                   let current = await resources.workspaceSnapshot(
                       for: snapshot.document.workspaceID, authority: snapshotAuthority
                   ),
                   matchesSnapshot?(snapshot, current) ?? current.isInSameExecutionLineage(as: snapshot),
                   !requiresExactSnapshot || current == snapshot
             else {
-                isInvalidated = true
+                holdings.withLock { $0.isInvalidated = true }
                 return false
             }
             let rootsValid = await retainedRootsAreCurrent()
-            if !rootsValid {
-                isInvalidated = true
+            return holdings.withLock { state in
+                if !rootsValid {
+                    state.isInvalidated = true
+                }
+                return rootsValid && !state.isInvalidated
             }
-            return rootsValid && !isInvalidated
         }
 
         /// A request captures fresh canonical bytes while borrowing this activation's existing
         /// root retention. Context edits do not allocate another root lease or update old receipts.
-        nonisolated func capture(context: DomainContextIdentity) async throws -> Lease {
+        func capture(context: DomainContextIdentity) async throws -> Lease {
             try await capture(workspaceID: context.workspaceID) { current in
                 current.contexts.contains { $0.metadata.identity == context && $0.health != .removed }
             }
@@ -424,7 +427,7 @@ struct AgentHostWorkspaceResources {
         }
 
         /// Loads the folder with the workspace's saved Git diffs and keeps it as long as the project folders.
-        nonisolated func gitDataRoot(at path: String, fileSystemSettings: FileSystemSettingsSnapshot) async throws -> WorkspaceRootRef {
+        func gitDataRoot(at path: String, fileSystemSettings: FileSystemSettingsSnapshot) async throws -> WorkspaceRootRef {
             let owner = rootOwner ?? self
             if let held = owner.holdings.withLock({ $0.gitData }), held.retention.rootLifetimesAreCurrent { return held.root }
             let loaded = try await resources.files.loadOrJoinGitDataRoot(path: path, fileSystemSettings: fileSystemSettings)

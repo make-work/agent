@@ -1,11 +1,12 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// A retained join/recovery obligation over the existing scope, not a run or writer store.
 /// Composition must pass its executable host as `owner` and request retirement only for an
 /// authorized lifetime transition. Detach, Stop, and terminal publication do not call this.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionHostDrainRuntime {
     package typealias SessionRemoval = AgentSessionRemovalReason
 
@@ -16,16 +17,16 @@ package final class AgentSessionHostDrainRuntime {
     /// Pure query plus the existing owner's exact-object join. These callbacks do not own
     /// tasks, infer cancellation, or re-resolve a session by persistent UUID.
     package struct EffectJoin {
-        package let hasPending: @MainActor (AgentTabSession) -> Bool
-        package let drain: @MainActor (AgentTabSession) async -> Void
-        package let hasPendingInScope: @MainActor () -> Bool
-        package let drainScope: @MainActor () async -> Void
+        package let hasPending: @AgentSessionActor (AgentTabSession) -> Bool
+        package let drain: @AgentSessionActor (AgentTabSession) async -> Void
+        package let hasPendingInScope: @AgentSessionActor () -> Bool
+        package let drainScope: @AgentSessionActor () async -> Void
 
         package init(
-            hasPending: @escaping @MainActor (AgentTabSession) -> Bool,
-            drain: @escaping @MainActor (AgentTabSession) async -> Void,
-            hasPendingInScope: @escaping @MainActor () -> Bool,
-            drainScope: @escaping @MainActor () async -> Void
+            hasPending: @escaping @AgentSessionActor (AgentTabSession) -> Bool,
+            drain: @escaping @AgentSessionActor (AgentTabSession) async -> Void,
+            hasPendingInScope: @escaping @AgentSessionActor () -> Bool,
+            drainScope: @escaping @AgentSessionActor () async -> Void
         ) {
             self.hasPending = hasPending
             self.drain = drain
@@ -53,23 +54,23 @@ package final class AgentSessionHostDrainRuntime {
         /// any terminal barrier task whose completion has no readiness publication. This is
         /// a join, never implicit cancellation, and must not resolve a successor.
         package struct Provider {
-            package let finish: @MainActor () async throws -> Void
-            package let probe: @MainActor (@escaping @MainActor () -> Bool) async throws -> Bool
+            package let finish: @AgentSessionActor () async throws -> Void
+            package let probe: @AgentSessionActor (@escaping @AgentSessionActor () -> Bool) async throws -> Bool
 
             package init(
-                finish: @escaping @MainActor () async throws -> Void,
-                probe: @escaping @MainActor (@escaping @MainActor () -> Bool) async throws -> Bool
+                finish: @escaping @AgentSessionActor () async throws -> Void,
+                probe: @escaping @AgentSessionActor (@escaping @AgentSessionActor () -> Bool) async throws -> Bool
             ) {
                 self.finish = finish
                 self.probe = probe
             }
         }
 
-        package let captureProvider: @MainActor (AgentTabSession) throws -> Provider
+        package let captureProvider: @AgentSessionActor (AgentTabSession) throws -> Provider
 
         package init(
             managedInput: EffectJoin?, selfCompact: EffectJoin?,
-            captureProvider: @escaping @MainActor (AgentTabSession) throws -> Provider
+            captureProvider: @escaping @AgentSessionActor (AgentTabSession) throws -> Provider
         ) {
             self.managedInput = managedInput
             self.selfCompact = selfCompact
@@ -78,8 +79,8 @@ package final class AgentSessionHostDrainRuntime {
 
         package init(
             managedInput: EffectJoin?, selfCompact: EffectJoin?,
-            finishProvider: @escaping @MainActor (AgentTabSession) async throws -> Void,
-            probe: @escaping @MainActor (AgentTabSession, @escaping @MainActor () -> Bool) async throws -> Bool
+            finishProvider: @escaping @AgentSessionActor @Sendable (AgentTabSession) async throws -> Void,
+            probe: @escaping @AgentSessionActor @Sendable (AgentTabSession, @escaping @AgentSessionActor () -> Bool) async throws -> Bool
         ) {
             self.init(managedInput: managedInput, selfCompact: selfCompact, captureProvider: { session in
                 Provider(finish: { try await finishProvider(session) }, probe: { try await probe(session, $0) })
@@ -93,14 +94,14 @@ package final class AgentSessionHostDrainRuntime {
         package let outcome: Outcome
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Participant {
         let session: AgentTabSession
         let membership: AgentSessionRuntimeStore.Membership?
         let sessionID: UUID?
         let overlappingRemoval: AgentSessionHostDrainRuntime?
         var provider: Adapters.Provider?
-        var providerIsCurrent: (@MainActor () -> Bool)?
+        var providerIsCurrent: (@AgentSessionActor () -> Bool)?
 
         init(session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope) {
             self.session = session
@@ -112,7 +113,7 @@ package final class AgentSessionHostDrainRuntime {
 
     package let scope: AgentSessionRuntimeStore.Scope
     package let recoveryID = UUID()
-    private var recoveryObserver: (@MainActor (Outcome) -> Void)?
+    private var recoveryObserver: (@AgentSessionActor (Outcome) -> Void)?
     private var participants: [Participant]
     private let removedSessionIdentity: ObjectIdentifier?
     package let sessionRemoval: SessionRemoval?
@@ -121,13 +122,13 @@ package final class AgentSessionHostDrainRuntime {
     private var acknowledgedDeletions: Set<UUID> = []
     private var retainedOwner: AnyObject?
     private var adapters: Adapters?
-    private var releaseResources: (@MainActor () async -> Void)?
+    private var releaseResources: (@AgentSessionActor () async -> Void)?
     private var task: Task<Void, Never>?
     private var shutdownPreparation: Task<Void, Never>?
     private var shutdownPreparationFinished = false
     private var observations: Set<AnyCancellable> = []
     private var waiters: [UUID: CheckedContinuation<Outcome, Never>] = [:]
-    private var deferredVisits: [UUID: @MainActor () -> Void] = [:]
+    private var deferredVisits: [UUID: @AgentSessionActor () -> Void] = [:]
     private var dispatchingDeferredVisits = false
     package private(set) var outcome: Outcome?
     /// Diagnostic receipts only; authority remains with the scope's exact membership.
@@ -156,7 +157,7 @@ package final class AgentSessionHostDrainRuntime {
     /// cannot construct competing coordinators or replace resources of a retained obligation.
     package static func begin(
         scope: AgentSessionRuntimeStore.Scope, owner: AnyObject, adapters: Adapters,
-        releaseResources: @escaping @MainActor () async -> Void = {}
+        releaseResources: @escaping @AgentSessionActor () async -> Void = {}
     ) -> AgentSessionHostDrainRuntime {
         if let retained = scope.retainedDrain { return retained }
         return AgentSessionHostDrainRuntime(scope: scope, owner: owner, adapters: adapters, releaseResources: releaseResources)
@@ -165,7 +166,7 @@ package final class AgentSessionHostDrainRuntime {
     /// Fences admission and installs strong retention synchronously, before any await.
     private init(
         scope: AgentSessionRuntimeStore.Scope, owner: AnyObject, adapters: Adapters,
-        releaseResources: @escaping @MainActor () async -> Void,
+        releaseResources: @escaping @AgentSessionActor () async -> Void,
         removed: (AgentTabSession, SessionRemoval)? = nil
     ) {
         self.scope = scope
@@ -206,8 +207,8 @@ package final class AgentSessionHostDrainRuntime {
     /// cancel it, and repeated shutdown cannot replace it with a later session census. Ordinary
     /// presentation detach and provider logout never install a whole-host shutdown preparation.
     package func prepareForFinalShutdown(
-        withdrawScheduledStarts: @MainActor () -> Void = {},
-        _ operation: @escaping @MainActor () async -> Void
+        withdrawScheduledStarts: @AgentSessionActor () -> Void = {},
+        _ operation: @escaping @AgentSessionActor () async -> Void
     ) {
         guard outcome != .released, shutdownPreparation == nil else { return }
         shutdownPreparation = Task { [self] in
@@ -224,10 +225,10 @@ package final class AgentSessionHostDrainRuntime {
     /// not when the visit is queued. Registering a visit never retries a failed save.
     /// Capture presenters weakly and withdraw on teardown, since recovery can be deferred.
     package func deferVisit(
-        presenterID: UUID, isDestinationCurrent: @escaping @MainActor () -> Bool,
-        resume: @escaping @MainActor () -> Void
+        presenterID: UUID, isDestinationCurrent: @escaping @AgentSessionActor () -> Bool,
+        resume: @escaping @AgentSessionActor () -> Void
     ) {
-        let visit: @MainActor () -> Void = {
+        let visit: @AgentSessionActor () -> Void = {
             if isDestinationCurrent() { resume() }
         }
         if outcome == .released, !dispatchingDeferredVisits {
@@ -243,7 +244,7 @@ package final class AgentSessionHostDrainRuntime {
 
     /// Track the producer, not any bounded waiting UI task. A later failure or success still
     /// updates the warning even when the original visit or recovery observer stopped waiting.
-    package func observeRecovery(_ observer: @escaping @MainActor (Outcome) -> Void) {
+    package func observeRecovery(_ observer: @escaping @AgentSessionActor (Outcome) -> Void) {
         if outcome != .released { recoveryObserver = observer }
         if let outcome { observer(outcome) }
     }
@@ -458,7 +459,7 @@ package final class AgentSessionHostDrainRuntime {
         let ownership = session.activeRunOwnership
         let runID = session.runID, attemptID = session.activeRunAttemptID
         let claude = session.claudeController, acp = session.acpController, codex = session.codexControllerStorage
-        let current: @MainActor () -> Bool = {
+        let current: @AgentSessionActor () -> Bool = {
             membership.isCurrent && session.currentRestorationBindingToken == binding
                 && session.activeRunOwnership == ownership && session.runID == runID && session.activeRunAttemptID == attemptID
                 && session.claudeController === claude && session.acpController === acp && session.codexControllerStorage === codex

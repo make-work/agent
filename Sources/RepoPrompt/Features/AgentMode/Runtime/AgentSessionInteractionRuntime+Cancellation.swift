@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -29,7 +30,7 @@ extension AgentSessionInteractionRuntime {
         intent: DomainAgentRunCancellationIntent,
         origin: AgentModeRunService.CancellationOrigin,
         links: AgentSessionLinkExecutionRuntime
-    ) -> (@MainActor () async -> Void)? {
+    ) -> (@AgentSessionActor () async -> Void)? {
         if intent == .userStop, origin == .explicitStop {
             session.composerStartCancellation?.withdraw(on: session)
         }

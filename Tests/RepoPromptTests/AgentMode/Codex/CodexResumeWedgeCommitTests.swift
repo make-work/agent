@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -8,14 +9,33 @@ import RepoPromptShared
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class CodexResumeWedgeCommitTests: XCTestCase {
-    private static let oldThreadID = "old-committed-thread"
-    private static let oldRolloutPath = "/tmp/old-committed-rollout.jsonl"
-    private static let missingRolloutMessage =
+    private nonisolated static let oldThreadID = "old-committed-thread"
+    private nonisolated static let oldRolloutPath = "/tmp/old-committed-rollout.jsonl"
+    private nonisolated static let missingRolloutMessage =
         "failed to resolve rollout path /tmp/old-committed-rollout.jsonl: file does not exist"
 
-    @MainActor
+    private final class LockedBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value
+
+        init(_ initial: Value) {
+            stored = initial
+        }
+
+        var value: Value {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+
+        @discardableResult
+        func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
+            lock.withLock { body(&stored) }
+        }
+    }
+
+    @AgentSessionActor
     private struct Fixture {
         let viewModel: AgentModeViewModel
         let workspaceManager: WorkspaceManagerViewModel
@@ -23,7 +43,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let factory: WedgeControllerFactory
 
         var coordinator: CodexAgentModeCoordinator {
-            viewModel.test_codexCoordinator
+            viewModel.test_runtimeHost.codexCoordinator
         }
     }
 
@@ -33,51 +53,56 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         windowID: Int = 1,
         mcpServerEnabler: @escaping @MainActor @Sendable () async -> Bool = { true },
         routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator = { _, _, _, _ in true },
-        runtimeUnavailableMessage: @escaping () -> String? = { nil },
-        runtimePreflight: (() async -> String?)? = nil,
-        companionReady: @escaping () -> Bool = { true },
+        runtimeUnavailableMessage: @escaping @Sendable () -> String? = { nil },
+        runtimePreflight: (@Sendable () async -> String?)? = nil,
+        companionReady: @escaping @Sendable () -> Bool = { true },
         freshSession: Bool = false,
         shouldManageCodexTooling: Bool = true,
         authRecovery: (any CodexManagedAuthRecovering)? = nil,
         watchdogProbeThreshold: TimeInterval? = nil,
         watchdogRecoveryThreshold: TimeInterval? = nil
-    ) -> Fixture {
+    ) async -> Fixture {
         let factory = WedgeControllerFactory(plans: plans)
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWindowID: windowID,
-            testWorkspacePath: FileManager.default.temporaryDirectory.path,
-            shouldManageCodexTooling: shouldManageCodexTooling,
-            codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
-            codexControllerFactoryWithComputerUse: { runID, _, _, _, _, _, enabled, _, selection in
-                factory.make(runID: runID, computerUseEnabled: enabled, window: selection)
-            },
-            mcpServerEnabler: mcpServerEnabler,
-            testCodexManagedAuthRecovery: authRecovery,
-            testCodexComputerUseRuntimeUnavailableMessage: runtimeUnavailableMessage,
-            testCodexComputerUseRuntimePreflight: runtimePreflight,
-            testCodexComputerUseCompanionReady: companionReady,
-            testCodexComputerUseReservedEntryExists: { false },
-            testCodexLeaseRoutingTimeoutMs: 5000,
-            testCodexRouteOwnerValidator: routeOwnerValidator,
-            // Positive thresholds would start the background watchdog loop; park it so only the
-            // explicit recovery probes in a test drive decisions.
-            testCodexStallWatchdogPollIntervalNanos: watchdogProbeThreshold == nil ? nil : 3_600_000_000_000,
-            testCodexStallWatchdogProbeThreshold: watchdogProbeThreshold,
-            testCodexStallWatchdogRecoveryThreshold: watchdogRecoveryThreshold
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel,
-            tabID: tabID,
-            name: "Codex resume wedge test"
-        )
-        let session = viewModel.session(for: tabID)
+        let (viewModel, workspaceManager): (AgentModeViewModel, WorkspaceManagerViewModel) = await MainActor.run {
+            let viewModel = AgentModeViewModel(
+                testWindowID: windowID,
+                testWorkspacePath: FileManager.default.temporaryDirectory.path,
+                shouldManageCodexTooling: shouldManageCodexTooling,
+                codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
+                codexControllerFactoryWithComputerUse: { runID, _, _, _, _, _, enabled, _, selection in
+                    factory.make(runID: runID, computerUseEnabled: enabled, window: selection)
+                },
+                mcpServerEnabler: mcpServerEnabler,
+                testCodexManagedAuthRecovery: authRecovery,
+                testCodexComputerUseRuntimeUnavailableMessage: runtimeUnavailableMessage,
+                testCodexComputerUseRuntimePreflight: runtimePreflight,
+                testCodexComputerUseCompanionReady: companionReady,
+                testCodexComputerUseReservedEntryExists: { false },
+                testCodexLeaseRoutingTimeoutMs: 5000,
+                testCodexRouteOwnerValidator: routeOwnerValidator,
+                // Positive thresholds would start the background watchdog loop; park it so only the
+                // explicit recovery probes in a test drive decisions.
+                testCodexStallWatchdogPollIntervalNanos: watchdogProbeThreshold == nil ? nil : 3_600_000_000_000,
+                testCodexStallWatchdogProbeThreshold: watchdogProbeThreshold,
+                testCodexStallWatchdogRecoveryThreshold: watchdogRecoveryThreshold
+            )
+            let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+                on: viewModel,
+                tabID: tabID,
+                name: "Codex resume wedge test"
+            )
+            return (viewModel, workspaceManager)
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
         session.selectedAgent = .codexExec
         session.hasLoadedPersistedState = true
         if restored {
-            XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(
+            let binding = await viewModel.test_installPersistentSessionBinding(
                 sessionID: UUID(), on: session, updateWorkspaceMetadata: true
-            ))
+            )
+            XCTAssertNotNil(binding)
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             XCTAssertTrue(session.permitsBoundOperationAndSave)
         }
@@ -97,7 +122,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         // These fixtures dispatch directly to the native coordinator, so compose the same
         // terminal owner that the production command entrypoints install before dispatch.
-        _ = viewModel.runService
+        _ = await viewModel.test_initializeRunService()
         return Fixture(
             viewModel: viewModel,
             workspaceManager: workspaceManager,
@@ -106,13 +131,100 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         )
     }
 
+    private func codexWindowProps(_ session: AgentTabSession) -> AgentCodexWindowProps? {
+        AgentCodexWindowProps(snapshot: session.w25StatusPillsSessionSnapshot())
+    }
+
+    private func setCodexContextWindow(
+        _ selection: CodexContextWindowPreferences.Selection?,
+        for target: AgentCodexWindowProps,
+        on viewModel: AgentModeViewModel,
+        tabID: UUID
+    ) async {
+        _ = await viewModel.test_runtimeHost.w25SetCodexContextWindow(
+            selection,
+            for: target,
+            activeTabID: tabID
+        )
+    }
+
+    private func configureCodexRuntime(
+        _ coordinator: CodexAgentModeCoordinator,
+        on viewModel: AgentModeViewModel
+    ) async {
+        let (routeID, approvalStore, enabler) = await MainActor.run {
+            (viewModel.windowID, viewModel.applyEditsApprovalStore, viewModel.mcpServerEnabler)
+        }
+        await viewModel.test_runtimeHost.w25_configureCodexRuntime(
+            coordinator,
+            routeID: routeID,
+            approvalStore: approvalStore,
+            mcpServerEnabler: enabler
+        )
+    }
+
+    private func displayCodexOperatorHere(
+        _ session: AgentTabSession,
+        _ viewModel: AgentModeViewModel,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) async throws -> WindowOperatorPresence {
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(viewModel, tabID: session.tabID)
+        let runtime = viewModel.test_linkExecution
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        let transitionGeneration = session.bindingTransitionGeneration
+        let sessionIdentity = ObjectIdentifier(session)
+        let suite = "OperatorPresence-\(UUID().uuidString)"
+        let (index, presence): (OperatorPresenceCoordinator, WindowOperatorPresence) = try await MainActor.run {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defaults.set(false, forKey: OperatorPresencePreferences.announcesAwayKey)
+            defaults.set([endpoint.sessionID.uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
+            let indexOwner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(
+                workspaceID: endpoint.workspaceID, activationEpoch: 1
+            )
+            let carrier = OperatorPresenceCoordinator.Carrier(
+                writer: .init(
+                    scopeID: UUID(), incarnationID: UUID(), workspaceID: endpoint.workspaceID,
+                    restoration: .init(bindingIdentity: binding, bindingTransitionGeneration: transitionGeneration)
+                ),
+                endpoint: endpoint,
+                runtime: runtime
+            )
+            let index = OperatorPresenceCoordinator(
+                defaults: defaults,
+                now: now,
+                sleep: { try await ContinuousClock().sleep(until: $0) },
+                resolve: { $0 == endpoint.sessionID ? .live(carrier) : .gone }
+            )
+            index.start(in: nil)
+            let presence = WindowOperatorPresence(index: index)
+            presence.install(windowID: endpoint.windowID, pane: .init(
+                owner: .owner(indexOwner), tabID: endpoint.tabID, sessionActivationGeneration: 1, scope: .init(
+                    owner: indexOwner, tabID: endpoint.tabID, sessionIdentity: sessionIdentity,
+                    binding: binding, bindingTransitionGeneration: transitionGeneration
+                )
+            ))
+            presence.setHere(true)
+            return (index, presence)
+        }
+        runtime.operatorPresenceOwner = { index }
+        addTeardownBlock {
+            await MainActor.run {
+                presence.clear()
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            }
+        }
+        XCTAssertEqual(runtime.operatorPresence(for: session, dispatchID: .acpPromptTurn(runAttemptID: UUID())), .here)
+        return presence
+    }
+
     /// Event-only replays bypass startup, which normally binds and admits the writer before
     /// creating its attempt. Keep persistence enabled without racing a synthetic unbound attempt
     /// against first save. This does not qualify any foreign turn, thread or stale controller.
-    private func makeQuietEventFixture() throws -> Fixture {
-        let fixture = makeFixture(restored: true, [])
+    private func makeQuietEventFixture() async throws -> Fixture {
+        let fixture = await makeFixture(restored: true, [])
         let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
-        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: sessionID))
+        let resolvedCommand = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(resolvedCommand)
         let ownership = try XCTUnwrap(fixture.session.activeRunOwnership)
         XCTAssertTrue(command.isCurrent)
         XCTAssertTrue(fixture.session.isCurrentRunAttemptForCurrentBinding(ownership))
@@ -121,23 +233,32 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testCompatibilityRetryResamplesPresenceForStartAndFallback() async throws {
         enum Change { case away, expire, stayHere }
+        final class InstantBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: ContinuousClock.Instant
+            init(_ value: ContinuousClock.Instant) { self.value = value }
+            func get() -> ContinuousClock.Instant { lock.withLock { value } }
+            func advance(by duration: Duration) { lock.withLock { value += duration } }
+        }
         for (fallback, change) in [(false, Change.away), (true, .expire), (false, .stayHere)] {
-            let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
             let session = fixture.session
             await fixture.coordinator.ensureCodexNativeSession(session: session)
-            addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+            addTeardownBlock { @AgentSessionActor in await fixture.coordinator.shutdownCodexSession(session) }
             let controller = try XCTUnwrap(fixture.factory.controllers.first)
-            var now = ContinuousClock.now
-            let presence = try displayOperatorHere(session, fixture.viewModel, in: self, now: { now })
+            let clock = InstantBox(.now)
+            let presence = try await displayCodexOperatorHere(session, fixture.viewModel, now: { clock.get() })
             let tag = #"<operator_presence state="here" />"# + "\n"
             let input = tag + "literal user text" // Only the provider-owned prefix may change.
-            var firstAttempt: String?
-            controller.beforeCompatibilityRetry = { text in
-                firstAttempt = text
-                switch change {
-                case .away: presence.setHere(false)
-                case .expire: now += .seconds(1500)
-                case .stayHere: break
+            let firstAttempt = LockedBox<String?>(nil)
+            await MainActor.run {
+                controller.beforeCompatibilityRetry = { text in
+                    firstAttempt.value = text
+                    switch change {
+                    case .away: presence.setHere(false)
+                    case .expire: clock.advance(by: .seconds(1500))
+                    case .stayHere: break
+                    }
                 }
             }
             if !fallback { session.runState = .idle }
@@ -153,19 +274,21 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             } else {
                 XCTAssertTrue(result.didSend)
             }
-            XCTAssertEqual(firstAttempt, tag + input)
+            XCTAssertEqual(firstAttempt.value, tag + input)
             let away = #"<operator_presence state="away" />"# + "\n"
             XCTAssertEqual(controller.startedTexts, [(change == .stayHere ? tag : away) + input])
         }
     }
 
     func testCodexStartRefusedBeforeItsFirstTurnSaysWhy() async throws {
-        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
         let session = fixture.session
         await fixture.coordinator.ensureCodexNativeSession(session: session)
-        addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+        addTeardownBlock { @AgentSessionActor in await fixture.coordinator.shutdownCodexSession(session) }
         let controller = try XCTUnwrap(fixture.factory.controllers.first)
-        let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let resolvedOrigin = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
+        let origin = try XCTUnwrap(resolvedOrigin)
         let launch = try AgentProviderLaunchInput(
             origin: origin, workspace: .init(fallbackWorkspacePath: FileManager.default.temporaryDirectory.path), bindings: [],
             resourcesAreCurrent: { true }, validateResources: { false }
@@ -186,13 +309,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testOperatorAnnouncementNeverWaitsForAHookDecision() async throws {
         for needsReview in [true, false] {
-            let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
             let session = fixture.session
             await fixture.coordinator.ensureCodexNativeSession(session: session)
-            addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+            addTeardownBlock { @AgentSessionActor in await fixture.coordinator.shutdownCodexSession(session) }
             let controller = try XCTUnwrap(fixture.factory.controllers.first)
             if needsReview { controller.requireProjectHookReview() }
-            let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let resolvedOrigin = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
+            let origin = try XCTUnwrap(resolvedOrigin)
             var confirmed = 0
             let observation = AgentRunDispatchObservation(announcement: .init(state: .away, origin: .window)) { confirmed += 1 }
             let launch = try AgentProviderLaunchInput(
@@ -209,7 +334,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 ).didSend
             }
             defer { send.cancel() }
-            try await AsyncTestWait.waitUntil("the send settles without a decision") { @MainActor in didSend != nil }
+            try await AsyncTestWait.waitUntil("the send settles without a decision") { didSend != nil }
             XCTAssertEqual(didSend, !needsReview)
             XCTAssertEqual(fixture.factory.controllers.count, 1)
             XCTAssertNil(session.pendingCodexHookReview, "Nobody asked for this message, so nobody is asked to approve hooks")
@@ -220,12 +345,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testRunStartupPreservesContextOnlyFenceThroughCodexFallbackDrain() async throws {
-        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
         let session = fixture.session
         await fixture.coordinator.ensureCodexNativeSession(session: session)
         try await enableStartupWithFakeCodex(fixture)
         let controller = try XCTUnwrap(fixture.factory.controllers.first)
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await fixture.coordinator.shutdownCodexSession(session)
         }
 
@@ -262,10 +387,11 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testRunStartupRechecksContextOnlyFenceBeforeDirectCodexDispatch() async throws {
-        var routeIsCurrent = true
-        let fixture = makeFixture(
+        let routeIsCurrent = LockedBox(true)
+        let fixture = await makeFixture(
             restored: true, [[.success("fresh-thread")]],
-            mcpServerEnabler: { routeIsCurrent = false
+            mcpServerEnabler: {
+                routeIsCurrent.value = false
                 return true
             }, freshSession: true
         )
@@ -273,7 +399,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let context = AgentTabSession.CodexFallbackSubmissionContext(
             queueID: UUID(), providerText: "external direct input", attachments: [], taggedFileAttachments: [],
             draftText: "", optimisticUserItemID: nil, origin: .manual, dispatchTicket: nil,
-            isLocalUserInput: false, externalInputFence: AgentDispatchFence { routeIsCurrent }
+            isLocalUserInput: false, externalInputFence: AgentDispatchFence { routeIsCurrent.value }
         )
         let outcome = await fixture.viewModel.startAgentRun(
             tabID: fixture.session.tabID, initialMessage: context.providerText, codexFallbackContext: context
@@ -281,29 +407,35 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         guard case let .preDispatchRejected(message) = outcome else {
             return XCTFail("Expected rejection before Codex dispatch, got \(String(describing: outcome))")
         }
-        XCTAssertFalse(routeIsCurrent, "The test must reach the coordinator after MCP preparation")
+        XCTAssertFalse(routeIsCurrent.value, "The test must reach the coordinator after MCP preparation")
         XCTAssertEqual(message, "The input resource generation changed before Codex dispatch.")
         XCTAssertTrue(fixture.factory.controllers.isEmpty)
         XCTAssertTrue(fixture.session.codexFallbackQueue.isEmpty)
     }
 
     func testCodexPostStartBudgetGuardBlocksMCPStartupFlipAndAllowsPaidControl() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run { GlobalSettingsStore.shared.automaticLinkTurnLimit() }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+                _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+            }
         }
 
         // 1. Unpaid Codex start admitted while limit == 0, then limit flips `0 -> 1` inside
         //    `mcpServerEnabler` (after AgentModeRunService pre-start check) -> cancelled with zero controllers.
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        var mcpRan = false
-        let unpaidFixture = makeFixture(
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+        let mcpRan = LockedBox(false)
+        let unpaidFixture = await makeFixture(
             restored: true, [[.success("fresh-thread")]],
             mcpServerEnabler: {
-                mcpRan = true
-                settings.setAutomaticLinkTurnLimit(1, commit: false)
+                mcpRan.value = true
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+                _ = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() }
                 return true
             }, freshSession: true, shouldManageCodexTooling: false
         )
@@ -315,21 +447,23 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             initialMessage: "unpaid codex turn",
             startOutcome: unpaidRecorder
         )
-        XCTAssertTrue(mcpRan)
+        XCTAssertTrue(mcpRan.value)
         XCTAssertEqual(unpaidOutcome, .cancelled)
         XCTAssertTrue(unpaidFixture.factory.controllers.isEmpty, "Unpaid Codex turn must not launch controller after limit flips in MCP startup")
 
         // 2. Paid control: even after outer bridge unregisters `dispatchID` and limit flips `0 -> 1`
         //    in `mcpServerEnabler`, the immutable guard lets the paid Codex turn start cleanly.
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        let paidFixture = makeFixture(
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+        let paidFixture = await makeFixture(
             restored: true, [[.success("fresh-thread")]],
             mcpServerEnabler: {
-                settings.setAutomaticLinkTurnLimit(1, commit: false)
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+                _ = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() }
                 return true
             }, freshSession: true, shouldManageCodexTooling: false
         )
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await paidFixture.coordinator.shutdownCodexSession(paidFixture.session)
         }
         try await enableStartupWithFakeCodex(paidFixture)
@@ -348,33 +482,39 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testCodexPostStartBudgetFlipAfterSessionActivationSettlesViaCancellationAndNextSendSucceeds() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run { GlobalSettingsStore.shared.automaticLinkTurnLimit() }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+                _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+            }
         }
 
         // Flip limit `0 -> 1` AFTER `sendCodexNativeMessage` activates `session.runState == .running`
         // (while suspended inside `ensureCodexNativeSession`). The denial at `computerUsePhysicalDispatchIsCurrent`
         // must route through cancellation settlement — NOT `.preDispatchRejected` leaving an orphaned `.running` session.
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
         let startGate = TestReleaseFence(name: "codex-budget-flip-after-activation")
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             restored: true,
             [[.suspendedSuccess("fresh-thread", startGate)]],
             freshSession: true,
             shouldManageCodexTooling: false
         )
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await fixture.coordinator.shutdownCodexSession(fixture.session)
         }
         try await enableStartupWithFakeCodex(fixture)
         let unpaidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
         let unpaidRecorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: unpaidGuard)
+        let tabID = fixture.session.tabID
         let runTask = Task { @MainActor in
             await fixture.viewModel.startAgentRun(
-                tabID: fixture.session.tabID,
+                tabID: tabID,
                 initialMessage: "unpaid turn flipped after activation",
                 startOutcome: unpaidRecorder
             )
@@ -383,7 +523,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(entered, "Must suspend inside ensureCodexNativeSession after coordinator activates runState")
         XCTAssertEqual(fixture.session.runState, .running)
 
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
         startGate.release()
         let outcome = await runTask.value
 
@@ -398,7 +539,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         )
 
         // Next send on the cleanly settled session must succeed.
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
         let nextOutcome = await fixture.viewModel.startAgentRun(
             tabID: fixture.session.tabID,
             initialMessage: "next turn after clean settlement"
@@ -408,22 +550,27 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testCodexFallbackQueueComposedBudgetFenceBlocksDrainFlipAndAllowsPaidControl() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run { GlobalSettingsStore.shared.automaticLinkTurnLimit() }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+                _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+            }
         }
 
         // 1. Unpaid queued fallback: enqueued while limit == 0, then limit flips `0 -> 1` before
         //    fallback drain -> composed externalInputFence refuses drain with zero started turns.
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        let unpaidFixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+        let unpaidFixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
         let unpaidSession = unpaidFixture.session
         await unpaidFixture.coordinator.ensureCodexNativeSession(session: unpaidSession)
         try await enableStartupWithFakeCodex(unpaidFixture)
         let unpaidController = try XCTUnwrap(unpaidFixture.factory.controllers.first)
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await unpaidFixture.coordinator.shutdownCodexSession(unpaidSession)
         }
         let unpaidFence = AgentSessionLinkTurnBudgetWiring.composedFallbackExternalInputFence(
@@ -440,7 +587,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         ) else {
             return XCTFail("Expected unpaid Codex steer to queue fallback")
         }
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
         let unpaidClaimed = await unpaidFixture.coordinator.test_dispatchCodexFallbackHead(
             session: unpaidSession, expectedQueueID: unpaidQueueID, beginsSuccessorAttempt: false
         )
@@ -449,13 +597,14 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(unpaidController.startedTurnCount, 0)
 
         // 2. Paid control: paid queued fallback drains cleanly even under limit = 1 after `unregister`.
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
-        let paidFixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+        let paidFixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
         let paidSession = paidFixture.session
         await paidFixture.coordinator.ensureCodexNativeSession(session: paidSession)
         try await enableStartupWithFakeCodex(paidFixture)
         let paidController = try XCTUnwrap(paidFixture.factory.controllers.first)
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await paidFixture.coordinator.shutdownCodexSession(paidSession)
         }
         let paidDispatchID = "steer:codex-fallback-paid-\(UUID().uuidString)"
@@ -483,43 +632,62 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     private func enableStartupWithFakeCodex(_ fixture: Fixture) async throws {
-        let prompt = fixture.workspaceManager.promptViewModel
-        await prompt.awaitInitialModelRefreshCompletion()
-        fixture.viewModel.promptManager = prompt
-        try XCTUnwrap(prompt.apiSettingsViewModel).isCodexConnected = true
+        try await { @MainActor in
+            let prompt = fixture.workspaceManager.promptViewModel
+            await prompt.awaitInitialModelRefreshCompletion()
+            fixture.viewModel.promptManager = prompt
+            try XCTUnwrap(prompt.apiSettingsViewModel).isCodexConnected = true
+        }()
     }
 
-    func testContextWindowClearChatRefreshesMenuAndRejectsStaleSelection() throws {
-        let fixture = makeFixture([], freshSession: true, shouldManageCodexTooling: false)
+    func testContextWindowClearChatRefreshesMenuAndRejectsStaleSelection() async throws {
+        let fixture = await makeFixture([], freshSession: true, shouldManageCodexTooling: false)
         let vm = fixture.viewModel
         let session = fixture.session
         session.codexContextWindowSelection = .tokens1M
-        vm.updateBindingsFromSession(session)
-        let previous = try XCTUnwrap(vm.ui.statusPills.snapshot.codexWindow)
+        await MainActor.run { vm.updateBindingsFromSession(session) }
+        try await AsyncTestWait.waitUntil("status pills publish 1M codex window", timeout: 4) {
+            await MainActor.run { vm.ui.statusPills.snapshot.codexWindow?.selection == .tokens1M }
+        }
+        let previousValue = await MainActor.run { vm.ui.statusPills.snapshot.codexWindow }
+        let previous = try XCTUnwrap(previousValue)
         XCTAssertEqual(previous.selection, .tokens1M)
 
-        vm.clearChat()
-        let cleared = try XCTUnwrap(vm.ui.statusPills.snapshot.codexWindow)
+        await vm.clearChatAsync(tabID: session.tabID)
+        try await AsyncTestWait.waitUntil("status pills publish cleared codex window", timeout: 4) {
+            await MainActor.run { vm.ui.statusPills.snapshot.codexWindow?.selection == nil }
+        }
+        let clearedValue = await MainActor.run { vm.ui.statusPills.snapshot.codexWindow }
+        let cleared = try XCTUnwrap(clearedValue)
         XCTAssertNil(cleared.selection)
-        vm.setCodexContextWindow(.tokens600K, for: cleared)
+        await MainActor.run { vm.setCodexContextWindow(.tokens600K, for: cleared) }
+        try await AsyncTestWait.waitUntil("status pills publish 600K codex window", timeout: 4) {
+            guard session.codexContextWindowSelection == .tokens600K else { return false }
+            return await MainActor.run { vm.ui.statusPills.snapshot.codexWindow?.selection == .tokens600K }
+        }
         XCTAssertEqual(session.codexContextWindowSelection, .tokens600K)
 
         // The menu was open while the underlying selection changed.
-        let stale = try XCTUnwrap(vm.ui.statusPills.snapshot.codexWindow)
+        let staleValue = await MainActor.run { vm.ui.statusPills.snapshot.codexWindow }
+        let stale = try XCTUnwrap(staleValue)
         session.codexContextWindowSelection = .tokens800K
-        vm.setCodexContextWindow(.tokens500K, for: stale)
+        await MainActor.run { vm.setCodexContextWindow(.tokens500K, for: stale) }
+        try await AsyncTestWait.waitUntil("stale menu refreshes to 800K codex window", timeout: 4) {
+            await MainActor.run { vm.ui.statusPills.snapshot.codexWindow?.selection == .tokens800K }
+        }
         XCTAssertEqual(session.codexContextWindowSelection, .tokens800K)
-        XCTAssertEqual(vm.ui.statusPills.snapshot.codexWindow?.selection, .tokens800K)
+        let refreshedSelection = await MainActor.run { vm.ui.statusPills.snapshot.codexWindow?.selection }
+        XCTAssertEqual(refreshedSelection, .tokens800K)
     }
 
     func testContextWindowFailedFreshStartRetriesWithoutResumeReference() async throws {
-        let fixture = makeFixture([[.discoveryFailure], [.success("fresh")]], freshSession: true, shouldManageCodexTooling: false)
+        let fixture = await makeFixture([[.discoveryFailure], [.success("fresh")]], freshSession: true, shouldManageCodexTooling: false)
         let session = fixture.session
         session.codexContextWindowSelection = .tokens500K
         await fixture.coordinator.ensureCodexNativeSession(session: session)
         XCTAssertFalse(try XCTUnwrap(session.codexController).hasActiveThread)
         XCTAssertNil(session.codexConversationID)
-        try fixture.viewModel.setCodexContextWindow(.tokens1M, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        try await setCodexContextWindow(.tokens1M, for: XCTUnwrap(codexWindowProps(session)), on: fixture.viewModel, tabID: session.tabID)
         XCTAssertFalse(session.codexNeedsReconnect)
         XCTAssertNil(session.codexWindowResumeThreadID)
         // Even a stale transport flag cannot turn an empty identity into a resume.
@@ -535,7 +703,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testContextWindowInvalidResumeMarkerCannotBlockStartup() async throws {
         for threadID in [nil, Self.oldThreadID] {
             let expected = threadID ?? "fresh"
-            let fixture = makeFixture(restored: true, [[.success(expected)]], freshSession: true, shouldManageCodexTooling: false)
+            let fixture = await makeFixture(restored: true, [[.success(expected)]], freshSession: true, shouldManageCodexTooling: false)
             let session = fixture.session
             var saved = AgentSession(id: UUID(), name: "Restore")
             saved.codexConversationID = threadID
@@ -562,20 +730,20 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testContextWindowIdleReadinessPreservesPendingInteractionAndRevertCancelsReconnect() async throws {
-        let fixture = makeFixture([[.success(Self.oldThreadID)]], freshSession: true, shouldManageCodexTooling: false)
+        let fixture = await makeFixture([[.success(Self.oldThreadID)]], freshSession: true, shouldManageCodexTooling: false)
         let session = fixture.session
         session.codexContextWindowSelection = .tokens500K
         await fixture.coordinator.ensureCodexNativeSession(session: session)
         let controller = try XCTUnwrap(fixture.factory.controllers.first)
         let request = makeLegacyApprovalRequest()
         session.pendingUserInputRequest = request
-        try fixture.viewModel.setCodexContextWindow(.tokens1M, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        try await setCodexContextWindow(.tokens1M, for: XCTUnwrap(codexWindowProps(session)), on: fixture.viewModel, tabID: session.tabID)
         XCTAssertEqual(session.codexWindowResumeThreadID, Self.oldThreadID)
         await fixture.coordinator.ensureCodexNativeSession(session: session)
         XCTAssertTrue(session.codexController === controller)
         XCTAssertEqual(controller.shutdownCount, 0)
         XCTAssertEqual(session.pendingUserInputRequest?.id, request.id)
-        try fixture.viewModel.setCodexContextWindow(.tokens500K, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        try await setCodexContextWindow(.tokens500K, for: XCTUnwrap(codexWindowProps(session)), on: fixture.viewModel, tabID: session.tabID)
         XCTAssertNil(session.codexWindowResumeThreadID)
         session.pendingUserInputRequest = nil
         await fixture.coordinator.ensureCodexNativeSession(session: session)
@@ -583,8 +751,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         await fixture.coordinator.shutdownCodexSession(session)
     }
 
-    func testContextWindowUnknownPresetSurvivesRoundTrip() throws {
-        let fixture = makeFixture([], freshSession: true)
+    func testContextWindowUnknownPresetSurvivesRoundTrip() async throws {
+        let fixture = await makeFixture([], freshSession: true)
         var saved = AgentSession(id: UUID(), name: "Future preset")
         saved.codexContextWindowSelection = "2000000"
         let decoded = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(saved))
@@ -598,7 +766,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testContextWindowIdleChangeRetiresControllerAndResumesSameThread() async throws {
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]],
             freshSession: true, shouldManageCodexTooling: false
         )
@@ -611,7 +779,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session.appendItem(.assistant("Prior answer", sequenceIndex: session.nextSequenceIndex))
         let history = session.items.map(\.id)
         let saveGeneration = session.saveRequestGeneration
-        try fixture.viewModel.setCodexContextWindow(.tokens1M, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        try await setCodexContextWindow(.tokens1M, for: XCTUnwrap(codexWindowProps(session)), on: fixture.viewModel, tabID: session.tabID)
         XCTAssertGreaterThan(session.saveRequestGeneration, saveGeneration)
         XCTAssertNil(session.codexController)
         XCTAssertEqual(session.codexConversationID, Self.oldThreadID)
@@ -632,7 +800,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testContextWindowChangeDoesNotStartFreshWhenRolloutIsMissing() async throws {
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             [[.success(Self.oldThreadID)], [.missingRollout, .success("unexpected-fresh-thread")]],
             freshSession: true, shouldManageCodexTooling: false
         )
@@ -640,7 +808,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session.codexContextWindowSelection = .tokens500K
         await fixture.coordinator.ensureCodexNativeSession(session: session)
         session.codexRolloutPath = Self.oldRolloutPath
-        try fixture.viewModel.setCodexContextWindow(.tokens1M, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        try await setCodexContextWindow(.tokens1M, for: XCTUnwrap(codexWindowProps(session)), on: fixture.viewModel, tabID: session.tabID)
         await fixture.coordinator.ensureCodexNativeSession(session: session, skipResumeWhenNoPriorCodexHistory: true)
         XCTAssertEqual(fixture.factory.controllers.count, 2)
         XCTAssertEqual(fixture.factory.controllers.last?.receivedExistingIDs, [Self.oldThreadID])
@@ -649,15 +817,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testContextWindowRejectsStaleMenuWhileTurnActive() async throws {
-        let fixture = makeFixture([[.success(Self.oldThreadID)]], freshSession: true, shouldManageCodexTooling: false)
+        let fixture = await makeFixture([[.success(Self.oldThreadID)]], freshSession: true, shouldManageCodexTooling: false)
         let session = fixture.session
         session.codexContextWindowSelection = .tokens500K
         await fixture.coordinator.ensureCodexNativeSession(session: session)
-        let menu = try XCTUnwrap(AgentCodexWindowProps(session))
+        let menu = try XCTUnwrap(codexWindowProps(session))
         let generation = session.codexControllerGeneration
         session.runState = .waitingForApproval
-        XCTAssertTrue(try XCTUnwrap(AgentCodexWindowProps(session)).isBusy)
-        fixture.viewModel.setCodexContextWindow(.tokens1M, for: menu)
+        XCTAssertTrue(try XCTUnwrap(codexWindowProps(session)).isBusy)
+        await setCodexContextWindow(.tokens1M, for: menu, on: fixture.viewModel, tabID: session.tabID)
         XCTAssertEqual(session.codexContextWindowSelection, .tokens500K)
         XCTAssertEqual(session.codexControllerGeneration, generation)
         XCTAssertEqual(fixture.factory.controllers.first?.shutdownCount, 0)
@@ -669,8 +837,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         CodexContextWindowPreferences.setSelection(.tokens500K, defaults: defaults)
-        let fixture = makeFixture([], shouldManageCodexTooling: false)
+        let fixture = await makeFixture([], shouldManageCodexTooling: false)
         let factory = WedgeControllerFactory(plans: [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        let hookSettings = await MainActor.run { GlobalSettingsStore.shared }
         let coordinator = CodexAgentModeCoordinator(
             windowID: 1,
             runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
@@ -680,10 +849,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             routeOwnerValidator: { _, _, _, _ in true },
             shouldManageCodexTooling: false,
-            codexHookApprovalSettings: GlobalSettingsStore.shared,
+            codexHookApprovalSettings: hookSettings,
             preferenceDefaults: defaults
         )
-        fixture.viewModel.configureCodexRuntime(coordinator)
+        await configureCodexRuntime(coordinator, on: fixture.viewModel)
         await coordinator.ensureCodexNativeSession(session: fixture.session)
         XCTAssertEqual(factory.windows, [.tokens500K])
         CodexContextWindowPreferences.setSelection(.tokens1M, defaults: defaults)
@@ -700,26 +869,30 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         await coordinator.shutdownCodexSession(fixture.session)
     }
 
-    func testContextWindowProviderSwitchClearsOverrideForNewConversation() throws {
-        let fixture = makeFixture([], freshSession: true, shouldManageCodexTooling: false)
+    func testContextWindowProviderSwitchClearsOverrideForNewConversation() async throws {
+        let fixture = await makeFixture([], freshSession: true, shouldManageCodexTooling: false)
         let session = fixture.session
         session.codexContextWindowSelection = .tokens500K
-        let menu = try XCTUnwrap(AgentCodexWindowProps(session))
+        let menu = try XCTUnwrap(codexWindowProps(session))
         fixture.coordinator.handleProviderSwitch(from: .codexExec, to: .claudeCode, session: session)
         session.selectedAgent = .claudeCode
-        XCTAssertNil(AgentCodexWindowProps(session))
-        fixture.viewModel.setCodexContextWindow(.tokens600K, for: menu)
+        XCTAssertNil(codexWindowProps(session))
+        await setCodexContextWindow(.tokens600K, for: menu, on: fixture.viewModel, tabID: session.tabID)
         fixture.coordinator.handleProviderSwitch(from: .claudeCode, to: .codexExec, session: session)
         session.selectedAgent = .codexExec
         XCTAssertNil(session.codexContextWindowSelection)
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
     }
 
-    private final class RuntimeHookSettings: CodexHookApprovalSettingsProviding {
+    private final class RuntimeHookSettings: CodexHookApprovalSettingsProviding, @unchecked Sendable {
         let strictWorkspaceID = UUID()
-        var lastWorkspaceID: UUID?
+        private let lock = NSLock()
+        private var storedLastWorkspaceID: UUID?
+        var lastWorkspaceID: UUID? {
+            lock.withLock { storedLastWorkspaceID }
+        }
         func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
-            lastWorkspaceID = workspaceID
+            lock.withLock { storedLastWorkspaceID = workspaceID }
             return workspaceID == strictWorkspaceID
         }
     }
@@ -773,7 +946,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testStreamEndCancelsOnlyCurrentControllersTransportFallback() async throws {
         for retired in [true, false] {
-            let fixture = makeFixture([[.success("listener-thread")]], shouldManageCodexTooling: false)
+            let fixture = await makeFixture([[.success("listener-thread")]], shouldManageCodexTooling: false)
             let session = fixture.session
             let coordinator = fixture.coordinator
             await coordinator.ensureCodexNativeSession(session: session)
@@ -811,46 +984,52 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComposerRechecksEligibilityAfterSuspendedRuntimePreflight() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(false)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        var release: CheckedContinuation<String?, Never>?
-        let fixture = makeFixture([], runtimePreflight: {
+        let release = LockedBox<CheckedContinuation<String?, Never>?>(nil)
+        let fixture = await makeFixture([], runtimePreflight: {
             await withCheckedContinuation { continuation in
-                release = continuation
+                release.value = continuation
             }
         }, freshSession: true)
-        var prompted = false
+        let prompted = LockedBox(false)
         let arming = Task {
             await fixture.viewModel.armComputerUseForLocalUser(session: fixture.session, confirmOptIn: {
-                prompted = true
+                prompted.value = true
                 return true
             })
         }
-        try await AsyncTestWait.waitUntil("composer runtime preflight reaches suspension", timeout: 3) { release != nil }
+        try await AsyncTestWait.waitUntil("composer runtime preflight reaches suspension", timeout: 3) {
+            release.value != nil
+        }
         XCTAssertNotNil(fixture.session.codexComputerUseArmingRequestID)
         fixture.session.parentSessionID = UUID()
-        release?.resume(returning: nil)
+        release.value?.resume(returning: nil)
         let message = await arming.value
         XCTAssertEqual(message, CodexComputerUseWorkflow.ineligibleMessage)
-        XCTAssertFalse(prompted)
+        XCTAssertFalse(prompted.value)
         XCTAssertNil(fixture.session.codexComputerUseArmingRequestID)
         XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
         XCTAssertTrue(fixture.factory.controllers.isEmpty)
     }
 
     func testProviderSwitchRollbackDoesNotResurrectCompletedComputerUseArming() async throws {
-        var release: CheckedContinuation<String?, Never>?
-        let fixture = makeFixture([], runtimePreflight: {
-            await withCheckedContinuation { release = $0 }
+        let release = LockedBox<CheckedContinuation<String?, Never>?>(nil)
+        let fixture = await makeFixture([], runtimePreflight: {
+            await withCheckedContinuation { continuation in
+                release.value = continuation
+            }
         }, freshSession: true, shouldManageCodexTooling: false)
         let arming = Task {
             await fixture.viewModel.armComputerUseForLocalUser(session: fixture.session, confirmOptIn: { XCTFail("Rejected preflight must not prompt")
                 return false
             })
         }
-        try await AsyncTestWait.waitUntil("Arming request reaches fake preflight", timeout: 3) { release != nil }
+        try await AsyncTestWait.waitUntil("Arming request reaches fake preflight", timeout: 3) {
+            release.value != nil
+        }
         XCTAssertNotNil(fixture.session.codexComputerUseArmingRequestID)
         fixture.session.selectedAgent = .claudeCode
         let rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(fixture.session)
-        release?.resume(returning: CodexComputerUseWorkflow.runtimeRequirementMessage)
+        release.value?.resume(returning: CodexComputerUseWorkflow.runtimeRequirementMessage)
         _ = await arming.value
         XCTAssertNil(fixture.session.codexComputerUseArmingRequestID)
         rollback.restore(fixture.session)
@@ -878,16 +1057,16 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testRuntimeRejectionPrecedesComposerOptInAndSessionCreation() async {
         CodexComputerUseWorkflow.setEnabledForTesting(false)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([], runtimeUnavailableMessage: { CodexComputerUseWorkflow.runtimeRequirementMessage }, freshSession: true)
+        let fixture = await makeFixture([], runtimeUnavailableMessage: { CodexComputerUseWorkflow.runtimeRequirementMessage }, freshSession: true)
         let session = fixture.session
         let bindingBefore = session.persistentSessionBindingIdentity
-        var prompted = false
+        let prompted = LockedBox(false)
         let result = await fixture.viewModel.armComputerUseForLocalUser(session: session, confirmOptIn: {
-            prompted = true
+            prompted.value = true
             return true
         })
         XCTAssertEqual(result, CodexComputerUseWorkflow.runtimeRequirementMessage)
-        XCTAssertFalse(prompted)
+        XCTAssertFalse(prompted.value)
         XCTAssertFalse(CodexComputerUseWorkflow.isEnabled)
         XCTAssertEqual(session.persistentSessionBindingIdentity, bindingBefore)
         XCTAssertNil(session.codexComputerUseArmingRequestID)
@@ -897,7 +1076,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testRequiredRepoPromptDiscoveryFailureIsVisibleAndTerminatesBeforeDispatch() async throws {
         for resuming in [false, true] {
-            let fixture = makeFixture(restored: true, [[.discoveryFailure]])
+            let fixture = await makeFixture(restored: true, [[.discoveryFailure]])
             if !resuming {
                 fixture.session.codexConversationID = nil
                 fixture.session.codexRolloutPath = nil
@@ -1030,9 +1209,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         )
         let vm = fixture.viewModel
         let session = fixture.session
-        let api = try XCTUnwrap(fixture.workspaceManager.promptViewModel.apiSettingsViewModel)
-        api.isCodexConnected = true
-        vm.providerSwitchExactOwnerProbe = { [weak session] candidate in candidate === session }
+        let apiValue = await MainActor.run { fixture.workspaceManager.promptViewModel.apiSettingsViewModel }
+        let api = try XCTUnwrap(apiValue)
+        await MainActor.run {
+            api.isCodexConnected = true
+            vm.providerSwitchExactOwnerProbe = { [weak session] candidate in candidate === session }
+        }
         session.selectedAgent = .claudeCode
         session.providerSessionID = "prior-claude-conversation"
         session.runState = .completed
@@ -1041,34 +1223,61 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session.appendItem(.assistant("Prior answer", sequenceIndex: session.nextSequenceIndex))
         let historyIDs = session.items.map(\.id)
         let text = "Retry this local composer message"
-        vm.storeDraftText(for: session.tabID, text)
+        vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in })
         let opened = await vm.openProviderSwitchPreview(agent: .codexExec, model: AgentModel.gpt61SolMedium.rawValue, tabID: session.tabID)
         let previewID = try XCTUnwrap(opened)
-        vm.selectProviderSwitchChoice(.newestTurns, previewID: previewID)
-        guard await vm.applyProviderSwitch(previewID) else { return XCTFail(vm.providerSwitchPreview?.failure ?? "Switch refused") }
+        await MainActor.run { vm.selectProviderSwitchChoice(.newestTurns, previewID: previewID) }
+        guard await vm.applyProviderSwitch(previewID) else {
+            let failure = await MainActor.run { vm.providerSwitchPreview?.failure }
+            return XCTFail(failure ?? "Switch refused")
+        }
         let payload = try XCTUnwrap(session.pendingHandoff.payload)
         XCTAssertTrue(payload.contains(history))
 
-        var inputID: UUID?
-        var readySave: AgentSession?
-        var refusedSave = false
-        vm.test_setAgentSessionSaver { saved, workspace, _ in
-            if scenario == .saveFailure, inputID != nil, saved.pendingHandoffProviderSwitchDelivery == .ready {
-                refusedSave = true
-                throw CocoaError(.fileWriteUnknown)
+        final class SwitchSaveRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storedInputID: UUID?
+            private var storedReadySave: AgentSession?
+            private var storedRefusedSave = false
+
+            var inputID: UUID? { lock.withLock { storedInputID } }
+            var readySave: AgentSession? { lock.withLock { storedReadySave } }
+            var refusedSave: Bool { lock.withLock { storedRefusedSave } }
+
+            func shouldRefuseSave(isSaveFailure: Bool, saved: AgentSession) -> Bool {
+                lock.withLock {
+                    guard isSaveFailure, storedInputID != nil, saved.pendingHandoffProviderSwitchDelivery == .ready else { return false }
+                    storedRefusedSave = true
+                    return true
+                }
             }
-            let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: AgentSessionWorkspaceDescriptor(workspace))
-            if saved.pendingHandoffProviderSwitchDelivery == .sending, inputID == nil {
-                inputID = saved.transcript?.turns.last(where: { $0.request?.text == text })?.request?.id
-            } else if saved.pendingHandoffProviderSwitchDelivery == .ready, inputID != nil {
-                readySave = saved
+
+            func recordSave(_ saved: AgentSession, text: String) {
+                lock.withLock {
+                    if saved.pendingHandoffProviderSwitchDelivery == .sending, storedInputID == nil {
+                        storedInputID = saved.transcript?.turns.last(where: { $0.request?.text == text })?.request?.id
+                    } else if saved.pendingHandoffProviderSwitchDelivery == .ready, storedInputID != nil {
+                        storedReadySave = saved
+                    }
+                }
             }
-            return url
+        }
+        let saveRecorder = SwitchSaveRecorder()
+        let isSaveFailure = scenario == .saveFailure
+        await MainActor.run {
+            vm.test_setAgentSessionSaver { saved, workspace, _ in
+                if saveRecorder.shouldRefuseSave(isSaveFailure: isSaveFailure, saved: saved) {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: AgentSessionWorkspaceDescriptor(workspace))
+                saveRecorder.recordSave(saved, text: text)
+                return url
+            }
         }
         func submitDraft() async throws {
-            api.isCodexConnected = true
+            await MainActor.run { api.isCodexConnected = true }
             let draft = session.draftText
-            let claim = try claimLocalComposerTurn(draft, session: session, viewModel: vm, presented: true)
+            let claim = try await claimLocalComposerTurn(draft, session: session, viewModel: vm, presented: true)
             let submission = await vm.executePresentedComposerSubmitAttempt(text: draft, claim: claim)
             XCTAssertEqual(submission, .submitted)
         }
@@ -1085,9 +1294,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             } else if scenario == .replacedWriter {
                 let replacement = AgentTabSession(tabID: session.tabID)
                 try replacement.testInstallPersistentSessionBinding(sessionID: XCTUnwrap(session.activeAgentSessionID))
-                vm.test_replaceSessionForDeferredHydration(tabID: session.tabID, with: replacement)
+                await vm.test_replaceSessionForDeferredHydration(tabID: session.tabID, with: replacement)
             } else if scenario == .newerDraft {
-                vm.storeDraftText(for: session.tabID, "Newer draft")
+                vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: "Newer draft", acknowledgingThrough: 0, publish: { _, _ in })
             } else if scenario == .stopped {
                 session.stopState.invalidateScheduledStarts()
             } else {
@@ -1100,7 +1309,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             }
             gate.release()
             await task.value
-            await vm.runtimeSessionStore.messageDelivery.drain(for: ObjectIdentifier(session))
+            await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
             if let successor {
                 XCTAssertTrue(session.codexController === successor)
                 XCTAssertTrue(successor.hasActiveThread)
@@ -1108,7 +1317,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 XCTAssertEqual(successor.startedTurnCount, 0)
             }
             if scenario == .replacedWriter {
-                XCTAssertTrue(vm.sessions[session.tabID]?.items.isEmpty == true)
+                XCTAssertTrue(vm.test_session(for: session.tabID)?.items.isEmpty == true)
                 await fixture.coordinator.shutdownCodexSession(session)
             } else {
                 XCTAssertNil(session.activeRunOwnership)
@@ -1121,7 +1330,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                     && session.activeRunOwnership == nil && session.agentTask == nil
             }
         }
-        let rejectedID = try XCTUnwrap(inputID)
+        let rejectedID = try XCTUnwrap(saveRecorder.inputID)
         let starts = scenario == .rejectedReplacement ? 2 : 1
         XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), Array(repeating: nil, count: starts))
         XCTAssertTrue(fixture.factory.controllers.allSatisfy { $0.startedTurnCount == 0 })
@@ -1134,14 +1343,14 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             return
         }
         if scenario == .saveFailure {
-            XCTAssertTrue(refusedSave)
-            XCTAssertNil(readySave)
+            XCTAssertTrue(saveRecorder.refusedSave)
+            XCTAssertNil(saveRecorder.readySave)
             XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
             XCTAssertEqual(session.draftText, text)
             return
         }
         guard [.rejected, .rejectedReplacement, .guidance].contains(scenario) else {
-            XCTAssertNil(readySave)
+            XCTAssertNil(saveRecorder.readySave)
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
             XCTAssertTrue(session.items.contains { $0.id == rejectedID })
             XCTAssertTrue(session.draftText.isEmpty)
@@ -1149,13 +1358,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
         XCTAssertEqual(session.draftText, text)
-        let saved = try XCTUnwrap(readySave)
+        let saved = try XCTUnwrap(saveRecorder.readySave)
         XCTAssertEqual(saved.pendingHandoffPayload, payload)
         XCTAssertFalse(try XCTUnwrap(saved.transcript).turns.contains { $0.request?.id == rejectedID })
 
         if reload {
             // Clear the in-memory carrier so only hydration can restore it. The open tab owns the draft.
-            await vm.runtimeSessionStore.persistence.flushSave(for: session.tabID)
+            await vm.test_persistence.flushSave(for: session.tabID)
             session.pendingHandoff = .init()
             session.hasLoadedPersistedState = false
             let restored = await vm.ensureSessionReady(tabID: session.tabID, reconnectActiveProviders: false)
@@ -1183,13 +1392,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testLocalCompactResumesIdlePersistedThreadWithoutStartingTurn() async throws {
-        let fixture = makeFixture([[.policyRequiredResume]])
+        let fixture = await makeFixture([[.policyRequiredResume]])
         if let ownership = fixture.session.activeRunOwnership {
             _ = fixture.session.endRunAttempt(ifCurrent: ownership, source: "cold-local-compact")
         }
         fixture.session.runState = .idle
         fixture.session.codexNeedsReconnect = false
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             let runID = fixture.session.runID
             await fixture.coordinator.shutdownCodexSession(fixture.session)
             if let runID, let clientName = AgentProviderKind.codexExec.mcpClientNameHint {
@@ -1228,12 +1437,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testColdCompactionAfterRouteRevocationInstallsPolicyBeforeDiscovery() async throws {
-        let fixture = makeFixture(restored: true, [
+        let fixture = await makeFixture(restored: true, [
             [.success(Self.oldThreadID)],
             [.policyRequiredResume],
             [.policyRequiredResume]
         ])
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             let runID = fixture.session.runID
             await fixture.coordinator.shutdownCodexSession(fixture.session)
             if let runID,
@@ -1248,8 +1457,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         // Host composition installs terminal ownership before dispatch; native execution
         // must not depend on an attached presentation to bootstrap, compact or send.
-        _ = fixture.viewModel.runService
-        fixture.viewModel.detachRunPresentation()
+        _ = await fixture.viewModel.test_initializeRunService()
+        await MainActor.run { fixture.viewModel.detachRunPresentation() }
+        fixture.viewModel.test_runtimeHost.w25_detachRunPresentation(toolsEnabled: nil)
         let failedStart = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         addTeardownBlock {
             failedStart.cancel()
@@ -1297,7 +1507,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         if let ownership = fixture.session.activeRunOwnership {
             _ = fixture.session.endRunAttempt(ifCurrent: ownership, source: "fake-compact-completed")
         }
-        _ = try installRestoredBinding(fixture)
+        _ = try await installRestoredBinding(fixture)
         fixture.session.runState = .idle
         fixture.session.beginRunAttempt(source: "send-after-cold-compact")
         let send = Task {
@@ -1327,9 +1537,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testColdResumeFailureAfterRoutedCleansOnlyItsOwnedStartup() async throws {
         for superseded in [false, true] {
             let gate = TestReleaseFence(name: "routed compact resume failure")
-            let fixture = makeFixture([[.routedThenResumeFailure(gate)]])
+            let fixture = await makeFixture([[.routedThenResumeFailure(gate)]])
             fixture.session.runState = .idle
-            addTeardownBlock { @MainActor in
+            addTeardownBlock { @AgentSessionActor in
                 let runID = fixture.session.runID
                 await fixture.coordinator.shutdownCodexSession(fixture.session)
                 if let runID, let clientName = AgentProviderKind.codexExec.mcpClientNameHint {
@@ -1394,9 +1604,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testAcquisitionFailureRetiresPreparedColdCompactController() async throws {
-        let fixture = makeFixture([[]], mcpServerEnabler: { false })
+        let fixture = await makeFixture([[]], mcpServerEnabler: { false })
         fixture.session.runState = .idle
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await fixture.coordinator.shutdownCodexSession(fixture.session)
         }
         let outcome = await fixture.coordinator.startOversightCompaction(
@@ -1415,7 +1625,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testRoutingQualificationSupersessionPreservesSameRunPolicy() async throws {
         let gate = TestReleaseFence(name: "cold compact route-owner validation")
-        let fixture = makeFixture([[.policyRequiredResume]], routeOwnerValidator: { _, _, _, _ in
+        let fixture = await makeFixture([[.policyRequiredResume]], routeOwnerValidator: { _, _, _, _ in
             await gate.enterAndWait()
             return true
         })
@@ -1425,7 +1635,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 session: fixture.session, expectedThreadID: Self.oldThreadID, isStillAdmissible: { true }
             )
         }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             compact.cancel()
             gate.release()
             _ = await compact.value
@@ -1475,27 +1685,30 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseLegacyApprovalSurfacesAndRejectsRememberedAnswers() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(false)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let session = fixture.session
         let controller = WedgeFakeCodexController(runID: UUID(), responses: [])
         session.codexController = controller
         session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false, capabilities: .disabled)
         let request = makeLegacyApprovalRequest()
         let questionID = try XCTUnwrap(request.questions.first?.id)
-        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: installRestoredBinding(fixture)))
+        let sessionID = try await installRestoredBinding(fixture)
+        let resolvedCommand = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(resolvedCommand)
+        let interactions = try XCTUnwrap(fixture.viewModel.test_interactions)
         await fixture.coordinator.test_handleCodexNativeEvent(.requestUserInput(request), session: session, sourceController: controller)
         XCTAssertEqual(session.pendingUserInputRequest?.id, request.id, "Frozen armed scope must surface approval even with the global setting OFF")
         XCTAssertEqual(session.pendingUserInputRequest?.questions.first?.options.map(\.label), ["Allow", "Deny"], "Remembered and unknown approval options must not be offered")
         // Continue probing submission even on the known-bad autoanswer path.
         if session.pendingUserInputRequest == nil { session.pendingUserInputRequest = request }
         for remembered in ["Allow for this session", "AlwaysAllow", "Allow forever", "user_note: Allow for this session"] {
-            fixture.viewModel.interactionRuntime.submitUserInputResponse(command: command, requestID: request.id, response: .init(answersByQuestionID: [questionID: [remembered]]))
+            interactions.submitUserInputResponse(command: command, requestID: request.id, response: .init(answersByQuestionID: [questionID: [remembered]]))
             XCTAssertEqual(session.pendingUserInputRequest?.id, request.id, "Rejected answers must preserve the pending review: \(remembered)")
             if session.pendingUserInputRequest == nil { session.pendingUserInputRequest = request }
         }
-        fixture.viewModel.interactionRuntime.submitUserInputResponse(command: command, requestID: UUID(), response: .init(answersByQuestionID: [questionID: ["Allow"]]))
+        interactions.submitUserInputResponse(command: command, requestID: UUID(), response: .init(answersByQuestionID: [questionID: ["Allow"]]))
         XCTAssertEqual(session.pendingUserInputRequest?.id, request.id, "A stale request ID must not consume the prompt")
-        fixture.viewModel.interactionRuntime.submitUserInputResponse(command: command, requestID: request.id, response: .init(answersByQuestionID: [questionID: ["Allow"]]))
+        interactions.submitUserInputResponse(command: command, requestID: request.id, response: .init(answersByQuestionID: [questionID: ["Allow"]]))
         try await AsyncTestWait.waitUntil("explicit one-shot legacy answer", timeout: 4) { controller.qaUserInputAnswers[questionID] == ["Allow"] }
         XCTAssertEqual(controller.qaResponseCount, 1, "Only the explicit one-shot response may reach the controller")
         XCTAssertNil(session.pendingUserInputRequest)
@@ -1505,7 +1718,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testOrdinaryLegacyApprovalRetainsAutomaticSessionAnswer() async throws {
         for optedIn in [false, true] {
             CodexComputerUseWorkflow.setEnabledForTesting(optedIn)
-            let fixture = makeFixture([])
+            let fixture = await makeFixture([])
             let session = fixture.session
             let controller = WedgeFakeCodexController(runID: UUID(), responses: [])
             session.codexController = controller
@@ -1533,7 +1746,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             (MCPIntegrationHelper.repoPromptMCPServerName, "mcp__OtherServer__apply_edits", false, true)
         ]
         for (server, tool, autoApproved, fullAccess) in cases {
-            let fixture = makeFixture([])
+            let fixture = await makeFixture([])
             fixture.session.permissionProfile = .providerOverride(.codex(fullAccess ? .fullAccess : .autoReview))
             let controller = WedgeFakeCodexController(runID: UUID(), responses: [])
             fixture.session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
@@ -1562,6 +1775,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testArmedRequestUserInputCardSubmitRequiresOneShotSelection() {
         let request = makeLegacyApprovalRequest()
         let questionID = "mcp_tool_call_approval_read_file"
@@ -1575,7 +1789,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(AgentRequestUserInputCard.canSubmit(request: request, drafts: empty, allowsRememberedDecision: true))
     }
 
-    private func makeLegacyApprovalRequest() -> AgentRequestUserInputRequest {
+    private nonisolated func makeLegacyApprovalRequest() -> AgentRequestUserInputRequest {
         .init(receipt: .fixture(.int(91)), method: "item/tool/requestUserInput", threadID: Self.oldThreadID, turnID: "legacy-turn", itemID: "legacy-approval", questions: [
             .init(id: "mcp_tool_call_approval_read_file", header: "MCP approval", question: "Allow this tool?", isOther: true, isSecret: false, options: [
                 .init(label: "Allow", description: "One call"),
@@ -1587,53 +1801,69 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         ])
     }
 
-    func testComputerUseIconProjectionIsPureAndHidesIneligibleChats() throws {
-        var discoveries = 0
-        let fixture = makeFixture([], companionReady: { discoveries += 1
+    func testComputerUseIconProjectionIsPureAndHidesIneligibleChats() async throws {
+        let discoveries = LockedBox(0)
+        let fixture = await makeFixture([], companionReady: {
+            discoveries.withLock { $0 += 1 }
             return true
         })
         let vm = fixture.viewModel
         let session = fixture.session
+        func props() async -> AgentComputerUseComposerProps {
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+            return await MainActor.run { vm.computerUseComposerProps(session: session) }
+        }
         session.runState = .idle
-        XCTAssertTrue(vm.computerUseComposerProps(session: session).isVisible)
-        XCTAssertFalse(vm.computerUseComposerProps(session: session).isOn)
+        let initialProps = await props()
+        XCTAssertTrue(initialProps.isVisible)
+        XCTAssertFalse(initialProps.isOn)
         session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
-        XCTAssertTrue(vm.computerUseComposerProps(session: session).isOn)
+        let armedProps = await props()
+        XCTAssertTrue(armedProps.isOn)
         for provider in [AgentProviderKind.claudeCode, .cursor] {
             session.selectedAgent = provider
-            XCTAssertEqual(vm.computerUseComposerProps(session: session), .hidden)
+            let otherProps = await props()
+            XCTAssertEqual(otherProps, .hidden)
         }
         session.selectedAgent = .codexExec
         session.parentSessionID = UUID()
-        XCTAssertEqual(vm.computerUseComposerProps(session: session), .hidden)
+        let childProps = await props()
+        XCTAssertEqual(childProps, .hidden)
         session.parentSessionID = nil
         session.mcpControlActivationGeneration = 1
-        XCTAssertTrue(vm.computerUseComposerProps(session: session).isVisible)
+        let mcpProps = await props()
+        XCTAssertTrue(mcpProps.isVisible)
         session.mcpControlActivationGeneration = 0
         session.createdByOverseerSessionID = UUID()
-        XCTAssertTrue(vm.computerUseComposerProps(session: session).isVisible)
+        let overseerProps = await props()
+        XCTAssertTrue(overseerProps.isVisible)
         session.createdByOverseerSessionID = nil
-        _ = try XCTUnwrap(vm.test_ensureSessionBoundToTab(session))
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: session.tabID)
-        vm.monitorPillPropsByEndpoint[endpoint] = .init(
-            sessionID: session.activeAgentSessionID, endpoint: endpoint, outbound: [],
-            inbound: [.init(
-                linkID: UUID(),
-                generation: 1,
-                observerSessionID: UUID(),
-                observerEndpoint: endpoint,
-                displayName: "Observer",
-                providerDisplayName: nil
-            )], recentNotices: [], canAddReason: nil
-        )
-        XCTAssertTrue(vm.computerUseComposerProps(session: session).isVisible)
-        XCTAssertEqual(discoveries, 0, "Painting must never discover or provision the companion")
+        let boundSessionID = await vm.test_ensureSessionBoundToTab(session)
+        _ = try XCTUnwrap(boundSessionID)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(vm, tabID: session.tabID)
+        let activeSessionID = session.activeAgentSessionID
+        await MainActor.run {
+            vm.monitorPillPropsByEndpoint[endpoint] = .init(
+                sessionID: activeSessionID, endpoint: endpoint, outbound: [],
+                inbound: [.init(
+                    linkID: UUID(),
+                    generation: 1,
+                    observerSessionID: UUID(),
+                    observerEndpoint: endpoint,
+                    displayName: "Observer",
+                    providerDisplayName: nil
+                )], recentNotices: [], canAddReason: nil
+            )
+        }
+        let linkedProps = await props()
+        XCTAssertTrue(linkedProps.isVisible)
+        XCTAssertEqual(discoveries.value, 0, "Painting must never discover or provision the companion")
     }
 
     func testComputerUseMCPTopLevelCanArmButChildAndDeliveredCommandsCannot() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let vm = fixture.viewModel
         let session = fixture.session
         session.runState = .idle
@@ -1641,14 +1871,14 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session.createdByOverseerSessionID = UUID()
         session.mcpControlActivationGeneration = 1
         for local in [false, true] {
-            let result = vm.submitUserTurn(text: "/computer-use inspect the screen", tabID: session.tabID, isLocalComposerInput: local)
+            let result = await vm.submitUserTurn(text: "/computer-use inspect the screen", tabID: session.tabID, isLocalComposerInput: local)
             guard case .blocked = result else { return XCTFail("Only an admitted composer claim may arm") }
             XCTAssertFalse(session.isCodexComputerUseArmed)
         }
         await vm.toggleComputerUse(tabID: session.tabID, expectedSessionIdentity: ObjectIdentifier(session))
         XCTAssertTrue(session.isCodexComputerUseArmed)
         let activation = session.pendingCodexComputerUseActivation?.id
-        let delivered = vm.submitUserTurn(text: "/computer-use inspect the screen", tabID: session.tabID, isLocalComposerInput: false)
+        let delivered = await vm.submitUserTurn(text: "/computer-use inspect the screen", tabID: session.tabID, isLocalComposerInput: false)
         guard case .blocked = delivered else { return XCTFail("Delivered /computer-use cannot acquire local consent") }
         XCTAssertEqual(session.pendingCodexComputerUseActivation?.id, activation)
         let admitted = await fixture.coordinator.test_computerUseForNextTurn(session: session)
@@ -1671,7 +1901,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let preflight = CodexComputerUseWorkflow.RuntimeAdmissionPreflight(load: { nil })
         XCTAssertEqual(preflight.cachedMessage, CodexComputerUseWorkflow.checkingRuntimeMessage)
-        let fixture = try makeSubmissionFixture(runtimeUnavailableMessage: { preflight.cachedMessage }, runtimePreflight: { await preflight.check() })
+        let cachedPreflightMessage = LockedBox(preflight.cachedMessage)
+        let fixture = try await makeSubmissionFixture(
+            runtimeUnavailableMessage: { cachedPreflightMessage.value },
+            runtimePreflight: {
+                let result = await preflight.check()
+                cachedPreflightMessage.value = result
+                return result
+            }
+        )
         let vm = fixture.viewModel
         let source = fixture.session
         // The endpoint-only fixture does not install foreground creation composition. Supply the
@@ -1681,18 +1919,22 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         await fixture.workspaceManager.awaitInitialized()
-        var workspace = try XCTUnwrap(fixture.workspaceManager.activeWorkspace)
-        workspace.ephemeralFlag = false
-        workspace.customStoragePath = root
-        fixture.workspaceManager.workspaces = [workspace]
-        fixture.workspaceManager.activeWorkspace = workspace
-        let prompt = fixture.workspaceManager.promptViewModel
-        prompt.loadComposeTabsFromWorkspace(workspace)
-        vm.promptManager = prompt
-        let api = try XCTUnwrap(prompt.apiSettingsViewModel)
-        api.isCodexConnected = true // Availability belongs to this fixture's fake controller.
+        let api: APISettingsViewModel = try await MainActor.run {
+            var workspace = try XCTUnwrap(fixture.workspaceManager.activeWorkspace)
+            workspace.ephemeralFlag = false
+            workspace.customStoragePath = root
+            fixture.workspaceManager.workspaces = [workspace]
+            fixture.workspaceManager.activeWorkspace = workspace
+            let prompt = fixture.workspaceManager.promptViewModel
+            prompt.loadComposeTabsFromWorkspace(workspace)
+            vm.promptManager = prompt
+            let api = try XCTUnwrap(prompt.apiSettingsViewModel)
+            api.isCodexConnected = true // Availability belongs to this fixture's fake controller.
+            return api
+        }
+        await vm.test_syncWorkspaceInputsToRuntime()
         let text = "/computer-use inspect the screen"
-        let claim = try claimLocalComposerTurn(text, session: source, viewModel: vm)
+        let claim = try await claimLocalComposerTurn(text, session: source, viewModel: vm)
         XCTAssertEqual(claim.attempt.target.route, .createAgentSessionFromSourceTab)
 
         let result = await vm.executeComposerSubmitAttempt(
@@ -1704,14 +1946,16 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 let created = await vm.createAndActivateSessionTab()
                 // Initial settings discovery can complete across creation's awaits. Publish the
                 // fake controller's availability at the returned creation boundary as well.
-                api.isCodexConnected = true
-                XCTAssertTrue(vm.agentAvailabilityContext.codexAvailable)
-                if let created { vm.test_setCurrentTabIDOverride(created) }
+                await MainActor.run {
+                    api.isCodexConnected = true
+                    XCTAssertTrue(vm.agentAvailabilityContext.codexAvailable)
+                    if let created { vm.test_setCurrentTabIDOverride(created) }
+                }
                 return created
             }
         )
         XCTAssertEqual(result, .submitted)
-        let destination = try XCTUnwrap(vm.sessions.values.first { $0 !== source })
+        let destination = try XCTUnwrap(vm.test_sessions.values.first { $0 !== source })
         XCTAssertNotNil(destination.persistentSessionBindingIdentity)
         XCTAssertTrue(destination.isCodexComputerUseArmed)
         XCTAssertFalse(source.isCodexComputerUseArmed)
@@ -1723,11 +1967,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(destination.pendingApproval?.id, approval.id)
         // This is the card's capture expression, without test-only restoration or binding repair:
         // first-save admission must complete before the first provider prompt is answerable.
-        let responseCommand = try XCTUnwrap(vm.activeSession?.activeAgentSessionID.flatMap { try? vm.runtimeCommand(sessionID: $0) })
+        let activeSession = await MainActor.run { vm.activeSession }
+        let activeSessionID = try XCTUnwrap(activeSession?.activeAgentSessionID)
+        let resolvedCommand = try await vm.runtimeCommand(sessionID: activeSessionID)
+        let responseCommand = try XCTUnwrap(resolvedCommand)
         XCTAssertTrue(responseCommand.writer.session === destination)
-        XCTAssertTrue(vm.interactionRuntime.submitApprovalDecision(command: responseCommand, requestID: approval.id, decision: .accept))
-        XCTAssertFalse(vm.interactionRuntime.submitApprovalDecision(command: responseCommand, requestID: approval.id, decision: .accept))
-        await vm.interactionRuntime.drainPendingEffects(for: destination)
+        let interactions = try XCTUnwrap(vm.test_interactions)
+        XCTAssertTrue(interactions.submitApprovalDecision(command: responseCommand, requestID: approval.id, decision: .accept))
+        XCTAssertFalse(interactions.submitApprovalDecision(command: responseCommand, requestID: approval.id, decision: .accept))
+        await interactions.drainPendingEffects(for: destination)
         XCTAssertEqual(controller.qaResponseCount, 1)
         XCTAssertNil(destination.pendingApproval)
     }
@@ -1735,12 +1983,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testLocalComputerUseComposerExistingSessionArmsAndStartsProvider() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = try makeSubmissionFixture()
+        let fixture = try await makeSubmissionFixture()
         let vm = fixture.viewModel
         let session = fixture.session
-        _ = try installRestoredBinding(fixture)
+        _ = try await installRestoredBinding(fixture)
         let text = "/computer-use inspect the screen"
-        let claim = try claimLocalComposerTurn(text, session: session, viewModel: vm)
+        let claim = try await claimLocalComposerTurn(text, session: session, viewModel: vm)
         XCTAssertNotEqual(claim.attempt.target.route, .createAgentSessionFromSourceTab)
         let result = await vm.executeComposerSubmitAttempt(
             text: text,
@@ -1759,22 +2007,27 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let gate = AgentSessionLinkStopSignal<Void>()
-        var preflights = 0
-        let fixture = try makeSubmissionFixture(runtimePreflight: {
-            preflights += 1
-            if preflights == 2 { await gate.value() }
+        let preflights = LockedBox(0)
+        let fixture = try await makeSubmissionFixture(runtimePreflight: {
+            let count = preflights.withLock {
+                $0 += 1
+                return $0
+            }
+            if count == 2 { await gate.value() }
             return nil
         })
         let vm = fixture.viewModel
         let session = fixture.session
-        _ = try installRestoredBinding(fixture)
+        _ = try await installRestoredBinding(fixture)
         let text = "/computer-use inspect the screen"
-        let claim = try claimLocalComposerTurn(text, session: session, viewModel: vm)
+        let claim = try await claimLocalComposerTurn(text, session: session, viewModel: vm)
         let submission = Task { await vm.executeComposerSubmitAttempt(text: text, claim: claim) }
         defer { gate.finish(())
             submission.cancel()
         }
-        try await AsyncTestWait.waitUntil("suspend the final Computer Use preflight", timeout: 3) { preflights == 2 }
+        try await AsyncTestWait.waitUntil("suspend the final Computer Use preflight", timeout: 3) {
+            preflights.value == 2
+        }
         await vm.cancelAgentRun(tabID: session.tabID)
         XCTAssertTrue(claim.cancellation.isWithdrawn)
         gate.finish(())
@@ -1786,19 +2039,25 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testLocallyArmedChatRunsRemoteSessionLinkSendWithComputerUse() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = try makeSubmissionFixture()
+        let fixture = try await makeSubmissionFixture()
         let vm = fixture.viewModel
         let session = fixture.session
-        let sessionID = try installRestoredBinding(fixture)
-        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
-            tabID: session.tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
-        ))
-        vm.test_setAgentSessionSaver { _, _, _ in
-            FileManager.default.temporaryDirectory.appendingPathComponent("linked-send-test.json")
+        let sessionID = try await installRestoredBinding(fixture)
+        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        let candidateValue = await MainActor.run {
+            vm.agentSessionLinkCandidate(
+                tabID: session.tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
+            )
+        }
+        let candidate = try XCTUnwrap(candidateValue)
+        await MainActor.run {
+            vm.test_setAgentSessionSaver { _, _, _ in
+                FileManager.default.temporaryDirectory.appendingPathComponent("linked-send-test.json")
+            }
         }
         await vm.toggleComputerUse(tabID: session.tabID, expectedSessionIdentity: ObjectIdentifier(session))
         let request = computerUseRemoteRequest("inspect the screen")
-        let outcome = await vm.linkExecutionRuntime.agentSessionLinkPerformSend(
+        let outcome = await vm.test_linkExecution.agentSessionLinkPerformSend(
             to: candidate, request: request,
             liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
             commitAuthorization: { .committed }
@@ -1820,17 +2079,22 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         for (armed, external) in [(true, false), (false, false), (true, true), (false, true)] {
-            let fixture = try makeSubmissionFixture()
+            let fixture = try await makeSubmissionFixture()
             let vm = fixture.viewModel
             let session = fixture.session
-            let sessionID = try installRestoredBinding(fixture)
-            let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
-                tabID: session.tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
-            ))
+            let sessionID = try await installRestoredBinding(fixture)
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+            let candidateValue = await MainActor.run {
+                vm.agentSessionLinkCandidate(
+                    tabID: session.tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
+                )
+            }
+            let candidate = try XCTUnwrap(candidateValue)
             if armed {
                 await vm.toggleComputerUse(tabID: session.tabID, expectedSessionIdentity: ObjectIdentifier(session))
             }
-            XCTAssertEqual(vm.submitUserTurn(text: "inspect the screen", tabID: session.tabID), .submitted)
+            let submitted = await vm.submitUserTurn(text: "inspect the screen", tabID: session.tabID)
+            XCTAssertEqual(submitted, .submitted)
             try await AsyncTestWait.waitUntil("initial turn reaches fake provider", timeout: 4) {
                 fixture.factory.controllers.first?.startedTurnCount == 1
             }
@@ -1851,19 +2115,21 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             }
             let sink = AgentSessionLinkManagedSteerSink()
             if external {
-                XCTAssertTrue(vm.submitNoncomposerSteer(
+                let steered = await vm.submitNoncomposerSteer(
                     tabID: session.tabID,
                     session: session,
                     displayText: request.message,
                     turn: .init(endpoint: candidate.domainEndpoint, providerText: envelope, externalInputMetadata: metadata, sink: sink),
                     route: .codex
-                ))
+                )
+                XCTAssertTrue(steered)
             } else {
-                XCTAssertTrue(vm.submitAgentSessionLinkManagedSteer(
+                let steered = await vm.submitAgentSessionLinkManagedSteer(
                     tabID: session.tabID, session: session, displayText: request.message,
                     turn: .init(candidate: candidate, providerText: envelope, attribution: request.attribution, sink: sink),
                     route: .codex
-                ))
+                )
+                XCTAssertTrue(steered)
             }
             let outcome = await sink.awaitOutcome(timeoutSeconds: 4)
             XCTAssertEqual(outcome, .delivered(.steered))
@@ -1884,17 +2150,30 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     /// A paid steer waiting its turn behind another Codex message goes no further once its link is removed.
     func testRemovingLinkWhileACodexSteerWaitsItsTurnSendsNothing() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(5, commit: false)
-        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+        let previousLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previous = settings.automaticLinkTurnLimit()
+            _ = settings.setAutomaticLinkTurnLimit(5, commit: false)
+            return previous
+        }
+        _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+                _ = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+            }
+        }
 
         for removesLink in [false, true] {
-            let observer = makeFixture(restored: true, [], windowID: 2)
-            let fixture = try makeSubmissionFixture()
+            let observer = await makeFixture(restored: true, [], windowID: 2)
+            let fixture = try await makeSubmissionFixture()
             let session = fixture.session
-            _ = try installRestoredBinding(fixture)
-            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "start working", tabID: session.tabID), .submitted)
+            _ = try await installRestoredBinding(fixture)
+            let submitted = await fixture.viewModel.submitUserTurn(text: "start working", tabID: session.tabID)
+            XCTAssertEqual(submitted, .submitted)
             try await AsyncTestWait.waitUntil("initial turn reaches fake provider", timeout: 4) {
                 fixture.factory.controllers.first?.startedTurnCount == 1
             }
@@ -1911,7 +2190,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             defer { session.codexDispatchSerialGate.finish(turn) }
             let ownsTurn = await session.codexDispatchSerialGate.awaitTurn(turn)
             XCTAssertTrue(ownsTurn)
-            let steer = Task { @MainActor in
+            let steer = Task {
                 await linked.bridge.steer(target: linked.target, message: "change course", idempotencyKey: "waiting")
             }
             try await AsyncTestWait.waitUntil("steer waits for its turn", timeout: 4) {
@@ -1953,10 +2232,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testDeliveredComputerUseCannotArmOrStartControllerInUnarmedChat() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = try makeSubmissionFixture()
+        let fixture = try await makeSubmissionFixture()
         let vm = fixture.viewModel
         let session = fixture.session
-        let sessionID = try installRestoredBinding(fixture)
+        let sessionID = try await installRestoredBinding(fixture)
         _ = try await vm.mcpActivateControlContext(
             forTabID: session.tabID, sessionID: sessionID, originatingConnectionID: nil
         )
@@ -1978,11 +2257,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     /// These control and delivery tests start with an existing restored app session, even when
     /// its provider conversation is new. Fresh composer creation is exercised separately.
-    private func installRestoredBinding(_ fixture: Fixture) throws -> UUID {
+    private func installRestoredBinding(_ fixture: Fixture) async throws -> UUID {
         let sessionID = UUID()
-        _ = try XCTUnwrap(fixture.viewModel.test_installPersistentSessionBinding(
+        let binding = await fixture.viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: fixture.session, updateWorkspaceMetadata: true
-        ))
+        )
+        _ = try XCTUnwrap(binding)
         XCTAssertFalse(fixture.session.permitsBoundOperationAndSave)
         XCTAssertNotNil(fixture.session.operationAdmissionFailureMessage)
         fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
@@ -1999,84 +2279,93 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let tabID = UUID()
         let sessionID = UUID()
-        let vm = AgentModeViewModel(
-            testWindowID: 1, testWorkspacePath: root.path, shouldManageCodexTooling: false,
-            codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
-            mcpServerEnabler: { true }, testCodexManagedAuthRecovery: authRecovery
-        )
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: tabID, name: "Canonical Codex switch")
-        let workspace = WorkspaceModel(
-            name: "Canonical Codex switch", repoPaths: [], customStoragePath: root,
-            composeTabs: [.init(id: tabID, name: "Source", activeAgentSessionID: sessionID)], activeComposeTabID: tabID
-        )
-        manager.workspaces = [workspace]
-        manager.activeWorkspace = workspace
-        let prompt = manager.promptViewModel
-        prompt.loadComposeTabsFromWorkspace(workspace)
-        vm.promptManager = prompt
-        let api = try XCTUnwrap(prompt.apiSettingsViewModel)
-        let lease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: api))
+        let (vm, manager, workspace, fileContextStore, lease, activations) = try await MainActor.run {
+            let vm = AgentModeViewModel(
+                testWindowID: 1, testWorkspacePath: root.path, shouldManageCodexTooling: false,
+                codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
+                mcpServerEnabler: { true }, testCodexManagedAuthRecovery: authRecovery
+            )
+            let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: tabID, name: "Canonical Codex switch")
+            let workspace = WorkspaceModel(
+                name: "Canonical Codex switch", repoPaths: [], customStoragePath: root,
+                composeTabs: [.init(id: tabID, name: "Source", activeAgentSessionID: sessionID)], activeComposeTabID: tabID
+            )
+            manager.workspaces = [workspace]
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.loadComposeTabsFromWorkspace(workspace)
+            vm.promptManager = prompt
+            let api = try XCTUnwrap(prompt.apiSettingsViewModel)
+            let lease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: api))
+            let activations = AgentWorkspaceSessionIndexStore()
+            activations.receiveWorkspaceSwitchNotification(workspace)
+            return (vm, manager, workspace, prompt.workspaceFileContextStore, lease, activations)
+        }
+        await vm.test_ensureRuntimeBootstrapped()
         let domain = MCPDomainRuntime(configuration: .init(
             mode: .app, profileIdentifier: "canonical-codex-switch-\(UUID())", storageDirectory: root,
             workspaceStorageDirectory: root.appendingPathComponent("workspaces"),
             eventDirectory: root.appendingPathComponent("events"), temporaryDirectory: root.appendingPathComponent("tmp"),
             externalReloadInterval: nil
         ))
-        addTeardownBlock { @MainActor in
-            for session in vm.sessions.values {
-                await vm.test_codexCoordinator.shutdownCodexSession(session)
+        addTeardownBlock { @AgentSessionActor in
+            for session in vm.test_sessions.values {
+                await vm.test_runtimeHost.codexCoordinator.shutdownCodexSession(session)
             }
-            await vm.runtimeHost.workspaceActivation?.release()
-            lease.release()
+            await vm.test_runtimeHost.workspaceActivation?.release()
+            await MainActor.run { lease.release() }
             _ = await domain.shutdown()
             try? FileManager.default.removeItem(at: root)
         }
         try await domain.start()
-        let authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: vm.runtimeHost.routeID)
+        let authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: vm.test_runtimeHost.routeID)
         _ = try await authority.create(workspace, fileURL: root.appendingPathComponent("workspace.json"))
-        let activations = AgentWorkspaceSessionIndexStore()
-        activations.receiveWorkspaceSwitchNotification(workspace)
-        vm.runtimeSessionStore.attachments.configuration = nil
-        try await vm.runtimeHost.installWorkspaceActivation(
+        vm.test_attachments.configuration = nil
+        try await vm.test_runtimeHost.installWorkspaceActivation(
             .init(
-                windowID: vm.runtimeHost.routeID,
+                windowID: vm.test_runtimeHost.routeID,
                 authority: authority,
                 activations: activations,
-                resources: .init(files: prompt.workspaceFileContextStore, contexts: domain.contextStore),
+                resources: .init(files: fileContextStore, contexts: domain.contextStore),
                 settings: lease
             ),
             attachmentWorkspaceDirectory: root, suppressesAttachmentPersistence: true
         )
-        try await vm.runtimeHost.workspaceActivation?.retainHostFileResources(rootIDs: [])
-        let session = vm.session(for: tabID)
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+        try await vm.test_runtimeHost.workspaceActivation?.retainHostFileResources(rootIDs: [])
+        let session = await vm.session(for: tabID)
+        let binding = await vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(binding)
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        vm.test_setAgentSessionSaver { _, _, _ in root.appendingPathComponent("switch-retry.json") }
+        await MainActor.run {
+            vm.test_setAgentSessionSaver { _, _, _ in root.appendingPathComponent("switch-retry.json") }
+        }
         return .init(viewModel: vm, workspaceManager: manager, session: session, factory: factory)
     }
 
     private func makeSubmissionFixture(
-        runtimeUnavailableMessage: @escaping () -> String? = { nil },
-        runtimePreflight: (() async -> String?)? = nil
-    ) throws -> Fixture {
-        let fixture = makeFixture([[.success("submission-thread")]], runtimeUnavailableMessage: runtimeUnavailableMessage, runtimePreflight: runtimePreflight, freshSession: true, shouldManageCodexTooling: false)
+        runtimeUnavailableMessage: @escaping @Sendable () -> String? = { nil },
+        runtimePreflight: (@Sendable () async -> String?)? = nil
+    ) async throws -> Fixture {
+        let fixture = await makeFixture([[.success("submission-thread")]], runtimeUnavailableMessage: runtimeUnavailableMessage, runtimePreflight: runtimePreflight, freshSession: true, shouldManageCodexTooling: false)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let suiteName = "CodexResumeWedge.composer.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        let store = GlobalSettingsStore(
-            defaults: defaults,
-            fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("globalSettings.json"))
-        )
-        fixture.viewModel.modelRouterSettingsStore = store
-        addTeardownBlock { @MainActor in
-            for session in Array(fixture.viewModel.sessions.values) {
+        try await MainActor.run {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            let store = GlobalSettingsStore(
+                defaults: defaults,
+                fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("globalSettings.json"))
+            )
+            fixture.viewModel.modelRouterSettingsStore = store
+        }
+        addTeardownBlock { @AgentSessionActor in
+            for session in Array(fixture.viewModel.test_sessions.values) {
                 if let context = session.mcpControlContext {
                     await fixture.viewModel.mcpDeactivateControlContext(sessionID: context.sessionID, cleanupSessionStore: true)
                 }
                 await fixture.coordinator.shutdownCodexSession(session)
             }
-            defaults.removePersistentDomain(forName: suiteName)
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: root)
         }
         return fixture
@@ -2087,13 +2376,16 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session: AgentTabSession,
         viewModel: AgentModeViewModel,
         presented: Bool = false
-    ) throws -> AgentModeViewModel.AgentComposerSubmitClaim {
-        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+    ) async throws -> AgentModeViewModel.AgentComposerSubmitClaim {
+        viewModel.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        let targetValue = await viewModel.makeComposerSubmitTargetAsync(tabID: session.tabID, session: session)
+        let target = try XCTUnwrap(targetValue)
         let attempt = AgentComposerSubmitAttempt(
             id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: text
         )
-        let result = presented ? viewModel.claimComposerSubmitForImmediatePresentation(attempt)
-            : viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: true)
+        let result = presented
+            ? await viewModel.claimComposerSubmitForImmediatePresentation(attempt)
+            : await viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: true)
         guard case let .claimed(claim) = result else {
             throw NSError(domain: "CodexResumeWedge.composerClaim", code: 1)
         }
@@ -2124,10 +2416,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             CodexComputerUseWorkflow.setEnabledForTesting(nil)
             CodexGoalSupport.setEnabledForTesting(nil)
         }
-        let fixture = try makeSubmissionFixture()
+        let fixture = try await makeSubmissionFixture()
         let vm = fixture.viewModel
         let session = fixture.session
-        let sessionID = try installRestoredBinding(fixture)
+        let sessionID = try await installRestoredBinding(fixture)
         if locallyArmed {
             await vm.toggleComputerUse(tabID: session.tabID, expectedSessionIdentity: ObjectIdentifier(session))
             XCTAssertTrue(session.isCodexComputerUseArmed)
@@ -2160,46 +2452,62 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testComputerUseIconOptInCancelArmAndDisarm() async {
         CodexComputerUseWorkflow.setEnabledForTesting(nil)
-        let settings = GlobalSettingsStore.shared
-        let wasEnabled = settings.codexComputerUseEnabled()
-        settings.setCodexComputerUseEnabled(false, commit: false)
-        defer { settings.setCodexComputerUseEnabled(wasEnabled, commit: false) }
-        var discoveries = 0
-        let fixture = makeFixture([], companionReady: { discoveries += 1
+        let wasEnabled = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previous = settings.codexComputerUseEnabled()
+            settings.setCodexComputerUseEnabled(false, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                GlobalSettingsStore.shared.setCodexComputerUseEnabled(wasEnabled, commit: false)
+            }
+        }
+        let discoveries = LockedBox(0)
+        let fixture = await makeFixture([], companionReady: {
+            discoveries.withLock { $0 += 1 }
             return true
         })
         let session = fixture.session
         let vm = fixture.viewModel
-        XCTAssertEqual(vm.currentTabID, session.tabID)
+        let currentTabID = await MainActor.run { vm.currentTabID }
+        XCTAssertEqual(currentTabID, session.tabID)
         session.runState = .idle
         let cancelled = await vm.armComputerUseForLocalUser(session: session, confirmOptIn: { false })
         XCTAssertEqual(cancelled, "")
-        XCTAssertFalse(settings.codexComputerUseEnabled())
+        let enabledAfterCancel = await MainActor.run { GlobalSettingsStore.shared.codexComputerUseEnabled() }
+        XCTAssertFalse(enabledAfterCancel)
         XCTAssertNil(session.pendingCodexComputerUseActivation)
-        XCTAssertEqual(discoveries, 0)
+        XCTAssertEqual(discoveries.value, 0)
         let accepted = await vm.armComputerUseForLocalUser(session: session, confirmOptIn: { true })
         XCTAssertNil(accepted)
-        XCTAssertTrue(settings.codexComputerUseEnabled())
-        XCTAssertTrue(vm.computerUseComposerProps(session: session).isOn)
-        XCTAssertGreaterThan(discoveries, 0)
+        let enabledAfterAccept = await MainActor.run { GlobalSettingsStore.shared.codexComputerUseEnabled() }
+        XCTAssertTrue(enabledAfterAccept)
+        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        let armedOn = await MainActor.run { vm.computerUseComposerProps(session: session).isOn }
+        XCTAssertTrue(armedOn)
+        XCTAssertGreaterThan(discoveries.value, 0)
         await vm.toggleComputerUse(tabID: session.tabID, expectedSessionIdentity: ObjectIdentifier(session))
         XCTAssertNil(session.pendingCodexComputerUseActivation)
-        XCTAssertFalse(vm.computerUseComposerProps(session: session).isOn)
-        XCTAssertTrue(settings.codexComputerUseEnabled(), "Per-chat off must not change the global preference")
+        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        let disarmedOn = await MainActor.run { vm.computerUseComposerProps(session: session).isOn }
+        XCTAssertFalse(disarmedOn)
+        let enabledAfterDisarm = await MainActor.run { GlobalSettingsStore.shared.codexComputerUseEnabled() }
+        XCTAssertTrue(enabledAfterDisarm, "Per-chat off must not change the global preference")
     }
 
     func testComputerUsePersistsAcrossCompletedLocalUserTurns() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture(restored: true, [])
-        let responseSessionID = try installRestoredBinding(fixture)
+        let fixture = await makeFixture(restored: true, [])
+        let responseSessionID = try await installRestoredBinding(fixture)
         // This coordinator-level fixture starts its synthetic attempt before binding. Reopen it
         // against the restored binding now required by the real interaction command boundary.
         let restoredOwnership = fixture.session.beginRunAttempt(source: "computer-use.restored-response-fixture")
         XCTAssertTrue(fixture.session.isCurrentRunAttemptForCurrentBinding(restoredOwnership, expectedRunID: fixture.session.runID))
         var flags: [Bool] = []
         var controllers: [WedgeFakeCodexController] = []
-        let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
+        let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
             flags.append(enabled)
             let controller = WedgeFakeCodexController(runID: runID, responses: [.success("computer-use-thread")])
             controllers.append(controller)
@@ -2261,10 +2569,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         await coordinator.test_handleCodexNativeEvent(.approvalRequest(permission), session: session, sourceController: controller)
         XCTAssertEqual(session.pendingApproval?.id, permission.id)
         XCTAssertEqual(controller.qaResponseCount, 0)
-        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: responseSessionID))
-        fixture.viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: permission.id, decision: .acceptForSession)
+        let resolvedCommand = try await fixture.viewModel.runtimeCommand(sessionID: responseSessionID)
+        let command = try XCTUnwrap(resolvedCommand)
+        let interactions = try XCTUnwrap(fixture.viewModel.test_interactions)
+        interactions.submitApprovalDecision(command: command, requestID: permission.id, decision: .acceptForSession)
         XCTAssertEqual(session.pendingApproval?.id, permission.id, "Remembered permission must remain rejected")
-        fixture.viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: permission.id, decision: .accept)
+        interactions.submitApprovalDecision(command: command, requestID: permission.id, decision: .accept)
         try await AsyncTestWait.waitUntil("one explicit permission response", timeout: 4) { controller.qaResponseCount == 1 }
         XCTAssertNil(session.pendingApproval)
         let followUp = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "continue locally", attachments: [], fallbackContext: context(true))
@@ -2313,9 +2623,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         for trigger in ["command", "setting"] {
             CodexComputerUseWorkflow.setEnabledForTesting(true)
-            let fixture = makeFixture([])
+            let fixture = await makeFixture([])
             let session = fixture.session
-            let otherChat = fixture.viewModel.session(for: UUID())
+            let otherChat = await fixture.viewModel.session(for: UUID())
             otherChat.selectedAgent = .codexExec
             otherChat.runState = .idle
             otherChat.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
@@ -2327,10 +2637,11 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
             await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "armed-turn"), session: session, sourceController: controller)
             if trigger == "command" {
-                let rejected = fixture.viewModel.submitUserTurn(text: "/computer-use off", tabID: session.tabID, isLocalComposerInput: false)
+                let rejected = await fixture.viewModel.submitUserTurn(text: "/computer-use off", tabID: session.tabID, isLocalComposerInput: false)
                 guard case .blocked = rejected else { return XCTFail("Non-local input cannot toggle Computer Use") }
                 XCTAssertTrue(session.isCodexComputerUseArmed)
-                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "/computer-use off", tabID: session.tabID), .submitted)
+                let submitted = await fixture.viewModel.submitUserTurn(text: "/computer-use off", tabID: session.tabID)
+                XCTAssertEqual(submitted, .submitted)
             } else {
                 CodexComputerUseWorkflow.setEnabledForTesting(false)
                 CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
@@ -2362,7 +2673,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testComputerUseProviderSwitchRevokesApprovalBeforeAsyncRetirement() async {
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let session = fixture.session
         let controller = WedgeFakeCodexController(runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session), responses: [])
         session.codexController = controller
@@ -2382,10 +2693,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseArmedSurvivesReconnectRetirementStillInFlight() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([], shouldManageCodexTooling: false)
-        _ = try installRestoredBinding(fixture)
+        let fixture = await makeFixture([], shouldManageCodexTooling: false)
+        _ = try await installRestoredBinding(fixture)
         let session = fixture.session
-        let otherChat = fixture.viewModel.session(for: UUID())
+        let otherChat = await fixture.viewModel.session(for: UUID())
         otherChat.selectedAgent = .codexExec
         otherChat.runState = .idle
         otherChat.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
@@ -2405,7 +2716,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let activationID = try XCTUnwrap(session.pendingCodexComputerUseActivation?.id)
         var flags: [Bool] = []
         var replacement: WedgeFakeCodexController?
-        let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
+        let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
             flags.append(enabled)
             let controller = WedgeFakeCodexController(runID: runID, responses: [.success("armed-cu-thread")])
             replacement = controller
@@ -2441,12 +2752,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseArmedSurvivesManagedAuthRecoveryRetirement() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             [[.success(Self.oldThreadID)]],
             shouldManageCodexTooling: false,
             authRecovery: MonitorStubCodexAuthRecovery()
         )
-        _ = try installRestoredBinding(fixture)
+        _ = try await installRestoredBinding(fixture)
         let session = fixture.session
         let gate = TestReleaseFence(name: "managed-auth Computer Use retirement")
         let controller = WedgeFakeCodexController(
@@ -2498,14 +2809,14 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testManagedAuthRecoveryInsideEventTaskKeepsComputerUseArmed() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             [[.success(Self.oldThreadID)]],
             shouldManageCodexTooling: false,
             authRecovery: MonitorStubCodexAuthRecovery()
         )
-        _ = try installRestoredBinding(fixture)
+        _ = try await installRestoredBinding(fixture)
         let session = fixture.session
-        _ = try displayOperatorHere(session, fixture.viewModel, in: self)
+        _ = try await displayCodexOperatorHere(session, fixture.viewModel)
         let gate = TestReleaseFence(name: "managed-auth event-task Computer Use retirement")
         let controller = WedgeFakeCodexController(
             runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session),
@@ -2559,8 +2870,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseStructuralIneligibilityArrivingDuringTransientWaitStillDisarms() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([], shouldManageCodexTooling: false)
-        _ = try installRestoredBinding(fixture)
+        let fixture = await makeFixture([], shouldManageCodexTooling: false)
+        _ = try await installRestoredBinding(fixture)
         let session = fixture.session
         let gate = TestReleaseFence(name: "armed Computer Use controller retirement")
         let controller = WedgeFakeCodexController(
@@ -2576,7 +2887,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false, capabilities: .disabled)
         session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
         var flags: [Bool] = []
-        let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
+        let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
             flags.append(enabled)
             return WedgeFakeCodexController(runID: runID, responses: [.success("armed-cu-thread")])
         }
@@ -2604,7 +2915,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseStructuralIneligibilityStillDisarms() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([], shouldManageCodexTooling: false)
+        let fixture = await makeFixture([], shouldManageCodexTooling: false)
         let session = fixture.session
         session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
         session.parentSessionID = UUID()
@@ -2614,23 +2925,23 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertFalse(session.isCodexComputerUseArmed)
     }
 
-    func testContextWindowRestoreKeepsOverrideSeparateFromReportAndReset() throws {
-        let source = makeFixture([])
+    func testContextWindowRestoreKeepsOverrideSeparateFromReportAndReset() async throws {
+        let source = await makeFixture([])
         source.session.codexContextWindowSelection = .tokens1M
         source.session.codexContextUsage = .init(modelContextWindow: 400_000, lastTotalTokens: 25000)
         var saved = AgentSession(id: UUID(), name: "Hydration")
         source.coordinator.applyCodexPersistence(from: source.session, to: &saved)
-        let restored = makeFixture([], freshSession: true)
+        let restored = await makeFixture([], freshSession: true)
         let decoded = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(saved))
         restored.coordinator.restoreCodexMetadata(from: decoded, session: restored.session)
         XCTAssertEqual(restored.session.codexConversationID, Self.oldThreadID)
         XCTAssertEqual(restored.session.codexContextWindowSelection, .tokens1M)
         XCTAssertEqual(restored.session.codexContextUsage?.modelContextWindow, 400_000)
 
-        try restored.viewModel.setCodexContextWindow(.tokens800K, for: XCTUnwrap(AgentCodexWindowProps(restored.session)))
+        try await setCodexContextWindow(.tokens800K, for: XCTUnwrap(codexWindowProps(restored.session)), on: restored.viewModel, tabID: restored.session.tabID)
         XCTAssertNil(restored.session.codexWindowResumeThreadID, "An ID alone does not establish resumable history")
         restored.session.appendItem(.assistant("Prior answer", sequenceIndex: restored.session.nextSequenceIndex))
-        try restored.viewModel.setCodexContextWindow(nil, for: XCTUnwrap(AgentCodexWindowProps(restored.session)))
+        try await setCodexContextWindow(nil, for: XCTUnwrap(codexWindowProps(restored.session)), on: restored.viewModel, tabID: restored.session.tabID)
         restored.coordinator.applyCodexPersistence(from: restored.session, to: &saved)
         let reset = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(saved))
         source.coordinator.restoreCodexMetadata(from: reset, session: source.session)
@@ -2643,17 +2954,17 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseSessionShutdownAndPersistedRestoreDoNotRearm() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         fixture.session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
         var saved = AgentSession(id: UUID(), name: "Computer Use persistence test")
         fixture.coordinator.applyCodexPersistence(from: fixture.session, to: &saved)
         let encoded = try JSONEncoder().encode(saved)
         await fixture.coordinator.shutdownCodexSession(fixture.session)
         XCTAssertFalse(fixture.session.isCodexComputerUseArmed)
-        let restored = makeFixture([])
+        let restored = await makeFixture([])
         try restored.coordinator.restoreCodexMetadata(from: JSONDecoder().decode(AgentSession.self, from: encoded), session: restored.session)
         var flags: [Bool] = []
-        let coordinator = makeComputerUseCoordinator(fixture: restored) { runID, enabled in
+        let coordinator = await makeComputerUseCoordinator(fixture: restored) { runID, enabled in
             flags.append(enabled)
             return WedgeFakeCodexController(runID: runID, responses: [.success("restored-thread")])
         }
@@ -2667,9 +2978,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         for reason in ["user-off", "setting-off"] {
-            let fixture = makeFixture([])
-            _ = try installRestoredBinding(fixture)
-            let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, _ in
+            let fixture = await makeFixture([])
+            _ = try await installRestoredBinding(fixture)
+            let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, _ in
                 WedgeFakeCodexController(runID: runID, responses: [.success("computer-use-thread")])
             }
             let session = fixture.session
@@ -2693,26 +3004,28 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     private func makeComputerUseCoordinator(
         fixture: Fixture,
         factory: @escaping (UUID, Bool) -> WedgeFakeCodexController
-    ) -> CodexAgentModeCoordinator {
+    ) async -> CodexAgentModeCoordinator {
+        let hookSettings = await MainActor.run { GlobalSettingsStore.shared }
         let coordinator = CodexAgentModeCoordinator(
             windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { runID, _, _, _, _, _, enabled, _, _ in factory(runID, enabled) },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             shouldManageCodexTooling: false, computerUseRuntimeUnavailableMessage: { nil }, computerUseCompanionReady: { true },
             computerUseReservedEntryExists: { false },
-            codexHookApprovalSettings: GlobalSettingsStore.shared
+            codexHookApprovalSettings: hookSettings
         )
-        fixture.viewModel.configureCodexRuntime(coordinator)
+        await configureCodexRuntime(coordinator, on: fixture.viewModel)
         return coordinator
     }
 
     func testComputerUseRouteOwnershipLossDuringScopeValidationCannotPublish() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let gate = TestReleaseFence(name: "Computer Use final scope validation")
         var routeOwned = true
         var routeChecks = 0
+        let hookSettings = await MainActor.run { GlobalSettingsStore.shared }
         let coordinator = CodexAgentModeCoordinator(
             windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { runID, _, _, _, _, _, _, _, _ in
@@ -2733,13 +3046,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 return routeOwned
             },
             shouldManageCodexTooling: true, computerUseRuntimeUnavailableMessage: { nil }, computerUseCompanionReady: { true },
-            computerUseReservedEntryExists: { false }, codexHookApprovalSettings: GlobalSettingsStore.shared
+            computerUseReservedEntryExists: { false }, codexHookApprovalSettings: hookSettings
         )
-        fixture.viewModel.configureCodexRuntime(coordinator)
+        await configureCodexRuntime(coordinator, on: fixture.viewModel)
         let session = fixture.session
         session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
         let startup = Task { await coordinator.ensureCodexNativeSession(session: session) }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             startup.cancel()
             await startup.value
@@ -2764,9 +3077,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         for replaceRunID in [false, true] {
-            let fixture = makeFixture([])
+            let fixture = await makeFixture([])
             let gate = TestReleaseFence(name: "Computer Use resume failure")
-            let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, _ in
+            let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, _ in
                 WedgeFakeCodexController(runID: runID, responses: [.suspendedMissingRollout(gate), .success("stale-retry")])
             }
             let session = fixture.session
@@ -2795,9 +3108,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseOrdinaryStopBlocksMCPControlUntilRetirementCompletes() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let session = fixture.session
-        let sessionID = try installRestoredBinding(fixture)
+        let sessionID = try await installRestoredBinding(fixture)
         let controller = WedgeFakeCodexController(
             runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session), responses: []
         )
@@ -2810,7 +3123,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let activation = session.pendingCodexComputerUseActivation?.id
         session.beginRunAttempt(source: "armed-stop-test")
         await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "armed-turn"), session: session, sourceController: controller)
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             await fixture.viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
             await fixture.coordinator.shutdownCodexSession(session)
@@ -2832,7 +3145,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             acquisitionCompleted = true
             return context
         }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             _ = try? await acquisition.value
         }
@@ -2852,9 +3165,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseDisarmJoinsAlreadyDetachedCompanionRetirement() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let gate = TestReleaseFence(name: "detached companion retirement")
-        let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, _ in
+        let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, _ in
             WedgeFakeCodexController(runID: runID, responses: [.success("computer-use-thread")])
         }
         let session = fixture.session
@@ -2887,9 +3200,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseConcurrentRevocationWaitsForRetirementAndBlocksRearming() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = await makeFixture([])
         let gate = TestReleaseFence(name: "companion shutdown")
-        let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, _ in
+        let coordinator = await makeComputerUseCoordinator(fixture: fixture) { runID, _ in
             WedgeFakeCodexController(runID: runID, responses: [.success("computer-use-thread")])
         }
         let session = fixture.session
@@ -2959,7 +3272,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testResumeTimeoutRejectsSendWithOneActionableFailureAndPreservesThread() async throws {
-        let fixture = makeFixture(restored: true, [[.timeout], [.timeout], [.discoveryFailure]], authRecovery: MonitorStubCodexAuthRecovery())
+        let fixture = await makeFixture(restored: true, [[.timeout], [.timeout], [.discoveryFailure]], authRecovery: MonitorStubCodexAuthRecovery())
         var notifications: [String?] = []
         var reasons: [DomainAgentRunSnapshot.FailureReason?] = []
         fixture.session.appendItem(.user("continue the task"))
@@ -3081,7 +3394,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testRepeatedResumeTimeoutsPreservePersistedTupleAndExplicitRetryResumesSameThread() async throws {
-        let fixture = makeFixture([
+        let fixture = await makeFixture([
             [.initializationTimeout], [.timeout], [.timeout], [.success(Self.oldThreadID)]
         ], shouldManageCodexTooling: false)
         for count in 1 ... 3 {
@@ -3108,12 +3421,15 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await AsyncTestWait.waitUntil("timed-out controllers retired", timeout: 4) {
             fixture.factory.controllers.allSatisfy { $0.shutdownCount == 1 }
         }
-        var saved: AgentSession?
-        fixture.viewModel.test_setAgentSessionSaver { agentSession, _, _ in
-            saved = agentSession
-            return FileManager.default.temporaryDirectory.appendingPathComponent("codex-wedge-\(UUID().uuidString).json")
+        let savedBox = LockedBox<AgentSession?>(nil)
+        await MainActor.run {
+            fixture.viewModel.test_setAgentSessionSaver { agentSession, _, _ in
+                savedBox.value = agentSession
+                return FileManager.default.temporaryDirectory.appendingPathComponent("codex-wedge-\(UUID().uuidString).json")
+            }
         }
-        await fixture.viewModel.persistenceRuntime.flushSave(for: fixture.session.tabID)
+        await fixture.viewModel.test_persistence.flushSave(for: fixture.session.tabID)
+        let saved = savedBox.value
         XCTAssertEqual(saved?.codexConversationID, Self.oldThreadID)
         XCTAssertEqual(saved?.codexRolloutPath, Self.oldRolloutPath)
         XCTAssertEqual(saved?.providerCleanupHandle?.conversationID, Self.oldThreadID)
@@ -3130,7 +3446,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testExplicitRetryAfterTimeoutRenewsAdmissionAndDiscardsOldRoutingSignal() async throws {
         let responseGate = TestReleaseFence(name: "retry response")
-        let fixture = makeFixture([
+        let fixture = await makeFixture([
             [.routedTimeout],
             [.suspendedSuccess(Self.oldThreadID, responseGate)]
         ])
@@ -3171,7 +3487,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testTimeoutAndOversizedResumePoliciesRemainDistinctForSameReference() async {
-        let fixture = makeFixture([
+        let fixture = await makeFixture([
             [.timeout], [.oversizedResume], [.success(Self.oldThreadID)]
         ], shouldManageCodexTooling: false)
         await fixture.coordinator.ensureCodexNativeSession(session: fixture.session)
@@ -3205,7 +3521,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testOversizedResumeStopsWithoutReplacingTheConversation() async throws {
-        let fixture = makeFixture(restored: true, [
+        let fixture = await makeFixture(restored: true, [
             [.oversizedResume],
             [.success("unexpected-replacement")]
         ])
@@ -3306,7 +3622,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testOversizedResumeCompactAndRecoveryStopWithoutAutomaticFallback() async {
         for recovering in [false, true] {
-            let fixture = makeFixture([[.oversizedResume], [.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            let fixture = await makeFixture([[.oversizedResume], [.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
             if recovering {
                 _ = AgentModeProcessRunIdentity.startFreshProcessRun(for: fixture.session)
                 let failed = await fixture.coordinator.test_attemptCodexStreamRecovery(session: fixture.session)
@@ -3344,7 +3660,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testRecursiveControllerReplacementRetainsOriginatingLeaseAndStopFence() async throws {
         for stopDuringRetirement in [false, true] {
             let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
-            let fixture = makeFixture(restored: true, [[.success("replacement-thread")]], windowID: route.identity.routeID)
+            let fixture = await makeFixture(restored: true, [[.success("replacement-thread")]], windowID: route.identity.routeID)
             let session = fixture.session
             let runID = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
             let lease = MCPBootstrapLease(
@@ -3441,7 +3757,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testMissingRolloutFreshStartTimeoutPreservesTupleWithoutStoppedResumeClaim() async {
-        let fixture = makeFixture(restored: true, [[.missingRollout, .startTimeout]], shouldManageCodexTooling: false)
+        let fixture = await makeFixture(restored: true, [[.missingRollout, .startTimeout]], shouldManageCodexTooling: false)
         var notifications: [String?] = []
         var reasons: [DomainAgentRunSnapshot.FailureReason?] = []
         fixture.session.appendItem(.user("continue the task"))
@@ -3498,7 +3814,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testRoutingSuccessCommitsFreshFallbackExactlyOnce() async throws {
-        let fixture = makeFixture([[.missingRollout, .success("ready-fresh-thread")]])
+        let fixture = await makeFixture([[.missingRollout, .success("ready-fresh-thread")]])
         let startup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { startup.cancel() }
         try await waitForPendingStart(fixture)
@@ -3534,7 +3850,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             (nil, true, nil)
         ]
         for testCase in cases {
-            let fixture = makeFixture([[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            let fixture = await makeFixture([[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
             fixture.session.codexInstructionMode = testCase.mode
             fixture.session.parentSessionID = testCase.hasParent ? UUID() : nil
             await fixture.coordinator.ensureCodexNativeSession(session: fixture.session)
@@ -3549,7 +3865,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     /// A missing-rollout fallback starts a new conversation, so it is offered the new-thread note
     /// even when the lost conversation was legacy, and records the new conversation's mode.
     func testMissingRolloutFallbackRecordsNewConversationInstructionMode() async throws {
-        let fixture = makeFixture([[.missingRollout, .success("ready-fresh-thread")]])
+        let fixture = await makeFixture([[.missingRollout, .success("ready-fresh-thread")]])
         fixture.session.codexInstructionMode = .legacy
         let startup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { startup.cancel() }
@@ -3571,7 +3887,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testSecondCallerCannotBypassUnpublishedStartup() async throws {
         let gate = TestReleaseFence(name: "first Codex start response")
-        let fixture = makeFixture(restored: true, [[.suspendedSuccess("claimed-thread", gate)]])
+        let fixture = await makeFixture(restored: true, [[.suspendedSuccess("claimed-thread", gate)]])
         let startup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer {
             gate.release()
@@ -3602,7 +3918,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testCancellationAndSuccessorCannotPublishStagedThread() async throws {
-        let cancelled = makeFixture([[.success("cancelled-fresh")]])
+        let cancelled = await makeFixture([[.success("cancelled-fresh")]])
         let cancelledTask = Task { await cancelled.coordinator.ensureCodexNativeSession(session: cancelled.session) }
         try await waitForPendingStart(cancelled)
         cancelledTask.cancel()
@@ -3611,7 +3927,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertFalse(cancelled.coordinator.test_hasPendingCodexStart(for: cancelled.session))
         XCTAssertFalse(cancelled.session.items.contains { $0.text.contains("Started a fresh thread") })
 
-        let successor = makeFixture([[.success("stale-fresh")]])
+        let successor = await makeFixture([[.success("stale-fresh")]])
         let staleTask = Task { await successor.coordinator.ensureCodexNativeSession(session: successor.session) }
         defer { staleTask.cancel() }
         try await waitForPendingStart(successor)
@@ -3626,7 +3942,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testInheritedRoutedOutcomeCannotCommitWithoutCurrentControllerRoute() async throws {
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             [[.success("unrouted-fresh-thread")]],
             routeOwnerValidator: { _, _, _, _ in false }
         )
@@ -3652,7 +3968,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testCancellationDuringRouteOwnerCheckCleansPolicyAndUncommittedController() async throws {
         let gate = TestReleaseFence(name: "Codex route owner check")
-        let fixture = makeFixture(
+        let fixture = await makeFixture(
             [[.success("cancelled-owner-thread")]],
             routeOwnerValidator: { _, _, _, _ in
                 await gate.enterAndWait()
@@ -3687,7 +4003,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testAlreadyInstalledPolicyRecoveryStillStagesUntilRouting() async throws {
-        let fixture = makeFixture([[.success("event-recovery-thread")]])
+        let fixture = await makeFixture([[.success("event-recovery-thread")]])
         let startup = Task {
             await fixture.coordinator.ensureCodexNativeSession(
                 session: fixture.session,
@@ -3706,7 +4022,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testSameRunAttemptDriftRetiresOnlyUncommittedControllerBeforeLaterSend() async throws {
-        let fixture = makeFixture(restored: true, [
+        let fixture = await makeFixture(restored: true, [
             [.success("drifted-fresh-thread")],
             [.success("later-fresh-thread")]
         ])
@@ -3748,7 +4064,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testAttemptDriftDoesNotRetireSuccessorController() async throws {
-        let fixture = makeFixture([[.success("stale-fresh-thread")]])
+        let fixture = await makeFixture([[.success("stale-fresh-thread")]])
         let startup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { startup.cancel() }
         try await waitForPendingStart(fixture)
@@ -3844,28 +4160,42 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 }
 
-private final class WedgeControllerFactory {
+private final class WedgeControllerFactory: @unchecked Sendable {
+    private let lock = NSLock()
     private var plans: [[WedgeFakeCodexController.Response]]
-    private(set) var controllers: [WedgeFakeCodexController] = []
-    private(set) var computerUseEnabledFlags: [Bool] = []
+    private var createdControllers: [WedgeFakeCodexController] = []
+    private var createdComputerUseEnabledFlags: [Bool] = []
+    private var createdWindows: [CodexContextWindowPreferences.Selection] = []
+
+    var controllers: [WedgeFakeCodexController] {
+        lock.withLock { createdControllers }
+    }
+
+    var computerUseEnabledFlags: [Bool] {
+        lock.withLock { createdComputerUseEnabledFlags }
+    }
+
+    var windows: [CodexContextWindowPreferences.Selection] {
+        lock.withLock { createdWindows }
+    }
 
     init(plans: [[WedgeFakeCodexController.Response]]) {
         self.plans = plans
     }
 
-    private(set) var windows: [CodexContextWindowPreferences.Selection] = []
-
     func make(
         runID: UUID, computerUseEnabled: Bool = false, window: CodexContextWindowPreferences.Selection? = nil
     ) -> WedgeFakeCodexController {
-        if let window { windows.append(window) }
-        computerUseEnabledFlags.append(computerUseEnabled)
-        let controller = WedgeFakeCodexController(
-            runID: runID,
-            responses: plans.isEmpty ? [] : plans.removeFirst()
-        )
-        controllers.append(controller)
-        return controller
+        lock.withLock {
+            if let window { createdWindows.append(window) }
+            createdComputerUseEnabledFlags.append(computerUseEnabled)
+            let controller = WedgeFakeCodexController(
+                runID: runID,
+                responses: plans.isEmpty ? [] : plans.removeFirst()
+            )
+            createdControllers.append(controller)
+            return controller
+        }
     }
 }
 
@@ -4268,9 +4598,9 @@ extension CodexResumeWedgeCommitTests {
         for buffered in [false, true] {
             for ack in [false, true] {
                 let startup = TestReleaseFence(name: "quiet recovery startup")
-                let f = makeFixture([[.suspendedSuccess(Self.oldThreadID, startup)]], freshSession: true, shouldManageCodexTooling: false)
-                _ = try installRestoredBinding(f)
-                f.viewModel.test_initializeRunService()
+                let f = await makeFixture([[.suspendedSuccess(Self.oldThreadID, startup)]], freshSession: true, shouldManageCodexTooling: false)
+                _ = try await installRestoredBinding(f)
+                _ = await f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
                 f.session.codexConversationID = Self.oldThreadID
@@ -4297,7 +4627,7 @@ extension CodexResumeWedgeCommitTests {
                 XCTAssertTrue(f.factory.controllers.isEmpty)
                 XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: owner), candidateBeforeProbe, "a skipped probe cannot change the prior ingress verdict")
                 let recovery = Task { await f.coordinator.test_attemptCodexStallRecovery(session: f.session) }
-                addTeardownBlock { @MainActor in
+                addTeardownBlock { @AgentSessionActor in
                     startup.release()
                     recovery.cancel()
                     _ = await recovery.value
@@ -4337,9 +4667,9 @@ extension CodexResumeWedgeCommitTests {
 
     func testSkippedQuietRecoveryProbesDoNotLatchRetryOrTouchSuccessorOwnerBindingOrController() async throws {
         for variant in ["first", "changed", "waiting", "owner", "binding", "controller", "cancelled"] {
-            let f = makeFixture([], freshSession: true, shouldManageCodexTooling: false)
-            _ = try installRestoredBinding(f)
-            f.viewModel.test_initializeRunService()
+            let f = await makeFixture([], freshSession: true, shouldManageCodexTooling: false)
+            _ = try await installRestoredBinding(f)
+            _ = await f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.installRunID(runID)
             f.session.codexConversationID = Self.oldThreadID
@@ -4362,7 +4692,7 @@ extension CodexResumeWedgeCommitTests {
             let owner = f.session.beginRunAttempt(source: "quiet-negative-recovery")
             await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "quiet-negative"), session: f.session, sourceController: old)
             f.session.quietLedger.recordPhysicalDispatch(owner: owner, wakeID: UUID(), routineQuietCheckIn: true, alreadyAcquired: false)
-            addTeardownBlock { @MainActor in
+            addTeardownBlock { @AgentSessionActor in
                 await f.coordinator.shutdownCodexSession(f.session)
                 f.session.saveDebounceTask?.cancel()
             }
@@ -4379,7 +4709,7 @@ extension CodexResumeWedgeCommitTests {
                 : variant == "waiting" ? snapshot(flags: ["waiting_on_approval"]) : snapshot()
             old.setRecoverySnapshot(probe, gate: gate)
             let recovery = Task { await f.coordinator.test_attemptCodexStallRecovery(session: f.session) }
-            addTeardownBlock { @MainActor in gate.release()
+            addTeardownBlock { @AgentSessionActor in gate.release()
                 recovery.cancel()
                 _ = await recovery.value
             }
@@ -4416,8 +4746,8 @@ extension CodexResumeWedgeCommitTests {
 
     func testQuietNormalNativeCompletionVersusMissedCompletionWatchdogAndHiddenTool() async throws {
         for variant in 0 ..< 5 {
-            let f = try makeQuietEventFixture()
-            f.viewModel.test_initializeRunService()
+            let f = try await makeQuietEventFixture()
+            _ = await f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.runLifecycle.installRunID(runID)
             let controller = WedgeFakeCodexController(runID: runID, responses: [])
@@ -4492,9 +4822,9 @@ extension CodexResumeWedgeCommitTests {
         for drop in Drop.allCases {
             for text in [token, " \n", "Something else"] {
                 let label = "\(drop) \(text.debugDescription)"
-                let f = try makeQuietEventFixture()
+                let f = try await makeQuietEventFixture()
                 defer { f.session.saveDebounceTask?.cancel() }
-                f.viewModel.test_initializeRunService()
+                _ = await f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
                 let controller = CodexNativeSessionController(
@@ -4505,7 +4835,7 @@ extension CodexResumeWedgeCommitTests {
                 f.session.codexConversationID = Self.oldThreadID
                 let owner = try XCTUnwrap(f.session.activeRunOwnership)
                 f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-                await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "raw-turn", routingTurnID: "raw-turn")
+                controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "raw-turn", routingTurnID: "raw-turn")
                 func send(_ method: String, _ payload: [String: CodexJSONValue]) async {
                     await controller.test_handleNotification(method: method, params: payload.merging([
                         "threadId": .string(Self.oldThreadID), "turnId": .string("raw-turn")
@@ -4541,8 +4871,8 @@ extension CodexResumeWedgeCommitTests {
 
     func testQuietRawNativeIngressCurrentForeignUnknownAndFinishedAck() async throws {
         for variant in 0 ..< 18 {
-            let f = try makeQuietEventFixture()
-            f.viewModel.test_initializeRunService()
+            let f = try await makeQuietEventFixture()
+            _ = await f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.installRunID(runID)
             let controller = CodexNativeSessionController(
@@ -4553,7 +4883,7 @@ extension CodexResumeWedgeCommitTests {
             f.session.codexConversationID = Self.oldThreadID
             let owner = try XCTUnwrap(f.session.activeRunOwnership)
             f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-            await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "raw-turn", routingTurnID: "raw-turn")
+            controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "raw-turn", routingTurnID: "raw-turn")
             let stream = controller.events
             let thread = variant == 2 ? "foreign-thread" : Self.oldThreadID
             if [1, 2, 3, 4, 6].contains(variant) {
@@ -4648,8 +4978,8 @@ extension CodexResumeWedgeCommitTests {
             for ack in [false, true] {
                 for scope in ["current", "absent-turn", "null-turn", "foreign-thread", "foreign-thread-no-turn", "foreign-turn", "stale-controller", "stale-controller-no-turn", "no-request"] {
                     let label = "\(method) ack=\(ack) scope=\(scope)"
-                    let f = try makeQuietEventFixture()
-                    f.viewModel.test_initializeRunService()
+                    let f = try await makeQuietEventFixture()
+                    _ = await f.viewModel.test_initializeRunService()
                     let runID = UUID()
                     f.session.installRunID(runID)
                     let responses = QuietAutoapprovalResponseRecorder()
@@ -4686,8 +5016,8 @@ extension CodexResumeWedgeCommitTests {
                     f.session.codexConversationID = Self.oldThreadID
                     let owner = try XCTUnwrap(f.session.activeRunOwnership)
                     f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-                    await current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "request-turn", routingTurnID: "request-turn")
-                    await source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "request-turn", routingTurnID: "request-turn")
+                    current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "request-turn", routingTurnID: "request-turn")
+                    source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "request-turn", routingTurnID: "request-turn")
                     await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "request-turn"), session: f.session, sourceController: current)
                     if scope != "no-request" {
                         var params: [String: CodexJSONValue] = [
@@ -4857,9 +5187,9 @@ private func quietPlainCodexNotifications(reasoning: Bool, ack: Bool, replacemen
 extension CodexResumeWedgeCommitTests {
     func testQuietCompletionRejectsStaleOwnershipAtTheFirstSaveBoundary() async throws {
         for restored in [false, true] {
-            let f = makeFixture(restored: restored, [])
+            let f = await makeFixture(restored: restored, [])
             let debounceGate = TestReleaseFence(name: "explicit first-save boundary")
-            f.viewModel.persistenceRuntime.debounce = {
+            f.viewModel.test_persistence.debounce = {
                 await debounceGate.enterAndWait()
                 try Task.checkCancellation()
             }
@@ -4867,8 +5197,10 @@ extension CodexResumeWedgeCommitTests {
                 f.session.saveDebounceTask?.cancel()
                 debounceGate.release()
             }
-            f.viewModel.test_setAgentSessionSaver { _, _, _ in
-                FileManager.default.temporaryDirectory.appendingPathComponent("quiet-first-save-\(UUID()).json")
+            await MainActor.run {
+                f.viewModel.test_setAgentSessionSaver { _, _, _ in
+                    FileManager.default.temporaryDirectory.appendingPathComponent("quiet-first-save-\(UUID()).json")
+                }
             }
             let runID = UUID()
             f.session.installRunID(runID)
@@ -4899,7 +5231,7 @@ extension CodexResumeWedgeCommitTests {
                     // boundary, without relying on the debounce's wall-clock scheduling.
                     XCTAssertNotNil(f.session.saveDebounceTask, "Provider events must actually schedule persistence")
                     f.session.saveDebounceTask?.cancel()
-                    let result = await f.viewModel.persistenceRuntime.saveSession(for: f.session.tabID)
+                    let result = await f.viewModel.test_persistence.saveSession(for: f.session.tabID)
                     guard case .saved = result else {
                         XCTFail("Expected observable save completion: \(result)")
                         break
@@ -4976,8 +5308,8 @@ extension CodexResumeWedgeCommitTests {
             for ack in [false, true] {
                 for scenario in scenarios {
                     let label = "\(scenario) reasoning=\(reasoning) ack=\(ack)"
-                    let f = try makeQuietEventFixture()
-                    f.viewModel.test_initializeRunService()
+                    let f = try await makeQuietEventFixture()
+                    _ = await f.viewModel.test_initializeRunService()
                     let runID = UUID()
                     f.session.installRunID(runID)
                     let current = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
@@ -4986,7 +5318,7 @@ extension CodexResumeWedgeCommitTests {
                     let owner = try XCTUnwrap(f.session.activeRunOwnership)
                     let wakeID = UUID()
                     f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                    await current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
+                    current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
                     var events = quietPlainCodexNotifications(reasoning: reasoning, ack: ack, replacement: scenario == "replacement")
                     guard case let .object(originalRaw)? = events[2].1["item"] else { return XCTFail("Missing raw input fixture") }
                     var raw = originalRaw
@@ -5062,7 +5394,7 @@ extension CodexResumeWedgeCommitTests {
                         extra.1["turnId"] = .string(scenario == "foreign-turn" ? "other-turn" : "plain-turn")
                         if scenario == "stale-controller" {
                             let stale = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
-                            await stale.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
+                            stale.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
                             await stale.test_handleNotification(method: extra.0, params: extra.1)
                             await stale.shutdown()
                             for await event in stale.events {
@@ -5121,15 +5453,17 @@ extension CodexResumeWedgeCommitTests {
             for ack in [false, true] {
                 for (name, payload, malformed) in cases {
                     let label = "\(method) \(name) ack=\(ack)"
-                    let f = makeFixture([])
+                    let f = await makeFixture([])
                     // This synthetic unbound attempt tests event decoding, not first-save rebinding.
-                    f.viewModel.test_setSuppressesAgentSessionPersistence(true)
+                    await MainActor.run { f.viewModel.test_setSuppressesAgentSessionPersistence(true) }
                     f.session.saveDebounceTask?.cancel()
+                    addTeardownBlock {
+                        await MainActor.run { f.viewModel.test_setSuppressesAgentSessionPersistence(nil) }
+                    }
                     defer {
                         f.session.saveDebounceTask?.cancel()
-                        f.viewModel.test_setSuppressesAgentSessionPersistence(nil)
                     }
-                    f.viewModel.test_initializeRunService()
+                    _ = await f.viewModel.test_initializeRunService()
                     let runID = UUID()
                     f.session.installRunID(runID)
                     let controller = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
@@ -5138,7 +5472,7 @@ extension CodexResumeWedgeCommitTests {
                     let owner = try XCTUnwrap(f.session.activeRunOwnership)
                     let wakeID = UUID()
                     f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                    await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
+                    controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
                     var events = quietPlainCodexNotifications(reasoning: true, ack: ack, replacement: false)
                     var params = payload
                     params["threadId"] = .string(Self.oldThreadID)
@@ -5202,8 +5536,8 @@ extension CodexResumeWedgeCommitTests {
         for (name, payload, malformed) in cases {
             for scope in ["current", "completed-item", "foreign-thread", "foreign-turn", "stale-controller"] {
                 let label = "\(name) scope=\(scope)"
-                let f = try makeQuietEventFixture()
-                f.viewModel.test_initializeRunService()
+                let f = try await makeQuietEventFixture()
+                _ = await f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
                 let current = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
@@ -5212,11 +5546,11 @@ extension CodexResumeWedgeCommitTests {
                 let owner = try XCTUnwrap(f.session.activeRunOwnership)
                 let wakeID = UUID()
                 f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                await current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "completion-turn", routingTurnID: "completion-turn")
+                current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "completion-turn", routingTurnID: "completion-turn")
                 let controller = scope == "stale-controller"
                     ? CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil)) : current
                 if scope == "stale-controller" {
-                    await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "completion-turn", routingTurnID: "completion-turn")
+                    controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "completion-turn", routingTurnID: "completion-turn")
                 }
                 var item = payload
                 item["id"] = .string("answer")
@@ -5304,14 +5638,14 @@ extension CodexResumeWedgeCommitTests {
     }
 
     private func makeQuietToolProgressFixture() async throws -> (Fixture, CodexNativeSessionController, AgentRunOwnership) {
-        let f = try makeQuietEventFixture()
-        f.viewModel.test_initializeRunService()
+        let f = try await makeQuietEventFixture()
+        _ = await f.viewModel.test_initializeRunService()
         let runID = UUID()
         f.session.installRunID(runID)
         let controller = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
         f.session.codexController = controller
         f.session.codexConversationID = Self.oldThreadID
-        await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "progress-turn", routingTurnID: "progress-turn")
+        controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "progress-turn", routingTurnID: "progress-turn")
         await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "progress-turn"), session: f.session, sourceController: controller)
         let owner = try XCTUnwrap(f.session.activeRunOwnership)
         f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
@@ -5503,7 +5837,7 @@ extension CodexResumeWedgeCommitTests {
                 let source: CodexNativeSessionController
                 if scope == "stale-controller" {
                     source = try CodexNativeSessionController(client: CodexAppServerClient(), runID: XCTUnwrap(f.session.runID), tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
-                    await source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "progress-turn", routingTurnID: "progress-turn")
+                    source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "progress-turn", routingTurnID: "progress-turn")
                 } else { source = controller }
                 var params = payload
                 params["threadId"] = .string(scope == "foreign-thread" ? "foreign" : Self.oldThreadID)
@@ -5558,8 +5892,8 @@ extension CodexResumeWedgeCommitTests {
         for ack in [false, true] {
             for scope in ["current", "foreign-thread", "foreign-turn", "stale-controller", "no-request"] {
                 let label = "auth refresh ack=\(ack) scope=\(scope)"
-                let f = try makeQuietEventFixture()
-                f.viewModel.test_initializeRunService()
+                let f = try await makeQuietEventFixture()
+                _ = await f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
                 let responses = QuietAuthRefreshWireRecorder()
@@ -5580,8 +5914,8 @@ extension CodexResumeWedgeCommitTests {
                 let owner = try XCTUnwrap(f.session.activeRunOwnership)
                 let wakeID = UUID()
                 f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                await current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "refresh-turn", routingTurnID: "refresh-turn")
-                await source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "refresh-turn", routingTurnID: "refresh-turn")
+                current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "refresh-turn", routingTurnID: "refresh-turn")
+                source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "refresh-turn", routingTurnID: "refresh-turn")
                 await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "refresh-turn"), session: f.session, sourceController: current)
                 if scope != "no-request" {
                     await source.test_handleServerRequest(receipt: .fixture(.int(42), generation: client.debugTransportGeneration(), clientID: client.instanceID), method: method, params: [
@@ -5652,8 +5986,8 @@ extension CodexResumeWedgeCommitTests {
         for ack in [false, true] {
             for scope in ["unscoped", "foreign-thread-no-turn", "foreign-turn", "stale-unscoped"] {
                 let label = "unknown notification ack=\(ack) scope=\(scope)"
-                let f = try makeQuietEventFixture()
-                f.viewModel.test_initializeRunService()
+                let f = try await makeQuietEventFixture()
+                _ = await f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
                 func controller() -> CodexNativeSessionController {
@@ -5666,8 +6000,8 @@ extension CodexResumeWedgeCommitTests {
                 let owner = try XCTUnwrap(f.session.activeRunOwnership)
                 let wakeID = UUID()
                 f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                await current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "unknown-turn", routingTurnID: "unknown-turn")
-                await source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "unknown-turn", routingTurnID: "unknown-turn")
+                current.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "unknown-turn", routingTurnID: "unknown-turn")
+                source.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "unknown-turn", routingTurnID: "unknown-turn")
                 await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "unknown-turn"), session: f.session, sourceController: current)
                 let params: [String: CodexJSONValue] = switch scope {
                 case "foreign-thread-no-turn": ["threadId": .string("other-thread")]
@@ -5740,9 +6074,9 @@ extension CodexResumeWedgeCommitTests {
     }
 
     private func replayQuietAckModerationMetadata(_ payload: [String: CodexJSONValue], malformed: Bool) async throws {
-        let f = try makeQuietEventFixture()
+        let f = try await makeQuietEventFixture()
         defer { f.session.saveDebounceTask?.cancel() }
-        f.viewModel.test_initializeRunService()
+        _ = await f.viewModel.test_initializeRunService()
         let runID = UUID()
         f.session.installRunID(runID)
         let controller = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
@@ -5751,7 +6085,7 @@ extension CodexResumeWedgeCommitTests {
         let owner = try XCTUnwrap(f.session.activeRunOwnership)
         let wakeID = UUID()
         f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-        await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
+        controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn")
         var events = quietPlainCodexNotifications(reasoning: false, ack: true, replacement: false)
         // Replay the live ordering: routine wake, [ack] agent message, moderation, completion.
         let completionIndex = try XCTUnwrap(events.firstIndex { $0.0 == "turn/completed" })
@@ -5851,9 +6185,9 @@ extension CodexResumeWedgeCommitTests {
             ("malformed-item-envelope", "item/completed", [:], true)
         ]
         for (label, method, payload, ordinary) in cases {
-            let f = try makeQuietEventFixture()
+            let f = try await makeQuietEventFixture()
             defer { f.session.saveDebounceTask?.cancel() }
-            f.viewModel.test_initializeRunService()
+            _ = await f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.installRunID(runID)
             let controller = CodexNativeSessionController(client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID, windowID: -1, workspacePaths: .uniform(nil))
@@ -5861,7 +6195,7 @@ extension CodexResumeWedgeCommitTests {
             f.session.codexConversationID = Self.oldThreadID
             let owner = try XCTUnwrap(f.session.activeRunOwnership)
             f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-            await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "w0e-turn", routingTurnID: "w0e-turn")
+            controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "w0e-turn", routingTurnID: "w0e-turn")
             await controller.test_handleNotification(method: "turn/started", params: [
                 "threadId": thread, "turn": .object(["id": turn, "status": .string("inProgress"), "items": .array([])])
             ])
@@ -5938,9 +6272,9 @@ enum CodexProtocolMetadataTestFixtures {
 extension CodexResumeWedgeCommitTests {
     func testPreExistingUpstreamDecoderLimitationDropsUndecodableFramesBeforeClassification() async throws {
         for badLine in ["unparseable provider bytes", "{}"] {
-            let f = try makeQuietEventFixture()
+            let f = try await makeQuietEventFixture()
             defer { f.session.saveDebounceTask?.cancel() }
-            f.viewModel.test_initializeRunService()
+            _ = await f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.installRunID(runID)
             let client = CodexAppServerClient()
@@ -5950,7 +6284,7 @@ extension CodexResumeWedgeCommitTests {
             f.session.codexConversationID = Self.oldThreadID
             let owner = try XCTUnwrap(f.session.activeRunOwnership)
             f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-            await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "wire-turn", routingTurnID: "wire-turn")
+            controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "wire-turn", routingTurnID: "wire-turn")
             for wire in [
                 #"{"method":"turn/started","params":{"threadId":"old-committed-thread","turn":{"id":"wire-turn","status":"inProgress","items":[]}}}"#,
                 #"{"method":"item/completed","params":{"threadId":"old-committed-thread","turnId":"wire-turn","item":{"id":"wire-answer","type":"agentMessage","text":"[ack]"}}}"#,
@@ -5982,7 +6316,7 @@ extension CodexResumeWedgeCommitTests {
 
 extension CodexResumeWedgeCommitTests {
     private static let graceTurnID = "grace-turn"
-    private static let capacityDetails = "Selected model is at capacity. Please try a different model."
+    private nonisolated static let capacityDetails = "Selected model is at capacity. Please try a different model."
 
     private static func graceSnapshot(active: Bool = true) -> CodexNativeSessionController.ThreadSnapshot {
         .init(
@@ -6009,12 +6343,12 @@ extension CodexResumeWedgeCommitTests {
     private func makeGraceFixture(
         _ plans: [[WedgeFakeCodexController.Response]] = []
     ) async throws -> (Fixture, WedgeFakeCodexController) {
-        let f = makeFixture(
+        let f = await makeFixture(
             plans, freshSession: true, shouldManageCodexTooling: false,
             watchdogProbeThreshold: 10, watchdogRecoveryThreshold: 100
         )
-        _ = try installRestoredBinding(f)
-        f.viewModel.test_initializeRunService()
+        _ = try await installRestoredBinding(f)
+        _ = await f.viewModel.test_initializeRunService()
         let runID = UUID()
         f.session.installRunID(runID)
         f.session.codexConversationID = Self.oldThreadID
@@ -6027,7 +6361,7 @@ extension CodexResumeWedgeCommitTests {
         await f.coordinator.test_handleCodexNativeEvent(
             .turnStarted(turnID: Self.graceTurnID), session: f.session, sourceController: old
         )
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await f.coordinator.shutdownCodexSession(f.session)
             f.session.saveDebounceTask?.cancel()
         }
@@ -6092,7 +6426,7 @@ extension CodexResumeWedgeCommitTests {
 
         f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
         let recovery = Task { await probe(f) }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             startup.release()
             recovery.cancel()
             _ = await recovery.value
@@ -6168,7 +6502,7 @@ extension CodexResumeWedgeCommitTests {
         _ = await probe(f)
         f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
         let recovery = Task { await probe(f) }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             startup.release()
             recovery.cancel()
             _ = await recovery.value
@@ -6207,7 +6541,7 @@ extension CodexResumeWedgeCommitTests {
             XCTAssertNotNil(f.session.codexWatchdogState.activeTurnGrace, variant)
 
             let recovery = Task { await probe(f) }
-            addTeardownBlock { @MainActor in
+            addTeardownBlock { @AgentSessionActor in
                 startup.release()
                 recovery.cancel()
                 _ = await recovery.value
@@ -6459,7 +6793,7 @@ extension CodexResumeWedgeCommitTests {
 
         f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
         let recovery = Task { await probe(f) }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             startup.release()
             recovery.cancel()
             _ = await recovery.value
@@ -6498,7 +6832,7 @@ extension CodexResumeWedgeCommitTests {
             }
 
             let recovery = Task { await probe(f) }
-            addTeardownBlock { @MainActor in
+            addTeardownBlock { @AgentSessionActor in
                 startup.release()
                 recovery.cancel()
                 _ = await recovery.value
@@ -6512,7 +6846,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     func testCodexCompactionCompletionMarksReconnectAndNextTurnResumesExactThreadWithFreshController() async throws {
-        let fixture = makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        let fixture = await makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
         fixture.session.codexInstructionMode = .native
 
         let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
@@ -6564,7 +6898,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     func testPostCompactionReconnectKeepsOriginalThreadWhenRolloutIsMissing() async throws {
-        let fixture = makeFixture([
+        let fixture = await makeFixture([
             [.success(Self.oldThreadID)],
             [.missingRollout, .success("unexpected-fresh-thread")]
         ])
@@ -6604,7 +6938,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     func testMidTurnContextCompactedDefersReconnectUntilActiveTurnFinishes() async throws {
-        let fixture = makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        let fixture = await makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
 
         let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { initialStartup.cancel() }
@@ -6659,7 +6993,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     func testWarmIdleNativeCompactWithMissingLiveRouteForcesReconnect() async throws {
-        let fixture = makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        let fixture = await makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
 
         let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { initialStartup.cancel() }
@@ -6693,7 +7027,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     func testQueuedFallbackFollowUpAfterCompactionReconnectsBeforeStartingTurn() async throws {
-        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
         let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { initialStartup.cancel() }
         try await waitForPendingStart(fixture)
@@ -6764,7 +7098,7 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.threadID, Self.oldThreadID)
         XCTAssertEqual(fixture.session.runState, .completed)
 
-        let dispatchTask = Task { @MainActor in
+        let dispatchTask = Task {
             await fixture.coordinator.test_dispatchCodexFallbackHead(
                 session: fixture.session,
                 expectedQueueID: firstQueued.id,
@@ -6784,8 +7118,10 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(fixture.session.codexFallbackDispatchInFlight?.id, firstQueued.id)
         let review = try XCTUnwrap(fixture.session.pendingCodexHookReview)
         let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
-        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: sessionID))
-        try await fixture.viewModel.interactionRuntime.submitCodexHookReviewDecision(
+        let resolvedCommand = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(resolvedCommand)
+        let interactions = try XCTUnwrap(fixture.viewModel.test_interactions)
+        try await interactions.submitCodexHookReviewDecision(
             command: command, requestID: review.id, decision: .approveAll
         )
         let dispatched = await dispatchTask.value
@@ -6804,30 +7140,53 @@ extension CodexResumeWedgeCommitTests {
         await fixture.coordinator.shutdownCodexSession(fixture.session)
     }
 
-    func testCodexPresentationSinkDetachmentAndSelectionNormalizationWithoutPresentationOwner() {
-        let fixture = makeFixture([])
-        addTeardownBlock { @MainActor in
+    func testCodexPresentationSinkDetachmentAndSelectionNormalizationWithoutPresentationOwner() async throws {
+        let fixture = await makeFixture([])
+        addTeardownBlock { @AgentSessionActor in
             await fixture.coordinator.shutdownCodexSession(fixture.session)
         }
-        fixture.viewModel.synchronizeRunPresentationAttachments(previous: [:])
-        XCTAssertEqual(fixture.viewModel.currentTabID, fixture.session.tabID)
+        await MainActor.run {
+            fixture.viewModel.synchronizeRunPresentationAttachments(previous: [:])
+        }
+        let sessionIdentity = ObjectIdentifier(fixture.session)
+        try await AsyncTestWait.waitUntil("run presentation attachment installed", timeout: 4) {
+            await MainActor.run { fixture.viewModel.runPresentationAttachments[sessionIdentity] != nil }
+        }
+        let currentTabID = await MainActor.run { fixture.viewModel.currentTabID }
+        XCTAssertEqual(currentTabID, fixture.session.tabID)
         XCTAssertTrue(fixture.coordinator.canMaterializeRunningBashOutput(for: fixture.session))
 
         fixture.session.selectedAgent = AgentProviderKind.codexExec
         fixture.session.selectedModelRaw = "gpt-5.4"
         fixture.session.selectedReasoningEffortRaw = CodexReasoningEffort.high.rawValue
         fixture.coordinator.normalizeCodexSelectionForSession(fixture.session, preservingExplicitEffort: true)
-        XCTAssertEqual(fixture.viewModel.selectedModelRaw, fixture.session.selectedModelRaw)
-        XCTAssertEqual(fixture.viewModel.selectedReasoningEffortRaw, fixture.session.selectedReasoningEffortRaw)
+        try await AsyncTestWait.waitUntil("normalized Codex selection published to view model", timeout: 4) {
+            let expectedModel = fixture.session.selectedModelRaw
+            let expectedEffort = fixture.session.selectedReasoningEffortRaw
+            return await MainActor.run {
+                fixture.viewModel.selectedModelRaw == expectedModel
+                    && fixture.viewModel.selectedReasoningEffortRaw == expectedEffort
+            }
+        }
+        let (vmModel, vmEffort) = await MainActor.run {
+            (fixture.viewModel.selectedModelRaw, fixture.viewModel.selectedReasoningEffortRaw)
+        }
+        XCTAssertEqual(vmModel, fixture.session.selectedModelRaw)
+        XCTAssertEqual(vmEffort, fixture.session.selectedReasoningEffortRaw)
 
-        fixture.viewModel.detachRunPresentation()
+        await MainActor.run {
+            fixture.viewModel.detachRunPresentation()
+        }
+        fixture.viewModel.test_runtimeHost.w25_detachRunPresentation(toolsEnabled: nil)
         XCTAssertTrue(fixture.coordinator.canMaterializeRunningBashOutput(for: fixture.session))
 
-        let previousVMModel = fixture.viewModel.selectedModelRaw
+        let previousVMModel = await MainActor.run { fixture.viewModel.selectedModelRaw }
         fixture.session.selectedModelRaw = "gpt-5.3-codex"
         fixture.session.selectedReasoningEffortRaw = CodexReasoningEffort.low.rawValue
         fixture.coordinator.normalizeCodexSelectionForSession(fixture.session, preservingExplicitEffort: true)
+        await MainActor.run {}
         XCTAssertEqual(fixture.session.selectedModelRaw, "gpt-5.3-codex")
-        XCTAssertEqual(fixture.viewModel.selectedModelRaw, previousVMModel, "Detached presentation must not receive Codex binding pushes")
+        let detachedVMModel = await MainActor.run { fixture.viewModel.selectedModelRaw }
+        XCTAssertEqual(detachedVMModel, previousVMModel, "Detached presentation must not receive Codex binding pushes")
     }
 }

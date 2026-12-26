@@ -18,10 +18,11 @@ extension PromptViewModel {
         expandCascade: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
+        postPreflightAsyncValidation: (@Sendable () async -> Bool)? = nil,
         validateBeforeRequiredSave: (@MainActor () async -> Bool)? = nil,
         validateOnly: Bool = false,
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
-        detachProjectionOnly: (() -> Bool)? = nil
+        detachProjectionOnly: (@Sendable () async -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
         guard !ids.isEmpty else {
             return ComposeTabMutationReport(noOpReasons: [reason])
@@ -172,6 +173,14 @@ extension PromptViewModel {
                 )
             }
         }
+        if let postPreflightAsyncValidation {
+            guard await postPreflightAsyncValidation() else {
+                return rejection(
+                    .mutationContextChanged,
+                    message: "Authority changed during required persistence."
+                )
+            }
+        }
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed after cascade verification.")
         }
@@ -242,7 +251,7 @@ extension PromptViewModel {
             return rejection(.mutationContextChanged, message: "The workspace changed before tab removal.")
         }
         report.removedComposeTabIDs.formUnion(tabsBeingClosed)
-        if let detachProjectionOnly, !detachProjectionOnly() {
+        if let detachProjectionOnly, await !detachProjectionOnly() {
             report.cleanupIssues.append(contentsOf: tabsBeingClosed.map {
                 ComposeTabPostRemovalIssue(tabID: $0, reason: reason, message: "The tab owner changed during removal.")
             })
@@ -252,7 +261,7 @@ extension PromptViewModel {
         subtractDirtyTabIDs(resolvedIDs)
         // Detach the committed stash's runtime before listeners or activation can restore it.
         let settleExactStash: ExactStashSettlement? = if reason == .stash, validateBeforeRequiredSave != nil {
-            composeTabsRemovalPreflight?.prepareExactStash?(
+            await composeTabsRemovalPreflight?.prepareExactStash?(
                 Dictionary(uniqueKeysWithValues: stashedTabs.filter { newStashIDs[$0.tab.id] == $0.id }.map { ($0.tab.id, $0.tab.activeAgentSessionID) }),
                 workspace.id
             )
@@ -265,7 +274,7 @@ extension PromptViewModel {
             guard let owner = manager.composeTabCarrierWorkspace(workspaceID: workspace.id) else { return nil }
             if detachProjectionOnly != nil {
                 let expectedStashes = stashedTabs.filter { tabsBeingClosed.contains($0.tab.id) }
-                guard AgentSavedSessionTargetLoader.sameStorage(workspace, owner.workspace),
+                guard AgentSessionRuntimeHost.w25SameWorkspaceStorage(workspace, owner.workspace),
                       let removalDocument, removalDocument == manager.qualifiedUnavailableTabDocument(for: owner.workspace),
                       !owner.workspace.composeTabs.contains(where: { tabsBeingClosed.contains($0.id) }),
                       owner.workspace.stashedTabs.filter({ tabsBeingClosed.contains($0.tab.id) }) == expectedStashes

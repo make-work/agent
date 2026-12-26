@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -19,7 +20,7 @@ extension AgentRunQuietLedger {
 
 /// The same real source/barrier replay used by the model and scale fixtures. No provider process,
 /// replacement classifier, or final-row insertion: input passes the accepted stream seam.
-@MainActor
+@AgentSessionActor
 enum AgentQuietCheckInReplay {
     static func settle(
         _ session: AgentTabSession,
@@ -50,7 +51,7 @@ enum AgentQuietCheckInReplay {
         return owner
     }
 
-    static func toolHeavyTurn(date: Date) -> AgentTranscriptTurn {
+    nonisolated static func toolHeavyTurn(date: Date) -> AgentTranscriptTurn {
         var rows: [AgentChatItem] = []
         for index in 0 ..< 24 {
             let invocation = UUID()
@@ -95,7 +96,7 @@ enum AgentQuietCheckInReplay {
 
 /// A real window, session and attempt that has received one routine wake. Replies enter through the
 /// accepted stream and the ordinary source rows, as a provider's do.
-@MainActor
+@AgentSessionActor
 final class AgentQuietReplyFixture {
     let window: WindowState
     var workspace: WorkspaceManagerViewModel
@@ -104,15 +105,34 @@ final class AgentQuietReplyFixture {
     let endpoint: DomainAgentSessionLinkEndpointIdentity
     private(set) var wakeID = UUID()
 
-    init(routine: Bool = true, ordinaryRows: [AgentChatItem]? = nil, preparedWindow: WindowState? = nil, preparedTabID: UUID? = nil, agent: AgentProviderKind = .claudeCode) throws {
-        let window = preparedWindow ?? WindowState()
-        self.window = window
+    init(
+        routine: Bool = true,
+        ordinaryRows: [AgentChatItem]? = nil,
+        preparedWindow: WindowState? = nil,
+        preparedTabID: UUID? = nil,
+        agent: AgentProviderKind = .claudeCode
+    ) async throws {
         let tabID = preparedTabID ?? UUID()
-        workspace = preparedWindow != nil ? window.workspaceManager : AgentSessionLinkEndpointTestSupport.installWorkspace(on: window.agentModeViewModel, tabID: tabID, name: "Quiet reply")
-        session = window.agentModeViewModel.session(for: tabID)
+        let (window, workspace, viewModel): (WindowState, WorkspaceManagerViewModel, AgentModeViewModel) = await MainActor.run {
+            let window = preparedWindow ?? WindowState()
+            let workspace = preparedWindow != nil
+                ? window.workspaceManager
+                : AgentSessionLinkEndpointTestSupport.installWorkspace(
+                    on: window.agentModeViewModel, tabID: tabID, name: "Quiet reply"
+                )
+            return (window, workspace, window.agentModeViewModel)
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
+        self.window = window
+        self.workspace = workspace
+        self.session = session
         session.selectedAgent = agent
         session.hasLoadedPersistedState = true
-        _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+        let binding = await viewModel.test_installPersistentSessionBinding(
+            sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+        )
+        _ = try XCTUnwrap(binding)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.installRunID(UUID())
         for row in ordinaryRows ?? [.user("Existing ordinary request", sequenceIndex: 0), .assistant("Existing ordinary conclusion", sequenceIndex: 1)] {
@@ -123,15 +143,15 @@ final class AgentQuietReplyFixture {
         // the first running publication structurally reconciles that raw fixture.
         if ordinaryRows != nil {
             session.runState = .running
-            window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
         }
         session.runState = .completed
-        window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
         owner = session.beginRunAttempt(source: "quiet-reply-test")
         let preparedRevision = session.sourceItemsRevision
         session.runState = .running
         if ordinaryRows != nil { XCTAssertEqual(session.sourceItemsRevision, preparedRevision, "Imported fixture must be normalized before opening an attempt") }
-        endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: tabID)
+        endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         if routine { session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID) }
     }
 
@@ -139,22 +159,24 @@ final class AgentQuietReplyFixture {
     /// creating/binding/beginning the session. A VM-only endpoint manager does not
     /// establish the pane owner needed by window readers and published hydration.
     static func assembled(agent: AgentProviderKind = .claudeCode, routine: Bool = true) async throws -> AgentQuietReplyFixture {
-        let window = WindowState()
-        let manager = window.workspaceManager
-        let vm = window.agentModeViewModel
-        await manager.awaitInitialized()
         let tabID = UUID()
-        let model = WorkspaceModel(name: "W4 assembled fake", repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: tabID, name: "T1")], activeComposeTabID: tabID)
-        manager.workspaces = [model]
-        manager.activeWorkspace = model
-        vm.workspaceManager = manager
-        window.promptManager.loadComposeTabsFromWorkspace(model, syncPromptText: false)
-        let adoption = vm.test_receiveWorkspaceSwitchNotification(model)
-        await vm.test_handleWorkspaceSwitch(model, owner: adoption)
-        await vm.test_waitForSessionListCacheRefresh()
-        vm.test_setCurrentTabIDOverride(tabID)
-        XCTAssertEqual(vm.currentPaneOwner?.workspaceID, model.id)
-        return try AgentQuietReplyFixture(routine: routine, preparedWindow: window, preparedTabID: tabID, agent: agent)
+        let window: WindowState = await MainActor.run { WindowState() }
+        await { @MainActor in
+            let manager = window.workspaceManager
+            let vm = window.agentModeViewModel
+            await manager.awaitInitialized()
+            let model = WorkspaceModel(name: "W4 assembled fake", repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: tabID, name: "T1")], activeComposeTabID: tabID)
+            manager.workspaces = [model]
+            manager.activeWorkspace = model
+            vm.workspaceManager = manager
+            window.promptManager.loadComposeTabsFromWorkspace(model, syncPromptText: false)
+            let adoption = vm.test_receiveWorkspaceSwitchNotification(model)
+            await vm.test_handleWorkspaceSwitch(model, owner: adoption)
+            await vm.test_waitForSessionListCacheRefresh()
+            vm.test_setCurrentTabIDOverride(tabID)
+            XCTAssertEqual(vm.currentPaneOwner?.workspaceID, model.id)
+        }()
+        return try await AgentQuietReplyFixture(routine: routine, preparedWindow: window, preparedTabID: tabID, agent: agent)
     }
 
     func beginNextAttempt() {

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -113,7 +114,7 @@ struct AgentSessionLinkPeerListCursor: Equatable {
 /// common authorizer. Nothing here accepts an authority basis, caller identity, window, tab, link
 /// generation, or capability from tool arguments. `request_attention` alone accepts an optional
 /// observer session UUID solely to disambiguate an already-authorized inbound grant.
-@MainActor
+@AgentSessionActor
 struct AgentSessionLinkMCPToolService {
     typealias RequestMetadata = MCPRequestMetadata
     typealias HeartbeatOperation = AgentRunMCPToolService.HeartbeatOperation
@@ -127,13 +128,14 @@ struct AgentSessionLinkMCPToolService {
     applicable standing instruction; neither attention nor cross-session messages supply a task. Never impersonate the user.
     """
 
-    static let defaultWaitTimeoutSeconds: TimeInterval = 60
-    static let listDefaultMaxItems = 32
-    static let listMaximumMaxItems = 100
+    nonisolated static let defaultWaitTimeoutSeconds: TimeInterval = 60
+    nonisolated static let listDefaultMaxItems = 32
+    nonisolated static let listMaximumMaxItems = 100
 
     let toolName: String
     let captureRequestMetadata: () async -> RequestMetadata
-    let requireTargetWindow: () throws -> WindowState
+    // Stays @MainActor at W4 — reads physical WindowState.
+    let requireTargetWindow: @MainActor () throws -> WindowState
     let resolveObserverEndpoint: ObserverEndpointResolver
     let withHeartbeat:
         (
@@ -148,8 +150,8 @@ struct AgentSessionLinkMCPToolService {
     var captureWaitInput: () -> DomainAgentSessionLinkWaitInput? = { AgentSessionLinkWaitCallOrigin.current }
     // Deliberately fail-closed by default: never fall back to the generic recovery resolver.
     var resolveModelObserverEndpoint: (RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
-    typealias MessageOrigin = @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
-    var captureMessageOrigin: @MainActor () -> MessageOrigin? = { nil }
+    typealias MessageOrigin = @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
+    var captureMessageOrigin: @AgentSessionActor () -> MessageOrigin? = { nil }
     var bridge: AgentSessionLinkRuntimeBridge?
 
     func resolvedBridge() async -> AgentSessionLinkRuntimeBridge {
@@ -237,11 +239,11 @@ struct AgentSessionLinkMCPToolService {
 
     /// Single-sourced so the missing-op and unsupported-op errors can never drift apart, or from the
     /// advertised `op` enum they are teaching.
-    static let supportedOperationsSentence =
+    nonisolated static let supportedOperationsSentence =
         "Use list, poll, wait, read, send, cancel_pending_send, compact, set_waiting_on, snooze_auto_wake, "
             + "request_attention, message_overseer, message, respond, steer, stop, set_model, create_lane, or retire_lane."
 
-    static func parseModelID(_ value: Value?, allowRoleLabels: Bool = false) throws -> String {
+    nonisolated static func parseModelID(_ value: Value?, allowRoleLabels: Bool = false) throws -> String {
         guard case let .string(raw)? = value,
               AgentSessionLinkRuntimeBridge.isValidModelID(raw)
               || (allowRoleLabels && AgentModelCatalog.TaskLabelKind(rawValue: raw.lowercased()) != nil)
@@ -542,11 +544,11 @@ struct AgentSessionLinkMCPToolService {
         }
     }
 
-    static func parseOverseerMessage(_ value: Value?) throws -> String {
+    nonisolated static func parseOverseerMessage(_ value: Value?) throws -> String {
         try parseCrossSessionMessage(value, op: "message_overseer")
     }
 
-    static func parseCrossSessionMessage(_ value: Value?, op: String) throws -> String {
+    nonisolated static func parseCrossSessionMessage(_ value: Value?, op: String) throws -> String {
         let normalized = AgentSessionLinkMessageEnvelope
             .sanitizedBody(value?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -773,7 +775,7 @@ struct AgentSessionLinkMCPToolService {
         }
     }
 
-    static func parseSingleSessionID(_ value: Value?, op: String) throws -> UUID {
+    nonisolated static func parseSingleSessionID(_ value: Value?, op: String) throws -> UUID {
         guard let raw = AgentMCPToolHelpers.normalizedString(value),
               let sessionID = UUID(uuidString: raw)
         else {
@@ -802,7 +804,8 @@ struct AgentSessionLinkMCPToolService {
             guard let endpoint = await resolveCanonicalObserverEndpoint(metadata) else { throw Self.unavailableError }
             return endpoint
         }
-        let targetWindow = try requireTargetWindow()
+        let requireTargetWindow = self.requireTargetWindow
+        let targetWindow = try await MainActor.run { try requireTargetWindow() }
         guard let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
             metadata: metadata,
             targetWindow: targetWindow,

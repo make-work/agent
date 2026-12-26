@@ -1,10 +1,11 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
     func testInvalidateWriterRunStateCoalescesBurstIntoSingleActorTurn() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
@@ -47,7 +48,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         await fulfillment(of: [released], timeout: 5)
     }
 
-    func testDetachLeavesWriterAndActivityOwnedWithoutPresentation() throws {
+    func testDetachLeavesWriterAndActivityOwnedWithoutPresentation() async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
@@ -80,7 +81,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(events.failures, 0)
     }
 
-    func testPresenterClosedToAdmissionStillReceivesTerminalActivityUntilDetach() {
+    func testPresenterClosedToAdmissionStillReceivesTerminalActivityUntilDetach() async {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let events = Events()
@@ -101,7 +102,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertFalse(runtime.hasPresenter(for: session))
     }
 
-    func testOldDetachCannotDisconnectNewAttachmentAndRecycledTabCannotReceiveCallbacks() {
+    func testOldDetachCannotDisconnectNewAttachmentAndRecycledTabCannotReceiveCallbacks() async {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let oldEvents = Events(), newEvents = Events(), replacementEvents = Events()
@@ -124,7 +125,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(replacementEvents.refreshes, 1)
     }
 
-    func testReattachmentSeedsAlreadySettledStateWithoutReplayingCompletion() throws {
+    func testReattachmentSeedsAlreadySettledStateWithoutReplayingCompletion() async throws {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let outgoing = Events(), incoming = Events()
@@ -156,7 +157,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         runtime.detach(next)
     }
 
-    func testRejectedProvisionalAttachmentLeavesCurrentPresenterInstalled() {
+    func testRejectedProvisionalAttachmentLeavesCurrentPresenterInstalled() async {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let incumbent = Events(), candidate = Events()
@@ -176,7 +177,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(candidate.refreshes, 0)
     }
 
-    func testReentrantSuccessorAttachmentPreventsObsoleteSeed() {
+    func testReentrantSuccessorAttachmentPreventsObsoleteSeed() async {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let obsolete = Events(), successor = Events()
@@ -195,7 +196,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(obsolete.refreshes, 0)
     }
 
-    func testRouterHooksDoNotRetainOptionalPresenter() throws {
+    func testRouterHooksDoNotRetainOptionalPresenter() async throws {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var presenter: Events? = Events()
@@ -209,7 +210,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertNil(session.activeAgentRunStartedAt)
     }
 
-    func testDetachedSinkTakesOverOnlyAfterExactPresenterIsGone() throws {
+    func testDetachedSinkTakesOverOnlyAfterExactPresenterIsGone() async throws {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var complete = 0, failed = 0, stateChanges = 0
@@ -244,7 +245,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(complete, 1, "A stale detach cannot re-enable fallback over a newer presenter")
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class Events {
         var activity: [Bool] = []
         var refreshes = 0

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 @MainActor
 final class WorkspaceActivityCoordinator {
@@ -27,7 +28,13 @@ final class WorkspaceActivityCoordinator {
 
     private var workspaceManagersByOwnerID: [UUID: WeakWorkspaceManager] = [:]
     private var activationWorkspaceIDByLeaseID: [UUID: UUID] = [:]
-    private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:]
+    private nonisolated let deletionLeaseMirror = OSAllocatedUnfairLock(initialState: [UUID: UUID]())
+    private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:] {
+        didSet {
+            let snapshot = deletionLeaseIDByWorkspaceID
+            deletionLeaseMirror.withLock { $0 = snapshot }
+        }
+    }
     private struct LaneRetirementClaim {
         let id: UUID
         var tabIDs: Set<UUID> = []
@@ -293,7 +300,12 @@ final class WorkspaceActivityCoordinator {
                 continue
             }
             let released = await AgentSessionRuntimeHost.drainRetainedHostsForWorkspaceDeletion(workspaceID: workspaceID, until: deadline) {
-                self.deletionLeaseIDByWorkspaceID[workspaceID] == leaseID && token.isActive
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated {
+                        self.deletionLeaseIDByWorkspaceID[workspaceID] == leaseID && token.isActive
+                    }
+                }
+                return self.deletionLeaseMirror.withLock { $0[workspaceID] == leaseID }
             }
             if !released || deletionLeaseIDByWorkspaceID[workspaceID] != leaseID || !token.isActive || Task.isCancelled || clock.now >= deadline {
                 failures[workspaceID] = "The workspace's Agent runtime has not finished saving and releasing its resources. Try deleting it again."
