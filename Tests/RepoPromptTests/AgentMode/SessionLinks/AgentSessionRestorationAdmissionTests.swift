@@ -2090,6 +2090,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
         XCTAssertTrue(wasReacquired)
         XCTAssertTrue(liveMatches)
+        XCTAssertTrue(fixture.vm.sessions[tabID] === missing, "A refused detach must keep the presentation")
+        XCTAssertEqual(fixture.vm.transcriptRestoration.record(for: tabID)?.attempt, target.attempt)
         XCTAssertEqual(persistedLoad, load)
         XCTAssertFalse(load.isCancelled)
         await AgentSessionActor.run {
