@@ -1,9 +1,7 @@
 import Foundation
-import MCP
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
-import RepoPromptSettingsCore
 
 extension AgentSelfMCPCallOrigin {
     @AgentSessionActor
@@ -255,21 +253,5 @@ extension AgentSessionLinkExecutionRuntime {
         return writer.scope === scope && writer.session === session && writer.binding.tabID == endpoint.tabID
             && writer.binding.generation == endpoint.persistentBindingGeneration
             && (allowRetiringWriter || !writer.scope.isRetiring)
-    }
-
-    static var selfWakeLinkAuthority: DomainAgentSessionLinkAuthority {
-        AgentSessionLinkRuntimeBridge.sharedLinkAuthority
-    }
-
-    func agentSelfConfigureWakeMCPAdmission(
-        patch: AgentSelfMCPToolService.WakePatch,
-        origin: AgentSelfMCPCallOrigin,
-        settings: GlobalSettingsStore,
-        outbound: DomainAgentSessionLinkOutboundCommit?,
-        isRouteCurrent: @AgentSessionActor () -> Bool
-    ) async -> [String: Value]? {
-        await agentSelfConfigureWake(
-            patch: patch, origin: origin, settings: settings, outbound: outbound, isRouteCurrent: isRouteCurrent
-        )
     }
 }
