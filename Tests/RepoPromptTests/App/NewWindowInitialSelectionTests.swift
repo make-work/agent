@@ -2360,7 +2360,11 @@ import XCTest
                     releasedWriter.withLock { $0 = true }
 
                     await window.promptManager.switchComposeTab(foreground.id)
-                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
+                    let completed = projection()
+                    let completedRow = try XCTUnwrap(completed.filteredSessions.first { $0.tabID == lane.id })
+                    XCTAssertEqual(completedRow.sessionID, sessionID)
+                    XCTAssertEqual(viewModel.sidebarRunState(for: completedRow, in: completed), .completed)
+                    XCTAssertEqual(completedRow.searchFieldSource.runState, .completed)
                     await AgentSessionActor.run { writer.session.runState = .failed }
                     try await AsyncTestWait.waitUntil("a background failure raises sidebar attention") {
                         sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == .failed
