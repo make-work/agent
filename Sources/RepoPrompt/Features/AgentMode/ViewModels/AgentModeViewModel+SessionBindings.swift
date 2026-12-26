@@ -726,6 +726,7 @@ extension AgentModeViewModel {
         expectedMembership: AgentSessionRuntimeStore.Membership? = nil,
         mutationTarget: PersistentSessionBindingMutationTarget,
         invalidateAsyncWork: Bool,
+        requiresHydration: Bool = false,
         freshCreationWorkspaceID: UUID? = nil,
         freshCreation: AgentSessionCreationClaim? = nil
     ) async -> W25BindingInstallResult {
@@ -751,6 +752,7 @@ extension AgentModeViewModel {
             sessionID: sessionID,
             compareAndSetWorkspaceID: compareAndSetWorkspaceID,
             invalidateAsyncWork: invalidateAsyncWork,
+            requiresHydration: requiresHydration,
             freshCreationWorkspaceID: freshCreationWorkspaceID,
             freshCreation: freshCreation,
             approvalStore: applyEditsApprovalStore,
@@ -815,6 +817,7 @@ extension AgentModeViewModel {
         sessionID: UUID?,
         tabID: UUID,
         invalidateAsyncWork: Bool,
+        requiresHydration: Bool = false,
         freshCreationWorkspaceID: UUID? = nil
     ) async -> W25BindingInstallResult {
         guard let workspaceManager else {
@@ -823,6 +826,7 @@ extension AgentModeViewModel {
                 tabID: tabID,
                 mutationTarget: .runtimeOnly,
                 invalidateAsyncWork: invalidateAsyncWork,
+                requiresHydration: requiresHydration,
                 freshCreationWorkspaceID: freshCreationWorkspaceID
             )
         }
@@ -843,6 +847,7 @@ extension AgentModeViewModel {
             tabID: tabID,
             mutationTarget: .compareAndSet(workspaceID: workspaceID),
             invalidateAsyncWork: invalidateAsyncWork,
+            requiresHydration: requiresHydration,
             freshCreationWorkspaceID: freshCreationWorkspaceID
         )
     }
@@ -1436,13 +1441,11 @@ extension AgentModeViewModel {
                 }
             }
 
-            if requiresHydration {
-                await runtimeHost.w25_markTabNeedsPersistedReload(tabID: targetTabID)
-            }
             let installResult = await w25_installPersistentSessionBindingUpdatingInferredWorkspace(
                 sessionID: requestedSessionID,
                 tabID: targetTabID,
-                invalidateAsyncWork: true
+                invalidateAsyncWork: true,
+                requiresHydration: requiresHydration
             )
             guard let binding = installResult.binding, binding.sessionID == requestedSessionID else {
                 if let sourceTabID {

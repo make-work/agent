@@ -419,6 +419,7 @@ extension AgentSessionRuntimeHost {
         sessionID: UUID?,
         compareAndSetWorkspaceID: UUID?,
         invalidateAsyncWork: Bool,
+        requiresHydration: Bool = false,
         freshCreationWorkspaceID: UUID?,
         freshCreation: AgentSessionCreationClaim? = nil,
         approvalStore: ApplyEditsApprovalStore,
@@ -501,10 +502,18 @@ extension AgentSessionRuntimeHost {
         let previousSessionID = session.activeAgentSessionID
         let previousBinding = session.persistentSessionBindingIdentity
         let previousGeneration = session.bindingTransitionGeneration
+        let replacing = previousSessionID != nil && previousSessionID != targetSessionID
+        let hadRecovery = !session.composerState.recoveredQueue.isEmpty
+            || (session.bindingTransitionInProgress && session.bindingRestoration.beganWithRecoveredInput)
+        func recoveryNeedsSave() -> Bool {
+            guard replacing else { return false }
+            w25DrainPendingDraftOps()
+            return session.isDirty && (hadRecovery || !session.composerState.recoveredQueue.isEmpty)
+        }
         var deferredCreationWorkspaceID: UUID?
         if let workspaceID = compareAndSetWorkspaceID {
             let currentWorkspaceSessionID = await readWorkspaceSessionID(tabID, workspaceID)
-            guard stillOwnsDraft(), currentWorkspaceSessionID == previousSessionID else {
+            guard stillOwnsDraft(), currentWorkspaceSessionID == previousSessionID, !recoveryNeedsSave() else {
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
             if resolvedFreshCreation != nil {
@@ -521,6 +530,31 @@ extension AgentSessionRuntimeHost {
                 }
             }
         }
+        // A route already owns a transition. Keep its generation intact until the final
+        // workspace hop succeeds so a refusal can restore the original chat's readiness.
+        let previousReadiness = session.qualifiedRestorationReadiness
+        let beganHere = !session.bindingTransitionInProgress && compareAndSetWorkspaceID == nil && resolvedFreshCreation == nil
+        if beganHere { _ = session.beginPersistentBindingTransition() }
+        let transition = session.persistentBindingTransitionToken()
+        let bindingWorkspaceID: UUID? = if let compareAndSetWorkspaceID {
+            compareAndSetWorkspaceID
+        } else if let resolvedFreshCreation {
+            resolvedFreshCreation.workspaceID
+        } else {
+            await lookupSingleClaimWorkspaceID(tabID)
+        }
+        if recoveryNeedsSave() {
+            if let workspaceID = compareAndSetWorkspaceID, session.persistentSessionBindingIdentity == previousBinding,
+               session.bindingTransitionGeneration == previousGeneration {
+                _ = await compareAndSetWorkspaceSessionID(targetSessionID, previousSessionID, tabID, workspaceID)
+            }
+            if beganHere, transition.matches(session) {
+                session.finishPersistentBindingTransition(generation: transition.transitionGeneration)
+                session.restoreReadinessAfterRefusedTransition(previousReadiness, expectedTransition: transition)
+                if session.permitsBoundOperationAndSave { scope.persistence.scheduleSave(for: session) }
+            }
+            return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
+        }
         if session.claudeController != nil {
             let retiredRunID = session.runID
             claudeCoordinator.prepareForConversationResetSync(session)
@@ -532,20 +566,11 @@ extension AgentSessionRuntimeHost {
             session.persistedLoadTask?.cancel()
             session.persistedLoadTask = nil
         }
-        _ = session.beginPersistentBindingTransition()
-        let bindingWorkspaceID: UUID? = if let compareAndSetWorkspaceID {
-            compareAndSetWorkspaceID
-        } else if let resolvedFreshCreation {
-            resolvedFreshCreation.workspaceID
-        } else {
-            await lookupSingleClaimWorkspaceID(tabID)
-        }
+        if !beganHere { _ = session.beginPersistentBindingTransition() }
+        if requiresHydration { session.hasLoadedPersistedState = false }
         let binding = targetSessionID.map {
             AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: $0, workspaceID: bindingWorkspaceID)
         }
-        // The workspace lookup can suspend while the old chat still owns returned text.
-        // Apply its edits and Returns before the binding callback puts that text away.
-        if previousSessionID != nil, previousSessionID != targetSessionID { w25DrainPendingDraftOps() }
         session.installPersistentSessionBinding(binding)
         if qualifiesUnscopedBinding { session.hasLoadedPersistedState = false }
         var creationHandle: AgentSessionCreationHandle?

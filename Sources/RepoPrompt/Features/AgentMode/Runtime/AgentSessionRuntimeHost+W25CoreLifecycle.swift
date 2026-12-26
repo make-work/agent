@@ -378,10 +378,6 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    func w25_markTabNeedsPersistedReload(tabID: UUID) async {
-        scope.sessions[tabID]?.hasLoadedPersistedState = false
-    }
-
     func w25_captureHydrationLoadStart(
         tabID: UUID,
         admittedAttempt: AgentPersistedLoadAttempt?,
