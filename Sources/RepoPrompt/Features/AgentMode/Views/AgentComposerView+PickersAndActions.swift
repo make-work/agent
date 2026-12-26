@@ -1039,6 +1039,12 @@ extension AgentComposerView {
         isInputEmpty = newValue.isEmpty
     }
 
+    func loadReplacedDraft() {
+        guard let tabID = currentTabID,
+              (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < props.draftReplacementSequence else { return }
+        loadDraftFromSession(for: tabID)
+    }
+
     func loadDraftFromSession(for tabID: UUID) {
         isSyncingDraftFromSession = true
         let snapshot = actions.loadDraft(tabID)

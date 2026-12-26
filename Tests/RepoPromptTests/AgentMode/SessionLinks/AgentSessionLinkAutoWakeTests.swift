@@ -2211,6 +2211,107 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: savedFile), savedBytes)
     }
 
+    /// The editor follows the tab before the workspace's own chats are back, so it first loads from the other workspace.
+    @MainActor
+    func testUnsentTextSurvivesSwitchingTheWorkspaceAwayAndBack() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentDraftRoundTrip-\(UUID())")
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "draft-round-trip-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+        let transport = MCPService(controller: ServerController(), hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {})
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("A draft must not start a provider") },
+            acp: { _, _ in
+                XCTFail("A draft must not start a provider")
+                return nil
+            },
+            controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+        )
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        var workspaces: [WorkspaceModel] = []
+        for name in ["First", "Second"] {
+            let tab = ComposeTabState(activeAgentSessionID: UUID())
+            var workspace = WorkspaceModel(name: name, repoPaths: [], customStoragePath: directory.appendingPathComponent(name))
+            workspace.composeTabs = [tab]
+            workspace.activeComposeTabID = tab.id
+            _ = try await authority.create(workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace))
+            _ = try await AgentSessionDataService.shared.saveAgentSession(.init(
+                id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: workspace.id, composeTabID: tab.id, name: name, itemCount: 0
+            ), for: workspace)
+            workspaces.append(workspace)
+        }
+        let first = workspaces[0], second = workspaces[1]
+        let tabID = try XCTUnwrap(first.activeComposeTabID)
+        let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+        let agent = window.agentModeViewModel
+        try await activateVisibleLifetimeWorkspace(first, in: window)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
+        _ = await agent.ensureSessionReady(tabID: tabID, expectedWorkspaceID: first.id)
+        let host = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(host)
+        /// What the mounted editor calls.
+        func editor() -> AgentComposerActions {
+            .make(vm: agent, subject: .currentTab, composerUI: agent.ui.composer, windowID: window.windowID)
+        }
+        editor().storeDraft(tabID, "saved", editor().loadDraft(tabID).restorationSequence)
+
+        for typed in ["", "typed"] {
+            try await activateVisibleLifetimeWorkspace(second, in: window)
+            let other = agent.runtimeHost
+            XCTAssertFalse(other === host)
+            await addVisibleLifetimeHostCleanup(other)
+            let early = editor().loadDraft(tabID)
+            XCTAssertEqual(early.text, "")
+            if !typed.isEmpty { editor().storeDraft(tabID, typed, early.restorationSequence) }
+
+            try await activateVisibleLifetimeWorkspace(first, in: window)
+            XCTAssertTrue(agent.runtimeHost === host, "The chat kept its host")
+            XCTAssertGreaterThan(
+                agent.makeComposerProps(tabID: tabID).draftReplacementSequence, early.restorationSequence, "The editor must load again"
+            )
+            // Leaving the tab before that must not save what the editor still shows.
+            editor().storeDraft(tabID, typed, early.restorationSequence)
+            let expected = typed.isEmpty ? "saved" : "saved\ntyped"
+            let shown = editor().loadDraft(tabID)
+            XCTAssertEqual(shown.text, expected)
+            editor().storeDraft(tabID, shown.text, shown.restorationSequence)
+            let (stored, leftBehind) = await AgentSessionActor.run {
+                host.w25DrainPendingDraftOps()
+                other.w25DrainPendingDraftOps()
+                return (host.scope.drafts.text(for: tabID), other.scope.drafts.text(for: tabID))
+            }
+            XCTAssertEqual(stored, expected)
+            XCTAssertEqual(leftBehind, "")
+        }
+
+        // A message that comes back before the window is attached to the chat is repeated afterwards.
+        await AgentSessionActor.run {
+            for attachment in host.w25Aux.runPresentationAttachments.values {
+                host.scope.presentation.detach(attachment)
+            }
+            host.w25Aux.runPresentationAttachments.removeAll()
+            host.scope.drafts.restore(tabID: tabID, text: "returned", message: "", strategy: .prependAlways)
+        }
+        agent.synchronizeRunPresentationAttachments(previous: [:], showsReturnedText: true)
+        try await AsyncTestWait.waitUntil("show the returned text") {
+            agent.draftRestorationEvent?.operation?.fragments.map(\.text) == ["returned"]
+        }
+        XCTAssertEqual(agent.draftRestorationEvent?.text, "returned\nsaved\ntyped")
+    }
+
     @MainActor
     func testWorkspaceActivationRetryPreservesInactiveAndMidPreparationDraftsAndDispatchesOnceForFreshAndRestoredTabs() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentActivationRetryDispatch-\(UUID())")

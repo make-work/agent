@@ -91,7 +91,7 @@ package struct AgentComposerDraftRestorationLedger {
 
     /// A tab can keep the same editor when its saved session changes. Retire the old
     /// fragments and place the replacement after every snapshot the editor could hold.
-    mutating func retireRecovery(tabID: UUID) {
+    package mutating func retireRecovery(tabID: UUID) {
         var state = tabs[tabID] ?? TabState()
         state.nextSequence += 1
         state.replacementSequence = state.nextSequence

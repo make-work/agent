@@ -916,8 +916,28 @@ extension AgentSessionRuntimeHost {
         )
     }
 
+    /// The editor can already show one of this host's tabs, but it has loaded from the previous host. What was typed
+    /// there goes below the text saved here. Where the two differ, the editor has to load again before it can save.
+    func w25MoveDrafts(_ typedTexts: [UUID: String]) {
+        for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
+            let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
+            let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
+            if text != saved { scope.drafts.write(tabID: tabID, text: text) }
+            if text != typed { scope.drafts.ledger.retireRecovery(tabID: tabID) }
+        }
+    }
+
+    /// The editor adds only the parts it has not seen, so this can repeat an event that did arrive.
+    func w25UnseenReturn(tabID: UUID) -> AgentComposerDraftRestorationEvent? {
+        guard let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments, !fragments.isEmpty else { return nil }
+        let text = scope.drafts.text(for: tabID)
+        return .init(id: UUID(), tabID: tabID, text: text, message: "", strategy: .replaceAlways, operation: .init(
+            rejectedDraftText: "", draftTextBeforeRestoration: "", composedDraftText: text, fragments: fragments
+        ))
+    }
+
     func w25_adoptDestinationHost(
-        retryDraftsByTabID: [UUID: String],
+        movedDrafts: [UUID: String]?,
         owner: AgentModeViewModel.SessionIndexOwner,
         sessionIndexStore: AgentWorkspaceSessionIndexStore,
         inputs: W25HostWorkspaceInputs,
@@ -927,9 +947,7 @@ extension AgentSessionRuntimeHost {
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks
         w25_installLockBackedPersistenceSaverIfNeeded()
-        for (tabID, text) in retryDraftsByTabID {
-            scope.drafts.write(tabID: tabID, text: text)
-        }
+        if let movedDrafts { w25MoveDrafts(movedDrafts) }
         scope.retainExecutableHost()
         for session in scope.sessions.values {
             w25_installRestorationRecoveryObserverSync(on: session)
