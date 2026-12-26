@@ -653,6 +653,33 @@ import XCTest
             }
         }
 
+        func testLegacyRowResolvingBeforeReservedWorkspaceRetiresWithoutSavingAChooser() async throws {
+            let workspace = Fixture.model(id: Fixture.requestedID, name: "Reserved project")
+            try await Fixture.run(seeds: [workspace]) { f in
+                let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
+                let legacy = f.makeWindow(intent: .nativeRestored, registry: registry)
+                defer {
+                    registry.setTerminatingForTesting(true)
+                    registry.unregisterWindowState(legacy)
+                }
+                await legacy.workspaceManager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(legacy)
+                var old = f.restoreEntry(for: nil, window: legacy, workspaceName: workspace.name)
+                old.sceneID = legacy.sceneID
+                var exact = f.restoreEntry(for: workspace.id, window: legacy)
+                exact.sceneID = UUID()
+                let coordinator = registry.restoreCoordinator
+                coordinator.beginLoading(awaitNativeRestoration: true)
+                coordinator.finishLoading(entries: [old, exact])
+                registry.registerWindowState(legacy)
+                try await AsyncTestWait.waitUntil("legacy row resolved") {
+                    coordinator.slots.first?.state == .applied(windowID: legacy.windowID)
+                }
+                XCTAssertTrue(legacy.takeNavigationCloseIfReady(attached: true))
+                XCTAssertEqual(registry.captureCurrentSessionForTesting().windows.map(\.sceneID), [exact.sceneID])
+            }
+        }
+
         func testLateNativeOwnerKeepsSavedWorkspaceWhenPendingOpenIsCancelled() async throws {
             let workspace = Fixture.model(id: Fixture.requestedID, name: "Returning project")
             try await Fixture.run(seeds: [workspace]) { f in

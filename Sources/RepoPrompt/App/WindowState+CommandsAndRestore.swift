@@ -229,7 +229,13 @@ extension WindowState {
             )
             guard !Task.isCancelled, !isClosing, supersededStartupRestore == wasSuperseded,
                   restoreLifetime.isCurrentDispatch(acceptanceSequence) else { return }
-            if !supersededStartupRestore, let owner = windowStatesManager?.findWindowState(showing: target.id), owner !== self,
+            // Once an old path or name resolves uniquely, the saved UUID row owns
+            // the restore even when its scene has yet to arrive.
+            let reserved = entry.workspaceID == nil && windowStatesManager?.hasReservedRestore(
+                for: target.id, excluding: workspaceManager.instanceID, pendingOpen: false
+            ) == true
+            let presented = windowStatesManager?.findWindowState(showing: target.id) != nil
+            if !supersededStartupRestore, reserved || presented,
                workspaceManager.activeWorkspaceID == nil, !workspaceManager.isSwitchingWorkspace,
                restoreLifetime.discardDuplicate(acceptanceSequence: acceptanceSequence)
             {
