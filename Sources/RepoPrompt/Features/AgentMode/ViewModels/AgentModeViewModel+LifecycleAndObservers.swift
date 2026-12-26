@@ -855,6 +855,7 @@ extension AgentModeViewModel {
         _ target: AgentSessionLifecycleAuthority.MutationTarget,
         intent: AgentSessionLifecycleAuthority.Intent
     ) throws -> TabSession? {
+        MainActor.assertIsolated()
         guard let expected = target.identity else {
             guard workspaceManager?.composeTab(with: target.tabID) != nil else {
                 throw MCPError.invalidParams("The Agent session target no longer exists; bind the current context again.")

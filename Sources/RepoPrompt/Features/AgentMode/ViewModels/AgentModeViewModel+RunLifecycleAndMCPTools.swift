@@ -704,7 +704,7 @@ extension AgentModeViewModel {
                 return ObjectIdentifier(ready)
             },
             requireLifecycleTarget: lifecycleTarget.map { target in
-                { [weak self] in
+                { @MainActor [weak self] () async throws in
                     guard let self else {
                         throw MCPError.invalidParams("The Agent session changed while preparing to wait.")
                     }
@@ -824,7 +824,7 @@ extension AgentModeViewModel {
                 return ObjectIdentifier(ready)
             },
             requireLifecycleTarget: lifecycleTarget.map { target in
-                { [weak self] in
+                { @MainActor [weak self] () async throws in
                     guard let self else {
                         throw MCPError.invalidParams("The Agent session changed while preparing its question.")
                     }
