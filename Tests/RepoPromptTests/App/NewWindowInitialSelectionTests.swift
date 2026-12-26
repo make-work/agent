@@ -2251,11 +2251,13 @@ import XCTest
                     ))
                     XCTAssertFalse(AgentWindowSessionProjection.canPresent(viewModel, tabID: lane.id, expectedSessionID: sessionID))
                     sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
-                    let pendingAfterConflictDecline = await AgentSessionActor.run { writer.session.pendingApproval?.id }
-                    XCTAssertEqual(pendingAfterConflictDecline, approval.id)
+                    // Restore the transient conflict in the same turn. A published rebind permanently invalidates the reader.
                     XCTAssertTrue(window.workspaceManager.replaceComposeTabCarriers(
                         workspaceID: workspace.id, composeTabs: carriers.composeTabs, stashedTabs: carriers.stashedTabs
                     ))
+                    let pendingAfterConflictDecline = await AgentSessionActor.run { writer.session.pendingApproval?.id }
+                    XCTAssertEqual(pendingAfterConflictDecline, approval.id)
+                    XCTAssertTrue(sidebarProjection.isCurrent())
                     let resolver = viewModel.ui.sharedSession.resolveActions
                     viewModel.ui.sharedSession.resolveActions = { _, _ in nil }
                     sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
