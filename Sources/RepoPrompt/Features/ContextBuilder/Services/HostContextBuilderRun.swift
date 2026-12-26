@@ -14,7 +14,13 @@ import RepoPromptWorkspaceContext
 @MainActor
 class HostContextBuilderRun {
     let id = UUID()
-    private(set) var policyID: UUID?
+    private nonisolated let policyIDLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    /// The session actor reads this while it looks up the run.
+    private(set) nonisolated var policyID: UUID? {
+        get { policyIDLock.withLock { $0 } }
+        set { policyIDLock.withLock { $0 = newValue } }
+    }
+
     let route: MCPHostRouteResources
     let copyContext: CapturedSelectionContext
     let files: WorkspaceFileContextStore

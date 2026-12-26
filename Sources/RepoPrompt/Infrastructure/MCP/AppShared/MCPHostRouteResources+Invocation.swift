@@ -107,10 +107,10 @@ extension MCPHostRouteResources {
         _ context: ToolInvocationContext, isServed: Bool, requiresBoundFileContext: Bool,
         captureOrigin: IndependentOriginCapture?,
         captureWaitInput: IndependentWaitInputCapture?
-    ) throws -> InvocationOrigin {
+    ) async throws -> InvocationOrigin {
         let name = context.toolName
         let discovery = discoveryRun(context.metadata)
-        if let discovery, !discovery.toolSupport.supports(toolName: name) {
+        if let discovery, await !discovery.toolSupport.supports(toolName: name) {
             throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery")
         }
         guard discovery != nil || isServed else {
