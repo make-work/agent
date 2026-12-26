@@ -66,7 +66,8 @@ package final class AgentSessionDraftRuntime {
         )
     }
 
-    /// Why text came back while no window was attached to its chat. The next window that attaches takes it.
+    /// Why text came back while no window was attached to its chat. The next workspace switch that ends in this chat
+    /// takes it. It goes with the text, and saved text that is only loaded has none.
     package var missedReturnMessages: [UUID: String] = [:]
 
     private var writingDraftTabID: UUID?
@@ -942,6 +943,7 @@ package final class AgentSessionDraftRuntime {
         defer { writingDraftTabID = previousWritingTabID }
         // Store and both restoration paths share this write boundary, including equal-text edits.
         composerTextVersions[tabID, default: 0] &+= 1
+        if text.isEmpty { missedReturnMessages[tabID] = nil }
         if let scope, let session = draftOwner(tabID) {
             // Left over from a deletion that failed.
             if let kept = pendingTabDrafts.removeValue(forKey: tabID),
@@ -1019,7 +1021,9 @@ package final class AgentSessionDraftRuntime {
         // A synchronous presentation observer may replace the tab while handling draftChanged.
         // Never deliver this originating restoration event to that replacement.
         if let scope, let receivingSession, scope.sessions[tabID] === receivingSession {
-            if !message.isEmpty, !scope.presentation.hasPresenter(for: receivingSession) { missedReturnMessages[tabID] = message }
+            if isReturned, !message.isEmpty, !scope.presentation.hasPresenter(for: receivingSession) {
+                missedReturnMessages[tabID] = message
+            }
             scope.presentation.draftRestored(receivingSession, event: event)
         }
         return event

@@ -2336,7 +2336,24 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return (0 ..< 2).map { _ in host.w25UnseenReturn(tabID: tabID)?.message }
         }
         XCTAssertEqual(messages, ["Not sent again", nil])
+        // Opening a tab loads its saved text before the window is attached. That is not a message that came back.
+        let loaded = await AgentSessionActor.run {
+            host.scope.drafts.restore(
+                tabID: tabID, text: "loaded", message: "Restored unsent text", strategy: .prependAlways, isReturned: false
+            )
+            host.w25AcknowledgeDraftLedger(tabID: tabID, through: .max)
+            let loaded = host.w25UnseenReturn(tabID: tabID)
+            host.scope.drafts.restore(tabID: tabID, text: "sent later", message: "Not sent", strategy: .prependAlways)
+            return loaded
+        }
+        XCTAssertNil(loaded)
         await agent.synchronizeRunPresentationAttachmentsAsync(previous: [:])
+        // The user sent or deleted the text. The next workspace switch must not explain it.
+        let outdated = await AgentSessionActor.run {
+            host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
+            return host.w25UnseenReturn(tabID: tabID)
+        }
+        XCTAssertNil(outdated)
 
         // The user typed on from text that came back unseen. The editor must not get that text once more.
         let (moved, unseen) = await AgentSessionActor.run {
