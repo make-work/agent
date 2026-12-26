@@ -1025,6 +1025,54 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testStaleWindowCannotOverwriteNewerTurnsAndQueuedLocalSavesKeepTheirVersion() async throws {
+        try await withCatalogFixture { composition, workspace, tab in
+            let second = WindowStateCompositionFactory.make(
+                windowID: -9436, sharedMCPService: MCPService(),
+                loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
+            )
+            await second.workspaceManager.awaitInitialized()
+            defer { second.workspaceManager.prepareForWindowClose() }
+            second.workspaceManager.workspaces.append(workspace)
+            second.workspaceManager.activeWorkspace = workspace
+            second.promptManager.loadComposeTabsFromWorkspace(workspace)
+            let writer = composition.oracleViewModel
+            let stale = second.oracleViewModel
+            await stale.loadSessionsFromWorkspace()
+            let seed = ChatSession(
+                workspaceID: workspace.id, composeTabID: tab.id, name: "Shared chat",
+                messages: [StoredMessage(isUser: true, rawText: "Original")]
+            )
+            let url = try await writer.chatData.saveChatSession(seed, for: workspace)
+            await writer.loadChatSession(from: url)
+            await stale.loadChatSession(from: url)
+            XCTAssertEqual(writer.currentSessionID, seed.id)
+            XCTAssertEqual(stale.currentSessionID, seed.id)
+            let originalVersion = try XCTUnwrap(stale.currentSession?.savedAt)
+            XCTAssertEqual(writer.currentSession?.savedAt, originalVersion)
+
+            var results: [Bool] = []
+            for text in ["First", "Second"] {
+                writer.withSessionMessages(seed.id) { $0.append(AIChatMessage(content: text, isUser: true)) }
+                writer.autosaveChatHistory(for: seed.id, force: true) { results.append($0) }
+            }
+            await writer.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(results, [true, true])
+            let latest = try await writer.chatData.loadChatSession(from: url)
+            XCTAssertEqual(latest.messages.map(\.rawText), ["Original", "First", "Second"])
+            XCTAssertEqual(writer.currentSession?.savedAt, latest.savedAt)
+
+            stale.withSessionMessages(seed.id) { $0.append(AIChatMessage(content: "Old window", isUser: true)) }
+            stale.autosaveChatHistory(for: seed.id, force: true) { results.append($0) }
+            await stale.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(results, [true, true, false])
+            XCTAssertEqual(stale.currentSession?.savedAt, originalVersion)
+            let reopened = try await stale.chatData.loadChatSession(from: url)
+            XCTAssertEqual(reopened.savedAt, latest.savedAt)
+            XCTAssertEqual(reopened.messages.map(\.rawText), ["Original", "First", "Second"])
+        }
+    }
+
     func testRetainedCurrentCatalogReloadDoesNotSkipNextSwitchAutosave() async throws {
         try await withCatalogFixture { composition, workspace, tab in
             let oracle = composition.oracleViewModel

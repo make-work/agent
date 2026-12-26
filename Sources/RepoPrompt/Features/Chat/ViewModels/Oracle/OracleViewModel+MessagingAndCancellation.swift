@@ -1416,20 +1416,7 @@ extension OracleViewModel {
             autosaveChatHistory(force: true)
         } else {
             // Non-current session: explicitly save it (stub-safe via autosaveSession)
-            let sessionToSave = sessions[index]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                do {
-                    let savedURL = try await autosaveSession(sessionToSave)
-                    // Update the sessions array with the saved fileURL
-                    if let idx = sessions.firstIndex(where: { $0.id == id }) {
-                        sessions[idx].fileURL = savedURL
-                        sessions[idx].savedAt = Date()
-                    }
-                } catch {
-                    print("Error saving renamed session: \(error)")
-                }
-            }
+            scheduleTrackedAutosave(for: sessions[index])
         }
     }
 

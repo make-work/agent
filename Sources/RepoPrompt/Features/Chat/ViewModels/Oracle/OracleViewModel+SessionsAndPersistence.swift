@@ -253,11 +253,7 @@ extension OracleViewModel {
         if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
             sessions[idx].composeTabID = updatedTab.id
             refreshSessionLists()
-            let sessionToSave = sessions[idx]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                _ = try? await autosaveSession(sessionToSave)
-            }
+            scheduleTrackedAutosave(for: sessions[idx])
         }
 
         return updatedTab.id
@@ -271,11 +267,7 @@ extension OracleViewModel {
         if setActiveForTab {
             workspaceManager.setActiveChatSessionID(sessionID, forTabID: tabID)
         }
-        let sessionToSave = sessions[idx]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave)
-        }
+        scheduleTrackedAutosave(for: sessions[idx])
     }
 
     // MARK: - Workspace Switch Handling
@@ -726,8 +718,7 @@ extension OracleViewModel {
 
             // Persist the clone and capture the file URL so the stub can resolve it later
             do {
-                let url = try await autosaveSession(cloned)
-                cloned.fileURL = url
+                cloned = try await autosaveSession(cloned)
             } catch {
                 print("[OracleVM] Warning: failed to persist cloned session \(clonedID): \(error)")
                 continue
@@ -1170,12 +1161,12 @@ extension OracleViewModel {
      }
      */
 
-    /// Returns the newly saved file URL for a given session, if successful.
+    /// Returns the committed session, including the version used for the next save.
     /// If the session has no workspace assigned, fails.
     /// If the session is a stub (messages unloaded), loads the full session first
     /// to avoid overwriting disk content with empty messages.
     @discardableResult
-    func autosaveSession(_ session: ChatSession) async throws -> URL {
+    func autosaveSession(_ session: ChatSession, savingMessages: Bool = false) async throws -> ChatSession {
         // Every app-managed Chat file save enters through this MainActor owner. Register
         // before hopping to storage so projection admission cannot race its submission.
         if let tabID = session.composeTabID {
@@ -1201,7 +1192,10 @@ extension OracleViewModel {
             do {
                 guard let fullSession = try await chatData.oracleSession(id: session.id, workspace: ws)
                 else { throw ChatSessionError.invalidFilename("Cannot locate the saved chat session.") }
-                // Merge any updated metadata from the stub into the full session
+                // Hydration must not give a stale window the new writer's version.
+                guard fullSession.savedAt == session.savedAt else {
+                    throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+                }
                 sessionToSave = fullSession
                 sessionToSave.name = session.name
                 sessionToSave.composeTabID = session.composeTabID
@@ -1218,7 +1212,15 @@ extension OracleViewModel {
             }
         }
 
-        return try await chatData.saveChatSession(sessionToSave, for: ws)
+        let saved = try await chatData.saveOracleSession(sessionToSave, for: ws, requireCurrent: {})
+        if let index = sessions.firstIndex(where: { $0.id == session.id && $0.workspaceID == wsId && $0.savedAt == session.savedAt }) {
+            var updated = savingMessages ? saved : sessions[index]
+            updated.fileURL = saved.fileURL
+            updated.savedAt = saved.savedAt
+            if savingMessages, saved.id != currentSessionID, !isSessionPinned(saved.id) { updated = updated.listStub() }
+            sessions[index] = updated
+        }
+        return saved
     }
 
     // MARK: - Loading All Sessions
@@ -1232,39 +1234,76 @@ extension OracleViewModel {
 
     // MARK: - Autosave
 
-    func scheduleTrackedAutosave(
+    func scheduleTrackedAutosave(for session: ChatSession, operation: (@MainActor () async -> Void)? = nil) {
+        scheduleTrackedAutosave(for: session, savingMessages: false, completion: nil, operation: operation)
+    }
+
+    private func scheduleTrackedAutosave(
         for session: ChatSession,
-        operation: @escaping @MainActor () async -> Void
+        savingMessages: Bool,
+        completion: ((Bool) -> Void)?,
+        operation: (@MainActor () async -> Void)? = nil
     ) {
         guard let workspaceID = session.workspaceID else { return }
         let taskID = UUID()
+        let predecessor = autosaveTasksByWorkspaceID[workspaceID]?[session.id]?.task
         if let tabID = session.composeTabID {
             beginTabChatWork(for: tabID)
         }
-        let task = Task { @MainActor [weak self] in
+        let task = Task { [weak self] () -> ChatSession? in
             defer {
                 if let tabID = session.composeTabID {
                     OracleHistoryAdmission.shared.endTabWork(tabID)
                 }
+                self?.finishTrackedAutosave(workspaceID: workspaceID, sessionID: session.id, taskID: taskID)
             }
-            await operation()
-            self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
+            // Only a write queued by this window can advance the captured version.
+            // Never adopt a newer timestamp by rereading the file or the session list.
+            var pending = session
+            if let prior = await predecessor?.value {
+                pending.fileURL = prior.fileURL
+                pending.savedAt = prior.savedAt
+                if !savingMessages {
+                    pending.messages = prior.messages
+                    pending.messageCount = prior.messageCount
+                }
+            }
+            if let operation {
+                await operation()
+                return nil
+            }
+            guard let self else { return nil }
+            do {
+                let saved = try await autosaveSession(pending, savingMessages: savingMessages)
+                if savingMessages {
+                    unloadNonCurrentSessions()
+                    workspaceManager.pollAndSaveState()
+                }
+                completion?(true)
+                return saved
+            } catch {
+                print("Autosave failed: \(error)")
+                completion?(false)
+                return nil
+            }
         }
-        autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = TrackedAutosave(sessionID: session.id, task: task)
+        autosaveTasksByWorkspaceID[workspaceID, default: [:]][session.id] = TrackedAutosave(taskID: taskID, task: task)
     }
 
     func drainTrackedAutosaves(for workspaceID: UUID, sessionID: UUID? = nil) async {
-        while let tasks = autosaveTasksByWorkspaceID[workspaceID]?.values.filter({ sessionID == nil || $0.sessionID == sessionID }),
-              !tasks.isEmpty
-        {
-            for tracked in tasks {
-                await tracked.task.value
+        while let tasks = autosaveTasksByWorkspaceID[workspaceID], !tasks.isEmpty {
+            if let sessionID {
+                guard let tracked = tasks[sessionID] else { return }
+                _ = await tracked.task.value
+            } else {
+                for tracked in tasks.values { _ = await tracked.task.value }
             }
         }
     }
 
-    func finishTrackedAutosave(workspaceID: UUID, taskID: UUID) {
-        autosaveTasksByWorkspaceID[workspaceID]?.removeValue(forKey: taskID)
+    private func finishTrackedAutosave(workspaceID: UUID, sessionID: UUID, taskID: UUID) {
+        guard autosaveTasksByWorkspaceID[workspaceID]?[sessionID]?.taskID == taskID else { return }
+        autosaveTasksByWorkspaceID[workspaceID]?.removeValue(forKey: sessionID)
         if autosaveTasksByWorkspaceID[workspaceID]?.isEmpty == true {
             autosaveTasksByWorkspaceID.removeValue(forKey: workspaceID)
         }
@@ -1406,7 +1445,6 @@ extension OracleViewModel {
         sessionCopy.messages = storedMessages
         // An empty live transcript after deleting the last row is not an unloaded stub.
         if !session.isListStub { sessionCopy.messageCount = nil }
-        sessionCopy.savedAt = Date()
         sessionCopy.selectedFilePaths = sessionSelectedFilePaths
         sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs
         sessionCopy.preferredAIModel = selectedModelName
@@ -1415,31 +1453,6 @@ extension OracleViewModel {
         // ------------------------------------------------------------------
         // 7️⃣  Persist to disk
         // ------------------------------------------------------------------
-        scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
-            guard let self else { return }
-            do {
-                let fileURL = try await autosaveSession(sessionCopy)
-                if let idx = sessions.firstIndex(where: { $0.id == sessionCopy.id }) {
-                    var updated = sessionCopy
-                    updated.fileURL = fileURL
-                    updated.savedAt = sessionCopy.savedAt
-
-                    // Keep only the active session loaded; list entries should be lightweight.
-                    // Skip stubbing if a caller has pinned the session.
-                    if sessionCopy.id != currentSessionID, !isSessionPinned(sessionCopy.id) {
-                        updated = updated.listStub()
-                        updated.fileURL = fileURL
-                        updated.savedAt = sessionCopy.savedAt
-                    }
-                    sessions[idx] = updated
-                }
-                unloadNonCurrentSessions()
-                workspaceManager.pollAndSaveState()
-                completion?(true)
-            } catch {
-                print("Autosave failed: \(error)")
-                completion?(false)
-            }
-        }
+        scheduleTrackedAutosave(for: sessionCopy, savingMessages: true, completion: completion)
     }
 }
