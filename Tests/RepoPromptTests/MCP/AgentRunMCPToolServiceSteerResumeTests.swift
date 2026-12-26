@@ -3333,15 +3333,14 @@ final class AgentRunStartBudgetTests: XCTestCase {
         await fulfillment(of: [cancelledWorker], timeout: 2)
     }
 
-    func testRetryJoinsCancelledStartHoldingTheSameChat() async throws {
+    func testRetryRefusesChatStillReservedByCancelledStart() async throws {
         let fixture = try await makeFixture()
         let vm = fixture.window.agentModeViewModel
         let manager = fixture.window.workspaceManager
         let workspaceID = try XCTUnwrap(manager.activeWorkspaceID)
         let held = Gate()
         let reserved = expectation(description: "first start holds the chat")
-        vm.test_setAfterMCPSessionTargetDiscardRetired { id in
-            XCTAssertEqual(id, fixture.sessionID)
+        vm.test_setAfterMCPSessionTargetDiscardRetired { _ in
             reserved.fulfill()
             await held.hold()
         }
@@ -3352,7 +3351,6 @@ final class AgentRunStartBudgetTests: XCTestCase {
             first.cancel()
             await held.release()
             vm.test_setAfterMCPSessionTargetDiscardRetired(nil)
-            vm.test_setBeforeMCPSessionTargetDiscardAuthorityEstablishment(nil)
             await fixture.cleanup()
         }
         await fulfillment(of: [reserved], timeout: 3)
@@ -3362,17 +3360,18 @@ final class AgentRunStartBudgetTests: XCTestCase {
             XCTFail("Expected cancellation")
         } catch is CancellationError {}
         vm.test_setAfterMCPSessionTargetDiscardRetired(nil)
-
-        let coordinator = manager.workspaceAgentAdmissionCoordinator
-        var sawCancelledOwner = false
-        vm.test_setBeforeMCPSessionTargetDiscardAuthorityEstablishment { id in
-            sawCancelledOwner = coordinator.cancelledStartWorker(workspaceID: workspaceID, sessionID: id) != nil
-            // Release only after the retry yields the main actor to the previous start.
-            Task { @MainActor in await held.release() }
+        var retry = service
+        retry.testStartExpiryOverride = .init(toolName: "agent_run", budgetSeconds: 3)
+        do {
+            _ = try await retry.execute(args: args)
+            XCTFail("A retry cannot take over a reserved chat")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("still provisional"), error.localizedDescription)
         }
-        let result = try await service.execute(args: args)
-        XCTAssertTrue(sawCancelledOwner)
-        XCTAssertEqual(result.objectValue?["session_id"], .string(fixture.sessionID.uuidString))
+        await held.release()
+        try await AsyncTestWait.waitUntil("release the cancelled reservation") {
+            !manager.hasActiveProvisionalAgentSession(workspaceID: workspaceID, sessionID: fixture.sessionID)
+        }
     }
 
     func testPreActivationExpiryVetoesRealStarterConfigurationAndDispatch() async throws {

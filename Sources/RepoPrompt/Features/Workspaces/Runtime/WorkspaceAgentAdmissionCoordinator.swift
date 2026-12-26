@@ -95,7 +95,6 @@ final class WorkspaceAgentAdmissionCoordinator: @unchecked Sendable {
 
     private struct ProvisionalSessionReservation {
         var ownerIDs: Set<UUID>
-        let start = AgentRunStartExpiry.current
     }
 
     private struct RetainedRecovery {
@@ -314,14 +313,6 @@ final class WorkspaceAgentAdmissionCoordinator: @unchecked Sendable {
             provisionalSessionReservations[key] = ProvisionalSessionReservation(ownerIDs: [ownerID])
             return true
         }
-    }
-
-    func cancelledStartWorker(workspaceID: UUID, sessionID: UUID) -> Task<Void, Never>? {
-        guard let current = AgentRunStartExpiry.current else { return nil }
-        let key = ProvisionalSessionKey(workspaceID: workspaceID, sessionID: sessionID)
-        guard let previous = lock.withLock({ provisionalSessionReservations[key]?.start }),
-              previous !== current else { return nil }
-        return previous.cancelledWorker
     }
 
     func releaseProvisionalSession(

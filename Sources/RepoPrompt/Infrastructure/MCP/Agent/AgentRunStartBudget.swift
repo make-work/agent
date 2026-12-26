@@ -2,11 +2,7 @@ import Foundation
 import os
 
 final class AgentRunStartExpiry: @unchecked Sendable {
-    @TaskLocal static var current: AgentRunStartExpiry?
-    var cancelledWorker: Task<Void, Never>? { state.withLock(\.cancelledWorker) }
-
     private struct State {
-        var cancelledWorker: Task<Void, Never>?
         var activatedSessionID: UUID?
         var expiredBeforeActivation = false
     }
@@ -58,10 +54,6 @@ final class AgentRunStartExpiry: @unchecked Sendable {
         if hasExpired {
             throw timeoutError
         }
-    }
-
-    fileprivate func recordCancellation(_ worker: Task<Void, Never>?) {
-        state.withLock { $0.cancelledWorker = worker }
     }
 
     func classifyExpiry() {
@@ -162,10 +154,8 @@ enum AgentRunStartBudget {
             await withCheckedContinuation { continuation in
                 box.install(continuation)
                 let work = Task {
-                    await AgentRunStartExpiry.$current.withValue(expiry) {
-                        do { try await box.offer(.result(.success(operation()))) }
-                        catch { box.offer(.result(.failure(error))) }
-                    }
+                    do { try await box.offer(.result(.success(operation()))) }
+                    catch { box.offer(.result(.failure(error))) }
                 }
                 let alarm = Task {
                     do { try await Task.sleep(until: expiry.deadline, clock: .continuous) }
@@ -188,11 +178,7 @@ enum AgentRunStartBudget {
                 return try onExpiry()
             }
             return try result.get()
-        case .cancelled:
-            // Cancellation must return even if preparation is suspended. Only a retry
-            // that encounters this worker's reservation needs to join its cleanup.
-            expiry.recordCancellation(worker)
-            throw CancellationError()
+        case .cancelled: throw CancellationError()
         case .expired:
             if expiry.expiredBeforeActivation {
                 worker?.cancel()

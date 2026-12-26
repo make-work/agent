@@ -1363,12 +1363,6 @@ extension AgentModeViewModel {
         #if DEBUG
             await test_beforeMCPSessionTargetDiscardAuthorityEstablishment?(sessionID)
         #endif
-        if let worker = workspaceManager?.workspaceAgentAdmissionCoordinator.cancelledStartWorker(
-            workspaceID: workspaceID, sessionID: sessionID
-        ) {
-            await worker.value
-            try Task.checkCancellation()
-        }
         let supersededRecoveryIDs = pendingMCPSessionTargetDiscards.compactMap { recoveryID, pending -> UUID? in
             guard pending.target.sessionID == sessionID,
                   pending.target.discardAuthorityID != discardAuthorityID
