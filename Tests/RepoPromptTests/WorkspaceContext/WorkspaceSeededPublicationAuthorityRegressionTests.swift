@@ -19,6 +19,7 @@ import XCTest
             static let fixtureParentPath = "REPOPROMPT_SEEDED_PUBLICATION_AUTHORITY_FIXTURE_PARENT"
         }
 
+        private static let setupDeadline: TimeInterval = 30
         private static let readyMarker = "seeded-publication-authority-fixture-ready\n"
         private static let completionMarker = "seeded-publication-authority-commit-completed\n"
 
@@ -29,7 +30,11 @@ import XCTest
         /// the shared XCTest process on the baseline.
         func testPendingSeededPublicationCompletesWhenPublishedFencesAreQueryable() async throws {
             if ProcessInfo.processInfo.environment[HelperEnvironment.isHelper] == "1" {
-                try await runSeededPublicationHelper()
+                // The parent bounds the real fixture setup. A short per-command deadline can
+                // otherwise discard the snapshot before the publication check even starts.
+                try await GitService.$authorityCommandTimeoutForTesting.withValue(.seconds(Self.setupDeadline)) {
+                    try await runSeededPublicationHelper()
+                }
                 return
             }
 
@@ -109,7 +114,7 @@ import XCTest
             do {
                 readyOutcome = try waitForMarker(
                     at: readyMarkerURL,
-                    deadline: 30,
+                    deadline: Self.setupDeadline,
                     wakeSignal: readyOrTermination
                 )
             } catch {

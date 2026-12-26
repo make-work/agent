@@ -294,6 +294,11 @@ package extension GitService {
         family: GitProcessCommandFamily,
         allowedExitCodes: Set<Int32> = [0]
     ) async throws -> Data {
+        #if DEBUG
+            let timeout = Self.authorityCommandTimeoutForTesting ?? limits.commandTimeout
+        #else
+            let timeout = limits.commandTimeout
+        #endif
         do {
             let (stdout, _, exitCode) = try await runGitData(
                 args,
@@ -304,10 +309,10 @@ package extension GitService {
                 repositoryBinding: .exactWorktree(layout),
                 admissionPriority: priority,
                 admissionDeadline: priority == .rootBootstrap || priority == .userInitiatedAuthority
-                    ? Self.gitAdmissionDeadline(after: limits.commandTimeout)
+                    ? Self.gitAdmissionDeadline(after: timeout)
                     : nil,
                 commandFamily: family,
-                commandTimeout: limits.commandTimeout
+                commandTimeout: timeout
             )
             guard allowedExitCodes.contains(exitCode) else {
                 throw GitWorktreeInitializationError.gitFailure(exitCode: exitCode)
