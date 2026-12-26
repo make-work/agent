@@ -13,6 +13,59 @@ private struct GrokBuildAdvertisedEffortState {
     let wireValueByEffort: [CodexReasoningEffort: String]
 }
 
+/// Only this exact error confirms that the unified host refused a model before applying it.
+struct GrokModelRefusal: Error {
+    let reason: String
+    let code: Int
+
+    init?(_ error: [String: Any]) {
+        let prefix = "Cannot use this model:"
+        guard let code = error["code"] as? Int, code == -32602,
+              error["message"] as? String == "Invalid params",
+              let detail = error["data"] as? String, detail.hasPrefix(prefix),
+              !detail.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        self.code = code
+        reason = detail
+    }
+}
+
+extension ACPDirectModelSelectionRequest {
+    enum GrokReply {
+        case confirmed(effort: Bool)
+        case refused(String)
+        case ambiguous
+    }
+
+    func grokReply(_ result: [String: Any]) -> GrokReply {
+        func matches(_ value: Any?) -> Bool {
+            (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(expectedConfirmationModelRaw) == .orderedSame
+        }
+        guard let meta = result["_meta"] as? [String: Any] else { return .ambiguous }
+        if let legacy = meta["model"] {
+            guard meta["modelState"] == nil, let reply = legacy as? [String: Any] else { return .ambiguous }
+            if let error = reply["Err"] {
+                guard reply["Ok"] == nil, let reason = (error as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !reason.isEmpty else { return .ambiguous }
+                return .refused(reason)
+            }
+            return matches(reply["Ok"]) ? .confirmed(effort: false) : .ambiguous
+        }
+        guard let state = meta["modelState"] as? [String: Any], matches(state["currentModelId"]),
+              let models = state["availableModels"] as? [[String: Any]] else { return .ambiguous }
+        let current = models.filter { matches($0["modelId"]) }
+        guard current.count <= 1 else { return .ambiguous }
+        guard let requested = (params["_meta"] as? [String: Any])?["reasoningEffort"] as? String else { return .confirmed(effort: false) }
+        guard let entry = current.first else { return .ambiguous }
+        guard let raw = entry["_meta"] else { return .confirmed(effort: false) }
+        guard let metadata = raw as? [String: Any] else { return .ambiguous }
+        guard let echo = metadata["reasoningEffort"] else { return .confirmed(effort: false) }
+        // Compare the exact advertised wire alias, before converting back to a local effort.
+        return echo as? String == requested ? .confirmed(effort: true) : .ambiguous
+    }
+}
+
 // MARK: - ACPDirectSessionModelProvider
 
 extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
@@ -238,14 +291,11 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
         let effortOptions = configOptions.filter {
             $0["id"] as? String == "reasoning_effort" && $0["category"] as? String == "thought_level"
         }
-        guard !effortOptions.isEmpty,
-              let reportedModel = configOptions.first(where: { $0["id"] as? String == "model" })?["currentValue"] as? String,
-              let base = options.first(where: {
-                  $0.effortVariant == nil && $0.rawValue.caseInsensitiveCompare(
-                      reportedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                  ) == .orderedSame
-              })
-        else { return nil }
+        let selectors = configOptions.filter { $0["id"] as? String == "model" }
+        guard selectors.count == 1, let raw = selectors[0]["currentValue"] as? String else { return nil }
+        let reportedModel = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bases = options.filter { $0.effortVariant == nil && $0.rawValue.caseInsensitiveCompare(reportedModel) == .orderedSame }
+        guard bases.count == 1, let base = bases.first else { return nil }
         // Resolve against the base named in this report, not the controller's prior model.
         // An applicable unknown/ambiguous ID clears effort; absence leaves it untouched.
         let effort = effortOptions.count == 1 ? directEffortWireState.reportedEffort(
@@ -253,7 +303,7 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
             baseModelRaw: base.rawValue,
             idRaw: effortOptions[0]["currentValue"] as? String
         ) : nil
-        return ACPDirectSessionEffortReport(baseModelRaw: base.rawValue, effortRaw: effort?.rawValue)
+        return ACPDirectSessionEffortReport(baseModelRaw: base.rawValue, includesEffort: !effortOptions.isEmpty, effortRaw: effort?.rawValue)
     }
 
     package func makeDirectModelSelectionRequest(

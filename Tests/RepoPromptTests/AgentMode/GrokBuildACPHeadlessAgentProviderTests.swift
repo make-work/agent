@@ -144,6 +144,26 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
     }
 
     func testNewerDifferentBaseReportAfterAcknowledgementIsKept() async throws {
+        try await checkNewerReport(requested: "grok-4.5", reportedBase: "grok-4.6", reportedEffort: "high")
+    }
+
+    func testNewerModelOnlyReportBlocksPromptAndRequiresCorrectiveSelection() async throws {
+        try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.5", reportedEffort: nil)
+    }
+
+    func testNewerConflictingEffortBlocksPromptAndKeepsReportedEffort() async throws {
+        try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.6", reportedEffort: "high")
+    }
+
+    func testAmbiguousReplyFailsButKeepsOnlyFieldsReportedAfterIt() async throws {
+        for effort in ["high", nil] {
+            try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.6", reportedEffort: effort, ambiguous: true)
+        }
+    }
+
+    private func checkNewerReport(
+        requested: String, reportedBase: String, reportedEffort: String?, ambiguous: Bool = false
+    ) async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
             config: GrokBuildAgentConfig(
@@ -153,18 +173,20 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
             ),
             extraEnvironment: [
                 "ACP_RECORD_PATH": harness.recordURL.path,
-                "ACP_POST_ACK_DIFFERENT_BASE_REPORT": "1"
+                "ACP_AMBIGUOUS_ACK": ambiguous ? "1" : "0",
+                "ACP_POST_ACK_MODEL": reportedBase,
+                "ACP_POST_ACK_EFFORT": reportedEffort.map { "eff-\($0)" } ?? ""
             ]
         )
         let request = ACPRunRequest(
             agentKind: .grokBuild,
-            modelString: "grok-4.5",
+            modelString: requested,
             workspacePath: harness.workspace.path,
             resumeSessionID: nil,
             attachments: [],
             taskLabelKind: nil
         )
-        let reportProcessed = expectation(description: "newer different-base report processed")
+        let reportProcessed = expectation(description: "newer selection report processed")
         let controller = try ACPAgentSessionController(
             provider: provider,
             runRequest: request,
@@ -191,7 +213,8 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         await controller.debugSuspendNextConfigurationMutationPostcheck()
         let selectionTask = Task { () -> String? in
             do {
-                try await controller.setSessionModel("grok-4.5")
+                try await controller.setSessionModel(requested)
+                try await controller.prompt(AgentMessage(userMessage: "must not leave"), request: request)
                 return nil
             } catch {
                 return error.localizedDescription
@@ -203,18 +226,78 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         await controller.debugResumeConfigurationMutationPostcheck()
         let failure = await selectionTask.value
         let reported = await controller.currentDiscoveredSessionModels()
-        await controller.shutdown()
-
-        XCTAssertTrue(failure?.contains("no longer confirms requested model 'grok-4.5'") == true, "unexpected failure: \(failure ?? "none")")
-        XCTAssertEqual(reported?.currentModelRaw, "grok-4.6")
-        XCTAssertEqual(reported?.currentEffortRaw, "high")
+        let requestedBase = requested == "grok-4.6-max" ? "grok-4.6" : requested
+        let conflict = reportedBase == requestedBase ? "effort 'max'" : "model '\(requestedBase)'"
+        let expected = ambiguous ? "unexpected session/set_model acknowledgement" : "no longer confirms requested \(conflict)"
+        XCTAssertTrue(failure?.contains(expected) == true, "unexpected failure: \(failure ?? "none")")
+        XCTAssertEqual(reported?.currentModelRaw, reportedBase)
+        XCTAssertEqual(reported?.currentEffortRaw, reportedEffort)
         XCTAssertEqual(reported?.options, initial.options)
         let setModelCalls = harness.recordedMethods("session/set_model")
         XCTAssertEqual(setModelCalls.count, 1)
-        XCTAssertEqual(setModelCalls.first?["modelId"] as? String, "grok-4.5")
+        XCTAssertEqual(setModelCalls.first?["modelId"] as? String, requestedBase)
         let meta = setModelCalls.first?["_meta"] as? [String: Any]
-        XCTAssertNil(meta?["reasoningEffort"])
+        XCTAssertEqual(meta?["reasoningEffort"] as? String, requested == requestedBase ? nil : "maximum")
+        if reportedEffort == nil {
+            do {
+                try await controller.setSessionModel(requested)
+                XCTAssertEqual(harness.recordedMethods("session/set_model").count, 2)
+            } catch {
+                XCTFail("Corrective selection failed: \(error)")
+            }
+        }
+        await controller.shutdown()
         XCTAssertTrue(harness.recordedMethods("session/prompt").isEmpty)
+    }
+
+    func testUnifiedSelectionConfirmsExactEffortAndPreservesOnlyVerifiedRefusals() async throws {
+        let harness = try makeHarness(advertiseConfigOptions: true)
+        let base = "grok-4.6"
+        let entry: [String: Any] = ["modelId": base, "_meta": ["reasoningEffort": "maximum"]]
+        let state: [String: Any] = ["currentModelId": base, "availableModels": [entry]]
+        let success = ["_meta": ["modelState": state]]
+        let refusal: [String: Any] = ["code": -32602, "message": "Invalid params", "data": "Cannot use this model: restricted"]
+        let replies: [[String: Any]] = [
+            ["result": success],
+            ["error": refusal],
+            ["result": success], // The next request asks for low, not maximum.
+            ["result": ["_meta": ["model": ["Ok": base], "modelState": NSNull()]]],
+            ["result": ["_meta": ["model": ["Ok": base]]], "error": refusal],
+            ["result": ["_meta": ["modelState": ["currentModelId": base, "availableModels": [entry, entry]]]]]
+        ]
+        let provider = EnvForwardingGrokProvider(
+            config: .init(commandName: harness.scriptPath, additionalPathHints: [], includeRepoPromptMCPServer: false),
+            extraEnvironment: [
+                "ACP_RECORD_PATH": harness.recordURL.path,
+                "ACP_SELECTION_REPLIES": String(decoding: try JSONSerialization.data(withJSONObject: replies), as: UTF8.self)
+            ]
+        )
+        let request = ACPRunRequest(
+            agentKind: .grokBuild, modelString: "grok-4.6-max", workspacePath: harness.workspace.path,
+            resumeSessionID: nil, attachments: [], taskLabelKind: nil
+        )
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            try await controller.setSessionModel("grok-4.6-max")
+            try await controller.setSessionModel("grok-4.6-max")
+            for index in 1 ..< replies.count {
+                do {
+                    try await controller.setSessionModel("grok-4.6-low")
+                    XCTFail("Unexpected acceptance of reply \(index)")
+                } catch {
+                    if index == 1 { XCTAssertTrue(error.localizedDescription.contains("Cannot use this model: restricted")) }
+                }
+                let snapshot = await controller.currentDiscoveredSessionModels()
+                XCTAssertEqual(snapshot?.currentModelRaw, index == 1 ? base : nil)
+                XCTAssertEqual(snapshot?.currentEffortRaw, index == 1 ? "max" : nil)
+            }
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+        await controller.shutdown()
+        XCTAssertEqual(harness.recordedMethods("session/set_model").count, replies.count)
     }
 
     func testSetModelTimeoutInvalidatesDirectAuthority() async throws {
@@ -596,8 +679,9 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         effort_report_order = os.environ.get("ACP_EFFORT_REPORT_ORDER")
         reported_effort_id = os.environ.get("ACP_REPORTED_EFFORT_ID")
         post_selection_effort_id = os.environ.get("ACP_POST_SELECTION_EFFORT_ID")
+        selection_replies = json.loads(os.environ.get("ACP_SELECTION_REPLIES", "[]"))
         withhold_set_model_response = os.environ.get("ACP_WITHHOLD_SET_MODEL_RESPONSE") == "1"
-        post_ack_different_base_report = os.environ.get("ACP_POST_ACK_DIFFERENT_BASE_REPORT") == "1"
+        post_ack_model = os.environ.get("ACP_POST_ACK_MODEL")
         selected_model = "grok-4.6"
         late_effort_report_pending = False
 
@@ -614,13 +698,13 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         def respond(request_id, result=None):
             print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result or {}}), flush=True)
 
-        def config_update(effort_id=None, model=None):
+        def config_update(effort_id=None, model=None, prefix=""):
             options = [{"id": "model", "category": "model", "type": "select", "currentValue": model or selected_model,
                         "options": [{"value": "grok-4.6", "name": "Grok 4.6"}, {"value": "grok-4.5", "name": "Grok 4.5"}]}]
             if effort_id is not None:
                 options.append({"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": effort_id,
                                 "options": [{"value": "eff-" + e} for e in ["xhigh", "high", "medium", "low", "maximum"]]})
-            print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+            print(prefix + json.dumps({"jsonrpc": "2.0", "method": "session/update",
                               "params": {"sessionId": session_id, "update": {
                                   "sessionUpdate": "config_option_update", "configOptions": options}}}), flush=True)
 
@@ -683,6 +767,9 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                     signal.pause()
                     break
             elif method == "session/set_model":
+                if selection_replies:
+                    print(json.dumps({"jsonrpc": "2.0", "id": request_id, **selection_replies.pop(0)}), flush=True)
+                    continue
                 if withhold_set_model_response:
                     # Consume the request but leave the peer and both pipes open until shutdown.
                     continue
@@ -690,9 +777,19 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                 if effort_report_order == "before":
                     config_update(reported_effort_id)
                 late_effort_report_pending = effort_report_order == "after" or post_selection_effort_id is not None
-                respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
-                if post_ack_different_base_report:
-                    config_update("eff-high", model="grok-4.6")
+                result = {"_meta": {"model": {"Ok": selected_model}}}
+                if post_ack_model:
+                    if os.environ.get("ACP_AMBIGUOUS_ACK") == "1":
+                        result = {}
+                    elif params.get("_meta"):
+                        entry = {"modelId": selected_model, "_meta": params["_meta"]}
+                        result = {"_meta": {"modelState": {"currentModelId": selected_model, "availableModels": [entry]}}}
+                    # Deliver the reply and the newer notification in one write.
+                    reply = json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result})
+                    config_update(os.environ.get("ACP_POST_ACK_EFFORT") or None, model=post_ack_model, prefix=reply + "\n")
+                    post_ack_model = None
+                else:
+                    respond(request_id, result)
             elif method == "session/prompt":
                 if ADVERTISE_CONFIG_OPTIONS:
                     # A subsequent request fences the late report behind selection completion.

@@ -676,7 +676,7 @@ extension ACPAgentSessionController {
         {
             antigravityAdvertisedModels = mergeModelOptions(options.compactMap(parseDiscoveredConfigModelOption))
         }
-        // A config-only report may update current direct effort authority, but it never
+        // A config-only report may update the current model and effort, but it never
         // replaces the live direct catalog or the provider-owned advertisement/wire mapping.
         if let directProvider = provider as? ACPDirectSessionModelProvider,
            response["models"] == nil,
@@ -690,14 +690,16 @@ extension ACPAgentSessionController {
                       from: configOptions, sessionID: sessionID, options: models.options
                   )
             else { return }
+            let keepEffort = !report.includesEffort && report.baseModelRaw == models.currentModelRaw
             var updated = ACPDiscoveredSessionModels(
                 options: models.options,
                 currentModelRaw: report.baseModelRaw,
-                currentEffortRaw: report.effortRaw,
+                currentEffortRaw: keepEffort ? models.currentEffortRaw : report.effortRaw,
                 modelParameterSets: models.modelParameterSets,
                 hasModelParameterMetadata: models.hasModelParameterMetadata
             )
-            updated.currentEffortInboundSequence = inboundSequence
+            updated.currentModelInboundSequence = inboundSequence
+            updated.currentEffortInboundSequence = report.includesEffort ? inboundSequence : (keepEffort ? models.currentEffortInboundSequence : nil)
             discoveredSessionModels = updated
             publishDiscoveredSessionModelsIfGloballyAuthoritative(updated)
             return
