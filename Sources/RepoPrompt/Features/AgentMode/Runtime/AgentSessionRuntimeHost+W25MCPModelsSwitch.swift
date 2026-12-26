@@ -706,7 +706,7 @@ extension AgentSessionRuntimeHost {
         attachments: inout [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment],
         callbacks: W25RunPresentationCallbacks
     ) {
-        let dispatcher = w25Aux.presentationDispatcher
+        let dispatcher = w25PresentationDispatcher
         for session in candidates {
             let tabID = session.tabID
             let identity = ObjectIdentifier(session)
@@ -1528,7 +1528,7 @@ extension AgentSessionRuntimeHost {
         let session = command.writer.session
         let handoff = claim.scope.handoff
         let identity = request.identity
-        let dispatcher = w25Aux.presentationDispatcher
+        let dispatcher = w25PresentationDispatcher
         var rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(session)
         guard let mutation = handoff.beginProviderSwitchMutation(command: command, previewID: identity.id) else {
             return false

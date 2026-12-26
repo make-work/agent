@@ -78,6 +78,7 @@ extension AgentSessionRuntimeHost {
         coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil,
         singleClaimWorkspaceID: UUID?
     ) -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
+        w25DrainPendingDraftOps()
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         if let existing = scope.sessions[tabID] {
             interactions.ensureApprovalSync(for: existing)
@@ -98,6 +99,10 @@ extension AgentSessionRuntimeHost {
                 return nil
             }
         }
+        let pendingStoredDraft = scope.drafts.pendingTabDrafts.removeValue(forKey: tabID).map {
+            ($0.text, $0.attachments, $0.tags)
+        }
+        let adoptedDraft = pendingStoredDraft ?? pendingDraft
         let newSession = w25_makeSession(
             tabID: tabID,
             selectedAgent: selectedAgent,
@@ -105,7 +110,7 @@ extension AgentSessionRuntimeHost {
             selectedReasoningEffortRaw: selectedReasoningEffortRaw,
             explicitSessionID: explicitSessionID,
             indexEntry: indexEntry,
-            draft: pendingDraft,
+            draft: adoptedDraft,
             perfRecorder: perfRecorder,
             coalescesDerivedRefresh: coalescesDerivedRefresh
         )
@@ -148,6 +153,7 @@ extension AgentSessionRuntimeHost {
         perfRecorder: any AgentModePerfRecording,
         singleClaimWorkspaceID: UUID?
     ) -> W25TabActivationResult {
+        w25DrainPendingDraftOps()
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         let session: AgentTabSession
         if let existing = scope.sessions[tabID] {

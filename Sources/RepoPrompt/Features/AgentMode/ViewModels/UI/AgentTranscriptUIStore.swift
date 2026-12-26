@@ -156,22 +156,46 @@ final class AgentTranscriptUIStore: ObservableObject {
     nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot: AgentTranscriptUISnapshot = .empty
     private var recoveryNoticeByTabID: [UUID: AgentSessionRestorationRecoveryNotice] = [:]
+    private var observedRecoveryNoticeTabIDs: Set<UUID> = []
     let recoveryNoticeChanges = PassthroughSubject<(tabID: UUID, notice: AgentSessionRestorationRecoveryNotice?), Never>()
 
     func restorationRecoveryNotice(for tabID: UUID) -> AgentSessionRestorationRecoveryNotice? {
+        if observedRecoveryNoticeTabIDs.contains(tabID) {
+            return recoveryNoticeByTabID[tabID]
+        }
         if snapshot.currentTabID == tabID {
             return snapshot.restorationRecoveryNotice ?? recoveryNoticeByTabID[tabID]
         }
         return recoveryNoticeByTabID[tabID]
     }
 
+    func observedRestorationRecoveryNotice(for tabID: UUID) -> AgentSessionRestorationRecoveryNotice?? {
+        guard observedRecoveryNoticeTabIDs.contains(tabID) else { return nil }
+        return .some(recoveryNoticeByTabID[tabID])
+    }
+
     func updateRestorationRecoveryNotice(
         _ notice: AgentSessionRestorationRecoveryNotice?,
         for tabID: UUID
     ) {
-        guard recoveryNoticeByTabID[tabID] != notice else { return }
+        let wasObserved = observedRecoveryNoticeTabIDs.contains(tabID)
+        let changed = recoveryNoticeByTabID[tabID] != notice
+        observedRecoveryNoticeTabIDs.insert(tabID)
+        guard changed || !wasObserved else { return }
         recoveryNoticeByTabID[tabID] = notice
-        recoveryNoticeChanges.send((tabID: tabID, notice: notice))
+        if changed {
+            recoveryNoticeChanges.send((tabID: tabID, notice: notice))
+        }
+    }
+
+    func clearObservedRestorationRecoveryNotice(for tabID: UUID) {
+        observedRecoveryNoticeTabIDs.remove(tabID)
+        recoveryNoticeByTabID.removeValue(forKey: tabID)
+    }
+
+    func clearAllObservedRestorationRecoveryNotices() {
+        observedRecoveryNoticeTabIDs.removeAll()
+        recoveryNoticeByTabID.removeAll()
     }
 
     struct DisclosureKey: Hashable {

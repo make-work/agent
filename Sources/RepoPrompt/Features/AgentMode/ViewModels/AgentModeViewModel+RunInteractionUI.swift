@@ -57,7 +57,9 @@ extension AgentModeViewModel {
     /// Whether activating `tabID` should focus its pending question instead of the composer.
     func hasPendingQuestionForFocus(tabID: UUID) -> Bool {
         let snapshot = makeRunInteractionUISnapshot()
-        return snapshot.currentTabID == tabID && snapshot.pendingQuestionFocusKey != nil
+        guard snapshot.currentTabID == tabID else { return false }
+        if snapshot.pendingQuestionFocusKey != nil { return true }
+        return sessions[tabID]?.liveProjectionMirror()?.hasPendingQuestionForFocus == true
     }
 
     func syncRunInteractionUIState() {

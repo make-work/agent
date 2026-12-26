@@ -199,7 +199,7 @@ extension AgentModeViewModel {
             nil
         }
         return AgentSessionLinkEndpointCandidate(
-            windowID: snapshot.observerEndpoint?.windowID ?? runtimeHost.route.identity.routeID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
+            windowID: windowID, workspaceID: identity.workspaceID, tabID: identity.tabID, sessionID: sessionID,
             persistentBindingGeneration: identity.persistentBindingGeneration,
             bindingTransitionGeneration: identity.bindingTransitionGeneration,
             isTopLevel: snapshot.parentSessionID == nil, hasLoadedPersistedState: snapshot.hasLoadedPersistedState,
@@ -969,8 +969,9 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> DomainAgentSessionLinkEndpointIdentity? {
-        guard let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
-              snapshot.activeAgentSessionID == expectedSessionID
+        guard let snapshot = w25_liveTabSnapshot(for: tabID),
+              snapshot.activeAgentSessionID == expectedSessionID,
+              !snapshot.bindingTransitionInProgress
         else { return nil }
         return snapshot.observerEndpoint
             ?? agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: expectedSessionID)?

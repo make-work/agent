@@ -310,6 +310,13 @@ extension AgentModeViewModel {
         let presentation = contentScopeMismatches && !canPresentExistingTranscript
             ? AgentTranscriptPresentationSnapshot(revision: scopedPresentation.revision)
             : scopedPresentation
+        let resolvedRecoveryNotice: AgentSessionRestorationRecoveryNotice? = if let tabID,
+            let observed = ui.transcript.observedRestorationRecoveryNotice(for: tabID)
+        {
+            observed
+        } else {
+            facts?.restorationRecoveryNotice
+        }
         return AgentTranscriptUISnapshot(
             currentTabID: tabID,
             presentation: presentation,
@@ -325,7 +332,7 @@ extension AgentModeViewModel {
             archivedBlocks: canPresentExistingTranscript ? cached?.result.archivedBlocks ?? facts?.archivedTranscriptSnapshot.blocks ?? [] : [],
             panePresentation: AgentTranscriptPanePresentation.resolve(paneInput),
             paneTarget: paneInput.target,
-            restorationRecoveryNotice: facts?.restorationRecoveryNotice
+            restorationRecoveryNotice: resolvedRecoveryNotice
         )
     }
 }

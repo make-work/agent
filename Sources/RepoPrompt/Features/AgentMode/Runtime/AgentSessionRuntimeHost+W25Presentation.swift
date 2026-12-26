@@ -1373,7 +1373,7 @@ extension AgentSessionRuntimeHost {
                 indexedPlacement: ownerValidatedSessionIndex[payload.sessionID],
                 codex: codexCoordinator, claude: claudeCoordinator, availableWorkflows: availableWorkflows
             ) else { return settleEarlyExit() }
-            await w25Aux.presentationDispatcher.flush()
+            await w25PresentationDispatcher.flush()
             return settled(.payloadApplied)
         }
     }

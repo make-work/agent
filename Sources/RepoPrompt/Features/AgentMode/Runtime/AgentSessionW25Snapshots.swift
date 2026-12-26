@@ -178,6 +178,7 @@ struct W25TabInteractionSnapshot {
 }
 
 struct W25HostSnapshotCache {
+    let presentationDispatcher = AgentSessionRuntimeHost.W25MainPresentationDispatcher()
     var tabSnapshots: [UUID: W25TabSessionSnapshot] = [:]
     var sessionsByTabID: [UUID: AgentTabSession] = [:]
     var tabInteractions: [UUID: W25TabInteractionSnapshot] = [:]
@@ -190,6 +191,8 @@ struct W25HostSnapshotCache {
     var passiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     var pendingUpdatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPendingUpdates] = [:]
     var optimisticDraftTextByTabID: [UUID: String] = [:]
+    var pendingDraftOps: [@AgentSessionActor @Sendable (AgentSessionRuntimeHost) -> Void] = []
+    var isDraftDrainScheduled = false
     var drafts: AgentSessionDraftRuntime?
     var persistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     var bypassesSuppressionOverride: Bool?
@@ -552,6 +555,26 @@ extension AgentSessionRuntimeHost {
         w25SnapshotCache.withLock { $0.pendingUpdatesByEndpoint[endpoint] }
     }
 
+    nonisolated func w25_removeCachedTabSync(tabID: UUID) {
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots.removeValue(forKey: tabID)
+            cache.sessionsByTabID.removeValue(forKey: tabID)
+            cache.tabInteractions.removeValue(forKey: tabID)
+            cache.rawToolResultPayloads.removeValue(forKey: tabID)
+            cache.providerSwitchByTabID.removeValue(forKey: tabID)
+        }
+    }
+
+    nonisolated func w25_clearCachedTabsSync() {
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots.removeAll()
+            cache.sessionsByTabID.removeAll()
+            cache.tabInteractions.removeAll()
+            cache.rawToolResultPayloads.removeAll()
+            cache.providerSwitchByTabID.removeAll()
+        }
+    }
+
     nonisolated func w25_liveTabSnapshot(
         for tabID: UUID,
         fallback: W25TabSessionSnapshot? = nil,
@@ -596,7 +619,8 @@ extension AgentSessionRuntimeHost {
             )
         }
         let matchingCachedEndpoint: DomainAgentSessionLinkEndpointIdentity? = {
-            guard let cachedEndpoint = base?.observerEndpoint,
+            guard !mirror.bindingTransitionInProgress,
+                  let cachedEndpoint = base?.observerEndpoint,
                   cachedEndpoint.tabID == tabID,
                   cachedEndpoint.sessionID == mirror.activeAgentSessionID,
                   cachedEndpoint.persistentBindingGeneration == mirror.persistentBinding?.generation,

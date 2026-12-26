@@ -1054,11 +1054,12 @@ extension AgentModeViewModel {
 }
 
 extension AgentModeViewModel {
-    func closeOracleBackgroundWindowAdmission() {
+    @discardableResult
+    func closeOracleBackgroundWindowAdmission() -> Task<Void, Never> {
         let host = runtimeHost
         let approvalStore = applyEditsApprovalStore
-        Task {
-            await host.w25_closeOracleBackgroundWindowAdmission(approvalStore: approvalStore)
+        return Task { @AgentSessionActor in
+            host.w25_closeOracleBackgroundWindowAdmission(approvalStore: approvalStore)
         }
     }
 

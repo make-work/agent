@@ -1431,7 +1431,7 @@ extension AgentModeViewModel {
         let previous = w25_cachedSessionsByTabID
         let snapshot = await host.w25_installSessionSync(session)
         guard runtimeHost === host else { return }
-        applyRuntimeSessionMutation {
+        applyRuntimeSessionMutation(syncAttachments: false) {
             w25_cachedSessionsByTabID[snapshot.tabID] = session
             w25_tabIDBySessionObjectID[ObjectIdentifier(session)] = snapshot.tabID
             w25_applyTabSessionSnapshot(snapshot)
@@ -1442,6 +1442,8 @@ extension AgentModeViewModel {
     func removeRuntimeSession(tabID: UUID) {
         let host = runtimeHost
         let scopeID = w25_runtimeScopeID ?? host.scope.id
+        host.w25_removeCachedTabSync(tabID: tabID)
+        ui.transcript.clearObservedRestorationRecoveryNotice(for: tabID)
         applyRuntimeSessionMutation(removing: { $0 == tabID }) {
             if let prev = w25_tabSessionSnapshotsByTabID[tabID], let sessionID = prev.activeAgentSessionID,
                Self.w25_liveWorktreeBindingsBySessionID[sessionID]?.scopeID == scopeID
@@ -1467,6 +1469,8 @@ extension AgentModeViewModel {
     func clearRuntimeSessions() {
         let host = runtimeHost
         let scopeID = w25_runtimeScopeID ?? host.scope.id
+        host.w25_clearCachedTabsSync()
+        ui.transcript.clearAllObservedRestorationRecoveryNotices()
         applyRuntimeSessionMutation(removing: { _ in true }) {
             Self.w25_removeLiveWorktreeBindings(forScopeID: scopeID)
             for removed in w25_cachedSessionsByTabID.values {

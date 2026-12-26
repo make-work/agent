@@ -146,7 +146,9 @@ extension AgentModeViewModel {
                 defer { test_afterTabActivationContinuation?(tabID, activationGeneration) }
             #endif
             guard let session = await session(for: tabID, createIfNeeded: hasUnshownDraft) else {
-                guard sessionActivationGeneration == activationGeneration, currentTabID == tabID else { return }
+                guard sessionActivationGeneration == activationGeneration,
+                      allowDuringWorkspaceSwitch || currentTabID == tabID
+                else { return }
                 if workspaceSwitchInFlight,
                    !allowDuringWorkspaceSwitch,
                    workspaceManager?.composeTab(with: tabID) == nil
@@ -161,7 +163,9 @@ extension AgentModeViewModel {
                 clearBindings()
                 return
             }
-            guard sessionActivationGeneration == activationGeneration, currentTabID == tabID else { return }
+            guard sessionActivationGeneration == activationGeneration,
+                  allowDuringWorkspaceSwitch || currentTabID == tabID
+            else { return }
             let isAlreadyLoaded = w25_liveTabSnapshot(for: tabID, session: session)?.hasLoadedPersistedState == true
             if !isAlreadyLoaded {
                 if retainsCancelledLocalDrift(session) {
@@ -174,7 +178,7 @@ extension AgentModeViewModel {
                 await loadSessionFromDisk(for: session)
             }
             guard sessionActivationGeneration == activationGeneration else { return }
-            guard currentTabID == tabID else { return }
+            guard allowDuringWorkspaceSwitch || currentTabID == tabID else { return }
             guard sessions[tabID] === session else { return }
             workspaceSwitchInFlight = false
             // A cancelled load whose newer local content owns the scope keeps that projection instead
@@ -187,7 +191,10 @@ extension AgentModeViewModel {
             attachSelectedHostWriterIfNeeded(session)
             ui.sharedSession.restoreDraftIfNeeded(session, in: self)
             await applySessionToBindingsAsync(session)
-            guard sessionActivationGeneration == activationGeneration, currentTabID == tabID, sessions[tabID] === session else { return }
+            guard sessionActivationGeneration == activationGeneration,
+                  allowDuringWorkspaceSwitch || currentTabID == tabID,
+                  sessions[tabID] === session
+            else { return }
             activeSessionLoadInProgressTabID = nil
             let reconnect = await runtimeHost.w25_reconnectActiveNativeSessionIfNeeded(tabID: tabID)
             if reconnect.needsCodexReconnect {
@@ -228,13 +235,13 @@ extension AgentModeViewModel {
     }
 
     func authoritativeSessionID(for tab: ComposeTabState) -> UUID? {
-        w25_tabSessionSnapshotsByTabID[tab.id]?.activeAgentSessionID
+        w25_liveTabSnapshot(for: tab.id)?.activeAgentSessionID
             ?? w25_runtimeScopeID.flatMap { sessionDirectory.snapshot.entry(scopeID: $0, tabID: tab.id)?.sessionID }
             ?? tab.activeAgentSessionID
     }
 
     func explicitActiveSessionID(for tabID: UUID) -> UUID? {
-        if let sessionID = w25_tabSessionSnapshotsByTabID[tabID]?.activeAgentSessionID
+        if let sessionID = w25_liveTabSnapshot(for: tabID)?.activeAgentSessionID
             ?? w25_runtimeScopeID.flatMap({ sessionDirectory.snapshot.entry(scopeID: $0, tabID: tabID)?.sessionID })
         {
             return sessionID
@@ -259,7 +266,7 @@ extension AgentModeViewModel {
 
     func composerSourceAgentSessionID(tabID: UUID, session: TabSession?) -> UUID? {
         let resolvedTabID = w25_tabID(for: session) ?? tabID
-        return w25_tabSessionSnapshotsByTabID[resolvedTabID]?.activeAgentSessionID
+        return w25_liveTabSnapshot(for: resolvedTabID, session: session)?.activeAgentSessionID
             ?? explicitActiveSessionID(for: tabID)
     }
 
@@ -491,7 +498,7 @@ extension AgentModeViewModel {
         if runtimeHost === host {
             let previousSessions = w25_cachedSessionsByTabID
             if resolved.created {
-                applyRuntimeSessionMutation {
+                applyRuntimeSessionMutation(syncAttachments: false) {
                     w25_cachedSessionsByTabID[tabID] = resolved.session
                     w25_tabIDBySessionObjectID[ObjectIdentifier(resolved.session)] = tabID
                     w25_applyTabSessionSnapshot(resolved.snapshot)
@@ -1146,7 +1153,7 @@ extension AgentModeViewModel {
             switch result {
             case let .success(session?):
                 if let tabID = w25_tabID(for: session) {
-                    let running = w25_tabSessionSnapshotsByTabID[tabID]?.runState.isActive
+                    let running = w25_liveTabSnapshot(for: tabID, session: session)?.runState.isActive
                         ?? tabsWithActiveAgentRun.contains(tabID)
                     return running ? .running : .idle
                 }
@@ -1573,6 +1580,7 @@ extension AgentModeViewModel {
             task: persistedLoadTask
         ) {
         case .started:
+            ui.statusPills.setPersistedLoadActive(true, for: tabID)
             let loadAttempt: AgentPersistedLoadAttempt? = if let admittedAttempt {
                 admittedAttempt
             } else {
@@ -1627,6 +1635,7 @@ extension AgentModeViewModel {
         ) {
             w25_applyTabSessionSnapshot(snapshot)
         }
+        ui.statusPills.setPersistedLoadActive(false, for: tabID)
         transcriptRestoration.finishProducer(persistedLoadTask, tabID: tabID)
         #if DEBUG
             logLoadTask(outcome: "createdTaskComplete")

@@ -173,6 +173,7 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
 
     private nonisolated static let registry = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: RegistryEntry]())
     private nonisolated static let sharedCoordinatorLock = OSAllocatedUnfairLock<AgentSessionLinksHostCoordinator?>(initialState: nil)
+    private nonisolated static let sharedIndependentCandidateCache = OSAllocatedUnfairLock(uncheckedState: IndependentCandidateCache())
 
     nonisolated static var currentShared: AgentSessionLinksHostCoordinator? {
         sharedCoordinatorLock.withLock { $0 }
@@ -256,8 +257,38 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
     }
 
     nonisolated func cachedIndependentCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
-        independentCandidateCache.withLockUnchecked { cache in
+        if agentRuntimeStore === AgentSessionRuntimeStore.shared {
+            return Self.sharedIndependentCandidateCache.withLockUnchecked { cache in
+                includeLocation ? cache.withLocation : cache.withoutLocation
+            }
+        }
+        return independentCandidateCache.withLockUnchecked { cache in
             includeLocation ? cache.withLocation : cache.withoutLocation
+        }
+    }
+
+    static func refreshSharedIndependentCandidateCache(store: AgentSessionRuntimeStore) {
+        if let coordinator = currentShared, coordinator.agentRuntimeStore === store {
+            coordinator.refreshRuntimeHints()
+            return
+        }
+        let withLocation = store.retainedExecutionHosts.flatMap { host -> [AgentSessionLinkEndpointCandidate] in
+            guard host.isCanonicalIndependentHost, !host.route.isClosing, !host.scope.isRetiring,
+                  let runtime = host.scope.linkExecution else { return [] }
+            return host.scope.sessions.values.compactMap { session in
+                guard let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+                      endpoint.windowID == host.routeID else { return nil }
+                return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: true)
+            }
+        }
+        let withoutLocation = withLocation.map { candidate in
+            var stripped = candidate
+            stripped.locationLabel = nil
+            return stripped
+        }
+        sharedIndependentCandidateCache.withLockUnchecked { cache in
+            cache.withLocation = withLocation
+            cache.withoutLocation = withoutLocation
         }
     }
 
@@ -348,6 +379,12 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
         independentCandidateCache.withLockUnchecked { cache in
             if let withLocation { cache.withLocation = withLocation }
             if let without { cache.withoutLocation = without }
+        }
+        if agentRuntimeStore === AgentSessionRuntimeStore.shared {
+            Self.sharedIndependentCandidateCache.withLockUnchecked { cache in
+                if let withLocation { cache.withLocation = withLocation }
+                if let without { cache.withoutLocation = without }
+            }
         }
     }
 

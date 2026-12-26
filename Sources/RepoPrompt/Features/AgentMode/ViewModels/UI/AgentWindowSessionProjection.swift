@@ -163,20 +163,6 @@ final class AgentWindowSessionProjection: Identifiable {
         if draft.text == text { draft.text = "" }
     }
 
-    private static func handlePeerInputRestore(
-        store: AgentWindowSessionStore?,
-        workspaceID: UUID,
-        tabID: UUID,
-        sessionID: UUID,
-        text: String
-    ) {
-        guard !WindowStatesManager.shared.isTerminating,
-              let store, !store.isClosed
-        else { return }
-        let draft = store.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
-        draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
-    }
-
     func send(_ text: String, expected: AgentSharedTurnTarget? = nil) async -> AgentModeViewModel.UserTurnSubmissionResult {
         guard !Task.isCancelled, isCurrent(), let actions = resolvedActions else {
             return .blocked(message: "Session changed. Check the current chat before sending.")
@@ -198,15 +184,12 @@ final class AgentWindowSessionProjection: Identifiable {
                 }
             },
             onRestore: { [weak store] restoredText in
-                Task { [weak store] in
-                    await Self.handlePeerInputRestore(
-                        store: store,
-                        workspaceID: workspaceID,
-                        tabID: tabID,
-                        sessionID: sessionID,
-                        text: restoredText
-                    )
-                }
+                store?.enqueuePeerInputRestore(
+                    workspaceID: workspaceID,
+                    tabID: tabID,
+                    sessionID: sessionID,
+                    text: restoredText
+                )
             }
         )
         guard let prepared = await AgentSessionRuntimeStore.w25PrepareSharedSend(
@@ -548,8 +531,14 @@ final class AgentWindowSessionStore: ObservableObject {
         let sessionID: UUID
     }
 
+    private struct PeerRestoreQueueState {
+        var pending: [(workspaceID: UUID, tabID: UUID, sessionID: UUID, text: String)] = []
+        var isDrainScheduled = false
+    }
+
+    private nonisolated let peerRestoreQueue = OSAllocatedUnfairLock(uncheckedState: PeerRestoreQueueState())
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
-    private var restoringDraftKeys: Set<DraftKey> = []
+    private var restoringDraftTasks: [DraftKey: Task<Void, Never>] = [:]
     /// Unsent text from closed windows, for the next window that opens the same chat.
     private static var draftsFromClosedWindows: [DraftKey: String] = [:]
     private nonisolated let isClosedLock = OSAllocatedUnfairLock(initialState: false)
@@ -592,6 +581,45 @@ final class AgentWindowSessionStore: ObservableObject {
         return draft
     }
 
+    nonisolated func enqueuePeerInputRestore(
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID,
+        text: String
+    ) {
+        let shouldSchedule = peerRestoreQueue.withLockUnchecked { state -> Bool in
+            state.pending.append((workspaceID, tabID, sessionID, text))
+            guard !state.isDrainScheduled else { return false }
+            state.isDrainScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            Task { [weak self] in
+                await self?.drainPeerInputRestores()
+            }
+        }
+    }
+
+    private func drainPeerInputRestores() {
+        while true {
+            let batch = peerRestoreQueue.withLockUnchecked { state -> [(workspaceID: UUID, tabID: UUID, sessionID: UUID, text: String)] in
+                if state.pending.isEmpty {
+                    state.isDrainScheduled = false
+                    return []
+                }
+                let items = state.pending
+                state.pending.removeAll(keepingCapacity: true)
+                return items
+            }
+            guard !batch.isEmpty else { return }
+            guard !WindowStatesManager.shared.isTerminating, !isClosed else { return }
+            for entry in batch {
+                let draft = draft(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID)
+                draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: entry.text, above: draft.text)
+            }
+        }
+    }
+
     /// Restore only after the normal local load has installed the authoritative composer.
     func restoreDraftIfNeeded(_ session: AgentTabSession, in owner: AgentModeViewModel) {
         guard let tabID = owner.sessions.first(where: { $0.value === session })?.key else { return }
@@ -611,8 +639,11 @@ final class AgentWindowSessionStore: ObservableObject {
         let candidateSessionID = expectedSessionID ?? manager.activeAgentSessionID(forTabID: tabID)
         guard let sessionID = candidateSessionID else { return }
         let draftKey = DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: sessionID)
-        guard !restoringDraftKeys.contains(draftKey),
-              let draft = existingDraft(draftKey),
+        if let existingTask = restoringDraftTasks[draftKey] {
+            await existingTask.value
+            return
+        }
+        guard let draft = existingDraft(draftKey),
               !draft.text.isEmpty,
               AgentWindowSessionProjection.hasExactCarrier(
                   manager,
@@ -621,13 +652,36 @@ final class AgentWindowSessionStore: ObservableObject {
                   sessionID: sessionID
               )
         else { return }
-        restoringDraftKeys.insert(draftKey)
-        defer { restoringDraftKeys.remove(draftKey) }
+        let task = Task { [weak self, weak owner] in
+            guard let self, let owner else { return }
+            await self.performRestoreDraft(
+                draft: draft,
+                tabID: tabID,
+                sessionID: sessionID,
+                workspaceID: workspace.id,
+                in: owner
+            )
+        }
+        restoringDraftTasks[draftKey] = task
+        await task.value
+        if restoringDraftTasks[draftKey] == task {
+            restoringDraftTasks.removeValue(forKey: draftKey)
+        }
+    }
+
+    private func performRestoreDraft(
+        draft: AgentWindowSessionDraft,
+        tabID: UUID,
+        sessionID: UUID,
+        workspaceID: UUID,
+        in owner: AgentModeViewModel
+    ) async {
+        guard let manager = owner.workspaceManager else { return }
         let text = draft.text
         let eligibility = await owner.runtimeHost.w25CheckDraftRestoreEligibility(
             tabID: tabID,
             expectedSessionID: sessionID,
-            expectedWorkspaceID: workspace.id,
+            expectedWorkspaceID: workspaceID,
             draftText: text
         )
         guard eligibility.eligible, let resolvedID = eligibility.sessionID, resolvedID == sessionID,
@@ -636,7 +690,7 @@ final class AgentWindowSessionStore: ObservableObject {
               !owner.isAwaitingWorkspaceAdoption,
               AgentWindowSessionProjection.hasExactCarrier(
                   manager,
-                  workspaceID: workspace.id,
+                  workspaceID: workspaceID,
                   tabID: tabID,
                   sessionID: sessionID
               )
@@ -653,7 +707,7 @@ final class AgentWindowSessionStore: ObservableObject {
         let confirmed = await owner.runtimeHost.w25ConfirmRestoredDraftHasPrefix(
             tabID: tabID,
             expectedSessionID: sessionID,
-            expectedWorkspaceID: workspace.id,
+            expectedWorkspaceID: workspaceID,
             prefix: text
         )
         if confirmed, draft.text == text {

@@ -71,9 +71,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // Hydration/performance can change without a revision, including during batched sync.
             if let tabID = activeTranscriptPresentation.tabID {
                 ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
-                Task { [runtimeHost] in
-                    await runtimeHost.w25_clearQuietTranscriptDisplayCache(tabID: tabID)
-                }
             }
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
@@ -605,7 +602,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         w25_cachedSessionsByTabID
     }
 
-    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
+    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true, _ mutate: () -> Void) {
         let previous = sessions
         // Preserve @Published's will-change ordering without a second stored dictionary.
         if publishWillChange {
@@ -627,7 +624,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for (tabID, newSession) in sessions where previous[tabID] !== newSession {
             installRestorationRecoveryObserver(on: newSession)
         }
-        synchronizeRunPresentationAttachments(previous: previous)
+        if syncAttachments {
+            synchronizeRunPresentationAttachments(previous: previous)
+        }
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
         syncSidebarUIState(refresh: true, reason: .sessionList)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
@@ -1142,7 +1141,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
     var isActiveUISyncSuppressed: Bool {
-        w25_activeUISyncSuppressionDepth > 0
+        w25_activeUISyncSuppressionDepth > 0 || AgentSessionPresentationRuntime.isMainActorUISyncSuppressed
     }
 
     func w25_withActiveUISyncSuppressed<T>(_ body: () throws -> T) rethrows -> T {
@@ -1376,6 +1375,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func w25_drainPendingDraftWrites() async {
         await w25_draftWriteTailTask?.value
+        await runtimeHost.w25DrainPendingDraftOps()
     }
 
     var isAgentModeActive = false
