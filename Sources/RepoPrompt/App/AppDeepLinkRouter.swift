@@ -758,7 +758,7 @@ final class AppDeepLinkRouter {
             sessionID: sessionID, workspaces: [workspace],
             readRecord: { try await AgentSessionDataService.shared.metadataRecordForSessionID($0, for: $1) },
             currentMetadata: { _ in nil }, currentWorkspace: { _ in workspace },
-            isAvailable: available, isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
+            isAvailable: { !Task.isCancelled }, isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
         )
         trace.mark(.savedLookupEnd)
         guard available() else { return }
@@ -850,7 +850,7 @@ final class AppDeepLinkRouter {
         return (window, tabID)
     }
 
-    private static func matchesSavedCarrier(_ target: AgentSavedSessionTargetLoader.Target, in workspace: WorkspaceModel) -> Bool {
+    private nonisolated static func matchesSavedCarrier(_ target: AgentSavedSessionTargetLoader.Target, in workspace: WorkspaceModel) -> Bool {
         guard !workspace.composeTabsDecodeWasLossy, AgentSessionRuntimeHost.w25SameWorkspaceStorage(target.workspace, workspace),
               let tab = target.carrier(in: workspace) else { return false }
         if let stash = target.stashedTabID, workspace.stashedTabs.count(where: { $0.id == stash }) != 1 { return false }
