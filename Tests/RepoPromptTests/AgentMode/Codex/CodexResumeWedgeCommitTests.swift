@@ -1133,12 +1133,29 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testFreshThreadTimeoutKeepsFirstMessageInComposer() async throws {
-        let fixture = try await makeCanonicalSwitchSubmissionFixture(plans: [[.startTimeout]], authRecovery: MonitorStubCodexAuthRecovery())
+        try await checkUnsentThreadStart(missingRollout: false)
+    }
+
+    func testFreshThreadTimeoutAfterMissingRolloutKeepsDraftAndOriginalConversation() async throws {
+        try await checkUnsentThreadStart(missingRollout: true)
+    }
+
+    private func checkUnsentThreadStart(missingRollout: Bool) async throws {
+        let fixture = try await makeCanonicalSwitchSubmissionFixture(
+            plans: missingRollout ? [[.missingRollout, .startTimeout]] : [[.startTimeout]],
+            authRecovery: MonitorStubCodexAuthRecovery()
+        )
         let vm = fixture.viewModel
         let session = fixture.session
         await MainActor.run { fixture.workspaceManager.promptViewModel.apiSettingsViewModel?.isCodexConnected = true }
         session.selectedAgent = .codexExec
         session.selectedModelRaw = AgentModel.gpt61SolMedium.rawValue
+        if missingRollout {
+            session.codexConversationID = Self.oldThreadID
+            session.codexRolloutPath = Self.oldRolloutPath
+            session.codexNeedsReconnect = true
+            session.appendItem(.assistant("Earlier reply", sequenceIndex: session.nextSequenceIndex))
+        }
         let text = "Keep this unsent"
         vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in })
         let claim = try await claimLocalComposerTurn(text, session: session, viewModel: vm, presented: true)
@@ -1150,7 +1167,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(fixture.factory.controllers.map(\.startedTurnCount), [0])
         XCTAssertEqual(session.draftText, text)
         XCTAssertFalse(session.items.contains { $0.kind == .user })
-        XCTAssertTrue(session.items.contains { $0.text.contains("No message was sent") })
+        if missingRollout {
+            XCTAssertEqual(fixture.factory.controllers.first?.receivedExistingIDs, [Self.oldThreadID, nil])
+            XCTAssertEqual(session.codexConversationID, Self.oldThreadID)
+            XCTAssertTrue(session.items.contains { $0.text.contains("no user turn was sent") })
+        } else {
+            XCTAssertTrue(session.items.contains { $0.text.contains("No message was sent") })
+        }
     }
 
     func testCodexSwitchRejectionCannotCrossStop() async throws {

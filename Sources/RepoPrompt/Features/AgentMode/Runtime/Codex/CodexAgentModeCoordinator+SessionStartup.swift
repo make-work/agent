@@ -1759,16 +1759,22 @@ extension CodexAgentModeCoordinator {
             // Only turn/start carries the message. Return it before invalidation clears the
             // controller generation and run identity used to prove ownership.
             var threadTimeoutMessage: String?
-            if existingRef == nil, isControlPlaneTimeout,
-               case let CodexAppServerClient.ClientError.requestFailed(failure) = startupError,
+            if freshStartFallbackFailure != nil, isControlPlaneTimeout {
+                let detail: String = if case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError {
+                    "\(failure.method): \(effectiveError.localizedDescription)"
+                } else {
+                    effectiveError.localizedDescription
+                }
+                threadTimeoutMessage = "Codex native start failed: \(String(detail.prefix(120))). The fresh-thread start outcome is unconfirmed; a new thread may have been created. The original conversation was retained and no user turn was sent."
+            } else if existingRef == nil, isControlPlaneTimeout,
+               case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError,
                failure.method == "thread/start"
             {
-                let message = "Codex native start failed: \(failure.message). No message was sent."
-                threadTimeoutMessage = message
-                if let handoverStartup {
-                    await handoverStartup.reject(message)
-                    guard ownsFailedStart(), providerLaunchInput?.isCurrent(for: session) != false else { return }
-                }
+                threadTimeoutMessage = "Codex native start failed: \(failure.message). No message was sent."
+            }
+            if let threadTimeoutMessage, let handoverStartup {
+                await handoverStartup.reject(threadTimeoutMessage)
+                guard ownsFailedStart(), providerLaunchInput?.isCurrent(for: session) != false else { return }
             }
             let invalidatedTimedOutController = (isControlPlaneTimeout || isOversizedResume)
                 ? invalidateCodexControllerForReconnect(
@@ -1793,13 +1799,6 @@ extension CodexAgentModeCoordinator {
                     failureMessage = threadTimeoutMessage
                 } else if attemptedResume, isControlPlaneTimeout {
                     failureMessage = Self.resumeTimeoutFailureMessage(error: effectiveError, consecutiveTimeouts: resumeTimeoutCount ?? 1)
-                } else if freshStartFallbackFailure != nil, isControlPlaneTimeout {
-                    let detail: String = if case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError {
-                        "\(failure.method): \(effectiveError.localizedDescription)"
-                    } else {
-                        effectiveError.localizedDescription
-                    }
-                    failureMessage = "Codex native start failed: \(String(detail.prefix(120))). The fresh-thread start outcome is unconfirmed; a new thread may have been created. The original conversation was retained and no user turn was sent."
                 } else {
                     failureMessage = "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
                 }
