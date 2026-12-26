@@ -472,9 +472,9 @@ final class AppDeepLinkRouter {
         let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
         let active = windows.filter { $0.workspaceManager.activeWorkspaceID == id }
         if let sessionID {
-            let census = await AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true)
-            guard await census.agrees(sessionID: sessionID, workspaceID: id) else { return .refused }
-            if let owner = await census.presenter(sessionID: sessionID, workspaceID: id) {
+            let evidence = await AgentSessionCarrierResolver.judge(windows: windows, sessionID: sessionID, workspaceID: id)
+            guard evidence.agrees else { return .refused }
+            if let owner = evidence.presenter {
                 guard tabID == nil || owner.location.tab.id == tabID else { return .refused }
                 return .selected(owner.location.window)
             }
@@ -524,18 +524,20 @@ final class AppDeepLinkRouter {
             eligible(window) && window.workspaceManager.activeWorkspaceID == id
                 && window.workspaceManager.activeWorkspace?.composeTabsDecodeWasLossy == false
         }
-        func carriers(includeWriters: Bool = true) async -> AgentSessionCarrierResolver.Snapshot {
-            await AgentSessionCarrierResolver.capture(
+        func carriers(
+            tabID: UUID? = nil, includeWriters: Bool = true
+        ) async -> (agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
+            await AgentSessionCarrierResolver.judge(
                 windows: windowStatesManager.allWindows.filter { !$0.isClosing },
-                sessionIDs: [sessionID], includeRuntimeOwners: includeWriters
+                sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters
             )
         }
         func live(_ sessionID: UUID) async -> [AgentSessionLinkEndpointCandidate] {
-            let census = await carriers()
-            guard await census.agrees(sessionID: sessionID, workspaceID: id) else { return [] }
+            let evidence = await carriers()
+            guard evidence.agrees else { return [] }
             // Two presentations can agree about one runtime. Only the current
             // writer can receive a focus request, never a stale window hint.
-            if let owner = await census.presenter(sessionID: sessionID, workspaceID: id) {
+            if let owner = evidence.presenter {
                 let viewModel = owner.location.window.agentModeViewModel
                 let candidates = viewModel.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)
                 return (candidates[sessionID] ?? []).filter { $0.tabID == owner.location.tab.id }
@@ -565,10 +567,9 @@ final class AppDeepLinkRouter {
         func hasOpenCarrier(tabID: UUID, presenter: WindowState? = nil) async -> Bool {
             // During hydration the destination itself can have a pending writer.
             // Keep checking the global placement while the runtime fences its commit.
-            let census = await carriers(includeWriters: presenter != nil)
-            guard await census.agrees(sessionID: sessionID, workspaceID: id) else { return false }
-            let owner = await census.presenter(sessionID: sessionID, workspaceID: id, tabID: tabID)
-            let allowsReplicas = presenter != nil && owner?.location.window === presenter
+            let evidence = await carriers(tabID: tabID, includeWriters: presenter != nil)
+            guard evidence.agrees else { return false }
+            let allowsReplicas = presenter != nil && evidence.presenter?.location.window === presenter
             return hasPhysicalOpenCarrier(tabID: tabID, allowsReplicas: allowsReplicas)
         }
         func raise(_ window: WindowState) {
@@ -641,8 +642,7 @@ final class AppDeepLinkRouter {
                       }
                   ) == .routed else { return }
             let final = await live(sessionID)
-            let finalCarriers = await carriers()
-            let finalAgrees = await finalCarriers.agrees(sessionID: sessionID, workspaceID: id)
+            let finalAgrees = await carriers().agrees
             let finalOpenCarrier = await hasOpenCarrier(tabID: tabID, presenter: window)
             let finalState = await window.agentModeViewModel.runtimeHost.w25SessionHydrationState(forTabID: tabID)
             let deletionInProgress = await AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
@@ -688,8 +688,7 @@ final class AppDeepLinkRouter {
         }
         func navigateLive() async -> Bool {
             guard available() else { return true }
-            let initialCarriers = await carriers()
-            guard await initialCarriers.agrees(sessionID: sessionID, workspaceID: id) else { return true }
+            guard await carriers().agrees else { return true }
             trace.mark(.matchStart)
             let matches = await live(sessionID)
             trace.mark(.matchEnd)
@@ -803,8 +802,7 @@ final class AppDeepLinkRouter {
                 guard opened.workspaceManager.activeWorkspace == nil,
                       let latest = await canonicalWorkspace(), eligible(opened),
                       Self.matchesSavedCarrier(target, in: latest) else { return }
-                let openedCarriers = await carriers()
-                guard await openedCarriers.agrees(sessionID: sessionID, workspaceID: id),
+                guard await carriers().agrees,
                       opened.workspaceManager.activeWorkspace == nil,
                       !windowStatesManager.allWindows.contains(where: showing) else { return }
                 trace.mark(.switchStart)
@@ -834,8 +832,7 @@ final class AppDeepLinkRouter {
               let workspace = manager.activeWorkspace, !workspace.composeTabsDecodeWasLossy,
               let tabID = workspace.composeTabs.first(where: { $0.activeAgentSessionID == sessionID })?.id,
               (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).count(where: { $0.id == tabID || $0.activeAgentSessionID == sessionID }) == 1 else { return nil }
-        let census = await AgentSessionCarrierResolver.capture(windows: open, sessionIDs: [sessionID], includeRuntimeOwners: true)
-        guard await census.agrees(sessionID: sessionID, workspaceID: workspaceID),
+        guard await AgentSessionCarrierResolver.judge(windows: open, sessionID: sessionID, workspaceID: workspaceID).agrees,
               await !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) else { return nil }
         if let prepared = vm.preparedSessionRuntimes, await prepared.hasPreparedRuntime(sessionID) {
             // The live chat must belong to this tab. Otherwise the slower routes check its saved file.
@@ -1033,10 +1030,10 @@ final class AppDeepLinkRouter {
             defer { trace.mark(.matchEnd) }
             guard !windowStatesManager.isLoadingWindowRestoreSnapshot else { return nil }
             if let sessionID = route.sessionID, let tabID = route.tabID {
-                let census = await AgentSessionCarrierResolver.capture(
-                    windows: windowStatesManager.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                let evidence = await AgentSessionCarrierResolver.judge(
+                    windows: windowStatesManager.allWindows, sessionID: sessionID, workspaceID: id, tabID: tabID
                 )
-                if let owner = await census.presenter(sessionID: sessionID, workspaceID: id, tabID: tabID),
+                if let owner = evidence.presenter,
                    isShowing(owner.location.window), !owner.location.window.hasUnfinishedRestoreExecution
                 {
                     return owner.location.window
@@ -1246,13 +1243,11 @@ final class AppDeepLinkRouter {
             // A notification's window is a hint. Resolve the exact live binding
             // before focusing or switching anything, including after a catalog await.
             if let sessionID = route.sessionID {
-                let evidence = await AgentSessionCarrierResolver.capture(
-                    windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                let evidence = await AgentSessionCarrierResolver.judge(
+                    windows: windows, sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
                 )
-                guard await evidence.agrees(sessionID: sessionID, workspaceID: route.workspaceID) else { return [] }
-                if let owner = await evidence.presenter(
-                    sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
-                ) {
+                guard evidence.agrees else { return [] }
+                if let owner = evidence.presenter {
                     let window = owner.location.window
                     let manager = window.workspaceManager
                     guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
