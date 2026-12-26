@@ -16333,10 +16333,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
         NotificationCenter.default.post(name: .agentOverseerContinuityDidChange, object: nil)
     }
 
-    /// Prepared blocked-main test for M4 3A. Kept skipped until the W4 switch commit moves
-    /// session and link classes from `@MainActor` to `@AgentSessionActor`.
+    /// The quit freeze and a presentation read finish while main is blocked.
     func testOffMainLinkFreezeAndPresentationWhileMainThreadIsBlocked() async throws {
-        try XCTSkipIf(true, "Enabled at the W4 @AgentSessionActor switch commit")
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let fixture = makeFixture()
         let bridge = fixture.bridge
@@ -16349,7 +16348,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async {
                     continuation.resume()
-                    releaseMain.wait()
+                    XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
                 }
             }
             defer { releaseMain.signal() }

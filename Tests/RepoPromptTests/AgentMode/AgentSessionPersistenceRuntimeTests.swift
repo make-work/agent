@@ -1556,12 +1556,9 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     }
 
     /// Exercises value-backed storage inputs, save, reload, and hydration while main is blocked.
-    /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
     @MainActor
     func testValueStorageInputsSaveAndHydrationCompleteWhileMainThreadIsBlocked() async throws {
-        guard ProcessInfo.processInfo.environment["REPOPROMPT_RUN_OFF_MAIN_SESSION_TESTS"] == "1" else {
-            throw XCTSkip("Skipped until W4 switches session persistence and hydration from @MainActor to @AgentSessionActor.")
-        }
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
         let customWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Off-Main Workflow")
         let queued = AgentQueuedDraft(text: "Survives off-main roundtrip", tags: [], workflow: customWorkflow)
         let (f, workspace, sessionID, tabID, persistence, scope, store, initialPerformanceSnapshot) = try await AgentSessionActor.run {

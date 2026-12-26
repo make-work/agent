@@ -4670,7 +4670,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testClaudeTurnSettlesWhileMainThreadIsBlocked() async throws {
-        try XCTSkipIf(true, "Skipped until W4 switches Claude session runtime from @MainActor to @AgentSessionActor.")
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let writes = ClaudeNativeApprovalAndResumeTests.WrittenLines()
         let f = try await fixture(

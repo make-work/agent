@@ -396,7 +396,7 @@ final class CodexOffMainActorPrepTests: XCTestCase {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 DispatchQueue.main.async {
                     continuation.resume()
-                    _ = releaseMain.wait(timeout: .now() + 10)
+                    XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
                 }
             }
             defer { releaseMain.signal() }
@@ -490,12 +490,8 @@ final class CodexOffMainActorPrepTests: XCTestCase {
         }
     }
 
-    /// Skipped until W4 switches CodexAgentModeCoordinator and AgentTabSession off @MainActor.
     func testCodexCoordinatorEventApplyAndShutdownWithMainBlocked() async throws {
-        try XCTSkipIf(
-            ProcessInfo.processInfo.environment["RPCE_W4_OFF_MAIN_SWITCH"] != "1",
-            "Skipped until W4 switches CodexAgentModeCoordinator and AgentTabSession to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
         try await runWithMainThreadBlocked {
             try await Self.exerciseCoordinatorLifecycleOffMain()
         }

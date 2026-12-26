@@ -6174,14 +6174,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
         }
 
-        /// W4-gated blocked-main direct-send test (`RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
         /// Verifies the single windowless resolver resolves and delivers a direct send on a
         /// detached host while the main actor is blocked on a barrier.
         func testWindowlessDirectSendCompletesWhileMainActorIsBlocked() async throws {
-            try XCTSkipUnless(
-                ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-                "Enabled at W4 when session actors move off MainActor (RPCE_RUN_OFF_MAIN_SESSION_TESTS=1)."
-            )
+            try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
             try await installWaitingSession(fixture, in: window)

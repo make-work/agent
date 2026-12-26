@@ -18008,13 +18008,9 @@ extension AgentSessionLinkAutoWakeTests {
         }
     }
 
-    /// Prepared blocked-main test for M4 3B wake commands. Skipped until W4 switches sessions and
-    /// links from `@MainActor` to `@AgentSessionActor`.
+    /// Wake commands finish while main is blocked.
     func testOffMainWakeNamedCommandsWhileMainThreadIsBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Enabled at the W4 @AgentSessionActor switch commit"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let fixture = try await makeFixture()
         defer { fixture.session.saveDebounceTask?.cancel() }
@@ -18027,7 +18023,7 @@ extension AgentSessionLinkAutoWakeTests {
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async {
                     continuation.resume()
-                    releaseMain.wait()
+                    XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
                 }
             }
             defer { releaseMain.signal() }

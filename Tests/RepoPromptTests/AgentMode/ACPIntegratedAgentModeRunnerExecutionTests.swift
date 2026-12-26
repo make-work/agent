@@ -2686,9 +2686,7 @@ final class AgentToolResultPayloadRetentionTests: XCTestCase {
 
 final class ACPRunnerOffMainReadinessTests: XCTestCase {
     func testACPStreamToolResultAndFinalizeCompleteWhileMainThreadIsBlocked() async throws {
-        guard ProcessInfo.processInfo.environment["RP_RUN_W4_OFF_MAIN_TESTS"] == "1" else {
-            throw XCTSkip("Enabled in W4 once ACPIntegratedAgentModeRunner moves off @MainActor.")
-        }
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let runID = UUID()
         let invocationID = UUID()
@@ -2721,7 +2719,7 @@ final class ACPRunnerOffMainReadinessTests: XCTestCase {
         let releaseMain = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
             mainBlocked.signal()
-            releaseMain.wait()
+            XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
         }
         var mainReleased = false
         func unblockMainIfNeeded() {

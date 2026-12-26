@@ -3103,10 +3103,7 @@ final class SessionAdminOffMainBarrierTests: XCTestCase {
     }
 
     func testWindowlessSessionAdminCompletesWhileMainThreadIsBlockedAfterOffMainSwitch() throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Enabled once W4 switches session admin and runtime store from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
         XCTAssertTrue(Thread.isMainThread)
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("SessionAdminOffMainSwitch-\(UUID().uuidString)", isDirectory: true)

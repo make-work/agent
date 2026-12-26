@@ -1025,6 +1025,14 @@ final class AgentUISnapshotDecouplingTests: XCTestCase {
     }
 
     func testUIStoreSnapshotProjectionsWithBlockedMainActor() throws {
-        throw XCTSkip("Skipped until W4 switches session actors off @MainActor")
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
+        let states = try XCTUnwrap(answerWithMainThreadBlocked {
+            await AgentSessionActor.run {
+                let session = AgentTabSession(tabID: UUID())
+                session.runState = .running
+                return [session.w25SidebarLiveSessionSnapshot().runState, session.w25StatusPillsSessionSnapshot().runState]
+            }
+        }, "The snapshots needed the main thread")
+        XCTAssertEqual(states, [.running, .running])
     }
 }

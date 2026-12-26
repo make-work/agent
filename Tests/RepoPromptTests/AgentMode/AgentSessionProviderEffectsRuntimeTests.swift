@@ -571,15 +571,14 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
     }
 
     nonisolated func testStreamToolMailboxAndTerminalCommitProceedWhileMainThreadIsBlocked() async throws {
-        let sessionRunsOnMainActor = true
-        try XCTSkipIf(sessionRunsOnMainActor, "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor.")
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let mainBlocked = DispatchSemaphore(value: 0)
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
         DispatchQueue.main.async {
             mainBlocked.signal()
-            releaseMain.wait()
+            XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
         }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -3963,14 +3962,9 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         XCTAssertEqual(interactions.pendingInteraction(for: session).manualOnlyReason, .hookApproval)
     }
 
-    /// Blocked-main readiness check for W2-D. Skipped until W4 switches session runtimes
-    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
-    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    /// Main stays blocked until the scenario has finished.
     func testInteractionsMCPAndProviderInputCompleteWithMainThreadBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
@@ -3978,7 +3972,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 entered.resume()
-                _ = releaseMain.wait(timeout: .now() + 5)
+                XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
             }
         }
 
@@ -4085,14 +4079,9 @@ final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
         let untouchedBeforeMessage: Bool
     }
 
-    /// Blocked-main readiness check for W3-C. Skipped until W4 switches session runtimes
-    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
-    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    /// Main stays blocked until the scenario has finished.
     func testHandoffWorktreeAndAdministrationCommandsCompleteWithMainThreadBlocked() async throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
-            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
-        )
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
 
         let releaseMain = DispatchSemaphore(value: 0)
         defer { releaseMain.signal() }
@@ -4100,7 +4089,7 @@ final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 entered.resume()
-                _ = releaseMain.wait(timeout: .now() + 5)
+                XCTAssertEqual(releaseMain.wait(timeout: .now() + 10), .success, "The work needed the main thread")
             }
         }
 

@@ -278,12 +278,9 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     }
 
     /// Holds the main thread while persistence saves and reloads a session with queued recovery.
-    /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
     @MainActor
     func testPersistenceSaveCompletesWhileMainThreadIsBlocked() async throws {
-        guard ProcessInfo.processInfo.environment["REPOPROMPT_RUN_OFF_MAIN_SESSION_TESTS"] == "1" else {
-            throw XCTSkip("Skipped until W4 switches session persistence from @MainActor to @AgentSessionActor.")
-        }
+        try XCTSkipUnless(AgentSessionActor.isRunningOffMain, "This launch runs sessions on the main thread")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M3W1DBlockedMain-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Off-main save", customStoragePath: root)
