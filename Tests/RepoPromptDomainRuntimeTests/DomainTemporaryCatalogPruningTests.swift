@@ -197,6 +197,60 @@ final class DomainTemporaryCatalogPruningTests: XCTestCase {
         }
     }
 
+    func testTextInTheWorkspaceDocumentKeepsItButAnEmptyDocumentDoesNot() async throws {
+        let fixture = Fixture()
+        defer { fixture.remove() }
+        /// The tab and document the app writes for a new workspace, with single fields replaced.
+        func tab(_ changes: [String: Any?] = [:]) -> [String: Any] {
+            let fresh: [String: Any?] = [
+                "id": UUID().uuidString, "name": "T1", "lastModified": 800_000_000.5, "isPinned": false,
+                "selection": [
+                    "selectedPaths": [String](), "manualCodemapPaths": [String](), "autoCodemapPaths": [String](),
+                    "slices": [String: Any](), "codemapAutoEnabled": true
+                ] as [String: Any],
+                "expandedFolders": [String](), "promptText": "", "selectedMetaPromptIDs": [String](),
+                "contextOverrides": ["useOverridePrompt": false, "overridePromptText": ""] as [String: Any],
+                "discover": ["instructions": "", "selectedContextBuilderPromptIDs": [String]()] as [String: Any]
+            ]
+            return fresh.merging(changes) { $1 }.compactMapValues { $0 }
+        }
+        func document(_ changes: [String: Any] = [:]) throws -> DomainWorkspaceDocument {
+            let firstID = UUID().uuidString
+            let fresh: [String: Any] = [
+                "schemaVersion": 1, "dateModified": 800_000_000.5, "lastUsed": 800_000_000.5,
+                "isSystemWorkspace": false, "isHiddenInMenus": false, "presets": [String](),
+                "selectedMetaPromptIDs": [String](), "composeTabs": [tab(["id": firstID])],
+                "activeComposeTabID": firstID, "stashedTabs": [String]()
+            ]
+            return try fixture.workspace([fixture.missingRoot], extra: fresh.merging(changes) { $1 })
+        }
+
+        let empty = try [
+            document(),
+            document(["currentPromptText": ""]),
+            document(["composeTabs": [tab(["contextOverrides": nil, "discover": nil])]])
+        ]
+        let keptChanges: [(String, [String: Any])] = [
+            ("workspace prompt", ["currentPromptText": "typed"]),
+            ("tab prompt", ["composeTabs": [tab(), tab(["promptText": "typed"])]]),
+            ("instructions", ["composeTabs": [tab(["discover": ["instructions": "typed", "selectedContextBuilderPromptIDs": [String]()] as [String: Any]])]]),
+            ("override that is off", ["composeTabs": [tab(["contextOverrides": ["useOverridePrompt": false, "overridePromptText": "typed"] as [String: Any]])]]),
+            ("stashed tab", ["stashedTabs": [["id": UUID().uuidString, "tab": tab(), "stashedAt": 800_000_000.5] as [String: Any]]]),
+            ("preset", ["presets": [["id": UUID().uuidString, "name": "Mine"]]]),
+            ("tab without prompt", ["composeTabs": [tab(["promptText": nil])]]),
+            ("tab with malformed prompt", ["composeTabs": [tab(["promptText": 7])]])
+        ]
+        let kept = try keptChanges.map { try (name: $0.0, document: document($0.1)) }
+        try fixture.seedCatalog(empty + kept.map { $0.document })
+
+        let result = await fixture.coordinator().bootstrap()
+        XCTAssertEqual(result.deletedWorkspaceIDs, Set(empty.map(\.workspaceID)))
+        let remaining = Set(result.workspaces.map(\.document.workspaceID))
+        for workspace in kept {
+            XCTAssertTrue(remaining.contains(workspace.document.workspaceID), workspace.name)
+        }
+    }
+
     private func assertCatalogUnchanged(
         _ fixture: Fixture,
         documents: [DomainWorkspaceDocument],
@@ -240,9 +294,14 @@ final class DomainTemporaryCatalogPruningTests: XCTestCase {
             return [String(canonical.dropFirst("/private".count)), canonical, "/tmp", "/private/tmp"]
         }
 
-        func workspace(_ paths: [String], customStoragePath: String? = nil) throws -> DomainWorkspaceDocument {
+        func workspace(
+            _ paths: [String],
+            customStoragePath: String? = nil,
+            extra: [String: Any] = [:]
+        ) throws -> DomainWorkspaceDocument {
             let id = UUID()
-            var object: [String: Any] = ["id": id.uuidString, "name": "Catalog Fixture", "repoPaths": paths]
+            var object = extra
+            object.merge(["id": id.uuidString, "name": "Catalog Fixture", "repoPaths": paths]) { $1 }
             if let customStoragePath { object["customStoragePath"] = customStoragePath }
             let bytes = try JSONSerialization.data(withJSONObject: object)
             let url = root.appendingPathComponent("Workspaces/\(id.uuidString)/workspace.json")

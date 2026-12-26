@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import RepoPromptWorkspaceCore
 
 struct DomainPendingSave: Codable {
     let operationID: UUID
@@ -1461,13 +1462,34 @@ package struct DomainPersistenceCoordinator {
     private static let catalogLogger = Logger(subsystem: "com.repoprompt.domain-runtime", category: "workspace-catalog")
 
     /// The normal workspace reader tolerates malformed optional fields. For a prune, those
-    /// fields must be well-typed wherever they can change root or session placement.
+    /// fields must be well-typed wherever they can change root or session placement, or hold
+    /// something the user wrote.
     private struct OrphanPrunePlacement: Decodable {
+        struct Entry: Decodable {}
+        struct Tab: Decodable {
+            let promptText: String
+            let contextOverrides: ContextBuilderOverrides?
+            let discover: ContextBuilderTabConfig?
+        }
+
         let schemaVersion: Int?
         let customStoragePath: String?
         let customPath: String?
         let ephemeralFlag: Bool?
         let isSystemWorkspace: Bool?
+        let currentPromptText: String?
+        let composeTabs: [Tab]?
+        let stashedTabs: [Entry]?
+        let presets: [Entry]?
+
+        /// Text counts even while its toggle is off.
+        var hasNoUserContent: Bool {
+            (currentPromptText ?? "").isEmpty && (stashedTabs ?? []).isEmpty && (presets ?? []).isEmpty
+                && (composeTabs ?? []).allSatisfy {
+                    $0.promptText.isEmpty && ($0.contextOverrides?.overridePromptText ?? "").isEmpty
+                        && ($0.discover?.instructions ?? "").isEmpty
+                }
+        }
     }
 
     private func orphanedTemporaryEntryTombstone(
@@ -1488,7 +1510,7 @@ package struct DomainPersistenceCoordinator {
         let placement = try decoder.decode(OrphanPrunePlacement.self, from: bytes)
         guard (placement.schemaVersion ?? 1) >= 1,
               placement.ephemeralFlag != true, placement.isSystemWorkspace != true,
-              placement.customPath?.isEmpty != false,
+              placement.customPath?.isEmpty != false, placement.hasNoUserContent,
               let document = decodeWorkspaceDocument(bytes, fileURL: documentURL, expectedWorkspaceID: entry.workspaceID),
               DomainTemporaryWorkspaceProbe.repositoryRootsAreAbsent(document.metadata.repoPaths)
         else { return nil }
