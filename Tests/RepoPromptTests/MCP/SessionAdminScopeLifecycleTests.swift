@@ -2049,6 +2049,37 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         XCTAssertEqual(runtime.approve(requestID: request.id).map(\.id), .failure(.unknownScope))
     }
 
+    func testCardsWaitUntilTheViewKnowsTheTabsSession() async throws {
+        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+        let overseer = UUID()
+        let tab = UUID()
+        func request() throws -> DelegationScopeRequest {
+            try runtime.requestScope(
+                requesterSessionID: overseer, requesterTabID: tab, kind: .tree(rootSessionID: overseer),
+                capabilities: [.observe], guardrails: .init(), reason: nil, idempotencyKey: nil
+            ).get()
+        }
+        let scope = try runtime.approve(requestID: request().id).get()
+        let pending = try request()
+        guard case let .created(card) = runtime.confirmations.request(
+            scope: scope, operation: .adminRetire, idempotencyKey: "card", granteeTabID: tab, reason: .destructive,
+            items: [.init(sessionID: UUID(), title: "Member", effect: "Retire")]
+        ) else { return XCTFail("The confirmation must be created") }
+        func showTab(sessionID: UUID?) {
+            DelegationApprovalActions(windowID: 1, tabID: tab, sessionID: sessionID, runtime: runtime).cancelStale()
+        }
+
+        // Back in the workspace, the tab is on screen before its session has arrived.
+        showTab(sessionID: nil)
+        showTab(sessionID: overseer)
+        XCTAssertEqual(runtime.requests[pending.id]?.state, .pending)
+        XCTAssertEqual(runtime.confirmations.confirmations[card.id]?.state, .pending)
+
+        showTab(sessionID: UUID())
+        XCTAssertEqual(runtime.requests[pending.id]?.state.label, "cancelled")
+        XCTAssertEqual(runtime.confirmations.confirmations[card.id]?.state, .invalidated)
+    }
+
     func testScopeIsKeyedBySessionAcrossIncarnations() async throws {
         let fixture = await Fixture()
         let overseer = UUID()

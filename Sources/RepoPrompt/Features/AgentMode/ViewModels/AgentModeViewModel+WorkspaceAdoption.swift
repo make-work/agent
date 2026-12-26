@@ -72,6 +72,28 @@ extension AgentModeViewModel {
         }
     }
 
+    /// The old host keeps the composer's text until the new one is there, or for good if the adoption gives up.
+    private func expectUnsentText(of workspace: WorkspaceModel?) {
+        // A tab can have been added since the switch.
+        let workspace = workspace.map { workspaceManager?.workspace(withID: $0.id) ?? $0 }
+        let tabIDs = Set(workspace?.composeTabs.map(\.id) ?? []), workspaceID = workspace?.id
+        let location = workspace.flatMap {
+            $0.isEphemeral || suppressesAgentSessionPersistence
+                ? nil : WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        }
+        runtimeHost.w25EnqueueDraftOp { host in
+            host.scope.drafts.expect(tabIDs: tabIDs, of: workspaceID, locate: { location })
+        }
+    }
+
+    /// For a tab that is added while its workspace is loading or can't be opened.
+    func expectUnsentTextInLoadingWorkspace() {
+        // While an earlier adoption moves its text, this would release that text. The waiting adoption calls it afterwards.
+        guard workspaceAdoptionState.installWaiters == nil,
+              let workspace = workspaceManager?.activeWorkspace, workspaceAdoption?.owner.workspaceID == workspace.id else { return }
+        expectUnsentText(of: workspace)
+    }
+
     func performWorkspaceAdoption(
         _ workspace: WorkspaceModel?,
         owner: SessionIndexOwner,
@@ -156,15 +178,7 @@ extension AgentModeViewModel {
             guard sessionIndexStore.isOwnerCurrent(owner) else { return }
         }
         let outgoing = runtimeHost
-        // The old host keeps the composer's text until the new one is there, or for good if this adoption gives up.
-        let newTabIDs = Set(workspace?.composeTabs.map(\.id) ?? [])
-        let newLocation = workspace.flatMap {
-            $0.isEphemeral || suppressesAgentSessionPersistence
-                ? nil : WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
-        }
-        outgoing.w25EnqueueDraftOp { host in
-            host.scope.drafts.expect(tabIDs: newTabIDs, of: owner.workspaceID, locate: { newLocation })
-        }
+        expectUnsentText(of: workspace)
         let presenterWindowID = windowID
         let activityCoordinator = workspaceManager?.workspaceActivityCoordinator ?? WindowStatesManager.shared.workspaceActivityCoordinator
         let activationLease: WorkspaceActivityCoordinator.ActivationLease?
@@ -415,8 +429,11 @@ extension AgentModeViewModel {
                 await test_beforeMovingDrafts?()
             #endif
             let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
+            let movedWorkspace = workspace.map { workspaceManager?.workspace(withID: $0.id) ?? $0 }
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 movedDrafts: movedDrafts,
+                of: Set(movedWorkspace?.composeTabs.map(\.id) ?? []),
+                from: outgoing,
                 owner: owner,
                 sessionIndexStore: sessionIndexStore,
                 inputs: w25_captureWorkspaceInputs(),
@@ -432,11 +449,7 @@ extension AgentModeViewModel {
                     let cached = outgoing.w25CachedDraftText(for: tabID)
                     let moved = movedDrafts[tabID] ?? "", typed = cached.isEmpty ? typedDrafts[tabID] ?? "" : cached
                     guard typed != moved else { continue }
-                    let draft = destination.w25CachedDraftState(for: tabID)
-                    storeDraftText(
-                        for: tabID, AgentSessionRuntimeHost.w25ReplacingMovedText(moved, with: typed, in: draft.snapshot.text),
-                        acknowledgingThrough: draft.replacementSequence
-                    )
+                    destination.w25ReplaceMovedText(moved, with: typed, tabID: tabID)
                 }
                 // A copy left behind would come back as a new draft on the next switch.
                 if !tabIDs.isEmpty {

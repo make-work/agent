@@ -918,7 +918,10 @@ extension AgentSessionRuntimeHost {
 
     /// The editor can already show one of this host's tabs, but it has loaded from the previous host. What was typed
     /// there goes below the text saved here. Where the two differ, the editor has to load again before it can save.
-    func w25MoveDrafts(_ typedTexts: [UUID: String]) {
+    func w25MoveDrafts(_ typedTexts: [UUID: String], of tabIDs: Set<UUID>, from outgoing: AgentSessionRuntimeHost) {
+        for tabID in tabIDs {
+            scope.drafts.ledger.continueCount(tabID: tabID, after: outgoing.scope.drafts.ledger)
+        }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
             let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
@@ -938,17 +941,38 @@ extension AgentSessionRuntimeHost {
         return String(text.dropLast(moved.count)) + typed
     }
 
+    /// No editor wrote this text, so a message that came back during the move stays unseen, and in the text once.
+    nonisolated func w25ReplaceMovedText(_ moved: String, with typed: String, tabID: UUID) {
+        let current = w25CachedDraftState(for: tabID).snapshot
+        let draft = AgentSessionDraftRuntime.DraftSnapshotPayload(
+            text: Self.w25ReplacingMovedText(moved, with: typed, in: current.text), restorationSequence: current.restorationSequence
+        )
+        w25SetOptimisticDraft(draft, for: tabID)
+        w25EnqueueDraftOp { host in
+            let text = host.scope.drafts.text(for: tabID)
+            host.scope.drafts.write(tabID: tabID, text: Self.w25ReplacingMovedText(moved, with: typed, in: text))
+            host.w25ClearOptimisticDraft(ifMatching: draft, for: tabID)
+            if let session = host.scope.sessions[tabID] { host.w25_refreshSnapshotCache(for: session) }
+        }
+    }
+
     /// The editor adds only the parts it has not seen, so this can repeat an event that did arrive.
+    /// The reason is shown once, also if the editor has loaded the text by now. For other tabs it is out of date later.
     func w25UnseenReturn(tabID: UUID) -> AgentComposerDraftRestorationEvent? {
-        guard let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments, !fragments.isEmpty else { return nil }
+        let message = scope.drafts.missedReturnMessages[tabID] ?? ""
+        scope.drafts.missedReturnMessages.removeAll()
+        let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments ?? []
+        guard !fragments.isEmpty || !message.isEmpty else { return nil }
         let text = scope.drafts.text(for: tabID)
-        return .init(id: UUID(), tabID: tabID, text: text, message: "", strategy: .replaceAlways, operation: .init(
+        return .init(id: UUID(), tabID: tabID, text: text, message: message, strategy: .replaceAlways, operation: .init(
             rejectedDraftText: "", draftTextBeforeRestoration: "", composedDraftText: text, fragments: fragments
         ))
     }
 
     func w25_adoptDestinationHost(
         movedDrafts: [UUID: String]?,
+        of tabIDs: Set<UUID>,
+        from outgoing: AgentSessionRuntimeHost,
         owner: AgentModeViewModel.SessionIndexOwner,
         sessionIndexStore: AgentWorkspaceSessionIndexStore,
         inputs: W25HostWorkspaceInputs,
@@ -958,7 +982,7 @@ extension AgentSessionRuntimeHost {
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks
         w25_installLockBackedPersistenceSaverIfNeeded()
-        if let movedDrafts { w25MoveDrafts(movedDrafts) }
+        if let movedDrafts { w25MoveDrafts(movedDrafts, of: tabIDs, from: outgoing) }
         scope.retainExecutableHost()
         for session in scope.sessions.values {
             w25_installRestorationRecoveryObserverSync(on: session)

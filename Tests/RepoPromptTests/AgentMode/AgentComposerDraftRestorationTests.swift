@@ -204,6 +204,49 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(actions.loadDraft(tab).text, "Returned\nTyping")
     }
 
+    func testNewHostContinuesTheCountTheEditorHasSeen() async throws {
+        let tab = UUID()
+        // A new window's first host drops its drafts before they are moved.
+        for dropsDrafts in [false, true] {
+            let oldWindow = await makeViewModel(), newWindow = await makeViewModel()
+            defer { withExtendedLifetime((oldWindow, newWindow)) {} }
+            let old = oldWindow.runtimeHost, new = newWindow.runtimeHost
+            let (seen, returned) = await AgentSessionActor.run {
+                old.scope.drafts.restore(tabID: tab, text: "Seen", message: "", strategy: .prependAlways)
+                let seen = old.scope.drafts.loadSnapshot(tabID: tab).restorationSequence
+                if dropsDrafts { old.scope.drafts.ledger.removeAll() }
+                new.w25MoveDrafts([:], of: [tab], from: old)
+                return (seen, new.scope.drafts.restore(tabID: tab, text: "X", message: "", strategy: .prependAlways).operation)
+            }
+            XCTAssertEqual(new.w25CachedDraftState(for: tab).replacementSequence, 0, "Typing must not be refused")
+            let operation = try XCTUnwrap(returned)
+            let shown = AgentComposerDraftRestorationReducer.apply(operation, to: "", acknowledgedSequence: seen)
+            XCTAssertEqual(shown, "X")
+            let last = try XCTUnwrap(operation.fragments.last?.sequence)
+            let stored = await AgentSessionActor.run {
+                new.scope.drafts.store(tabID: tab, text: shown, acknowledgingThrough: max(seen, last))
+                return new.scope.drafts.text(for: tab)
+            }
+            XCTAssertEqual(stored, "X")
+        }
+    }
+
+    func testTabThatOutlivesItsChatContinuesTheCountTheEditorHasSeen() async throws {
+        let viewModel = await makeViewModel()
+        defer { withExtendedLifetime(viewModel) {} }
+        let host = viewModel.runtimeHost, tab = UUID()
+        let (seen, isFinished, returned) = await AgentSessionActor.run {
+            host.scope.drafts.restore(tabID: tab, text: "Seen", message: "", strategy: .prependAlways)
+            let seen = host.scope.drafts.loadSnapshot(tabID: tab).restorationSequence
+            host.scope.drafts.store(tabID: tab, text: "", acknowledgingThrough: seen)
+            let isFinished = host.w25FinishDeletedSessionDraft(tabID: tab, session: nil)
+            return (seen, isFinished, host.scope.drafts.restore(tabID: tab, text: "X", message: "", strategy: .prependAlways).operation)
+        }
+        XCTAssertTrue(isFinished)
+        let operation = try XCTUnwrap(returned)
+        XCTAssertEqual(AgentComposerDraftRestorationReducer.apply(operation, to: "", acknowledgedSequence: seen), "X")
+    }
+
     func testLoadingDraftBetweenTwoRefusalsPreservesBothRecoverySequences() async throws {
         let vm = await makeViewModel()
         let tab = UUID(), other = UUID()
