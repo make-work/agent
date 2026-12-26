@@ -1414,6 +1414,9 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
         await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
+        // Until then the window still shows the sessions of its placeholder host.
+        let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: activeWorkspace.id)
+        XCTAssertTrue(adopted)
         return window
     }
 

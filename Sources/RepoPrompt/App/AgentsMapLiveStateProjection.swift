@@ -225,7 +225,7 @@ actor AgentsMapLiveStateProjection {
             }
         }
         guard let stoppedGeneration else { return }
-        Task { await self.cancelPendingDebounce(throughGeneration: stoppedGeneration) }
+        Task { await self.finishStop(throughGeneration: stoppedGeneration) }
     }
 
     nonisolated func freezeForTermination() {
@@ -267,12 +267,28 @@ actor AgentsMapLiveStateProjection {
         debounceTask = nil
     }
 
+    /// Runs after any write still under way. A restarted writer owns the file again, so a late call leaves it alone.
+    func finishStop(throughGeneration generation: UInt64) {
+        cancelPendingDebounce(throughGeneration: generation)
+        guard gate.withLock({ !$0.isStarted }) else { return }
+        do {
+            try profileLocations.validateMetadataFile(fileURL)
+            try FileManager.default.removeItem(at: fileURL)
+        } catch {
+            // Usually nothing was written yet. The next start writes a new document either way.
+        }
+    }
+
     private func scheduleDebouncedFlush(generation: UInt64) {
         let isCurrent = gate.withLock { state in
             state.isStarted && !state.isFrozen && state.generation == generation
         }
         guard isCurrent else { return }
         debounceTask?.cancel()
+        // Each start writes a fresh document, even if nothing changed since the last one.
+        if debounceGeneration != generation {
+            lastWrittenContent = nil
+        }
         debounceGeneration = generation
         let delay = debounceNanoseconds
         debounceTask = Task { [weak self] in

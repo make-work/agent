@@ -580,17 +580,49 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(countAfterNoOp, 1)
 
         // Rapid stop() -> start() must not cancel the new generation or strand hasScheduledFlush.
-        let capturesBeforeRestart = captureCount.withLock { $0 }
         projection.stop()
         projection.start()
-        let capturedAfterRestart = try await waitUntil { captureCount.withLock { $0 } > capturesBeforeRestart }
-        XCTAssertTrue(capturedAfterRestart, "Debounced capture after stop/start restart did not finish in time")
-        let countAfterRestart = await projection.recordedWriteCount()
-        XCTAssertEqual(countAfterRestart, 1)
+        let wroteAfterRestart = try await waitUntil { await projection.recordedWriteCount() == 2 }
+        XCTAssertTrue(wroteAfterRestart, "A restart did not write a fresh document in time")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: liveStateURL.path))
 
         projection.freezeForTermination()
         let flushedAfterFreeze = await projection.flushNow()
         XCTAssertFalse(flushedAfterFreeze)
+    }
+
+    func testSwitchingOffRemovesTheFileAndSwitchingOnWritesUnchangedStateAgain() async throws {
+        let fileURL = try makeTempDirectory().appendingPathComponent("AgentsMap/live-state.json")
+        let stoppedDuringWrite = OSAllocatedUnfairLock<AgentsMapLiveStateProjection?>(initialState: nil)
+        let projection = AgentsMapLiveStateProjection(
+            fileURL: fileURL,
+            debounceNanoseconds: 0,
+            now: {
+                // The clock is read in the middle of a write.
+                stoppedDuringWrite.withLock { $0 }?.stop()
+                return Date()
+            },
+            registerAsActive: false,
+            captureSnapshot: { AgentsMapLiveStateProjection.Content(windows: [], sessions: [:]) }
+        )
+
+        projection.start()
+        try await AsyncTestWait.waitUntil("first document") { await projection.recordedWriteCount() == 1 }
+        projection.stop()
+        try await AsyncTestWait.waitUntil("removal") { !FileManager.default.fileExists(atPath: fileURL.path) }
+
+        projection.start()
+        try await AsyncTestWait.waitUntil("fresh document") { await projection.recordedWriteCount() == 2 }
+        // The cleanup of the earlier stop arrives only now.
+        await projection.finishStop(throughGeneration: 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        projection.stop()
+        stoppedDuringWrite.withLock { $0 = projection }
+        projection.start()
+        try await AsyncTestWait.waitUntil("document written during the stop") { await projection.recordedWriteCount() == 3 }
+        try await AsyncTestWait.waitUntil("removal after the write") { !FileManager.default.fileExists(atPath: fileURL.path) }
+        stoppedDuringWrite.withLock { $0 = nil }
     }
 
     func testLiveStateProjectionAndDirectSendShareProcessAppEpoch() {

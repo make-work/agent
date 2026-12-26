@@ -354,7 +354,9 @@ final class AgentSessionRunStartRuntime {
         }
         let visualLaunchInput: AgentProviderLaunchInput?
         do {
-            if environment.hostResources == nil, directStartOptions.externalInputFence != nil {
+            if environment.hostResources == nil,
+               directStartOptions.externalInputFence != nil || startOutcome?.dispatchObservation != nil
+            {
                 guard let captured = try await environment.captureVisualProviderLaunchInput?(command) else {
                     throw AgentHostWorkspaceResources.Failure.authorityUnavailable
                 }
