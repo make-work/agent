@@ -736,6 +736,7 @@ extension AgentSessionRuntimeHost {
         let payloads = session.ephemeralToolResultPayloadByItemID
         let providerSwitch = w25_makeProviderSwitchTabCache(session)
         let routeToolSupport = effectiveWorkflowRouteToolSupport
+        let pending = w25PendingUpdatesSync(for: session)
         w25SnapshotCache.withLock { cache in
             cache.tabSnapshots[tabID] = snapshot
             cache.sessionsByTabID[tabID] = session
@@ -743,7 +744,21 @@ extension AgentSessionRuntimeHost {
             cache.rawToolResultPayloads[tabID] = payloads
             cache.providerSwitchByTabID[tabID] = providerSwitch
             cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+            if let pending { cache.pendingUpdatesByEndpoint[pending.endpoint] = pending.updates }
         }
+    }
+
+    /// Whether "Wake now" would be accepted depends on the session, so its answer is refreshed with it.
+    /// Costs one lookup while nothing is pending.
+    private func w25PendingUpdatesSync(
+        for session: AgentTabSession
+    ) -> (endpoint: DomainAgentSessionLinkEndpointIdentity, updates: AgentMonitorPendingUpdates)? {
+        guard let links = scope.linkExecution, let sessionID = session.activeAgentSessionID,
+              let endpoint = links.agentSessionLinkPassiveNoticesBySessionID[sessionID]?.observerEndpoint,
+              endpoint.tabID == session.tabID
+        else { return nil }
+        let outbound = scope.presentation.monitorProps(for: endpoint)?.outbound ?? []
+        return (endpoint, links.agentSessionLinkPendingUpdatesProjection(for: endpoint, outbound: outbound))
     }
 
     func w25_refreshAllSnapshotCaches() -> [UUID: W25TabSessionSnapshot] {
