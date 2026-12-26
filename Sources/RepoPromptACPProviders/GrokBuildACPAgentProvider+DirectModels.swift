@@ -13,6 +13,59 @@ private struct GrokBuildAdvertisedEffortState {
     let wireValueByEffort: [CodexReasoningEffort: String]
 }
 
+/// Only this exact error confirms that the unified host refused a model before applying it.
+struct GrokModelRefusal: Error {
+    let reason: String
+    let code: Int
+
+    init?(_ error: [String: Any]) {
+        let prefix = "Cannot use this model:"
+        guard let code = error["code"] as? Int, code == -32602,
+              error["message"] as? String == "Invalid params",
+              let detail = error["data"] as? String, detail.hasPrefix(prefix),
+              !detail.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        self.code = code
+        reason = detail
+    }
+}
+
+extension ACPDirectModelSelectionRequest {
+    enum GrokReply {
+        case confirmed(effort: Bool)
+        case refused(String)
+        case ambiguous
+    }
+
+    func grokReply(_ result: [String: Any]) -> GrokReply {
+        func matches(_ value: Any?) -> Bool {
+            (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(expectedConfirmationModelRaw) == .orderedSame
+        }
+        guard let meta = result["_meta"] as? [String: Any] else { return .ambiguous }
+        if let legacy = meta["model"] {
+            guard meta["modelState"] == nil, let reply = legacy as? [String: Any] else { return .ambiguous }
+            if let error = reply["Err"] {
+                guard reply["Ok"] == nil, let reason = (error as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !reason.isEmpty else { return .ambiguous }
+                return .refused(reason)
+            }
+            return matches(reply["Ok"]) ? .confirmed(effort: false) : .ambiguous
+        }
+        guard let state = meta["modelState"] as? [String: Any], matches(state["currentModelId"]),
+              let models = state["availableModels"] as? [[String: Any]] else { return .ambiguous }
+        let current = models.filter { matches($0["modelId"]) }
+        guard current.count <= 1 else { return .ambiguous }
+        guard let requested = (params["_meta"] as? [String: Any])?["reasoningEffort"] as? String else { return .confirmed(effort: false) }
+        guard let entry = current.first else { return .ambiguous }
+        guard let raw = entry["_meta"] else { return .confirmed(effort: false) }
+        guard let metadata = raw as? [String: Any] else { return .ambiguous }
+        guard let echo = metadata["reasoningEffort"] else { return .confirmed(effort: false) }
+        // Compare the exact advertised wire alias, before converting back to a local effort.
+        return echo as? String == requested ? .confirmed(effort: true) : .ambiguous
+    }
+}
+
 // MARK: - ACPDirectSessionModelProvider
 
 extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {

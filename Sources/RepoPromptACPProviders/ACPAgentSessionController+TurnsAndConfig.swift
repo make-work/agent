@@ -336,12 +336,6 @@ extension ACPAgentSessionController {
                     baseModelRaw: baseModel,
                     reasoningEffortRaw: resolvedEffort?.rawValue
                 )
-                // A rejected direct selection preserves the session's current model. Grok
-                // answers `session/set_model` with `_meta.model` = {"Ok": id} | {"Err": …};
-                // the Err variant is a failure even though the RPC itself succeeded. Fail
-                // closed: only an `Ok` echoing the requested base model may update local
-                // model authority — missing, malformed, or mismatched acknowledgements leave
-                // the session's real current model unknown, so local state must not move.
                 let selectionBaselineSequence = inboundMessageSequence
                 let selectionResponse: RequestResponse
                 do {
@@ -349,40 +343,26 @@ extension ACPAgentSessionController {
                         method: selectionRequest.method,
                         params: selectionRequest.params
                     )
+                } catch let refusal as GrokModelRefusal {
+                    throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(refusal.reason)", code: refusal.code)
                 } catch {
-                    // A throw here (timeout, EOF, cancellation, decode failure) is also an
-                    // ambiguous post-dispatch outcome: the request may have been applied.
-                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: snapshotOptions)
+                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: sessionID, snapshotOptions: snapshotOptions)
                     throw error
                 }
-                let modelOutcome = (selectionResponse.result["_meta"] as? [String: Any])?["model"] as? [String: Any]
-                let hasOk = modelOutcome?.keys.contains("Ok") == true
-                let hasErr = modelOutcome?.keys.contains("Err") == true
-                if hasErr, !hasOk {
-                    // An exclusive Err is a confirmed rejection: the session's current model
-                    // is untouched, so local authority stays valid.
-                    let modelError = modelOutcome?["Err"] ?? "unknown"
-                    throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(modelError)")
-                }
-                guard !hasErr,
-                      hasOk,
-                      let confirmedModel = modelOutcome?["Ok"] as? String,
-                      confirmedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                      .caseInsensitiveCompare(selectionRequest.expectedConfirmationModelRaw) == .orderedSame
-                else {
-                    // Ambiguous post-send outcome (missing/malformed/mixed/mismatched ack):
-                    // the server may or may not have applied anything, and neither the
-                    // requested nor the prior model is confirmed. Invalidate current
-                    // model/effort authority so stale state can never short-circuit a
-                    // corrective selection; the advertised options remain live and valid.
-                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: snapshotOptions)
-                    throw ControllerError.protocolViolation(
-                        "Grok Build did not confirm model '\(canonicalModel)': unexpected session/set_model acknowledgement \(String(describing: modelOutcome))"
-                    )
+                let confirmedEffort: String?
+                switch selectionRequest.grokReply(selectionResponse.result) {
+                case let .confirmed(effort):
+                    confirmedEffort = effort ? resolvedEffort?.rawValue : nil
+                case let .refused(reason):
+                    throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(reason)")
+                case .ambiguous:
+                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: sessionID, snapshotOptions: snapshotOptions)
+                    throw ControllerError.protocolViolation("Grok Build did not confirm model '\(canonicalModel)': unexpected session/set_model acknowledgement")
                 }
                 #if DEBUG
                     await debugSuspendConfigurationMutationPostcheckIfNeeded()
                 #endif
+                guard hasLiveProviderSession, self.sessionID == sessionID else { throw ControllerError.transportClosed }
                 // Never overwrite a different-base report that arrived after this acknowledgement.
                 if let reported = discoveredSessionModels,
                    reported.currentModelRaw != baseModel,
@@ -397,16 +377,15 @@ extension ACPAgentSessionController {
                 let updatedOptions = discoveredSessionModels?.options
                     ?? host.resolvedModelSnapshot(for: provider.providerID)?.options
                     ?? []
-                // The Ok confirms only the base. Preserve effort only from a report that
-                // arrived after dispatch and names this acknowledged base; a newer model-only
-                // or mode-only snapshot cannot turn old effort into fresh confirmation.
+                // A report after the echo wins. A base-only reply needs a report since dispatch.
                 let reported = discoveredSessionModels
+                let baseline = confirmedEffort == nil ? selectionBaselineSequence : selectionResponse.inboundSequence
                 let hasFreshEffortReport = reported?.currentModelRaw == baseModel
-                    && reported?.currentEffortInboundSequence.map { $0 > selectionBaselineSequence } == true
+                    && reported?.currentEffortInboundSequence.map { $0 > baseline } == true
                 let updated = ACPDiscoveredSessionModels(
                     options: updatedOptions,
                     currentModelRaw: baseModel,
-                    currentEffortRaw: hasFreshEffortReport ? reported?.currentEffortRaw : nil
+                    currentEffortRaw: hasFreshEffortReport ? reported?.currentEffortRaw : confirmedEffort
                 )
                 discoveredSessionModels = updated
                 publishDiscoveredSessionModelsIfGloballyAuthoritative(updated)
@@ -475,7 +454,8 @@ extension ACPAgentSessionController {
     /// still the valid advertisement — but nothing about the session's current model or
     /// effort is confirmed anymore. Works for warmed-only sessions too (discoveredSessionModels
     /// may be nil there), and never promotes warmed data to live authority.
-    func invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: [AgentModelOption]) {
+    func invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: String, snapshotOptions: [AgentModelOption]) {
+        guard self.sessionID == sessionID, state != .closing, state != .closed else { return }
         let options = discoveredSessionModels?.options ?? snapshotOptions
         guard !options.isEmpty else { return }
         let cleared = ACPDiscoveredSessionModels(

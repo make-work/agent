@@ -217,6 +217,56 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         XCTAssertTrue(harness.recordedMethods("session/prompt").isEmpty)
     }
 
+    func testUnifiedSelectionConfirmsExactEffortAndPreservesOnlyVerifiedRefusals() async throws {
+        let harness = try makeHarness(advertiseConfigOptions: true)
+        let base = "grok-4.6"
+        let entry: [String: Any] = ["modelId": base, "_meta": ["reasoningEffort": "maximum"]]
+        let state: [String: Any] = ["currentModelId": base, "availableModels": [entry]]
+        let success = ["_meta": ["modelState": state]]
+        let refusal: [String: Any] = ["code": -32602, "message": "Invalid params", "data": "Cannot use this model: restricted"]
+        let replies: [[String: Any]] = [
+            ["result": success],
+            ["error": refusal],
+            ["result": success], // The next request asks for low, not maximum.
+            ["result": ["_meta": ["model": ["Ok": base], "modelState": NSNull()]]],
+            ["result": ["_meta": ["model": ["Ok": base]]], "error": refusal],
+            ["result": ["_meta": ["modelState": ["currentModelId": base, "availableModels": [entry, entry]]]]]
+        ]
+        let provider = EnvForwardingGrokProvider(
+            config: .init(commandName: harness.scriptPath, additionalPathHints: [], includeRepoPromptMCPServer: false),
+            extraEnvironment: [
+                "ACP_RECORD_PATH": harness.recordURL.path,
+                "ACP_SELECTION_REPLIES": String(decoding: try JSONSerialization.data(withJSONObject: replies), as: UTF8.self)
+            ]
+        )
+        let request = ACPRunRequest(
+            agentKind: .grokBuild, modelString: "grok-4.6-max", workspacePath: harness.workspace.path,
+            resumeSessionID: nil, attachments: [], taskLabelKind: nil
+        )
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            try await controller.setSessionModel("grok-4.6-max")
+            try await controller.setSessionModel("grok-4.6-max")
+            for index in 1 ..< replies.count {
+                do {
+                    try await controller.setSessionModel("grok-4.6-low")
+                    XCTFail("Unexpected acceptance of reply \(index)")
+                } catch {
+                    if index == 1 { XCTAssertTrue(error.localizedDescription.contains("Cannot use this model: restricted")) }
+                }
+                let snapshot = await controller.currentDiscoveredSessionModels()
+                XCTAssertEqual(snapshot?.currentModelRaw, index == 1 ? base : nil)
+                XCTAssertEqual(snapshot?.currentEffortRaw, index == 1 ? "max" : nil)
+            }
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+        await controller.shutdown()
+        XCTAssertEqual(harness.recordedMethods("session/set_model").count, replies.count)
+    }
+
     func testSetModelTimeoutInvalidatesDirectAuthority() async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
@@ -596,6 +646,7 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         effort_report_order = os.environ.get("ACP_EFFORT_REPORT_ORDER")
         reported_effort_id = os.environ.get("ACP_REPORTED_EFFORT_ID")
         post_selection_effort_id = os.environ.get("ACP_POST_SELECTION_EFFORT_ID")
+        selection_replies = json.loads(os.environ.get("ACP_SELECTION_REPLIES", "[]"))
         withhold_set_model_response = os.environ.get("ACP_WITHHOLD_SET_MODEL_RESPONSE") == "1"
         post_ack_different_base_report = os.environ.get("ACP_POST_ACK_DIFFERENT_BASE_REPORT") == "1"
         selected_model = "grok-4.6"
@@ -683,6 +734,9 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                     signal.pause()
                     break
             elif method == "session/set_model":
+                if selection_replies:
+                    print(json.dumps({"jsonrpc": "2.0", "id": request_id, **selection_replies.pop(0)}), flush=True)
+                    continue
                 if withhold_set_model_response:
                     # Consume the request but leave the peer and both pipes open until shutdown.
                     continue
