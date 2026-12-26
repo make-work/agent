@@ -373,7 +373,7 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
                 XCTAssertTrue(manager.agentsMapWindowSnapshot().contains { $0?.workspaceName == "Final" })
                 XCTAssertEqual(cache.refreshCount, windows.count + 1)
                 windows[1].beginClose()
-                XCTAssertFalse(manager.agentsMapWindowSnapshot().contains { $0?.workspaceID == workspace.id.uuidString })
+                XCTAssertFalse(manager.agentsMapWindowSnapshot().contains { $0?.workspaceID == workspace.id })
                 manager.unregisterWindowState(windows[1])
                 XCTAssertEqual(manager.agentsMapWindowSnapshot().count, 2)
             }
