@@ -408,6 +408,7 @@ extension AgentSessionRuntimeHost {
     func w25_installPersistentSessionBinding(
         tabID: UUID,
         explicitSession: AgentTabSession? = nil,
+        expectedMembership: AgentSessionRuntimeStore.Membership? = nil,
         sessionID: UUID?,
         compareAndSetWorkspaceID: UUID?,
         invalidateAsyncWork: Bool,
@@ -421,6 +422,16 @@ extension AgentSessionRuntimeHost {
         cleanupRetiredClaudeRun: @escaping @Sendable (UUID?, UUID) async -> Void
     ) async -> W25BindingInstallResult {
         guard let session = explicitSession ?? scope.sessions[tabID] else {
+            return .init(binding: nil, previousSessionID: nil, creationHandle: nil, snapshot: nil)
+        }
+        // A first save belongs to the unbound incarnation that requested it, even if the
+        // workspace publishes a replacement with the same tab ID during the actor hop.
+        func stillOwnsDraft() -> Bool {
+            guard let expectedMembership else { return true }
+            return expectedMembership.permitsBindingPreparation && session.activeAgentSessionID == nil
+                && scope.membership(of: session)?.identity == expectedMembership.identity
+        }
+        guard stillOwnsDraft() else {
             return .init(binding: nil, previousSessionID: nil, creationHandle: nil, snapshot: nil)
         }
         let effectiveFreshCreationWorkspaceID = freshCreation?.workspaceID ?? freshCreationWorkspaceID
@@ -482,14 +493,16 @@ extension AgentSessionRuntimeHost {
         }
         let previousSessionID = session.activeAgentSessionID
         let previousBinding = session.persistentSessionBindingIdentity
+        let previousGeneration = session.bindingTransitionGeneration
         var deferredCreationWorkspaceID: UUID?
         if let workspaceID = compareAndSetWorkspaceID {
             let currentWorkspaceSessionID = await readWorkspaceSessionID(tabID, workspaceID)
-            guard currentWorkspaceSessionID == previousSessionID else {
+            guard stillOwnsDraft(), currentWorkspaceSessionID == previousSessionID else {
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
             if resolvedFreshCreation != nil {
-                guard previousSessionID == nil else {
+                guard previousSessionID == nil, session.persistentSessionBindingIdentity == previousBinding,
+                      session.bindingTransitionGeneration == previousGeneration, !session.bindingTransitionInProgress else {
                     return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
                 }
                 deferredCreationWorkspaceID = workspaceID
@@ -529,17 +542,29 @@ extension AgentSessionRuntimeHost {
             creationHandle = session.acceptFreshCreation(resolvedFreshCreation, workspaceID: resolvedFreshCreation.workspaceID)
         }
         if let workspaceID = deferredCreationWorkspaceID {
+            let installedGeneration = session.bindingTransitionGeneration
             let committed: Bool = if creationHandle != nil {
                 await compareAndSetWorkspaceSessionID(previousSessionID, targetSessionID, tabID, workspaceID)
             } else {
                 false
+            }
+            guard session.persistentSessionBindingIdentity == binding,
+                  session.bindingTransitionGeneration == installedGeneration else {
+                return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
             guard committed else {
                 session.installPersistentSessionBinding(previousBinding)
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
         }
-        let snapshot = w25_notifySessionChanged(tabID: tabID) ?? w25_makeTabSessionSnapshot(session)
+        if let current = scope.sessions[tabID], current !== session {
+            return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
+        }
+        let snapshot: W25TabSessionSnapshot = if scope.sessions[tabID] === session {
+            w25_notifySessionChanged(tabID: tabID) ?? w25_makeTabSessionSnapshot(session)
+        } else {
+            w25_makeTabSessionSnapshot(session)
+        }
         return .init(
             binding: binding,
             previousSessionID: previousSessionID,
@@ -958,24 +983,19 @@ extension AgentSessionRuntimeHost {
             let admissionIsCurrent: (() -> Bool)? = expectedClaims?[tabID].map { expected in
                 { claim(for: tabID) == expected }
             }
-            let syncOperationIsCurrent: (@AgentSessionActor () -> Bool)?
-            if hasExactProof {
-                let expectedClaim = expectedClaims?[tabID]
-                syncOperationIsCurrent = { [weak self] in
-                    guard let self, !self.scope.isRetiring else { return false }
-                    if let expectedClaim {
-                        return claim(for: tabID) == expectedClaim
-                    }
-                    return true
+            let exactOperationIsCurrent: (@AgentSessionActor () async -> Bool)? = if hasExactProof {
+                { [weak self] in
+                    if let operationIsCurrent, !(await operationIsCurrent()) { return false }
+                    return self?.scope.isRetiring == false
                 }
             } else {
-                syncOperationIsCurrent = nil
+                nil
             }
             switch await scope.persistence.flushSaveRequired(
                 for: tabID,
                 workspaceID: workspaceID,
                 admissionIsCurrent: admissionIsCurrent,
-                operationIsCurrent: syncOperationIsCurrent
+                operationIsCurrent: exactOperationIsCurrent
             ) {
             case .success:
                 if let operationIsCurrent, !(await operationIsCurrent()) {
@@ -985,7 +1005,16 @@ extension AgentSessionRuntimeHost {
                         message: "A target binding changed before required persistence."
                     ))
                 }
-                flushedClaims.append(claim(for: tabID))
+                // The flush advances its own save generation. It cannot authorize a new
+                // writer or content that arrived while the exact removal was suspended.
+                let flushed = claim(for: tabID)
+                if let expected = expectedClaims?[tabID],
+                   expected.sessionIdentity != flushed.sessionIdentity || expected.sourceItemsRevision != flushed.sourceItemsRevision
+                    || (expected.binding != nil && (expected.binding != flushed.binding || expected.bindingTransitionGeneration != flushed.bindingTransitionGeneration))
+                {
+                    return .abort(.init(stage: .requiredSessionFlush, tabID: tabID, message: "The target changed during required persistence."))
+                }
+                flushedClaims.append(flushed)
             case let .failure(failure):
                 return .abort(.init(
                     stage: .requiredSessionFlush,

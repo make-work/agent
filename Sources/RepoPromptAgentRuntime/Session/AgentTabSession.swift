@@ -248,6 +248,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let hasLoadedPersistedState: Bool
         package let restorationReadiness: AgentSessionRestorationReadiness
         package let permitsBoundOperationAndSave: Bool
+        package let restorationAdmissionFailureMessage: String?
         package let operationAdmissionFailureMessage: String?
         package let selectedAgent: AgentProviderKind
         package let selectedModelRaw: String
@@ -330,6 +331,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hasLoadedPersistedState: hasLoadedPersistedState,
             restorationReadiness: readiness,
             permitsBoundOperationAndSave: permitsBoundOperationAndSave,
+            restorationAdmissionFailureMessage: restorationAdmissionFailureMessage,
             operationAdmissionFailureMessage: operationAdmissionFailureMessage,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
