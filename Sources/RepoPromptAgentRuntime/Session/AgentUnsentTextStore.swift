@@ -243,6 +243,17 @@ package actor AgentUnsentTextStore {
         Task(priority: .utility) { await synchronize(workspaceID) }
     }
 
+    /// Hands over what `keep` has, oldest first.
+    package nonisolated func takeKept(ofChat sessionID: UUID, in workspaceID: UUID) -> [String] {
+        let kept = workspaces.withLockUnchecked { workspaces in
+            guard let kept = workspaces[workspaceID]?.tabs.removeValue(forKey: sessionID) else { return [Entry]() }
+            workspaces[workspaceID]?.isChanged = true
+            return kept
+        }
+        if !kept.isEmpty { Task(priority: .utility) { await synchronize(workspaceID) } }
+        return kept.map(\.draft.text)
+    }
+
     /// Moves what `keep` has to the chat's tab, where the next `claim` finds it.
     package nonisolated func moveKept(ofChat sessionID: UUID, to tabID: UUID, in workspaceID: UUID) {
         workspaces.withLockUnchecked { workspaces in

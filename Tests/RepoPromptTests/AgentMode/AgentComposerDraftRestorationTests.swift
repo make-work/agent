@@ -547,6 +547,49 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
+    /// Quits with a returned message still queued for the window, or already in its field.
+    func testReturnToASecondWindowSurvivesQuittingOnce() async throws {
+        for isDelivered in [false, true] {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("QuitReturn-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+            func openStore() async -> AgentUnsentTextStore {
+                let store = AgentUnsentTextStore()
+                store.open(workspaceID) {
+                    WorkspaceSessionLocation(
+                        AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Quit", customStoragePath: folder), root: folder
+                    )
+                }
+                await store.synchronize(workspaceID)
+                return store
+            }
+            let saved = await openStore()
+            let reader = AgentWindowSessionStore()
+            reader.unsentTextStore = saved
+            let draft = reader.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "Typing"
+            XCTAssertTrue(reader.enqueuePeerInputRestore(
+                workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: "Returned"
+            ))
+            if isDelivered {
+                try await AsyncTestWait.waitUntil("the message is back in the field") { draft.text == "Returned\nTyping" }
+            }
+            WindowStatesManager.shared.setTerminatingForTesting(true)
+            defer { WindowStatesManager.shared.setTerminatingForTesting(false) }
+            reader.saveDrafts()
+            reader.closeForWindow()
+            await saved.flushAll()
+
+            let reopened = await openStore()
+            for expected in ["Returned\nTyping", ""] {
+                let next = AgentWindowSessionStore()
+                next.unsentTextStore = reopened
+                XCTAssertEqual(next.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, expected)
+            }
+        }
+    }
+
     @AgentSessionActor
     func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() async {
         let scope = AgentSessionRuntimeStore().makeScope()

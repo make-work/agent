@@ -545,33 +545,36 @@ final class AgentWindowSessionStore: ObservableObject {
     private nonisolated let peerEditQueue = OSAllocatedUnfairLock(initialState: PeerEditQueueState())
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
     private var restoringDraftTasks: [DraftKey: Task<Void, Never>] = [:]
-    /// Unsent text from closed windows, for the next window that opens the same chat.
-    private static var draftsFromClosedWindows: [DraftKey: String] = [:]
+    /// Keeps the text of a closed window for the next one that opens the same chat, also after a restart.
+    var unsentTextStore = AgentUnsentTextStore.shared
 
     nonisolated var isClosedSnapshot: Bool {
         peerEditQueue.withLock(\.isClosed)
     }
 
     func closeForWindow() {
+        saveDrafts()
+        detach()
+    }
+
+    /// Before the window closes or the app quits. A later return is refused, so its writer keeps the text.
+    func saveDrafts() {
         // Seal before draining so no later return can miss the replacement reader.
         peerEditQueue.withLock { $0.isClosed = true }
         drainPeerInputEdits()
-        detach()
         for (key, draft) in drafts {
-            Self.saveClosedDraft(draft.text, for: key)
+            unsentTextStore.keep(draft.text, id: UUID(), ofChat: key.sessionID, in: key.workspaceID)
         }
         drafts = [:]
     }
 
-    private static func saveClosedDraft(_ text: String, for key: DraftKey) {
-        draftsFromClosedWindows[key] = AgentComposerDraftRestorationReducer.compose(
-            restoredText: text, above: draftsFromClosedWindows[key] ?? ""
-        )
-    }
-
     private func existingDraft(_ key: DraftKey) -> AgentWindowSessionDraft? {
         if let draft = drafts[key] { return draft }
-        guard !isClosedSnapshot, let text = Self.draftsFromClosedWindows.removeValue(forKey: key) else { return nil }
+        guard !isClosedSnapshot else { return nil }
+        let text = unsentTextStore.takeKept(ofChat: key.sessionID, in: key.workspaceID).reduce("") {
+            AgentComposerDraftRestorationReducer.compose(restoredText: $1, above: $0)
+        }
+        guard !text.isEmpty else { return nil }
         let draft = AgentWindowSessionDraft()
         draft.text = text
         drafts[key] = draft
@@ -623,13 +626,6 @@ final class AgentWindowSessionStore: ObservableObject {
                 return items
             }
             guard !batch.isEmpty else { return }
-            guard !WindowStatesManager.shared.isTerminating else {
-                peerEditQueue.withLock { state in
-                    state.pending.removeAll()
-                    state.isDrainScheduled = false
-                }
-                return
-            }
             for (key, edit) in batch {
                 let draft = draft(workspaceID: key.workspaceID, tabID: key.tabID, sessionID: key.sessionID)
                 switch edit {
