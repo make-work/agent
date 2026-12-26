@@ -54,10 +54,52 @@ extension AgentModeViewModel {
         return entriesByTabID
     }
 
+    private func sidebarLiveSessionSnapshot(
+        for tabID: UUID,
+        entry: AgentSessionDirectory.Entry?,
+        session: TabSession
+    ) -> AgentSidebarLiveSessionSnapshot? {
+        guard let mirror = session.liveProjectionMirror() else {
+            return entry.map(AgentSidebarLiveSessionSnapshot.init(directoryEntry:))
+        }
+        if let entry {
+            let base = AgentSidebarLiveSessionSnapshot(directoryEntry: entry)
+            return AgentSidebarLiveSessionSnapshot(
+                tabID: base.tabID,
+                activeAgentSessionID: mirror.activeAgentSessionID,
+                hasLoadedPersistedState: mirror.hasLoadedPersistedState,
+                parentSessionID: mirror.parentSessionID,
+                createdByOverseerSessionID: mirror.createdByOverseerSessionID,
+                hasItems: base.hasItems,
+                hasTranscriptTurns: base.hasTranscriptTurns,
+                runState: mirror.runState,
+                lastActivityAt: base.lastActivityAt,
+                lastUserMessageAt: base.lastUserMessageAt,
+                lastUserInteractionDate: base.lastUserInteractionDate,
+                worktreeBindingSummaries: base.worktreeBindingSummaries,
+                hasWorktreeMergeOperations: base.hasWorktreeMergeOperations,
+                worktreeMergeAttention: base.worktreeMergeAttention,
+                isUnsentForegroundDraft: base.isUnsentForegroundDraft
+            )
+        }
+        return AgentSidebarLiveSessionSnapshot(
+            tabID: tabID,
+            activeAgentSessionID: mirror.activeAgentSessionID,
+            hasLoadedPersistedState: mirror.hasLoadedPersistedState,
+            parentSessionID: mirror.parentSessionID,
+            createdByOverseerSessionID: mirror.createdByOverseerSessionID,
+            runState: mirror.runState
+        )
+    }
+
     /// Single read-only value adapter for sidebar session state backed by `AgentSessionDirectory`.
     func sidebarLiveSessionSnapshot(for tabID: UUID) -> AgentSidebarLiveSessionSnapshot? {
-        guard sessions[tabID] != nil else { return nil }
-        return w25DirectoryEntriesByTabIDForCurrentScope()[tabID].map(AgentSidebarLiveSessionSnapshot.init(directoryEntry:))
+        guard let session = sessions[tabID] ?? runtimeHost.w25_liveSession(for: tabID) else { return nil }
+        return sidebarLiveSessionSnapshot(
+            for: tabID,
+            entry: w25DirectoryEntriesByTabIDForCurrentScope()[tabID],
+            session: session
+        )
     }
 
     /// Single read-only value adapter for all live sidebar session states backed by `AgentSessionDirectory`.
@@ -68,8 +110,10 @@ extension AgentModeViewModel {
         var snapshots: [UUID: AgentSidebarLiveSessionSnapshot] = [:]
         snapshots.reserveCapacity(localTabIDs.count)
         for tabID in localTabIDs {
-            if let entry = entriesByTabID[tabID] {
-                snapshots[tabID] = AgentSidebarLiveSessionSnapshot(directoryEntry: entry)
+            if let session = sessions[tabID] ?? runtimeHost.w25_liveSession(for: tabID),
+               let snapshot = sidebarLiveSessionSnapshot(for: tabID, entry: entriesByTabID[tabID], session: session)
+            {
+                snapshots[tabID] = snapshot
             }
         }
         return snapshots

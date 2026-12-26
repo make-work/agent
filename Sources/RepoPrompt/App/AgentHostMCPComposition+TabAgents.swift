@@ -588,7 +588,9 @@ extension AgentRunHostAdmission {
                 of: creation.command, on: creation.host, role: selection.taskLabelKind, isNew: true, requiresIdle: true, requireOwner: requireOwner
             )
             try await configure(writer.session, on: creation.host, model: model, parameters: parameters, requireOwner: requireOwner)
-            try await WindowStatesManager.shared.retainChildControl(creation.commitConfiguredCreation(), host: creation.host)
+            let committed = try await creation.commitConfiguredCreation()
+            let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+            coordinator.retainChildControl(committed, host: creation.host)
         } catch {
             await creation.discardIfProvisional()
             throw error

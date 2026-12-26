@@ -95,6 +95,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         fileprivate(set) var generation: UInt64
         fileprivate var timer: Task<Void, Never>?
         fileprivate var occupancy: AnyCancellable?
+        fileprivate var scheduledOccupancyRevision: UInt64?
         fileprivate var outbound: Set<DomainAgentSessionLinkReference> = []
         fileprivate var role: DomainAgentSessionLinkOutboundCommit?
         fileprivate var parkable: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] = [:]
@@ -675,11 +676,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func withdrawPending(_ record: Record) {
         if let slot = record.pendingSlot {
             record.pendingSlot?.isWithdrawn = true
-            published.withLock { $0.withdrawnAnnouncementSlots.insert(slot.id) }
+            _ = published.withLock { $0.withdrawnAnnouncementSlots.insert(slot.id) }
         }
-        if let pending = record.pending {
-            Task { await pending.withdraw() }
-        }
+        record.pending?.withdrawSynchronously()
     }
 
     fileprivate func isLive(_ record: Record) -> Bool {
@@ -878,7 +877,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             schedule(record)
         } else {
             record.timer?.cancel()
-            (record.timer, record.deadline, record.occupancy) = (nil, nil, nil)
+            (record.timer, record.deadline, record.occupancy, record.scheduledOccupancyRevision) = (nil, nil, nil, nil)
         }
         list(record.sessionID)
         if changed { publish(record.sessionID) }
@@ -894,12 +893,13 @@ final class OperatorPresenceCoordinator: ObservableObject {
         }
         guard let deadline = record.deadline else {
             record.timer?.cancel()
-            (record.timer, record.occupancy) = (nil, nil)
+            (record.timer, record.occupancy, record.scheduledOccupancyRevision) = (nil, nil, nil)
             return
         }
+        let tabID = record.carrier.endpoint.tabID
+        record.scheduledOccupancyRevision = record.carrier.runtime?.w25LiveSessionMirror(forTabID: tabID)?.occupancyRevision
         if record.occupancy == nil, let runtime = record.carrier.runtime {
             // A blocker that changes after the deadline must not turn a late expiry into a message.
-            let tabID = record.carrier.endpoint.tabID
             let task = Task { [weak self, weak record, runtime] in
                 let stream = await runtime.w25ObserveOccupancy(tabID: tabID)
                 for await _ in stream {
@@ -920,7 +920,18 @@ final class OperatorPresenceCoordinator: ObservableObject {
         }
     }
 
+    @discardableResult
+    fileprivate func settleIfOverdueOccupancyChanged(_ record: Record) -> Bool {
+        guard record.isOverdue,
+              let baseline = record.scheduledOccupancyRevision,
+              let current = record.carrier.runtime?.w25LiveSessionMirror(forTabID: record.carrier.endpoint.tabID)?.occupancyRevision,
+              current != baseline
+        else { return false }
+        return settleIfOverdue(record)
+    }
+
     private func expire(_ record: Record) {
+        if settleIfOverdueOccupancyChanged(record) { return }
         // Stay silent if the stored preferences changed and that change is not applied yet.
         let isCurrent = preferences == OperatorPresencePreferences(defaults)
         let minutes = isCurrent && preferences.announcesAway && !isAsleep && !GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused
@@ -1013,10 +1024,12 @@ final class OperatorPresenceCoordinator: ObservableObject {
         guard record.pendingSlot == nil, record.pending == nil else { return { "busy" } }
         let slotID = UUID()
         let announcement = OperatorPresenceAnnouncement(state: state, origin: origin)
+        let pendingObservation = AgentRunDispatchObservation(announcement: announcement)
         record.pendingSlot = (id: slotID, announcement: announcement, isWithdrawn: false)
+        record.pending = pendingObservation
         list(record.sessionID)
         let endpoint = record.carrier.endpoint
-        return { [weak self, weak record, runtime] in
+        return { [weak self, weak record, runtime, pendingObservation] in
             guard let self, let record else { return "stale" }
             defer {
                 if record.pendingSlot?.id == slotID {
@@ -1029,6 +1042,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             let (pending, deliver) = await runtime.w25BeginOperatorAnnouncement(
                 announcement,
                 endpoint: endpoint,
+                observation: pendingObservation,
                 revalidate: { [weak self, weak record] in
                     guard let self, let record else { return false }
                     return await self.revalidateOpenTabForAnnouncement(record)
@@ -1046,7 +1060,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 record.pending = pending
             }
             if record.pendingSlot?.isWithdrawn == true {
-                if let pending { await pending.withdraw() }
+                pending?.withdrawSynchronously()
                 return "stale"
             }
             guard pending != nil else { return await deliver() }
@@ -1488,7 +1502,9 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
 
     /// Nil when Here has no deadline.
     var remaining: Duration? {
-        record.flatMap { record in record.deadline.map { record.now().duration(to: $0) } }
+        guard let record else { return nil }
+        index.settleIfOverdueOccupancyChanged(record)
+        return record.deadline.map { record.now().duration(to: $0) }
     }
 
     var isEligible: Bool {

@@ -1218,8 +1218,8 @@
                 return session.activeAgentSessionID
             }
             XCTAssertEqual(activeSessionID, sessionID)
-            vm.refreshDerivedTranscriptState(for: session, reason: mount == .restored ? .manualRefresh : .liveMutation)
-            vm.updateBindingsFromSession(session)
+            await vm.refreshDerivedTranscriptStateAsync(for: session, reason: mount == .restored ? .manualRefresh : .liveMutation)
+            await vm.updateBindingsFromSessionAsync(session)
             guard vm.ui.runInteraction.snapshot.runState == (isRunning ? .running : .completed) else {
                 throw GateFailure(description: "fixture did not publish the expected run state")
             }

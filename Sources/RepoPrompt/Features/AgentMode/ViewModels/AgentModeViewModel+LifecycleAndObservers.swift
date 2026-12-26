@@ -735,7 +735,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         expectedSessionID: UUID
     ) -> AgentSessionLifecycleAuthority.Identity? {
-        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+        if let snapshot = w25_liveTabSnapshot(for: tabID),
            snapshot.activeAgentSessionID == expectedSessionID,
            let workspaceID = workspaceManager?.agentSessionLifecycleWorkspaceID(
                tabID: tabID, sessionID: expectedSessionID
@@ -749,7 +749,8 @@ extension AgentModeViewModel {
                 bindingTransitionGeneration: snapshot.bindingTransitionGeneration
             )
         }
-        if let scopeID = w25_runtimeScopeID,
+        _ = sessionDirectory.flushPendingBatch()
+        if let scopeID = w25_runtimeScopeID ?? w25EnsureScopeIDCached(),
            let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
            entry.sessionID == expectedSessionID,
            let workspaceID = workspaceManager?.agentSessionLifecycleWorkspaceID(

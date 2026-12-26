@@ -31,6 +31,11 @@ package final class AgentSessionDraftRuntime {
     package struct DraftSnapshotPayload: Equatable, Sendable {
         package let text: String
         package let restorationSequence: UInt64
+
+        package init(text: String, restorationSequence: UInt64) {
+            self.text = text
+            self.restorationSequence = restorationSequence
+        }
     }
 
     package struct CachedDraftState: Equatable, Sendable {
@@ -39,6 +44,20 @@ package final class AgentSessionDraftRuntime {
         package let replacementSequence: UInt64
         package let pendingAttachments: [AgentFileAttachment]
         package let pendingTaggedFiles: [AgentTaggedFileAttachment]
+
+        package init(
+            snapshot: DraftSnapshotPayload,
+            composerTextVersion: UInt64,
+            replacementSequence: UInt64,
+            pendingAttachments: [AgentFileAttachment],
+            pendingTaggedFiles: [AgentTaggedFileAttachment]
+        ) {
+            self.snapshot = snapshot
+            self.composerTextVersion = composerTextVersion
+            self.replacementSequence = replacementSequence
+            self.pendingAttachments = pendingAttachments
+            self.pendingTaggedFiles = pendingTaggedFiles
+        }
 
         fileprivate static let empty = Self(
             snapshot: .init(text: "", restorationSequence: 0), composerTextVersion: 0, replacementSequence: 0,

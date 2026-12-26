@@ -418,20 +418,24 @@ extension AgentSessionRuntimeHost {
         guard let session = explicitSession ?? scope.sessions[tabID] else {
             return .init(binding: nil, previousSessionID: nil, creationHandle: nil, snapshot: nil)
         }
-        if let sessionID, !scope.permitsBinding(sessionID, on: session) {
-            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
-        }
-        if sessionID != nil, hasPreparedRuntimeForRequested {
-            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
-        }
         let effectiveFreshCreationWorkspaceID = freshCreation?.workspaceID ?? freshCreationWorkspaceID
         if let effectiveFreshCreationWorkspaceID, let compareAndSetWorkspaceID,
            effectiveFreshCreationWorkspaceID != compareAndSetWorkspaceID
         {
             return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
         }
+        let resolvedFreshCreation: AgentSessionCreationClaim? = freshCreation ?? freshCreationWorkspaceID.map {
+            AgentSessionCreationClaim(workspaceID: $0)
+        }
+        let targetSessionID = resolvedFreshCreation?.sessionID ?? sessionID
+        if let targetSessionID, !scope.permitsBinding(targetSessionID, on: session) {
+            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
+        }
+        if targetSessionID != nil, hasPreparedRuntimeForRequested {
+            return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
+        }
         var qualifiesUnscopedBinding = false
-        if session.activeAgentSessionID == sessionID {
+        if resolvedFreshCreation == nil, session.activeAgentSessionID == targetSessionID {
             guard let workspaceID = compareAndSetWorkspaceID,
                   let binding = session.persistentSessionBindingIdentity
             else {
@@ -474,10 +478,6 @@ extension AgentSessionRuntimeHost {
         let previousSessionID = session.activeAgentSessionID
         let previousBinding = session.persistentSessionBindingIdentity
         var deferredCreationWorkspaceID: UUID?
-        let resolvedFreshCreation: AgentSessionCreationClaim? = freshCreation ?? freshCreationWorkspaceID.map {
-            AgentSessionCreationClaim(workspaceID: $0)
-        }
-        let targetSessionID = resolvedFreshCreation?.sessionID ?? sessionID
         if let workspaceID = compareAndSetWorkspaceID {
             let currentWorkspaceSessionID = await readWorkspaceSessionID(tabID, workspaceID)
             guard currentWorkspaceSessionID == previousSessionID else {

@@ -18,7 +18,6 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-
 // MARK: - AgentSessionRuntimeHost W25 Core & Lifecycle Extension
 
 extension AgentSessionRuntimeHost {
@@ -810,7 +809,7 @@ extension AgentSessionRuntimeHost {
     #endif
 
     nonisolated func w25CachedDraftText(for tabID: UUID) -> String {
-        w25SnapshotCache.withLock { $0.drafts?.cachedText(for: tabID) } ?? ""
+        w25CachedDraftState(for: tabID).snapshot.text
     }
 
     func w25HasUnshownDraftText(for tabID: UUID) async -> Bool {

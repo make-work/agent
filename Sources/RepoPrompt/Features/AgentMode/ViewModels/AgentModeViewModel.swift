@@ -70,6 +70,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet {
             // Hydration/performance can change without a revision, including during batched sync.
             if let tabID = activeTranscriptPresentation.tabID {
+                ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
                 Task { [runtimeHost] in
                     await runtimeHost.w25_clearQuietTranscriptDisplayCache(tabID: tabID)
                 }
@@ -635,6 +636,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func installRuntimeSessionAsync(_ session: TabSession) async {
         let host = runtimeHost
+        let previous = w25_cachedSessionsByTabID
         let snapshot = await host.w25_installSessionSync(session)
         guard runtimeHost === host else { return }
         applyRuntimeSessionMutation {
@@ -642,6 +644,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             w25_tabIDBySessionObjectID[ObjectIdentifier(session)] = snapshot.tabID
             w25_applyTabSessionSnapshot(snapshot)
         }
+        await synchronizeRunPresentationAttachmentsAsync(previous: previous)
     }
 
     func removeRuntimeSession(tabID: UUID) {
@@ -654,6 +657,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
             if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
+                host.scope.markPendingRemoval(removed)
                 w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
             }
             w25_tabSessionSnapshotsByTabID.removeValue(forKey: tabID)
@@ -1392,6 +1396,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     let listeners = MainActorListenerRegistry()
+    var w25_draftWriteTailTask: Task<Void, Never>?
+
+    func w25_drainPendingDraftWrites() async {
+        await w25_draftWriteTailTask?.value
+    }
+
     var isAgentModeActive = false
     /// Set for a window that waits for its first show. Its open chat may have a wake due, which only starts once loaded.
     var loadsOpenChatBeforeFirstShow = false
@@ -1402,8 +1412,26 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_activeWorkspaceIDForSessionIndexOverride: UUID?
         var test_suppressesAgentSessionPersistenceOverride: Bool?
         var test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = false
-        var test_persistentBindingResolutionSnapshotBuildCount = 0
-        var test_persistentBindingClaimRowsVisited = 0
+        private nonisolated let w25_debugBindingCountersLock = OSAllocatedUnfairLock(initialState: (builds: 0, claimRows: 0))
+
+        var test_persistentBindingResolutionSnapshotBuildCount: Int {
+            get { w25_debugBindingCountersLock.withLock(\.builds) }
+            set { w25_debugBindingCountersLock.withLock { $0.builds = newValue } }
+        }
+
+        var test_persistentBindingClaimRowsVisited: Int {
+            get { w25_debugBindingCountersLock.withLock(\.claimRows) }
+            set { w25_debugBindingCountersLock.withLock { $0.claimRows = newValue } }
+        }
+
+        nonisolated func w25_recordDebugBindingResolutionBuild() {
+            w25_debugBindingCountersLock.withLock { $0.builds &+= 1 }
+        }
+
+        nonisolated func w25_recordDebugBindingClaimRowVisits(_ count: Int) {
+            guard count > 0 else { return }
+            w25_debugBindingCountersLock.withLock { $0.claimRows += count }
+        }
         var test_sidebarSessionRowsBuildCount = 0
         var test_sidebarListProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.

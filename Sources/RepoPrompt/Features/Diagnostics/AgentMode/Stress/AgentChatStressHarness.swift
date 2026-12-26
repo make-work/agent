@@ -430,6 +430,7 @@
         var targetTabIDs: [UUID] = []
         var persistedReplaySessionID: UUID?
         var scenarioTask: Task<Void, Never>?
+        var stoppingScenarioTask: Task<Void, Never>?
         var scenarioCursors: [UUID: Int] = [:]
         var autoStarted = false
         var hasLoggedComposeTabWait = false
@@ -549,8 +550,11 @@
         }
 
         func pause() {
-            scenarioTask?.cancel()
-            scenarioTask = nil
+            if let existing = scenarioTask {
+                existing.cancel()
+                stoppingScenarioTask = existing
+                scenarioTask = nil
+            }
             if case .failed = status {
                 return
             }
@@ -574,8 +578,10 @@
         }
 
         func reset(currentTabID: UUID?) {
+            let priorTask = scenarioTask ?? stoppingScenarioTask
             scenarioTask?.cancel()
             scenarioTask = nil
+            stoppingScenarioTask = nil
             scenarioCursors = [:]
             persistedReplaySessionID = nil
             hasLoggedComposeTabWait = false
@@ -588,6 +594,7 @@
             status = .idle
             note("Reset stress harness")
             Task { [weak self] in
+                await priorTask?.value
                 guard let self else { return }
                 for tabID in targetTabIDs {
                     await agentModeViewModel.testResetStressTranscript(tabID: tabID)
@@ -705,6 +712,7 @@
                 )
             }
             for (role, text) in batch.preamble {
+                guard !Task.isCancelled else { return }
                 await agentModeViewModel.w25_testAppendMockTranscriptMessage(
                     tabID: tabID,
                     role: role.toViewModelRole,
@@ -714,6 +722,7 @@
             }
             for repeatIndex in 0 ..< configuration.toolStepRepeatCount {
                 for (stepIndex, step) in batch.toolSteps.enumerated() {
+                    guard !Task.isCancelled else { return }
                     await execute(step: step, on: tabID, isWarmup: isWarmup)
                     guard configuration.toolStepRepeatCount > 1,
                           !batch.intermittentMessages.isEmpty,

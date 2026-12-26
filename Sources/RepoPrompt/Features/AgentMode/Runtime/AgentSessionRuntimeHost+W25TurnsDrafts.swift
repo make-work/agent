@@ -387,7 +387,15 @@ extension AgentSessionRuntimeHost {
 
     func w25StoreDraftText(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64, publish: @Sendable (UUID, String) -> Void) {
         let outcome = scope.drafts.performStoreDraft(tabID: tabID, text: text, acknowledgingThrough: sequence)
+        w25ClearOptimisticDraftText(ifMatching: text, for: tabID)
+        if let session = scope.sessions[tabID] {
+            w25_refreshSnapshotCache(for: session)
+        }
         if !outcome.hadRuntime { publish(tabID, outcome.previousText) }
+    }
+
+    func w25AcknowledgeDraftLedger(tabID: UUID, through sequence: UInt64) async {
+        scope.drafts.ledger.acknowledge(tabID: tabID, through: sequence)
     }
 
     func w25DraftPresentation(tabID: UUID) -> (agent: AgentProviderKind, workflow: AgentWorkflowDefinition?)? {

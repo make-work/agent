@@ -160,7 +160,18 @@ class WorkspaceManagerViewModel: ObservableObject {
     var workspacePublicationFrames: [WorkspacePublicationFrame] = []
 
     #if DEBUG
-        var test_sessionCarrierRowsVisited = 0
+        private nonisolated let w25_debugCarrierRowsVisitedLock = OSAllocatedUnfairLock(initialState: 0)
+
+        var test_sessionCarrierRowsVisited: Int {
+            get { w25_debugCarrierRowsVisitedLock.withLock { $0 } }
+            set { w25_debugCarrierRowsVisitedLock.withLock { $0 = newValue } }
+        }
+
+        nonisolated func w25_recordDebugCarrierRowVisits(_ count: Int) {
+            guard count > 0 else { return }
+            w25_debugCarrierRowsVisitedLock.withLock { $0 += count }
+        }
+
         var test_sessionCarrierIndexRebuildCount = 0
         var test_rootManifestCount = 0
         /// Actual carrier/position visits in each pass of full rebuilds and structural delta updates.

@@ -706,7 +706,9 @@ package final class AgentSessionRuntimeStore {
             #endif
             guard let scope = reference.value else { continue }
             for tabID in scope.liveSessionTabIDs(for: sessionID) {
-                guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID else { continue }
+                guard let session = scope.sessions[tabID],
+                      !scope.isPendingRemoval(session),
+                      session.activeAgentSessionID == sessionID else { continue }
                 guard match == nil else { return .conflicting }
                 match = (scope, session)
             }
@@ -1256,6 +1258,26 @@ package final class AgentSessionRuntimeStore {
             }
         }
 
+        package var onSessionsDidChange: (@AgentSessionActor () -> Void)?
+        private nonisolated let pendingRemovedSessionIDsLock = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
+        private nonisolated let w25SessionsByTabIDLock = OSAllocatedUnfairLock<[UUID: AgentTabSession]>(initialState: [:])
+
+        package nonisolated func liveSessionMirror(forTabID tabID: UUID) -> AgentTabSession.LiveProjectionMirror? {
+            w25SessionsByTabIDLock.withLock { $0[tabID] }?.liveProjectionMirror()
+        }
+
+        package nonisolated func markPendingRemoval(_ session: AgentTabSession) {
+            _ = pendingRemovedSessionIDsLock.withLock { $0.insert(ObjectIdentifier(session)) }
+        }
+
+        package nonisolated func clearPendingRemoval(_ session: AgentTabSession) {
+            _ = pendingRemovedSessionIDsLock.withLock { $0.remove(ObjectIdentifier(session)) }
+        }
+
+        package nonisolated func isPendingRemoval(_ session: AgentTabSession) -> Bool {
+            pendingRemovedSessionIDsLock.withLock { $0.contains(ObjectIdentifier(session)) }
+        }
+
         package private(set) var sessions: [UUID: AgentTabSession] = [:]
         private var releasedSessionTabIDs: Set<UUID> = []
         private var directoryTitlesByTabID: [UUID: String] = [:]
@@ -1334,24 +1356,40 @@ package final class AgentSessionRuntimeStore {
                     }
                 }
             }
+            let currentSessions = sessions
+            w25SessionsByTabIDLock.withLock { $0 = currentSessions }
             var changedTabIDs: Set<UUID> = []
             var affectedSessionIDs: Set<UUID> = []
             for (tabID, session) in previous where sessions[tabID] !== session {
+                clearPendingRemoval(session)
                 if sessions[tabID] == nil {
                     directoryTitlesByTabID.removeValue(forKey: tabID)
                 }
                 store.refreshBindingObservation(for: session)
                 let change = updateLiveSessionBindingIndex(tabID: tabID, publishDirectory: false)
                 changedTabIDs.insert(tabID)
-                if let previousID = change.previousSessionID { affectedSessionIDs.insert(previousID) }
-                if let currentID = change.currentSessionID { affectedSessionIDs.insert(currentID) }
+                if let previousID = change.previousSessionID {
+                    affectedSessionIDs.insert(previousID)
+                    AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: previousID)
+                }
+                if let currentID = change.currentSessionID {
+                    affectedSessionIDs.insert(currentID)
+                    AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: currentID)
+                }
             }
             for (tabID, session) in sessions where previous[tabID] !== session {
+                clearPendingRemoval(session)
                 store.refreshBindingObservation(for: session)
                 let change = updateLiveSessionBindingIndex(tabID: tabID, publishDirectory: false)
                 changedTabIDs.insert(tabID)
-                if let previousID = change.previousSessionID { affectedSessionIDs.insert(previousID) }
-                if let currentID = change.currentSessionID { affectedSessionIDs.insert(currentID) }
+                if let previousID = change.previousSessionID {
+                    affectedSessionIDs.insert(previousID)
+                    AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: previousID)
+                }
+                if let currentID = change.currentSessionID {
+                    affectedSessionIDs.insert(currentID)
+                    AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: currentID)
+                }
             }
             if !changedTabIDs.isEmpty || !affectedSessionIDs.isEmpty {
                 store.enqueueDirectoryBatch(
@@ -1359,6 +1397,7 @@ package final class AgentSessionRuntimeStore {
                     tabIDs: Array(changedTabIDs),
                     affectedSessionIDs: Array(affectedSessionIDs)
                 )
+                onSessionsDidChange?()
             }
             presentation.refreshDetachedState()
             store.refreshBackgroundProjectHostSnapshot(for: self)

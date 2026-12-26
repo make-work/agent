@@ -29,6 +29,9 @@ struct AgentW25TranscriptSessionFacts {
     let displayMaskRevision: UInt64
     let hiddenSourceIDs: Set<UUID>
     let terminalCommitInProgress: Bool
+    let shouldDeferQuietDisplayForTerminalCommit: Bool
+    let archivedTranscriptSnapshotRevision: UInt64
+    let quietDisplayCacheInvalidationRevision: UInt64
     let transcriptAutoFollowArmingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState
     let restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
 }
@@ -413,7 +416,14 @@ final class AgentStatusPillsUIStore: ObservableObject {
     }
 
     func cachedQuietDisplay(for tabID: UUID) -> AgentQuietTranscriptDisplayCache? {
-        cachedQuietDisplayByTabID[tabID]
+        guard let cached = cachedQuietDisplayByTabID[tabID] else { return nil }
+        if let mirror = cached.validationSession?.liveProjectionMirror(),
+           mirror.quietDisplayCacheInvalidationRevision != cached.key.cacheInvalidationRevision
+        {
+            cachedQuietDisplayByTabID.removeValue(forKey: tabID)
+            return nil
+        }
+        return cached
     }
 
     func setCachedQuietDisplay(_ cache: AgentQuietTranscriptDisplayCache?, for tabID: UUID) {

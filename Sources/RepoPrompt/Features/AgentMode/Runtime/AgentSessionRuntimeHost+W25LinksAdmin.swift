@@ -1448,7 +1448,17 @@ extension AgentSessionRuntimeHost {
         _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange, for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         _ = scope.persistence
-        return w25LinkExecution.setWakePolicy(change, for: endpoint)
+        let changed = w25LinkExecution.setWakePolicy(change, for: endpoint)
+        if changed, let session = scope.sessions[endpoint.tabID] {
+            w25_refreshSnapshotCache(for: session)
+            let pending = scope.presentation.monitorProps(for: endpoint).map {
+                w25LinkExecution.agentSessionLinkPendingUpdatesProjection(for: endpoint, outbound: $0.outbound)
+            }
+            w25SnapshotCache.withLock { cache in
+                cache.pendingUpdatesByEndpoint[endpoint] = pending
+            }
+        }
+        return changed
     }
 
     func w25OversightPolicySnapshotSync(for session: AgentTabSession) -> W25OversightPolicySnapshot? {
@@ -1505,6 +1515,10 @@ extension AgentSessionRuntimeHost {
     func w25StoreMonitorProjectionSync(_ props: AgentMonitorPillProps, for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         var props = w25OverlayAutoWakePolicySync(props, endpoint: endpoint)
         props.endpoint = endpoint
+        let pending = w25LinkExecution.agentSessionLinkPendingUpdatesProjection(for: endpoint, outbound: props.outbound)
+        w25SnapshotCache.withLock { cache in
+            cache.pendingUpdatesByEndpoint[endpoint] = pending
+        }
         return scope.presentation.storeMonitorProjection(props, for: endpoint)
     }
 

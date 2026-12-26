@@ -291,8 +291,10 @@ extension AgentModeViewModel {
             // suspension during preparation so edits made while Retry runs are included.
             let current = workspaceManager?.activeWorkspace ?? workspace
             return Dictionary(uniqueKeysWithValues: current.composeTabs.compactMap { tab in
-                let text = w25_tabSessionSnapshotsByTabID[tab.id]?.draftText ?? tabDraftText[tab.id]?.text
-                return text.map { (tab.id, $0) }
+                let cached = outgoing.w25CachedDraftText(for: tab.id)
+                if !cached.isEmpty { return (tab.id, cached) }
+                let text = w25_liveTabSnapshot(for: tab.id)?.draftText ?? tabDraftText[tab.id]?.text
+                return text.flatMap { $0.isEmpty ? nil : (tab.id, $0) }
             })
         }
         // Clear the departing presenter's projection, not the retained execution state.
@@ -360,6 +362,7 @@ extension AgentModeViewModel {
             detachRunPresentation()
         }
         if let destination {
+            await w25_drainPendingDraftWrites()
             let retryDraftsToMove = destination !== outgoing ? retryDraftTexts() : [:]
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 retryDraftsByTabID: retryDraftsToMove,

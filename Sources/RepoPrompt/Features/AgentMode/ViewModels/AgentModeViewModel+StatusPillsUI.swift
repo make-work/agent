@@ -3,16 +3,54 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
+    private func overlayLiveMirror(
+        _ base: AgentStatusPillsSessionSnapshot,
+        mirror: AgentTabSession.LiveProjectionMirror
+    ) -> AgentStatusPillsSessionSnapshot {
+        AgentStatusPillsSessionSnapshot(
+            tabID: base.tabID,
+            sessionIdentity: base.sessionIdentity,
+            activeAgentSessionID: mirror.activeAgentSessionID,
+            activeRunID: base.activeRunID,
+            persistentSessionBindingIdentity: mirror.persistentBinding,
+            selectedWorkflow: base.selectedWorkflow,
+            selectedAgent: mirror.selectedAgent,
+            runState: mirror.runState,
+            autoEditEnabled: base.autoEditEnabled,
+            hasLoadedPersistedState: mirror.hasLoadedPersistedState,
+            operationAdmissionFailureMessage: mirror.operationAdmissionFailureMessage,
+            codexContextWindowSelection: base.codexContextWindowSelection,
+            permitsBoundOperationAndSave: mirror.permitsBoundOperationAndSave,
+            periodicIdleWakeEnabled: mirror.periodicIdleWakeEnabled,
+            periodicIdleWakeRequiresOversight: mirror.periodicIdleWakeEnabled && !mirror.periodicIdleWakeAllowsStandalone,
+            periodicIdleWakeIntervalSeconds: mirror.periodicIdleWakeIntervalSeconds,
+            isPreparingInitialWorktree: mirror.isPreparingInitialWorktree,
+            pendingInitialStartLocation: base.pendingInitialStartLocation,
+            executionLocationFailure: base.executionLocationFailure,
+            defersProviderLockUntilSend: base.defersProviderLockUntilSend,
+            hasPendingHandoffPayload: base.hasPendingHandoffPayload,
+            hasSentFirstMessage: base.hasSentFirstMessage,
+            hasWorktreeBindings: !mirror.worktreeBindings.isEmpty || base.hasWorktreeBindings,
+            isChangingExecutionLocation: mirror.isChangingExecutionLocation,
+            isMCPControlledOrOriginated: mirror.isMCPOriginated || mirror.isMCPControlled,
+            parentSessionID: mirror.parentSessionID,
+            hasEmptyIdleExecutionLocation: base.hasEmptyIdleExecutionLocation
+        )
+    }
+
     /// Single read-only value adapter for status-pill projections backed by cached snapshots and `AgentSessionDirectory`.
     func statusPillsSessionSnapshot(for tabID: UUID?) -> AgentStatusPillsSessionSnapshot? {
         guard let tabID else { return nil }
+        let liveSession = sessions[tabID] ?? runtimeHost.w25_liveSession(for: tabID)
+        let mirror = liveSession?.liveProjectionMirror()
         if let cached = ui.statusPills.cachedSessionSnapshot(for: tabID) {
-            return cached
+            return mirror.map { overlayLiveMirror(cached, mirror: $0) } ?? cached
         }
-        guard let session = sessions[tabID] else { return nil }
+        guard let session = liveSession else { return nil }
         let directoryEntries = w25DirectoryEntriesByTabIDForCurrentScope()
         if let entry = directoryEntries[tabID] {
-            return AgentStatusPillsSessionSnapshot(directoryEntry: entry, sessionIdentity: ObjectIdentifier(session))
+            let base = AgentStatusPillsSessionSnapshot(directoryEntry: entry, sessionIdentity: ObjectIdentifier(session))
+            return mirror.map { overlayLiveMirror(base, mirror: $0) } ?? base
         }
         let host = runtimeHost
         Task { [weak self] in
@@ -26,7 +64,7 @@ extension AgentModeViewModel {
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
         }
-        return AgentStatusPillsSessionSnapshot(
+        let fallback = AgentStatusPillsSessionSnapshot(
             tabID: tabID,
             sessionIdentity: ObjectIdentifier(session),
             activeAgentSessionID: workspaceManager?.activeAgentSessionID(forTabID: tabID),
@@ -35,6 +73,7 @@ extension AgentModeViewModel {
             runState: tabID == currentTabID ? runState : .idle,
             autoEditEnabled: tabID == currentTabID ? autoEditEnabled : false
         )
+        return mirror.map { overlayLiveMirror(fallback, mirror: $0) } ?? fallback
     }
 
     func makeStatusPillsSnapshot(subject: AgentComposerSubject = .currentTab) -> AgentStatusPillsSnapshot {

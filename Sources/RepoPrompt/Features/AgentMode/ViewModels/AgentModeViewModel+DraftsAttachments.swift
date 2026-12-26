@@ -13,13 +13,31 @@ extension AgentModeViewModel {
         strategy: AgentModeRunService.DraftRestorationStrategy,
         operation: AgentComposerDraftRestorationOperation? = nil
     ) {
+        let previous = w25_draftWriteTailTask
+        w25_draftWriteTailTask = Task { @MainActor [weak self] in
+            await previous?.value
+            await self?.restoreComposerDraftAsync(
+                tabID: tabID,
+                text: text,
+                message: message,
+                strategy: strategy,
+                operation: operation
+            )
+        }
+    }
+
+    func restoreComposerDraftAsync(
+        tabID: UUID,
+        text: String,
+        message: String,
+        strategy: AgentModeRunService.DraftRestorationStrategy,
+        operation: AgentComposerDraftRestorationOperation? = nil
+    ) async {
         let host = runtimeHost
-        Task { @MainActor [weak self] in
-            await host.w25RestoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy, operation: operation) { tabID, previousText, event in
-                Task { @MainActor [weak self] in
-                    self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
-                    self?.publishDraftRestoration(event)
-                }
+        await host.w25RestoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy, operation: operation) { tabID, previousText, event in
+            Task { @MainActor [weak self] in
+                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
+                self?.publishDraftRestoration(event)
             }
         }
     }
@@ -63,12 +81,21 @@ extension AgentModeViewModel {
     /// overwrite a recovery that has not reached the editor yet.
     func storeDraftText(for tabID: UUID, _ text: String, acknowledgingThrough sequence: UInt64 = 0) {
         let host = runtimeHost
-        Task { @MainActor [weak self] in
-            await host.w25StoreDraftText(tabID: tabID, text: text, acknowledgingThrough: sequence) { tabID, previousText in
-                Task { @MainActor [weak self] in
-                    self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
-                }
+        host.w25SetOptimisticDraftText(text, for: tabID)
+        let previous = w25_draftWriteTailTask
+        let onDraftTextChange: @Sendable (UUID, String) -> Void = { [weak self] tabID, previousText in
+            Task { @MainActor [weak self] in
+                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
             }
+        }
+        w25_draftWriteTailTask = Task { @MainActor in
+            await previous?.value
+            await host.w25StoreDraftText(
+                tabID: tabID,
+                text: text,
+                acknowledgingThrough: sequence,
+                publish: onDraftTextChange
+            )
         }
     }
 

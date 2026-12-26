@@ -174,6 +174,9 @@ struct W25HostSnapshotCache {
     var provisionalClaimStateByRecoveryID: [UUID: AgentProvisionalAdmissionClaim.State] = [:]
     var unsettledProvisionalSessionIDs: Set<UUID> = []
     var providerSwitchByTabID: [UUID: W25ProviderSwitchTabCache] = [:]
+    var passiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
+    var pendingUpdatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPendingUpdates] = [:]
+    var optimisticDraftTextByTabID: [UUID: String] = [:]
     var drafts: AgentSessionDraftRuntime?
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport = {
         #if DEBUG
@@ -357,4 +360,234 @@ struct W25HostPresentationCallbacks {
         _ destinationReasoningEffortRaw: String?,
         _ isStillAuthorized: @escaping @Sendable () async -> Bool
     ) async throws -> AgentSessionAdministrationRuntime.ForkReceipt)?
+}
+
+// MARK: - Live Snapshot & Draft Mirror Queries
+
+extension AgentSessionRuntimeHost {
+    nonisolated func w25SetOptimisticDraftText(_ text: String, for tabID: UUID) {
+        w25SnapshotCache.withLock { $0.optimisticDraftTextByTabID[tabID] = text }
+    }
+
+    nonisolated func w25ClearOptimisticDraftText(ifMatching text: String, for tabID: UUID) {
+        w25SnapshotCache.withLock { cache in
+            if cache.optimisticDraftTextByTabID[tabID] == text {
+                cache.optimisticDraftTextByTabID.removeValue(forKey: tabID)
+            }
+        }
+    }
+
+    nonisolated func w25CachedDraftState(for tabID: UUID) -> AgentSessionDraftRuntime.CachedDraftState {
+        let (state, optimistic) = w25SnapshotCache.withLock { cache in
+            (cache.drafts?.cachedDraftState(for: tabID), cache.optimisticDraftTextByTabID[tabID])
+        }
+        guard let state else {
+            return AgentSessionDraftRuntime.CachedDraftState(
+                snapshot: .init(text: optimistic ?? "", restorationSequence: 0),
+                composerTextVersion: 0,
+                replacementSequence: 0,
+                pendingAttachments: [],
+                pendingTaggedFiles: []
+            )
+        }
+        guard let optimistic else { return state }
+        return AgentSessionDraftRuntime.CachedDraftState(
+            snapshot: .init(text: optimistic, restorationSequence: state.snapshot.restorationSequence),
+            composerTextVersion: state.composerTextVersion,
+            replacementSequence: state.replacementSequence,
+            pendingAttachments: state.pendingAttachments,
+            pendingTaggedFiles: state.pendingTaggedFiles
+        )
+    }
+
+    nonisolated func w25_liveSession(for tabID: UUID) -> AgentTabSession? {
+        w25SnapshotCache.withLock { $0.sessionsByTabID[tabID] }
+    }
+
+    nonisolated func w25_liveSessionMirror(for tabID: UUID) -> AgentTabSession.LiveProjectionMirror? {
+        w25_liveSession(for: tabID)?.liveProjectionMirror()
+    }
+
+    nonisolated func w25_cachedPassiveNotices(for sessionID: UUID) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
+        w25SnapshotCache.withLock { $0.passiveNoticesBySessionID[sessionID] }
+    }
+
+    nonisolated func w25_cachedPendingUpdates(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPendingUpdates? {
+        w25SnapshotCache.withLock { $0.pendingUpdatesByEndpoint[endpoint] }
+    }
+
+    nonisolated func w25_liveTabSnapshot(
+        for tabID: UUID,
+        fallback: W25TabSessionSnapshot? = nil,
+        explicitSession: AgentTabSession? = nil
+    ) -> W25TabSessionSnapshot? {
+        let (cached, cachedSession) = w25SnapshotCache.withLock { ($0.tabSnapshots[tabID], $0.sessionsByTabID[tabID]) }
+        let session = explicitSession ?? cachedSession
+        let base = fallback ?? cached
+        guard let session, let mirror = session.liveProjectionMirror() else {
+            return base
+        }
+        let sessionObjectID = ObjectIdentifier(session)
+        let composerOverlay: AgentComposerSessionSnapshot? = base?.composerSessionSnapshot.map { c in
+            AgentComposerSessionSnapshot(
+                tabID: c.tabID,
+                selectedAgent: mirror.selectedAgent,
+                selectedModelRaw: mirror.selectedModelRaw,
+                selectedReasoningEffortRaw: mirror.selectedReasoningEffortRaw,
+                runState: mirror.runState,
+                isMCPControlledOrOriginated: mirror.isMCPOriginated || mirror.isMCPControlled,
+                imageAttachmentNotice: c.imageAttachmentNotice,
+                pendingFileAttachments: c.pendingFileAttachments,
+                pendingTaggedFileAttachments: c.pendingTaggedFileAttachments,
+                permissionProfile: c.permissionProfile,
+                parentSessionID: mirror.parentSessionID,
+                autoEditEnabled: c.autoEditEnabled,
+                draftText: mirror.draftText,
+                hasSelectedWorkflow: c.hasSelectedWorkflow,
+                acpModelParameterSelections: c.acpModelParameterSelections,
+                bindingTransitionInProgress: mirror.bindingTransitionInProgress,
+                isCodexComputerUseArmed: mirror.isCodexComputerUseArmed,
+                isCodexComputerUseBusy: mirror.codexComputerUseArmingRequestID != nil || mirror.hasCodexComputerUseOwnershipHolds,
+                hasComposerStartCancellation: mirror.hasComposerStartCancellation,
+                operationAdmissionFailureMessage: mirror.operationAdmissionFailureMessage,
+                isPreparingInitialWorktree: mirror.isPreparingInitialWorktree,
+                isChangingExecutionLocation: mirror.isChangingExecutionLocation,
+                isOwnedByCurrentViewModel: c.isOwnedByCurrentViewModel,
+                claudeEffortLevel: c.claudeEffortLevel,
+                canQueueWhileRunning: c.canQueueWhileRunning,
+                returnMustWait: c.returnMustWait,
+                queuedMessages: c.queuedMessages
+            )
+        }
+        let matchingCachedEndpoint: DomainAgentSessionLinkEndpointIdentity? = {
+            guard let cachedEndpoint = base?.observerEndpoint,
+                  cachedEndpoint.tabID == tabID,
+                  cachedEndpoint.sessionID == mirror.activeAgentSessionID,
+                  cachedEndpoint.persistentBindingGeneration == mirror.persistentBinding?.generation,
+                  cachedEndpoint.bindingTransitionGeneration == mirror.bindingTransitionGeneration
+            else { return nil }
+            return cachedEndpoint
+        }()
+        let bootstrapOverlay: AgentSessionOverseerBootstrapState? = {
+            guard let cachedBootstrap = base?.overseerBootstrapState,
+                  cachedBootstrap.sessionIdentity == sessionObjectID
+            else { return nil }
+            if let activation = mirror.overseerActivation, let ep = matchingCachedEndpoint, activation.endpoint != ep {
+                return nil
+            }
+            return AgentSessionOverseerBootstrapState(
+                sessionIdentity: sessionObjectID,
+                provider: mirror.selectedAgent,
+                activation: mirror.overseerActivation
+            )
+        }()
+        var updated = W25TabSessionSnapshot(
+            tabID: tabID,
+            sessionObjectID: sessionObjectID,
+            activeAgentSessionID: mirror.activeAgentSessionID,
+            persistentBinding: mirror.persistentBinding,
+            bindingTransitionGeneration: mirror.bindingTransitionGeneration,
+            bindingTransitionInProgress: mirror.bindingTransitionInProgress,
+            hasLoadedPersistedState: mirror.hasLoadedPersistedState,
+            isUnsentForegroundComposer: base?.isUnsentForegroundComposer ?? false,
+            isDirty: base?.isDirty ?? false,
+            isProviderSelectionLocked: base?.isProviderSelectionLocked ?? false,
+            selectedAgent: mirror.selectedAgent,
+            selectedModelRaw: mirror.selectedModelRaw,
+            selectedReasoningEffortRaw: mirror.selectedReasoningEffortRaw,
+            runState: mirror.runState,
+            hasActiveRunOwnership: base?.hasActiveRunOwnership ?? false,
+            isMCPControlled: mirror.isMCPControlled,
+            hasBindingBlockingInteraction: base?.hasBindingBlockingInteraction ?? false,
+            hasPendingInteraction: base?.hasPendingInteraction ?? false,
+            hasPersistedLoadTask: base?.hasPersistedLoadTask ?? false,
+            parentSessionID: mirror.parentSessionID,
+            worktreeBindings: mirror.worktreeBindings,
+            worktreeMergeOperations: base?.worktreeMergeOperations ?? [],
+            pendingWorktreeMergeReview: base?.pendingWorktreeMergeReview,
+            activeWorktreeMergeConflict: base?.activeWorktreeMergeConflict,
+            runtimeFooters: base?.runtimeFooters ?? [:],
+            hasPendingHandoffProviderSwitch: base?.hasPendingHandoffProviderSwitch ?? false,
+            isWorktreeBindingTransitionInProgress: base?.isWorktreeBindingTransitionInProgress ?? false,
+            isCreating: mirror.restorationReadiness.isCreating,
+            isInterrupted: mirror.restorationReadiness.isInterrupted,
+            terminalFailure: mirror.restorationReadiness.terminalFailure,
+            operationAdmissionFailureMessage: mirror.operationAdmissionFailureMessage,
+            restorationRecoveryNotice: base?.restorationRecoveryNotice,
+            pendingUserTurnState: base?.pendingUserTurnState ?? .init(workflow: nil, attachments: [], taggedFileAttachments: [], initialStartLocation: .local),
+            draftText: mirror.draftText,
+            hasUnshownDraftText: base?.hasUnshownDraftText ?? false,
+            isCodexComputerUseArmed: mirror.isCodexComputerUseArmed,
+            codexComputerUseArmingRequestID: mirror.codexComputerUseArmingRequestID,
+            sourceItemsRevision: base?.sourceItemsRevision ?? 0,
+            persistenceMutationGeneration: base?.persistenceMutationGeneration ?? 0,
+            saveRequestGeneration: base?.saveRequestGeneration ?? 0,
+            isMCPOriginated: mirror.isMCPOriginated,
+            roleAllowsOutboundMonitoring: AgentSessionLinkToolPolicy.allowsOutboundMonitoring(
+                taskLabelKind: mirror.mcpControlTaskLabelKind
+            ),
+            restorationReadiness: mirror.restorationReadiness,
+            createdByOverseerSessionID: mirror.createdByOverseerSessionID,
+            isLaneQuiescent: base?.isLaneQuiescent ?? !mirror.runState.isActive,
+            oversightLocationLabel: base?.oversightLocationLabel,
+            observerEndpoint: matchingCachedEndpoint,
+            autoWakeOnUpdates: mirror.autoWakeOnUpdates,
+            autoWakeTargetSessionIDs: mirror.autoWakeTargetSessionIDs,
+            routineWakeIntervalEnabled: mirror.routineWakeIntervalEnabled,
+            routineWakeIntervalSeconds: mirror.routineWakeIntervalSeconds,
+            periodicIdleWakeEnabled: mirror.periodicIdleWakeEnabled,
+            periodicIdleWakeIntervalSeconds: mirror.periodicIdleWakeIntervalSeconds,
+            overseerBootstrapState: bootstrapOverlay
+        )
+        if let base {
+            updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
+            updated.activeRunID = base.activeRunID
+            updated.activeRunAttemptID = base.activeRunAttemptID
+            updated.latestUserSequenceIndex = base.latestUserSequenceIndex
+            updated.reconnectCandidateEnabled = base.reconnectCandidateEnabled
+            updated.isComposerSubmissionInFlight = base.isComposerSubmissionInFlight
+            updated.composerSubmissionToken = base.composerSubmissionToken
+            updated.admittedRestoredWriterIdentity = base.admittedRestoredWriterIdentity
+            updated.composerSessionSnapshot = composerOverlay
+            updated.runCancelTarget = base.runCancelTarget
+            updated.activeAgentRunStartedAt = base.activeAgentRunStartedAt
+            updated.canMutateCursorComposerModel = base.canMutateCursorComposerModel
+            updated.canNormalizeProviderAvailability = base.canNormalizeProviderAvailability
+            updated.canPresentAskUserInteraction = base.canPresentAskUserInteraction
+            updated.transcriptAnalyticsSnapshot = base.transcriptAnalyticsSnapshot
+            updated.oracleBackgroundOwner = base.oracleBackgroundOwner
+            updated.lastTerminalCommitID = base.lastTerminalCommitID
+            updated.acpModelParameterSelections = base.acpModelParameterSelections
+            updated.currentRestorationBindingToken = mirror.persistentBinding.map {
+                AgentSessionRestorationBindingToken(
+                    bindingIdentity: $0,
+                    bindingTransitionGeneration: mirror.bindingTransitionGeneration
+                )
+            }
+            updated.activeComposerSubmitAttemptID = base.activeComposerSubmitAttemptID
+            updated.blocksProviderOperations = base.blocksProviderOperations
+            updated.hasDraftIntake = base.hasDraftIntake
+            updated.isUntouchedForNewSessionSwallow = base.isUntouchedForNewSessionSwallow
+            updated.workflowSessionPolicy = base.workflowSessionPolicy
+            updated.unpublishedCarrierOwnerID = base.unpublishedCarrierOwnerID
+            updated.unpublishedCarrierInstalled = base.unpublishedCarrierInstalled
+            updated.creationWorkspaceID = base.creationWorkspaceID
+            updated.creationOwnerID = base.creationOwnerID
+            updated.creationConfigurationStamp = base.creationConfigurationStamp
+            updated.allowsRememberedApprovalDecision = base.allowsRememberedApprovalDecision
+            updated.isPreparingInitialWorktree = mirror.isPreparingInitialWorktree
+            updated.isChangingExecutionLocation = mirror.isChangingExecutionLocation
+        } else {
+            updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
+            updated.currentRestorationBindingToken = mirror.persistentBinding.map {
+                AgentSessionRestorationBindingToken(
+                    bindingIdentity: $0,
+                    bindingTransitionGeneration: mirror.bindingTransitionGeneration
+                )
+            }
+            updated.isPreparingInitialWorktree = mirror.isPreparingInitialWorktree
+            updated.isChangingExecutionLocation = mirror.isChangingExecutionLocation
+        }
+        return updated
+    }
 }

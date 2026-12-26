@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -258,36 +259,56 @@ package final class AgentDispatchFence: Equatable {
 /// An idle external submission observes the existing provider admission boundary, not
 /// the earlier transfer of a task to the session. Every provider-owned producer settles it.
 @AgentSessionActor
-package final class AgentRunDispatchObservation {
+package final class AgentRunDispatchObservation: Sendable {
     package enum Outcome: Equatable {
         case dispatched, queued, notAttempted, unconfirmed
     }
 
     /// The only text an announcement-classified launch may send. Without it that launch must refuse.
-    package let announcement: OperatorPresenceAnnouncement?
+    package nonisolated let announcement: OperatorPresenceAnnouncement?
     private let sink = AgentSessionLinkManagedSteerSink()
     private var attempted = false
-    private var onDispatch: (() -> Void)?
-    private var revokeWrite: (() -> Void)?
-    package private(set) var isWithdrawn = false
+    private nonisolated let withdrawnLock = OSAllocatedUnfairLock(initialState: false)
+    private var onDispatch: (@AgentSessionActor @Sendable () -> Void)?
+    private var revokeWrite: (@AgentSessionActor () -> Void)?
 
-    package init(announcement: OperatorPresenceAnnouncement? = nil, onDispatch: (() -> Void)? = nil) {
+    package nonisolated var isWithdrawn: Bool {
+        withdrawnLock.withLock { $0 }
+    }
+
+    package nonisolated init(
+        announcement: OperatorPresenceAnnouncement? = nil,
+        onDispatch: (@AgentSessionActor @Sendable () -> Void)? = nil
+    ) {
         self.announcement = announcement
         self.onDispatch = onDispatch
+    }
+
+    package func setOnDispatch(_ handler: @escaping @AgentSessionActor @Sendable () -> Void) {
+        onDispatch = handler
     }
 
     package func beginAttempt() {
         attempted = true
     }
 
+    /// Marks withdrawn synchronously from any actor, then invokes any installed transport revocation
+    /// on `@AgentSessionActor`. Already-claimed writes still settle normally.
+    package nonisolated func withdrawSynchronously() {
+        withdrawnLock.withLock { $0 = true }
+        Task { @AgentSessionActor [self] in
+            self.withdraw()
+        }
+    }
+
     /// Stops the write if the transport has not claimed it. An already claimed write settles normally.
     package func withdraw() {
-        isWithdrawn = true
+        withdrawnLock.withLock { $0 = true }
         revokeWrite?()
         revokeWrite = nil
     }
 
-    package func installRevocation(_ revoke: @escaping () -> Void) {
+    package func installRevocation(_ revoke: @escaping @AgentSessionActor () -> Void) {
         guard !isWithdrawn else { return revoke() }
         revokeWrite = revoke
     }

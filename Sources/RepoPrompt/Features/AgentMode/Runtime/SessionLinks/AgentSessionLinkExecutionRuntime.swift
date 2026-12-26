@@ -43,6 +43,16 @@ final class AgentSessionLinkExecutionRuntime {
     }
 
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
+    private nonisolated let w25ScopeMirrorBox: W25WeakScopeBox
+
+    private final class W25WeakScopeBox: @unchecked Sendable {
+        weak var scope: AgentSessionRuntimeStore.Scope?
+        init(_ scope: AgentSessionRuntimeStore.Scope) { self.scope = scope }
+    }
+
+    nonisolated func w25LiveSessionMirror(forTabID tabID: UUID) -> AgentTabSession.LiveProjectionMirror? {
+        w25ScopeMirrorBox.scope?.liveSessionMirror(forTabID: tabID)
+    }
     struct PendingSendEffect {
         let sessionIdentity: ObjectIdentifier
         let task: Task<Void, Never>
@@ -71,6 +81,7 @@ final class AgentSessionLinkExecutionRuntime {
 
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
         self.scope = scope
+        w25ScopeMirrorBox = W25WeakScopeBox(scope)
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
@@ -107,7 +118,18 @@ final class AgentSessionLinkExecutionRuntime {
     var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:]
     var agentSessionLinkPromptInventoryHoldsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold] = [:]
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
-    var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
+    var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:] {
+        didSet {
+            let notices = agentSessionLinkPassiveNoticesBySessionID
+            let changedSessionIDs = Set(oldValue.keys).union(notices.keys).filter { oldValue[$0] != notices[$0] }
+            scope?.executableHost?.w25SnapshotCache.withLock { cache in
+                cache.passiveNoticesBySessionID = notices
+                if !changedSessionIDs.isEmpty {
+                    cache.pendingUpdatesByEndpoint = cache.pendingUpdatesByEndpoint.filter { !changedSessionIDs.contains($0.key.sessionID) }
+                }
+            }
+        }
+    }
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
     private(set) var customOperatorPresenceOwner: MainRead<OperatorPresenceCoordinator?>?
     var operatorPresenceOwner: MainRead<OperatorPresenceCoordinator?> {

@@ -127,8 +127,10 @@ final class AgentSessionDirectoryTests: XCTestCase {
         let expectedWriter = try XCTUnwrap(store.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
         let scopeAID = scopeA.id
         let scopeBID = scopeB.id
-        try await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        var lastRevision: UInt64 = 0
+        lastRevision = try await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             let entry = try XCTUnwrap(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
 
             XCTAssertEqual(entry.title, "Refactor directory")
@@ -152,6 +154,7 @@ final class AgentSessionDirectoryTests: XCTestCase {
                 directory.foreignParent(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID, excluding: scopeAID)
             )
             XCTAssertTrue(directory.hasRunningSession(inWorkspace: workspaceID))
+            return directory.revision
         }
 
         // A competing claim in another scope must flip both sides to conflicting.
@@ -159,45 +162,55 @@ final class AgentSessionDirectoryTests: XCTestCase {
         let duplicateTabID = duplicate.tabID
         duplicate.installPersistentSessionBinding(.init(tabID: duplicateTabID, sessionID: sessionID, workspaceID: UUID()))
         scopeB.installSession(duplicate)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
             XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
             XCTAssertEqual(directory.entry(scopeID: scopeAID, tabID: tabA)?.isConflicting, true)
             XCTAssertEqual(directory.entry(scopeID: scopeBID, tabID: duplicateTabID)?.isConflicting, true)
+            return directory.revision
         }
 
         // Removing the competing scope restores uniqueness in one batch.
         scopeB.removeSession(tabID: duplicateTabID)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertEqual(
                 directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID),
                 expectedWriter
             )
+            return directory.revision
         }
 
         // Deletion status and retirement clear unique writer projection.
         deletionStatus = .deleting
         store.noteDeletionStatusChanged(forSessionID: sessionID)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+            return directory.revision
         }
 
         deletionStatus = .live
         store.noteDeletionStatusChanged(forSessionID: sessionID)
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        lastRevision = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertNotNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
+            return directory.revision
         }
 
         scopeA.beginRetirement()
-        await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+        _ = await MainActor.run { [previousRevision = lastRevision] in
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, previousRevision)
             XCTAssertEqual(directory.entry(scopeID: scopeAID, tabID: tabA)?.isRetiring, true)
             XCTAssertNil(directory.writerRunState(workspaceID: workspaceID, tabID: tabA, sessionID: sessionID))
             XCTAssertFalse(directory.hasRunningSession(inWorkspace: workspaceID))
+            return directory.revision
         }
     }
 
@@ -288,7 +301,8 @@ final class AgentSessionDirectoryTests: XCTestCase {
         scopeA.installSession(sessionA)
         scopeB?.installSession(sessionB)
         await MainActor.run {
-            XCTAssertTrue(directory.flushPendingBatch())
+            _ = directory.flushPendingBatch()
+            XCTAssertGreaterThan(directory.revision, 0)
             XCTAssertNil(directory.uniqueEntry(forSessionID: sessionID, workspaceID: workspaceID))
         }
 

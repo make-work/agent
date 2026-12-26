@@ -328,6 +328,7 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
             state.preparedRuntimeSessionIDs = preparedIDs
             state.oversightMetadataWorkspaceIDs = metadataWorkspaceIDs
         }
+        _ = independentLinkCandidates(includeLocation: true)
     }
 
     private func refreshIndependentCandidateCache(
@@ -347,6 +348,7 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
 
     private func notifyTopologyMayHaveChanged() {
         guard !isTerminating else { return }
+        _ = independentLinkCandidates(includeLocation: true)
         Task {
             await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
         }
@@ -795,6 +797,14 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
             let released = await drain.wait(until: .now.advanced(by: .seconds(2))) == .released
             refreshRuntimeHints()
             return released
+        }
+        if let retiringDrain = agentRuntimeStore.retainedDrains.first(where: {
+            $0.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == sessionID
+        }) {
+            guard !preparingReplacement else { return false }
+            let released = await retiringDrain.wait(until: .now.advanced(by: .seconds(2))) == .released
+            refreshRuntimeHints()
+            return released && !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
         }
         return !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
     }

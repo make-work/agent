@@ -1716,6 +1716,7 @@ extension AgentSessionLinkExecutionRuntime {
     func beginOperatorAnnouncement(
         _ event: OperatorPresenceAnnouncement,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
+        observation existingObservation: AgentRunDispatchObservation? = nil,
         revalidate: @escaping @Sendable () async -> Bool = { true },
         stillCurrent: @escaping MainRead<Bool>
     ) -> (AgentRunDispatchObservation?, deliver: @Sendable () async -> String) {
@@ -1728,7 +1729,8 @@ extension AgentSessionLinkExecutionRuntime {
         let stop = AgentRunStartStopFence(session: session)
         let token = UUID()
         var placement: AgentSessionLinkHostMarkerPlacement?
-        let observation = AgentRunDispatchObservation(announcement: event) { [weak self] in
+        let observation = existingObservation ?? AgentRunDispatchObservation(announcement: event)
+        observation.setOnDispatch { [weak self] in
             // A late confirmation may record history, but only on the binding that sent it.
             guard let self, let placement, sessions[endpoint.tabID] === session,
                   agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint else { return }
@@ -1778,12 +1780,14 @@ extension AgentSessionLinkExecutionRuntime {
     func w25BeginOperatorAnnouncement(
         _ event: OperatorPresenceAnnouncement,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
+        observation: AgentRunDispatchObservation? = nil,
         revalidate: @escaping @Sendable () async -> Bool,
         stillCurrent: @escaping @Sendable () -> Bool
     ) async -> (AgentRunDispatchObservation?, deliver: @Sendable () async -> String) {
         beginOperatorAnnouncement(
             event,
             endpoint: endpoint,
+            observation: observation,
             revalidate: revalidate,
             stillCurrent: { stillCurrent() }
         )

@@ -9,7 +9,7 @@ extension AgentModeViewModel {
         guard let tab = workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
               tab.activeAgentSessionID == sessionID
         else { return nil }
-        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], snapshot.activeAgentSessionID == sessionID {
+        if let snapshot = w25_liveTabSnapshot(for: tabID), snapshot.activeAgentSessionID == sessionID {
             return AgentSessionLifecycleAuthority.Identity(
                 workspaceID: workspaceID,
                 tabID: tabID,
@@ -18,7 +18,8 @@ extension AgentModeViewModel {
                 bindingTransitionGeneration: snapshot.bindingTransitionGeneration
             )
         }
-        if let scopeID = w25_runtimeScopeID,
+        _ = sessionDirectory.flushPendingBatch()
+        if let scopeID = w25_runtimeScopeID ?? w25EnsureScopeIDCached(),
            let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
            entry.sessionID == sessionID
         {

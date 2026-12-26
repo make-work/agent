@@ -6460,9 +6460,16 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         let network = ServerNetworkManager.shared
         let connectionID = UUID()
         do {
+            guard !receipt.isConsumed, !route.isClosing else { throw CancellationError() }
             let installation = await route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: tabID)
+            if installation == nil, receipt.isConsumed || route.isClosing {
+                throw CancellationError()
+            }
             let token = try XCTUnwrap(installation?.token)
             let canCommit = await route.canCommitPendingPolicy(receipt, token: token)
+            if !canCommit, receipt.isConsumed || route.isClosing {
+                throw CancellationError()
+            }
             _ = try XCTUnwrap(canCommit ? token : nil, "The fake transport must retain the originating policy")
             let generation = try XCTUnwrap(receipt.routingWaitGeneration)
             await network.debugSeedConnectionRunRouting(
