@@ -6,32 +6,6 @@ import RepoPromptAIContracts
 extension AgentModeViewModel {
     // MARK: - Draft Text Management
 
-    func restoreComposerDraft(
-        tabID: UUID,
-        text: String,
-        message: String,
-        strategy: AgentModeRunService.DraftRestorationStrategy,
-        operation: AgentComposerDraftRestorationOperation? = nil
-    ) {
-        let host = runtimeHost
-        let onPublish: @Sendable (UUID, String, AgentComposerDraftRestorationEvent) -> Void = { [weak self] tabID, previousText, event in
-            Task { @MainActor [weak self] in
-                self?.publishDraftTextChange(tabID: tabID, previousText: previousText, session: nil)
-                self?.publishDraftRestoration(event)
-            }
-        }
-        host.w25EnqueueDraftOp { host in
-            host.w25RestoreComposerDraft(
-                tabID: tabID,
-                text: text,
-                message: message,
-                strategy: strategy,
-                operation: operation,
-                publish: onPublish
-            )
-        }
-    }
-
     /// With `chat`, the text is written only while the tab still holds that chat.
     func restoreComposerDraftAsync(
         tabID: UUID,

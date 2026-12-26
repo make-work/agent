@@ -666,8 +666,7 @@ extension AgentSessionRuntimeHost {
         timeoutSeconds: TimeInterval?,
         ensureSessionReady: @escaping @MainActor @Sendable () async -> ObjectIdentifier,
         requireLifecycleTarget: (@MainActor @Sendable () async throws -> Void)?,
-        augmentProviderText: @escaping @MainActor @Sendable (String, AgentProviderKind, Bool) async -> String,
-        restoreComposerDraft: @escaping @MainActor @Sendable (String) async -> Void
+        augmentProviderText: @escaping @MainActor @Sendable (String, AgentProviderKind, Bool) async -> String
     ) async throws -> UserInstructionResponse {
         guard let original = scope.sessions[tabID],
               ObjectIdentifier(original) == expectedSessionObjectID,
@@ -704,14 +703,19 @@ extension AgentSessionRuntimeHost {
 
         if let queuedText = AgentSessionRunStartRuntime.dequeueWaitingInstruction(for: session) {
             let inputFence = AgentRunStartStopFence(session: session)
-            func rollbackDequeuedInstruction() async {
+            func rollbackDequeuedInstruction() {
+                w25DrainPendingDraftOps()
                 guard scope.sessions[tabID] === session,
                       inputFence.binding == session.persistentSessionBindingIdentity
                 else { return }
                 if inputFence.permitsStart(of: session) {
                     AgentSessionRunStartRuntime.requeueWaitingInstruction(queuedText, for: session)
                 } else if let draft = scope.drafts.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
-                    await restoreComposerDraft(draft)
+                    // In this step, while the tab still holds this chat. The message has no other copy.
+                    scope.drafts.restore(
+                        tabID: tabID, text: draft,
+                        message: "Restored local queued instruction after refused preparation", strategy: .prependAlways
+                    )
                 }
             }
             do {
@@ -750,7 +754,7 @@ extension AgentSessionRuntimeHost {
                 links.acceptAgentSessionLinkPromptClaim(released.claim)
                 return response
             } catch {
-                await rollbackDequeuedInstruction()
+                rollbackDequeuedInstruction()
                 throw error
             }
         }
