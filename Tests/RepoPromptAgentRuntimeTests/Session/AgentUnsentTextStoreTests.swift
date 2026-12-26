@@ -54,6 +54,35 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(first.draftText, "First idea!")
     }
 
+    /// The old host takes the text of a workspace that is still loading or can't start.
+    func testTextTypedBeforeItsWorkspaceOpensIsSavedThere() async throws {
+        let early = UUID(), late = UUID(), store = AgentUnsentTextStore()
+        for hasWorkspace in [true, false] {
+            let old = Window(store)
+            if hasWorkspace {
+                await old.drafts.openUnsentText(in: UUID(), workflow: { _ in nil }, locate: { nil })?.value
+            }
+            old.drafts.store(tabID: early, text: "early")
+            old.drafts.expect(tabIDs: [early, late], of: workspaceID, locate: { @AgentSessionActor [weak self] in self?.location })
+            old.drafts.store(tabID: late, text: "late")
+            await old.save()
+            XCTAssertEqual(try saved(), [early: ["early"], late: ["late"]])
+
+            // Another workspace is opened instead. The old host lets go of the text, and it stays saved.
+            old.drafts.expect(tabIDs: [], of: UUID(), locate: { nil })
+            XCTAssertEqual(old.drafts.text(for: early), "")
+            await old.save()
+            XCTAssertEqual(try saved(), [early: ["early"], late: ["late"]])
+
+            let new = Window(store)
+            let session = new.addSession(early)
+            await open(new)?.value
+            XCTAssertEqual(session.draftText, "early")
+            store.discard(early, in: workspaceID)
+            store.discard(late, in: workspaceID)
+        }
+    }
+
     func testSentClearedAndDeletedTextDoesNotReturn() async throws {
         let sent = UUID(), cleared = UUID(), deleted = UUID()
         let window = Window(AgentUnsentTextStore())
