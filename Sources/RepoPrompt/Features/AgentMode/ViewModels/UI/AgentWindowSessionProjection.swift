@@ -159,10 +159,6 @@ final class AgentWindowSessionProjection: Identifiable {
         return isRetainedSession || !transcript.isDetached
     }
 
-    private func handlePeerInputAccepted(_ text: String) {
-        if draft.text == text { draft.text = "" }
-    }
-
     func send(_ text: String, expected: AgentSharedTurnTarget? = nil) async -> AgentModeViewModel.UserTurnSubmissionResult {
         guard !Task.isCancelled, isCurrent(), let actions = resolvedActions else {
             return .blocked(message: "Session changed. Check the current chat before sending.")
@@ -178,10 +174,8 @@ final class AgentWindowSessionProjection: Identifiable {
             isClosedProvider: { [weak store, windowStates] in
                 windowStates.isTerminatingSnapshot || (store?.isClosedSnapshot ?? true)
             },
-            onAccepted: { [weak self] in
-                Task { [weak self] in
-                    await self?.handlePeerInputAccepted(text)
-                }
+            onAccepted: { [weak store] in
+                store?.enqueuePeerInputEdit(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, edit: .accepted(text))
             },
             onRestore: { [weak store] restoredText in
                 guard let store else { return false }
@@ -214,9 +208,7 @@ final class AgentWindowSessionProjection: Identifiable {
             peerInput: prepared.peerInput,
             submitted: result == .submitted
         )
-        if result == .submitted {
-            handlePeerInputAccepted(text)
-        }
+        store?.drainPeerInputEdits()
         return result
     }
 
@@ -540,12 +532,18 @@ final class AgentWindowSessionStore: ObservableObject {
         let sessionID: UUID
     }
 
-    private struct PeerRestoreQueueState {
-        var pending: [(workspaceID: UUID, tabID: UUID, sessionID: UUID, text: String)] = []
+    /// Acceptance and return must reach the draft in the order the writer issued them.
+    fileprivate enum PeerEdit {
+        case accepted(String)
+        case restored(String)
+    }
+
+    private struct PeerEditQueueState {
+        var pending: [(DraftKey, PeerEdit)] = []
         var isDrainScheduled = false
     }
 
-    private nonisolated let peerRestoreQueue = OSAllocatedUnfairLock(uncheckedState: PeerRestoreQueueState())
+    private nonisolated let peerEditQueue = OSAllocatedUnfairLock(initialState: PeerEditQueueState())
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
     private var restoringDraftTasks: [DraftKey: Task<Void, Never>] = [:]
     /// Unsent text from closed windows, for the next window that opens the same chat.
@@ -564,13 +562,12 @@ final class AgentWindowSessionStore: ObservableObject {
 
     func closeForWindow() {
         detach()
+        drainPeerInputEdits()
         isClosed = true
         for (key, draft) in drafts {
             Self.saveClosedDraft(draft.text, for: key)
         }
         drafts = [:]
-        // A replacement window can claim this draft before the scheduled drain runs.
-        drainPeerInputRestores()
     }
 
     private static func saveClosedDraft(_ text: String, for key: DraftKey) {
@@ -602,21 +599,24 @@ final class AgentWindowSessionStore: ObservableObject {
         sessionID: UUID,
         text: String
     ) {
-        let shouldSchedule = peerRestoreQueue.withLockUnchecked { state -> Bool in
-            state.pending.append((workspaceID, tabID, sessionID, text))
+        enqueuePeerInputEdit(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, edit: .restored(text))
+    }
+
+    fileprivate nonisolated func enqueuePeerInputEdit(workspaceID: UUID, tabID: UUID, sessionID: UUID, edit: PeerEdit) {
+        let shouldSchedule = peerEditQueue.withLock { state -> Bool in
+            state.pending.append((DraftKey(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID), edit))
             guard !state.isDrainScheduled else { return false }
             state.isDrainScheduled = true
             return true
         }
         if shouldSchedule {
-            // The writer has relinquished this text. Keep its destination until delivery.
-            Task { await self.drainPeerInputRestores() }
+            Task { await self.drainPeerInputEdits() }
         }
     }
 
-    private func drainPeerInputRestores() {
+    fileprivate func drainPeerInputEdits() {
         while true {
-            let batch = peerRestoreQueue.withLockUnchecked { state -> [(workspaceID: UUID, tabID: UUID, sessionID: UUID, text: String)] in
+            let batch = peerEditQueue.withLock { state -> [(DraftKey, PeerEdit)] in
                 if state.pending.isEmpty {
                     state.isDrainScheduled = false
                     return []
@@ -627,19 +627,24 @@ final class AgentWindowSessionStore: ObservableObject {
             }
             guard !batch.isEmpty else { return }
             guard !WindowStatesManager.shared.isTerminating else {
-                peerRestoreQueue.withLockUnchecked { state in
+                peerEditQueue.withLock { state in
                     state.pending.removeAll()
                     state.isDrainScheduled = false
                 }
                 return
             }
-            for entry in batch {
+            for (key, edit) in batch {
                 if isClosed {
-                    Self.saveClosedDraft(entry.text, for: DraftKey(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID))
+                    if case let .restored(text) = edit { Self.saveClosedDraft(text, for: key) }
                     continue
                 }
-                let draft = draft(workspaceID: entry.workspaceID, tabID: entry.tabID, sessionID: entry.sessionID)
-                draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: entry.text, above: draft.text)
+                let draft = draft(workspaceID: key.workspaceID, tabID: key.tabID, sessionID: key.sessionID)
+                switch edit {
+                case let .accepted(text):
+                    if draft.text == text { draft.text = "" }
+                case let .restored(text):
+                    draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
+                }
             }
         }
     }

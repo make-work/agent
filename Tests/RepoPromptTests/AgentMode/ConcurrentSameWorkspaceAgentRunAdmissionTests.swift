@@ -1,3 +1,4 @@
+import Combine
 import MCP
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -1318,6 +1319,45 @@ import XCTest
                 await finishHoldIfNeeded()
                 throw error
             }
+        }
+
+        func testSharedSendCompletionDoesNotClearAnAlreadyReturnedMessage() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            fixture.window.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            let reader = fixture.window.agentModeViewModel
+            reader.setAgentModeActive(true)
+            let store = reader.ui.sharedSession
+            let projection = try XCTUnwrap(store.current)
+            let draft = projection.draft
+            store.resolveActions = { _, _ in
+                AgentWindowSessionActions(submit: { text, input in
+                    guard let receipt = input as? AgentWindowSessionPeerInput else { return .blocked(message: "Missing peer input") }
+                    await receipt.accepted()
+                    do {
+                        try await AsyncTestWait.waitUntil("the accepted draft cleared") { draft.text.isEmpty }
+                        if text == "Returned" {
+                            let restored = await receipt.restore()
+                            XCTAssertTrue(restored)
+                            try await AsyncTestWait.waitUntil("the returned draft appeared") { draft.text == text }
+                        }
+                    } catch {
+                        XCTFail("\(error)")
+                    }
+                    return .submitted
+                }, stop: { _ in false })
+            }
+            var changes: [String] = []
+            let observation = draft.$text.dropFirst().sink { changes.append($0) }
+            defer { observation.cancel() }
+            for text in ["Normal", "Returned"] {
+                draft.text = text
+                let result = await projection.send(text)
+                XCTAssertEqual(result, .submitted)
+            }
+            XCTAssertEqual(changes, ["Normal", "", "Returned", "", "Returned"])
+            XCTAssertEqual(draft.text, "Returned")
         }
 
         func testStopReturnsQueuedCodexMessagesAboveThePaneDraft() async throws {
