@@ -4102,6 +4102,10 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             )
         }
 
+        func testDiscardedInstanceCannotBeReissuedToANewWindow() async throws {
+            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [2, 1], expected: [1], expectedUnrelated: 3)
+        }
+
         func testDuplicateSavedNumbersAreAssignedOnlyOnce() async throws {
             try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [1, 1], expected: [1])
         }

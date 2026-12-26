@@ -984,27 +984,16 @@ class WindowStatesManager: ObservableObject {
         restoredInstanceNumbersByWorkspace.removeAll()
         guard let snapshot else { return }
 
-        var maxByWorkspace: [UUID: Int] = [:]
-        for entry in WindowRestoreCoordinator.uniqueRestoreEntries(snapshot.windows.filter { !$0.isEphemeral && !$0.isSystemWorkspace }) {
-            guard !entry.isEphemeral, let workspaceID = entry.workspaceID else { continue }
-
-            // Only process entries with valid instance numbers
-            guard let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
-
-            restoredInstanceNumbersByWorkspace[workspaceID, default: []].append(number)
-            maxByWorkspace[workspaceID] = max(maxByWorkspace[workspaceID] ?? number, number)
+        let eligible = snapshot.windows.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
+        // A discarded window's number may still be referenced by a saved client binding.
+        // Only the surviving identity is reusable, but new numbers must clear every row.
+        for entry in eligible {
+            guard let id = entry.workspaceID, let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
+            nextInstanceNumberByWorkspace[id] = max(nextInstanceNumberByWorkspace[id] ?? 1, number + 1)
         }
-
-        // Deduplicate malformed snapshots. Exact claims take a number out of this pool before
-        // activation. Callers without an exact saved number keep the legacy saved order.
-        for (wsID, numbers) in restoredInstanceNumbersByWorkspace {
-            var seen: Set<Int> = []
-            restoredInstanceNumbersByWorkspace[wsID] = numbers.filter { seen.insert($0).inserted }
-        }
-
-        // A window may already have allocated a live number while the snapshot was loading.
-        for (wsID, maxNumber) in maxByWorkspace {
-            nextInstanceNumberByWorkspace[wsID] = max(nextInstanceNumberByWorkspace[wsID] ?? 1, maxNumber + 1)
+        for entry in WindowRestoreCoordinator.uniqueRestoreEntries(eligible) {
+            guard let id = entry.workspaceID, let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
+            restoredInstanceNumbersByWorkspace[id] = [number]
         }
     }
 
