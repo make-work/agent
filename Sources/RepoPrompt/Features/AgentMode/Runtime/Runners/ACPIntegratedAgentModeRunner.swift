@@ -1366,7 +1366,6 @@ final class ACPIntegratedAgentModeRunner {
                 guard await admitFresh(.routingReleased) else { return .superseded }
                 let events = await controller.events
                 guard await admitFresh(.promptStreamAcquired) else { return .superseded }
-                phase = .entered
                 return await runPromptTurn(
                     session: session,
                     runID: runID,
@@ -1579,7 +1578,6 @@ final class ACPIntegratedAgentModeRunner {
                 }
                 let events = await controller.events
                 guard await admitReused(.promptStreamAcquired) else { return .superseded }
-                phase = .entered
                 return await runPromptTurn(
                     session: session,
                     runID: runID,
