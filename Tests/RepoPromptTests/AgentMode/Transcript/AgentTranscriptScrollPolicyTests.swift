@@ -1072,6 +1072,35 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(late.resolve(.finish, for: row, revision: 4), .finish)
     }
 
+    func testRestoreRetriesOnceWhenOnlyTheSentinelReachedTheBottom() {
+        let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
+        let id = request.witnessID
+        var layout = Reveal.RestoreLayout()
+        XCTAssertEqual(layout.resolve(.reveal, for: .reveal(id), revision: 4), .reveal)
+        let near = AgentModeChatDetailView.scrollButtonVisibilityThreshold >= 16
+        XCTAssertTrue(near)
+        let deadline = Reveal.Event.deadline(request.id)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: near), .finish)
+        XCTAssertTrue(layout.needsSettledRetry(isNearBottom: near, revision: 4, alreadyRetried: false))
+        XCTAssertFalse(layout.needsSettledRetry(isNearBottom: near, revision: 4, alreadyRetried: true))
+    }
+
+    func testSettledRestoreUsesOnlyCurrentRowOrCoveringTailEvidence() {
+        let id = UUID()
+        var layout = Reveal.RestoreLayout()
+        _ = layout.resolve(.reveal, for: .reveal(id), revision: 4)
+        let viewport = CGSize(width: 100, height: 100)
+        let frame = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: CGRect(x: 0, y: 0, width: 20, height: 20))
+        _ = layout.resolve(.finish, for: .row(frame, viewport: viewport), revision: 4)
+        XCTAssertFalse(layout.needsSettledRetry(isNearBottom: true, revision: 4, alreadyRetried: false))
+        XCTAssertTrue(layout.needsSettledRetry(isNearBottom: true, revision: 5, alreadyRetried: false))
+        let offscreen = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: frame.frame.offsetBy(dx: 0, dy: 120))
+        _ = layout.resolve(.ignore, for: .row(offscreen, viewport: viewport), revision: 4)
+        XCTAssertTrue(layout.needsSettledRetry(isNearBottom: true, revision: 4, alreadyRetried: false))
+        _ = layout.resolve(.finish, for: .tail(frame), revision: 4)
+        XCTAssertFalse(layout.needsSettledRetry(isNearBottom: true, revision: 4, alreadyRetried: false))
+    }
+
     func testRestoreKeepsOnePlacementUntilDeadlineAndCorrectsOnlyMissingOrDisplacedBottom() {
         let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
         let id = request.witnessID
@@ -1569,7 +1598,10 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 // The app measures again after the gate settles. The final row can
                 // first become visible as the deadline move takes effect.
                 guard let gap = restoringPane?.scrollPosition?.bottomGap,
-                      gap > AgentModeChatDetailView.scrollButtonVisibilityThreshold,
+                      restoreLayout.needsSettledRetry(
+                          isNearBottom: gap <= AgentModeChatDetailView.scrollButtonVisibilityThreshold,
+                          revision: revision, alreadyRetried: corrective
+                      ),
                       restoreState.claimSettledBottomRetry(for: key, isStreaming: false) else { return }
                 corrections.append(commandID)
                 scheduleReveal(commandID: commandID, corrective: true)
@@ -1660,9 +1692,9 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 .onChange(of: feed.mount) { _, _ in feed.cancelReveal() }
                 .onPreferenceChange(FramesKey.self) { feed.observedFrames = $0 }
                 .onPreferenceChange(TranscriptBottomRevealFrameKey.self) { frame in
-                    guard let frame, frame.requestID == feed.requestID, frame.isVisible(in: AgentTranscriptBottomRevealTests.viewport) else { return }
+                    guard let frame, frame.requestID == feed.requestID else { return }
                     let complete = { apply(.row(frame, viewport: AgentTranscriptBottomRevealTests.viewport), proxy: proxy) }
-                    if feed.holdWitness {
+                    if feed.holdWitness, frame.isVisible(in: AgentTranscriptBottomRevealTests.viewport) {
                         if feed.heldWitness == nil {
                             feed.firstHeldState = (feed.gate.isInFlight, feed.completed)
                             feed.heldWitness = complete
