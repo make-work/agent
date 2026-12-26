@@ -4099,6 +4099,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
+                    // Activation starts the index refresh used by this fixture’s owner probe.
+                    await vm.test_waitForSessionListCacheRefresh()
                     let rows = await AgentSessionActor.run {
                         session.providerSessionID = "native-context-must-survive-discard"
                         session.pendingHandoff = .init(payload: malformed, createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending)
@@ -4119,6 +4121,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let switched = await vm.applyProviderSwitch(review.id)
                     XCTAssertFalse(switched)
                     vm.cancelProviderSwitchPreview()
+                    let probe = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
+                    let ownsSession = await probe(session)
+                    XCTAssertTrue(ownsSession, "Discard requires the fixture to own the restored chat")
                     let discarded = await vm.discardProviderSwitchHandover(tabID: session.tabID)
                     XCTAssertTrue(discarded)
                     XCTAssertNil(vm.providerSwitchPreview, "Banner Discard must not publish or render a Review")

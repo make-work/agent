@@ -49,6 +49,18 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
         XCTAssertEqual(ports.loadCount, 0)
     }
 
+    func testPreferredRecordsAreRebuiltAfterLocaleChange() {
+        let ports = RegistryPorts()
+        let registry = ports.makeRegistry()
+        let preferred = [remoteModel(id: "first", displayName: "First", isDefault: true)]
+        for language in ["en_US", "en_US", "sv_SE", "sv_SE"] {
+            ports.locale = Locale(identifier: language)
+            _ = registry.resolvedOptions(staticOptions: [], preferredLiveModels: preferred)
+        }
+        XCTAssertEqual(ports.canonicalCount, 2)
+        XCTAssertEqual(ports.mappingCount, 2)
+    }
+
     func testRepeatedReadsResolveOnceUntilAnInputChanges() {
         let ports = RegistryPorts()
         let registry = ports.makeRegistry()
@@ -106,6 +118,7 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
     }
 
     private final class RegistryPorts {
+        var locale = Locale.current
         var stored: [CodexDynamicModelRecord] = []
         var saved: [[CodexAppServerClient.RemoteModel]] = []
         var events: [String] = []
@@ -118,6 +131,7 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
         func makeRegistry() -> AgentCodexModelRegistry {
             AgentCodexModelRegistry(
                 dependencies: .init(
+                    currentLocale: { self.locale },
                     canonicalRecords: {
                         self.canonicalCount += 1
                         return $0.map(modelRecord)
