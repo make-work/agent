@@ -78,6 +78,91 @@ final class AgentSessionDirectoryTests: XCTestCase {
         XCTAssertEqual(directory.revision, 1)
     }
 
+    #if DEBUG
+        func testSingleChatUpdateVisitsOnlyThatChatAndKeepsIndexesAndChangesExact() async throws {
+            typealias Entry = AgentSessionDirectory.Entry
+            let directory = AgentSessionDirectory(drainScheduler: { _ in })
+            let scopes = [UUID(), UUID(), UUID()]
+            let workspaces = [UUID(), UUID()]
+            func entry(_ base: Entry, workspaceID: UUID?, sessionID: UUID?, title: String) -> Entry {
+                Entry(
+                    scopeID: base.scopeID, tabID: base.tabID, sessionID: sessionID, workspaceID: workspaceID,
+                    title: title, lastActivityAt: base.lastActivityAt
+                )
+            }
+            let entries = (0 ..< 300).map { index in
+                Entry(
+                    scopeID: scopes[index % 3], tabID: UUID(), sessionID: UUID(), workspaceID: workspaces[index % 2],
+                    title: "Chat \(index)", lastActivityAt: Date(timeIntervalSince1970: 0)
+                )
+            }
+            directory.enqueueFullSnapshot(entries)
+            XCTAssertTrue(directory.flushPendingBatch())
+            var expected = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+            let before = directory.snapshot
+            var changes = directory.observeChanges().makeAsyncIterator()
+
+            func assertDrain(visits: Int, revision: UInt64, touching touched: [Entry], line: UInt = #line) async throws {
+                directory.test_entriesVisited = 0
+                XCTAssertTrue(directory.flushPendingBatch(), line: line)
+                XCTAssertEqual(directory.test_entriesVisited, visits, line: line)
+                let next = await changes.next()
+                let change = try XCTUnwrap(next, line: line)
+                XCTAssertEqual(change.revision, revision, line: line)
+                XCTAssertEqual(change.changedSessionIDs, Set(touched.compactMap(\.sessionID)), line: line)
+                XCTAssertEqual(change.changedWorkspaceIDs, Set(touched.compactMap(\.workspaceID)), line: line)
+                XCTAssertEqual(change.changedScopeIDs, Set(touched.map(\.scopeID)), line: line)
+
+                let snapshot = directory.snapshot
+                let rebuilt = AgentSessionDirectory.Snapshot(revision: revision, entriesByKey: expected)
+                XCTAssertEqual(snapshot, rebuilt, line: line)
+                func keys(_ entries: [Entry]) -> [String] {
+                    entries.map(\.tabID.uuidString).sorted()
+                }
+                for scopeID in scopes {
+                    XCTAssertEqual(keys(snapshot.entries(inScope: scopeID)), keys(rebuilt.entries(inScope: scopeID)), line: line)
+                }
+                for workspaceID in workspaces {
+                    XCTAssertEqual(
+                        keys(snapshot.entries(inWorkspace: workspaceID)), keys(rebuilt.entries(inWorkspace: workspaceID)), line: line
+                    )
+                }
+                for sessionID in Set((entries + touched).compactMap(\.sessionID)) {
+                    XCTAssertEqual(
+                        keys(snapshot.entries(forSessionID: sessionID)), keys(rebuilt.entries(forSessionID: sessionID)), line: line
+                    )
+                }
+            }
+
+            let renamed = entry(entries[0], workspaceID: entries[0].workspaceID, sessionID: entries[0].sessionID, title: "Renamed")
+            expected[renamed.key] = renamed
+            directory.enqueue(upserts: [renamed])
+            try await assertDrain(visits: 1, revision: 2, touching: [entries[0], renamed])
+
+            // Two chats now claim one session, and the moved chat leaves its old workspace.
+            let moved = entry(entries[1], workspaceID: workspaces[0], sessionID: entries[2].sessionID, title: "Moved")
+            expected[moved.key] = moved
+            directory.enqueue(upserts: [moved])
+            try await assertDrain(visits: 1, revision: 3, touching: [entries[1], moved])
+
+            expected[moved.key] = nil
+            directory.enqueue(removals: [moved.key])
+            try await assertDrain(visits: 1, revision: 4, touching: [moved])
+
+            let removedScope = expected.values.filter { $0.scopeID == scopes[2] }
+            expected = expected.filter { $0.key.scopeID != scopes[2] }
+            directory.enqueueScopeRemoval(scopeID: scopes[2])
+            try await assertDrain(visits: 100, revision: 5, touching: removedScope)
+
+            directory.enqueue(upserts: [renamed], removals: [moved.key])
+            XCTAssertFalse(directory.flushPendingBatch(), "Unchanged and already removed chats publish nothing")
+            XCTAssertEqual(directory.revision, 5)
+            XCTAssertEqual(before, AgentSessionDirectory.Snapshot(
+                revision: 1, entriesByKey: Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+            ), "A snapshot already handed out never changes")
+        }
+    #endif
+
     @AgentSessionActor
     func testRuntimeStorePublishesRowsBadgesTitlesConflictsAndForeignParentToDirectory() async throws {
         var deletionStatus: AgentSessionDeletionStatus = .live
