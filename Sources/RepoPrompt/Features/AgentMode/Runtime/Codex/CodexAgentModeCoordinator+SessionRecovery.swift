@@ -1373,6 +1373,7 @@ extension CodexAgentModeCoordinator {
         recordCodexWatchdogProgress(for: session, at: recoveredAt)
 
         if trigger == .stallWatchdog {
+            let progressBeforeRead = session.codexWatchdogState.progressGeneration
             let recoveredSnapshot: CodexNativeSessionController.ThreadSnapshot
             do {
                 recoveredSnapshot = try await recoveredController.readThreadSnapshot(
@@ -1440,6 +1441,15 @@ extension CodexAgentModeCoordinator {
                 updateCodexStallWatchdogState(for: session)
                 return .recovered
             }
+            // The reconnected event stream can advance the same attempt during the read.
+            guard codexWatchdogAttemptRemainsCurrent(
+                session: session,
+                controller: recoveredController,
+                expectedRunID: runID,
+                expectedRunAttemptID: expectedRunAttemptID,
+                expectedProgressGeneration: progressBeforeRead,
+                checkpoint: "after-reconnect-idle-snapshot"
+            ) else { return .skipped }
             if let reattachReconciliationToken {
                 clearCodexReattachReconciliation(
                     for: session.tabID,
