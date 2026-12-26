@@ -187,7 +187,7 @@ extension AgentRunMCPToolService {
         } else {
             hookGate = nil
         }
-        let updatedAt = object["updated_at"]?.stringValue.flatMap(Self.timestampFormatter.date(from:)) ?? Date()
+        let updatedAt = object["updated_at"]?.stringValue.flatMap(DomainAgentRunSnapshot.parseTimestamp) ?? Date()
         let tabID = (session?["context_id"] ?? session?["tab_id"])?.stringValue.flatMap(UUID.init(uuidString:))
         let parentSessionID = session?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:))
         let failureReason = object["failure_reason"]?.stringValue.flatMap(AgentRunMCPSnapshot.FailureReason.init(rawValue:))
@@ -267,7 +267,7 @@ extension AgentRunMCPToolService {
               let status = AgentRunMCPSnapshot.HookGate.Status(rawValue: statusRaw),
               let approvedHookCount = object["approved_hook_count"]?.intValue,
               let resolvedAtRaw = object["resolved_at"]?.stringValue,
-              let resolvedAt = Self.timestampFormatter.date(from: resolvedAtRaw)
+              let resolvedAt = DomainAgentRunSnapshot.parseTimestamp(resolvedAtRaw)
         else {
             return nil
         }
@@ -307,7 +307,7 @@ extension AgentRunMCPToolService {
                   let targetLabel = object["target_label"]?.stringValue,
                   let targetPath = object["target_path"]?.stringValue,
                   let updatedAtRaw = object["updated_at"]?.stringValue,
-                  let updatedAt = Self.timestampFormatter.date(from: updatedAtRaw)
+                  let updatedAt = DomainAgentRunSnapshot.parseTimestamp(updatedAtRaw)
             else {
                 throw MCPError.internalError("Agent run snapshot active worktree merge was malformed.")
             }
@@ -360,7 +360,7 @@ extension AgentRunMCPToolService {
               let worktreeID = object["worktree_id"]?.stringValue,
               let worktreeRootPath = object["worktree_root_path"]?.stringValue,
               let boundAtRaw = object["bound_at"]?.stringValue,
-              let boundAt = Self.timestampFormatter.date(from: boundAtRaw),
+              let boundAt = DomainAgentRunSnapshot.parseTimestamp(boundAtRaw),
               let source = object["source"]?.stringValue
         else {
             return nil
@@ -1034,10 +1034,6 @@ extension AgentRunMCPToolService {
         default:
             nil
         }
-    }
-
-    nonisolated static var timestampFormatter: ISO8601DateFormatter {
-        AgentMCPToolHelpers.timestampFormatter
     }
 }
 

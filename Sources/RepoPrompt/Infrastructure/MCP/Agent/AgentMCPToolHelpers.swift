@@ -115,13 +115,6 @@ enum AgentMCPToolHelpers {
 
     // MARK: - Timestamps
 
-    /// Reads the timestamps that `timestamp(_:)` writes.
-    static let timestampFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-
     /// Formats a date as an ISO 8601 string.
     static func timestamp(_ date: Date) -> String {
         DomainAgentRunSnapshot.timestamp(date)
