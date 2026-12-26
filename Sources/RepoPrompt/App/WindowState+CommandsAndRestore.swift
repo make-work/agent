@@ -1463,20 +1463,20 @@ extension WindowState {
         if let interruption = commandInterruptionResult() { return .terminal(interruption) }
         guard isCurrent() else { return stale }
         guard applyStoredPromptIfNeeded(command) else { return .terminal(.failed(.payloadApplicationFailed)) }
+        // Finish the tab edits before selection persistence can suspend. A later
+        // tab change cancels the reveal without inviting a retry of completed edits.
+        if let prompt = command.promptText, !prompt.isEmpty {
+            guard isCurrent() else { return stale }
+            promptManager.promptText = prompt
+        }
         if let selection {
             guard isCurrent() else { return stale }
             await workspaceFilesViewModel.applyResolvedFileSelection(selection)
-            if let interruption = commandInterruptionResult() { return .terminal(interruption) }
         }
-        guard isCurrent() else { return stale }
-
-        if let prompt = command.promptText, !prompt.isEmpty {
-            promptManager.promptText = prompt
-        }
-        if command.focus == true || (revealReusedWindow && command.focus == nil) {
+        if isCurrent(), commandInterruptionResult() == nil, command.focus == true || (revealReusedWindow && command.focus == nil) {
             focusWindowIfPossible()
         }
-        return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
+        return .terminal(.completed(workspaceID: workspaceID))
     }
 
     func presentStoredPromptCommandPersistenceFailure() {

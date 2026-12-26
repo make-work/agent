@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptFileSystem
@@ -2498,7 +2499,7 @@ import XCTest
             XCTAssertEqual(receivingWindow.promptManager.promptText, "receiving-before")
         }
 
-        func testSavingOnlyAStoredPromptDoesNotRequireASettledTab() async throws {
+        func testSavingOnlyAStoredPromptDoesNotRequireASettledTab() async {
             let window = await makeWindow()
             window.setAutomaticCommandProcessingForTesting(false)
             window.promptManager.setIsSwitchingComposeTab(true)
@@ -2572,6 +2573,19 @@ import XCTest
                 owner.attachWindow(nil)
             }
             receiver.promptManager.promptText = "untouched"
+            // A transition starting as the selection is published must see the whole
+            // payload and must not turn completed edits into a retryable failure.
+            var draftAtPublication: String?
+            let observation = owner.workspaceFilesViewModel.$selectedFiles
+                .first { $0.contains { $0.fullPath == file.path } }
+                .sink { _ in
+                    draftAtPublication = owner.promptManager.promptText
+                    owner.promptManager.setIsSwitchingComposeTab(true)
+                }
+            defer {
+                observation.cancel()
+                owner.promptManager.setIsSwitchingComposeTab(false)
+            }
             var completions: [AppCommandExecutionResult] = []
             receiver.enqueueCommand(AppCommand(
                 workspaceName: workspace.name, fileList: [file.path], promptText: "forwarded",
@@ -2580,6 +2594,7 @@ import XCTest
             await receiver.processCommands()
             await owner.processCommands()
             XCTAssertEqual(completions, [.completed(workspaceID: workspace.id)])
+            XCTAssertEqual(draftAtPublication, "forwarded")
             XCTAssertEqual(owner.promptManager.promptText, "forwarded")
             XCTAssertFalse(native.isVisible)
             XCTAssertTrue(owner.workspaceFilesViewModel.selectedFiles.contains { $0.fullPath == file.path })
