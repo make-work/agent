@@ -3112,25 +3112,29 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         addTeardownBlock { @MainActor in
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
         }
+        await AgentSessionLinkRuntimeBridge.shared.test_settleProjections() // Also ends the refresh that attach started.
         AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
-        let readsBefore = host.candidateReadCount
-        await MainActor.run {
-            for _ in 0 ..< 100 {
-                XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.label, "Remote creator")
-                XCTAssertEqual(viewModel.agentSidebarLaneCreator(
-                    tabID: tabID,
-                    expectedSessionID: sessionID,
-                    names: viewModel.sidebarCreatorDisplayNames,
-                    archived: true
-                )?.sessionID, creator.sessionID)
+        // A late signal from the new window may add a scan to one round. Row reads that scan add one to every round.
+        var scans = 0
+        for _ in 0 ..< 3 {
+            let readsBefore = host.candidateReadCount
+            await MainActor.run {
+                for _ in 0 ..< 100 {
+                    XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.label, "Remote creator")
+                    XCTAssertEqual(viewModel.agentSidebarLaneCreator(
+                        tabID: tabID,
+                        expectedSessionID: sessionID,
+                        names: viewModel.sidebarCreatorDisplayNames,
+                        archived: true
+                    )?.sessionID, creator.sessionID)
+                }
             }
+            await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
+            scans = host.candidateReadCount - readsBefore
+            if scans == 0 { break }
         }
-        XCTAssertEqual(
-            host.candidateReadCount,
-            readsBefore,
-            "Settled row reads must not enumerate app-wide candidates"
-        )
+        XCTAssertEqual(scans, 0, "Settled row reads must not enumerate app-wide candidates")
     }
 
     func testCreatorNameSourceRenameCloseAndReappearanceArePresentationOnly() async {
