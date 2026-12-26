@@ -346,11 +346,18 @@ import RepoPromptAgentRuntime
             let compactedItems = try sourceItems.map { item in
                 item.kind == .toolResult ? try compacted(item) : item
             }
-            let (payload, revision, secondResultID, secondPayload, secondRevision, itemsBeforeSave) = try await AgentSessionActor.run {
+            await AgentSessionActor.run {
                 session.recordRestorationAuthoritative(.persistedPayloadApplied)
                 session.hasLoadedPersistedState = true
                 session.selectedAgent = .codexExec
                 session.runState = .completed
+            }
+            // The screen refresh for the finished run must happen while the chat is still empty.
+            // Later it would prepare the messages first and leave the save nothing to reconcile.
+            viewModel.test_flushPendingUIRefresh()
+            await AgentSessionActor.run {} // Main starts the refresh, which queues its session work.
+            await AgentSessionActor.run {} // Runs after that queued work.
+            let (payload, revision, secondResultID, secondPayload, secondRevision, itemsBeforeSave) = try await AgentSessionActor.run {
                 session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
                 let payload = try XCTUnwrap(session.ephemeralToolResultPayloadByItemID[completedItem.id])
                 let revision = try XCTUnwrap(session.ephemeralToolResultPayloadRevisionByItemID[completedItem.id])
