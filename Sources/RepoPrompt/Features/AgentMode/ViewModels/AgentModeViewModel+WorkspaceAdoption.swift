@@ -389,13 +389,17 @@ extension AgentModeViewModel {
                 await test_beforeMovingDrafts?()
             #endif
             let movedDrafts = destination !== outgoing ? draftTextsToMove() : nil
-            let adoptedSnapshot = await destination.w25_adoptDestinationHost(
+            guard let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 movedDrafts: movedDrafts,
                 owner: owner,
                 sessionIndexStore: sessionIndexStore,
                 inputs: w25_captureWorkspaceInputs(),
                 callbacks: w25_makeHostPresentationCallbacks(for: destination)
-            )
+            ) else {
+                abandonPreparedDestination()
+                settleRefusedDestination("destination retired before installation")
+                return
+            }
             let typedDrafts = movedDrafts == nil ? [:] : draftTextsToMove()
             workspaceHostBinding.host = destination
             w25_applyBootstrapSnapshot(adoptedSnapshot)
