@@ -616,9 +616,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
-            ui.statusPills.clearTabCaches(for: tabID)
             clearRestorationRecoveryObserver(on: oldSession)
             if sessions[tabID] == nil {
+                ui.statusPills.clearTabCaches(for: tabID)
                 ui.transcript.updateRestorationRecoveryNotice(nil, for: tabID)
             }
         }

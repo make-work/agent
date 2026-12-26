@@ -1402,15 +1402,26 @@ extension AgentModeViewModel {
         return nil
     }
 
+    private func matchesLiveSession(_ snapshot: W25TabSessionSnapshot, _ session: TabSession) -> Bool {
+        guard snapshot.sessionObjectID == ObjectIdentifier(session) else { return false }
+        guard let mirror = session.liveProjectionMirror() else { return snapshot.persistentBinding == nil }
+        return snapshot.persistentBinding == mirror.persistentBinding
+            && snapshot.bindingTransitionGeneration == mirror.bindingTransitionGeneration
+    }
+
     private func clearReplacedTabCaches(_ previous: W25TabSessionSnapshot, next: W25TabSessionSnapshot?) {
         guard previous.sessionObjectID != next?.sessionObjectID || previous.persistentBinding != next?.persistentBinding else { return }
-        ui.statusPills.clearTabCaches(for: previous.tabID)
+        ui.statusPills.clearTabCaches(for: previous.tabID, ownedBy: previous)
         if previous.sessionObjectID != next?.sessionObjectID {
             w25_tabIDBySessionObjectID[previous.sessionObjectID] = nil
         }
     }
 
-    func w25_applyTabSessionSnapshot(_ snapshot: W25TabSessionSnapshot) {
+    func w25_applyTabSessionSnapshot(_ snapshot: W25TabSessionSnapshot, staging: TabSession? = nil) {
+        w25_applySessionSnapshotChange(tabID: snapshot.tabID, returning: snapshot, staging: staging)
+    }
+
+    private func publishTabSessionSnapshot(_ snapshot: W25TabSessionSnapshot) {
         if let previous = w25_tabSessionSnapshotsByTabID[snapshot.tabID] {
             clearReplacedTabCaches(previous, next: snapshot)
         }
@@ -1442,8 +1453,6 @@ extension AgentModeViewModel {
         let snapshot = await host.w25_installSessionSync(session)
         guard runtimeHost === host else { return }
         applyRuntimeSessionMutation(syncAttachments: false) {
-            w25_cachedSessionsByTabID[snapshot.tabID] = session
-            w25_tabIDBySessionObjectID[ObjectIdentifier(session)] = snapshot.tabID
             w25_applyTabSessionSnapshot(snapshot)
         }
         await synchronizeRunPresentationAttachmentsAsync(previous: previous)
@@ -1499,12 +1508,18 @@ extension AgentModeViewModel {
         }
     }
 
-    func w25_applySessionSnapshotChange(tabID: UUID) {
-        let (live, snapshot) = runtimeHost.w25SnapshotCache.withLock { ($0.sessionsByTabID[tabID], $0.tabSnapshots[tabID]) }
+    func w25_applySessionSnapshotChange(tabID: UUID, returning: W25TabSessionSnapshot? = nil, staging: TabSession? = nil) {
+        let (live, cached) = runtimeHost.w25SnapshotCache.withLock { ($0.sessionsByTabID[tabID], $0.tabSnapshots[tabID]) }
         if let live, !runtimeHost.scope.isPendingRemoval(live) {
-            guard let snapshot, snapshot.sessionObjectID == ObjectIdentifier(live) else { return }
-            w25_applyTabSessionSnapshot(snapshot)
+            // A direct result can have newer metadata than the last notification.
+            guard let snapshot = returning ?? cached, matchesLiveSession(snapshot, live) else { return }
+            publishTabSessionSnapshot(snapshot)
             w25_cachedSessionsByTabID[tabID] = live
+        } else if let returning {
+            // Fresh creation prepares the binding before installing the writer.
+            guard let staging, live == nil, sessions[tabID] == nil, !runtimeHost.scope.isPendingRemoval(staging),
+                  matchesLiveSession(returning, staging) else { return }
+            publishTabSessionSnapshot(returning)
         } else {
             ui.statusPills.clearTabCaches(for: tabID)
             let scopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
@@ -1527,9 +1542,14 @@ extension AgentModeViewModel {
     func w25_applyAllTabSessionSnapshots() {
         let host = runtimeHost
         var (liveSessions, snapshots) = host.w25SnapshotCache.withLock { ($0.sessionsByTabID, $0.tabSnapshots) }
-        for (tabID, session) in liveSessions where host.scope.isPendingRemoval(session) {
-            liveSessions[tabID] = nil
-            snapshots[tabID] = nil
+        for (tabID, session) in liveSessions {
+            if host.scope.isPendingRemoval(session) {
+                liveSessions[tabID] = nil
+                snapshots[tabID] = nil
+            } else if let snapshot = snapshots[tabID], !matchesLiveSession(snapshot, session) {
+                // A rebind can reach the presenter ahead of the host's next cache refresh.
+                snapshots[tabID] = w25_tabSessionSnapshotsByTabID[tabID].flatMap { matchesLiveSession($0, session) ? $0 : nil }
+            }
         }
         for (tabID, previous) in w25_tabSessionSnapshotsByTabID {
             clearReplacedTabCaches(previous, next: snapshots[tabID])
