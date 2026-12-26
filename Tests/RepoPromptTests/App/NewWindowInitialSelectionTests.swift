@@ -1778,10 +1778,10 @@ import XCTest
         }
 
         func testStashedRestoreRefusesReplacementWriterAndShowsNotice() async throws {
-            try await checkStashedRestore(.replacement)
+            try await checkStashedRestore(.replacement, .refusedFirst, .restoredFirst)
         }
 
-        private enum StashedRestoreCase { case idle, running, closing, replacement }
+        private enum StashedRestoreCase { case idle, running, closing, replacement, refusedFirst, restoredFirst }
 
         private func checkStashedRestore(_ cases: StashedRestoreCase...) async throws {
             for scenario in cases {
@@ -1840,17 +1840,33 @@ import XCTest
                             let cleanup = TestReleaseFence(name: "resource release after writer retirement")
                             defer { cleanup.release() }
                             let tabID = tab.id, workspaceID = active.id
+                            // The second click finishes while the first is awaiting host cleanup.
+                            let overlappingRestore: @MainActor @Sendable () async -> Void = {
+                                let allowed = await vm.prepareStashedTabForRestore(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
+                                XCTAssertEqual(allowed, scenario == .restoredFirst)
+                                if allowed {
+                                    await window.promptManager.unstashTab(stash.id)
+                                } else {
+                                    XCTAssertEqual(vm.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+                                }
+                            }
                             let replacement = await AgentSessionActor.run { () -> AgentSessionRuntimeStore.Scope? in
                                 if scenario == .closing {
                                     writerHost.test_beforeReleasingResources = { await cleanup.enterAndWait() }
-                                } else if scenario == .replacement {
+                                } else if scenario == .restoredFirst {
+                                    writerHost.test_beforeReleasingResources = { await overlappingRestore() }
+                                } else if scenario == .replacement || scenario == .refusedFirst {
                                     let scope = AgentSessionRuntimeStore.shared.makeScope()
                                     writerHost.test_beforeReleasingResources = {
                                         let successor = scope.makeSession(tabID: tabID)
                                         successor.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
                                         scope.replaceSessions([tabID: successor])
+                                        if scenario == .refusedFirst {
+                                            await overlappingRestore()
+                                            scope.removeAllSessions()
+                                        }
                                     }
-                                    return scope
+                                    return scenario == .replacement ? scope : nil
                                 }
                                 return nil
                             }
@@ -1886,10 +1902,13 @@ import XCTest
                                         XCTAssertNotNil(writer.scope.retainedDrain)
                                     }
                                 }
-                                XCTAssertTrue(canUnstash)
+                                XCTAssertEqual(canUnstash, scenario != .restoredFirst)
                                 let writerCurrent = await AgentSessionActor.run { writer.isCurrent }
                                 XCTAssertFalse(writerCurrent)
-                                await window.promptManager.unstashTab(stash.id)
+                                if canUnstash {
+                                    await window.promptManager.unstashTab(stash.id)
+                                }
+                                XCTAssertNil(vm.ui.sessionSidebar.selectionState.notice)
                                 try await AsyncTestWait.waitUntil("unstashed tab hydrates interactively", timeout: 10) {
                                     await AgentSessionActor.run { vm.test_sessions[tab.id]?.hasLoadedPersistedState == true }
                                 }
