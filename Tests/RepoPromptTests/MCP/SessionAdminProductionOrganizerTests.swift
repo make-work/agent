@@ -1975,11 +1975,15 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 ))
                 try window.promptManager.loadComposeTabsFromWorkspace(fixture.workspace())
                 let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
+                var didEdit = false
                 let result = await organizer.unarchive([restoreID, changedID, timestampOnlyID]) { id in
                     // Authorization runs after resolution. Queue the edit ahead of the main-actor
                     // replacement so this exercises the gap without a timer or a test-only hook.
                     if id == restoreID {
                         DispatchQueue.main.async {
+                            // The post-save authorization check must not replay the pre-restore edit.
+                            guard !didEdit else { return }
+                            didEdit = true
                             XCTAssertEqual(manager.activeWorkspace?.stashedTabs, [restore, changed, timestampOnly])
                             var touched = timestampOnly
                             touched.tab.lastModified = timestampOnly.tab.lastModified.addingTimeInterval(60)
@@ -1993,6 +1997,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     return true
                 }
                 let durable = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+                XCTAssertTrue(didEdit)
                 for after in try [fixture.workspace(), XCTUnwrap(durable)] {
                     XCTAssertEqual(after.composeTabs.map(\.id), [caller.id, opened.id, restore.tab.id, timestampOnly.tab.id])
                     XCTAssertEqual(after.composeTabs.last?.promptText, "Keep this draft")

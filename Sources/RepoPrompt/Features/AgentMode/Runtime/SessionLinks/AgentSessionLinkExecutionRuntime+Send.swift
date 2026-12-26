@@ -1,12 +1,9 @@
 import Foundation
-import OSLog
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
-
-private let deliveryLog = Logger(subsystem: "com.repoprompt.agents", category: "SessionDelivery")
 
 /// The existing attributed-send transaction and provider-switch acceptance, owned by the runtime.
 @AgentSessionActor
@@ -879,7 +876,6 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(confirmed ? failure : .persistenceIndeterminate)
         }
         if case .failure = await flushSaveRequired(writer: writer) {
-            deliveryLog.notice("Start withheld check=initialSave item=\(userItem.id.uuidString, privacy: .private(mask: .hash))")
             // The saver may have returned for the originating payload after this object was rebound.
             // A stale writer may neither acknowledge that write nor compensate against its successor.
             guard writer.isCurrent else {
@@ -944,9 +940,8 @@ extension AgentSessionLinkExecutionRuntime {
         )
         /// A linked row after a pending handover's cutoff blocks the user's next send.
         /// Keep the claim until its removal is durable, even when the caller was cancelled.
-        func withheld(_ check: String, unwrittenAttempt: AgentRunOwnership? = nil) async -> AgentSessionLinkSendTransactionOutcome {
+        func withheld(unwrittenAttempt: AgentRunOwnership? = nil) async -> AgentSessionLinkSendTransactionOutcome {
             defer { releaseComposerSubmitClaim(claim) }
-            deliveryLog.notice("Start withheld check=\(check, privacy: .public) item=\(savedItemID.uuidString, privacy: .private(mask: .hash))")
             guard let preparation = providerSwitchPreparation, let undo else { return .delivered(persistedOnly) }
             let writer = preparation.command.writer
             let handoff = liveSession.pendingHandoff
@@ -983,9 +978,13 @@ extension AgentSessionLinkExecutionRuntime {
         }
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring,
               owner.sessions[tabID] === liveSession, commands.isAvailable()
-        else { return await withheld("owner") }
+        else {
+            return await withheld()
+        }
         defer { withExtendedLifetime(owner) {} }
-        if Task.isCancelled { return await withheld("cancelled") }
+        if Task.isCancelled {
+            return await withheld()
+        }
 
         // A canonical external session start must re-read its originating carrier after the
         // write, even if it still has its live writer.
@@ -993,7 +992,7 @@ extension AgentSessionLinkExecutionRuntime {
             try await revalidateBeforeDispatch?()
             try Task.checkCancellation()
         } catch {
-            return await withheld(Task.isCancelled ? "cancelled" : "revalidation")
+            return await withheld()
         }
 
         // The flush awaited, so every admission fact must be re-proven before a provider is started.
@@ -1008,14 +1007,13 @@ extension AgentSessionLinkExecutionRuntime {
         // For ordinary turns drift retains the durable delivery and withholds only the start. The row is
         // already the target's, so rolling it back here would contradict the linearization point and
         // make the same key deliverable twice.
-        guard let command = claim.command, command.writer.session === liveSession, command.isCurrent else { return await withheld("command") }
-        guard admitsWorkflow(workflow, for: liveSession) else { return await withheld("workflow") }
-        guard composerSubmitClaimIsCurrent(claim) else { return await withheld("claim") }
-        guard liveSession.permitsBoundOperationAndSave else { return await withheld("restoration") }
-        guard providerSwitchPreparation.map({ providerSwitchPreparationIsCurrent($0, session: liveSession) })
-            ?? (liveSession.pendingHandoff.providerSwitchDelivery == nil) else { return await withheld("handover") }
-        guard managedStart?.isRevoked != true else { return await withheld("revoked") }
-        guard dispatchIsCurrent() else { return await withheld("dispatchIsCurrent") }
+        guard let command = claim.command, command.writer.session === liveSession, command.isCurrent,
+              admitsWorkflow(workflow, for: liveSession), composerSubmitClaimIsCurrent(claim),
+              liveSession.permitsBoundOperationAndSave,
+              providerSwitchPreparation.map({ providerSwitchPreparationIsCurrent($0, session: liveSession) })
+              ?? (liveSession.pendingHandoff.providerSwitchDelivery == nil),
+              managedStart?.isRevoked != true, dispatchIsCurrent()
+        else { return await withheld() }
 
         // 8. Provider dispatch. `startAgentRun` is used directly rather than `submitUserTurn` so the
         //    target's *own* Workflow, Interview, and native/skill slash-command handling are neither
@@ -1073,15 +1071,12 @@ extension AgentSessionLinkExecutionRuntime {
         if !startRecorder.outcome.didStart, providerSwitchPreparation != nil {
             if let startedAttempt {
                 if dispatchObservation?.confirmedNotAttempted == true {
-                    return await withheld("beforeWrite", unwrittenAttempt: startedAttempt)
+                    return await withheld(unwrittenAttempt: startedAttempt)
                 }
-                deliveryLog.notice("Start withheld check=attemptUnconfirmed item=\(savedItemID.uuidString, privacy: .private(mask: .hash))")
                 releaseComposerSubmitClaim(claim)
                 return .blocked(.persistenceIndeterminate)
             }
-            if Task.isCancelled { return await withheld("startupCancelled") }
-            if !stopFence.permitsStart(of: liveSession) { return await withheld("startupStopFence") }
-            return await withheld(startRecorder.hasRecordedOutcome ? "startupRefused" : "startupReturnedWithoutOutcome")
+            return await withheld()
         }
         let attemptTask = liveSession.agentTask
         releaseComposerSubmitClaim(claim)
@@ -1093,7 +1088,7 @@ extension AgentSessionLinkExecutionRuntime {
             await owner.execution?.terminalCommitBarrier.awaitTerminalPublication(
                 for: startedAttempt, lifecycle: liveSession.runLifecycle
             )
-            return await withheld("startedWithoutWrite", unwrittenAttempt: startedAttempt)
+            return await withheld(unwrittenAttempt: startedAttempt)
         }
         if startRecorder.outcome.didStart {
             agentSessionLinkClearWaitingOnAfterAcceptedTurn(liveSession)
