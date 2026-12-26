@@ -349,6 +349,10 @@ extension ACPAgentSessionController {
                     invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: sessionID, snapshotOptions: snapshotOptions)
                     throw error
                 }
+                #if DEBUG
+                    await debugSuspendConfigurationMutationPostcheckIfNeeded()
+                #endif
+                guard hasLiveProviderSession, self.sessionID == sessionID else { throw ControllerError.transportClosed }
                 let confirmedEffort: String?
                 switch selectionRequest.grokReply(selectionResponse.result) {
                 case let .confirmed(effort):
@@ -356,13 +360,11 @@ extension ACPAgentSessionController {
                 case let .refused(reason):
                     throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(reason)")
                 case .ambiguous:
-                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: sessionID, snapshotOptions: snapshotOptions)
+                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(
+                        sessionID: sessionID, snapshotOptions: snapshotOptions, replySequence: selectionResponse.inboundSequence
+                    )
                     throw ControllerError.protocolViolation("Grok Build did not confirm model '\(canonicalModel)': unexpected session/set_model acknowledgement")
                 }
-                #if DEBUG
-                    await debugSuspendConfigurationMutationPostcheckIfNeeded()
-                #endif
-                guard hasLiveProviderSession, self.sessionID == sessionID else { throw ControllerError.transportClosed }
                 // A newer conflicting report remains authoritative and blocks the prompt.
                 if let reported = discoveredSessionModels,
                    let reportSequence = reported.currentModelInboundSequence,
@@ -454,14 +456,21 @@ extension ACPAgentSessionController {
         return trimmed.lowercased()
     }
 
-    /// Clears current model/effort authority after an ambiguous `session/set_model` outcome
-    /// (post-dispatch throw, or a missing/malformed/mixed/mismatched acknowledgement). The
-    /// advertised options stay — they came from the live session or warmed registry and are
-    /// still the valid advertisement — but nothing about the session's current model or
-    /// effort is confirmed anymore. Works for warmed-only sessions too (discoveredSessionModels
-    /// may be nil there), and never promotes warmed data to live authority.
-    func invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: String, snapshotOptions: [AgentModelOption]) {
+    /// Keep the catalog and any fields independently confirmed after the ambiguous reply.
+    func invalidateDirectModelAuthorityAfterAmbiguousOutcome(
+        sessionID: String, snapshotOptions: [AgentModelOption], replySequence: UInt64? = nil
+    ) {
         guard self.sessionID == sessionID, state != .closing, state != .closed else { return }
+        if let replySequence, var report = discoveredSessionModels,
+           let modelSequence = report.currentModelInboundSequence, modelSequence > replySequence
+        {
+            if let effortSequence = report.currentEffortInboundSequence, effortSequence > replySequence { return }
+            report.currentEffortRaw = nil
+            report.currentEffortInboundSequence = nil
+            discoveredSessionModels = report
+            publishDiscoveredSessionModelsIfGloballyAuthoritative(report)
+            return
+        }
         let options = discoveredSessionModels?.options ?? snapshotOptions
         guard !options.isEmpty else { return }
         let cleared = ACPDiscoveredSessionModels(

@@ -155,7 +155,15 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.6", reportedEffort: "high")
     }
 
-    private func checkNewerReport(requested: String, reportedBase: String, reportedEffort: String?) async throws {
+    func testAmbiguousReplyFailsButKeepsOnlyFieldsReportedAfterIt() async throws {
+        for effort in ["high", nil] {
+            try await checkNewerReport(requested: "grok-4.6-max", reportedBase: "grok-4.6", reportedEffort: effort, ambiguous: true)
+        }
+    }
+
+    private func checkNewerReport(
+        requested: String, reportedBase: String, reportedEffort: String?, ambiguous: Bool = false
+    ) async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
             config: GrokBuildAgentConfig(
@@ -165,6 +173,7 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
             ),
             extraEnvironment: [
                 "ACP_RECORD_PATH": harness.recordURL.path,
+                "ACP_AMBIGUOUS_ACK": ambiguous ? "1" : "0",
                 "ACP_POST_ACK_MODEL": reportedBase,
                 "ACP_POST_ACK_EFFORT": reportedEffort.map { "eff-\($0)" } ?? ""
             ]
@@ -219,7 +228,8 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         let reported = await controller.currentDiscoveredSessionModels()
         let requestedBase = requested == "grok-4.6-max" ? "grok-4.6" : requested
         let conflict = reportedBase == requestedBase ? "effort 'max'" : "model '\(requestedBase)'"
-        XCTAssertTrue(failure?.contains("no longer confirms requested \(conflict)") == true, "unexpected failure: \(failure ?? "none")")
+        let expected = ambiguous ? "unexpected session/set_model acknowledgement" : "no longer confirms requested \(conflict)"
+        XCTAssertTrue(failure?.contains(expected) == true, "unexpected failure: \(failure ?? "none")")
         XCTAssertEqual(reported?.currentModelRaw, reportedBase)
         XCTAssertEqual(reported?.currentEffortRaw, reportedEffort)
         XCTAssertEqual(reported?.options, initial.options)
@@ -688,13 +698,13 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         def respond(request_id, result=None):
             print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result or {}}), flush=True)
 
-        def config_update(effort_id=None, model=None):
+        def config_update(effort_id=None, model=None, prefix=""):
             options = [{"id": "model", "category": "model", "type": "select", "currentValue": model or selected_model,
                         "options": [{"value": "grok-4.6", "name": "Grok 4.6"}, {"value": "grok-4.5", "name": "Grok 4.5"}]}]
             if effort_id is not None:
                 options.append({"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": effort_id,
                                 "options": [{"value": "eff-" + e} for e in ["xhigh", "high", "medium", "low", "maximum"]]})
-            print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+            print(prefix + json.dumps({"jsonrpc": "2.0", "method": "session/update",
                               "params": {"sessionId": session_id, "update": {
                                   "sessionUpdate": "config_option_update", "configOptions": options}}}), flush=True)
 
@@ -767,14 +777,19 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                 if effort_report_order == "before":
                     config_update(reported_effort_id)
                 late_effort_report_pending = effort_report_order == "after" or post_selection_effort_id is not None
-                if post_ack_model and params.get("_meta"):
-                    entry = {"modelId": selected_model, "_meta": params["_meta"]}
-                    respond(request_id, {"_meta": {"modelState": {"currentModelId": selected_model, "availableModels": [entry]}}})
-                else:
-                    respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
+                result = {"_meta": {"model": {"Ok": selected_model}}}
                 if post_ack_model:
-                    config_update(os.environ.get("ACP_POST_ACK_EFFORT") or None, model=post_ack_model)
+                    if os.environ.get("ACP_AMBIGUOUS_ACK") == "1":
+                        result = {}
+                    elif params.get("_meta"):
+                        entry = {"modelId": selected_model, "_meta": params["_meta"]}
+                        result = {"_meta": {"modelState": {"currentModelId": selected_model, "availableModels": [entry]}}}
+                    # Deliver the reply and the newer notification in one write.
+                    reply = json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result})
+                    config_update(os.environ.get("ACP_POST_ACK_EFFORT") or None, model=post_ack_model, prefix=reply + "\n")
                     post_ack_model = None
+                else:
+                    respond(request_id, result)
             elif method == "session/prompt":
                 if ADVERTISE_CONFIG_OPTIONS:
                     # A subsequent request fences the late report behind selection completion.
