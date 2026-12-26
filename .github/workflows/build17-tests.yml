@@ -1,0 +1,112 @@
+name: Build 17 tests
+
+on:
+  push:
+    branches: ['ci/build17-*']
+
+concurrency:
+  group: build17-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  repeat:
+    name: Pause ${{ matrix.what }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: sampled-1, sampled: '1'}
+          - {what: sampled-2, sampled: '1'}
+          # Taking samples loads the same symbols, so one machine measures without it.
+          - {what: plain, sampled: ''}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-minibrain
+          # Round 13, which built the same sources.
+          run-id: 51964439774
+          github-token: ${{ github.token }}
+      - name: Run the failing test twice
+        env:
+          SAMPLED: ${{ matrix.sampled }}
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import ROOT, product_directory
+          suite = 'RepoPromptTests.AgentSessionLinkExecutionRuntimeTests'
+          wanted = suite + '/testUnsentTextSurvivesSwitchingTheWorkspaceAwayAndBack'
+          out = Path('pause')
+          out.mkdir()
+          bundles = runner.resolve_bundle_selection(
+              swift_binary='swift', cwd=None, suites=[suite], prebuilt_bin_path=product_directory(ROOT))
+          command = [wanted if part == suite else part for part in
+                     runner.command_for_suite(suite, swift_binary='swift', bundle_selection=bundles)]
+          assert wanted in command, command
+          dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
+          for number in (1, 2):
+              environment = runner.isolated_suite_environment(
+                  Path(tempfile.mkdtemp(prefix='rpce-tests-')), suite, userdefaults_dylib=dylib,
+                  userdefaults_suite=f'com.repoprompt.ce.test-sandbox.pause.{number}')
+              environment['SWIFT_TESTING_ENABLED'] = '0'
+              log = out / f'run-{number}.log'
+              samplers, lines, began, next_sample = [], [], None, None
+              launched = time.monotonic()
+              with log.open('wb') as output:
+                  process = subprocess.Popen(command, env=environment, stdout=output, stderr=subprocess.STDOUT)
+              while True:
+                  code = process.poll()
+                  now = time.monotonic()
+                  text = log.read_text(errors='replace').splitlines()
+                  for line in text[len(lines):]:
+                      lines.append((round(now - (began or now), 3), line[:300]))
+                      if began is None and "]' started" in line:
+                          began, next_sample = now, now + 3
+                  ended = any(re.search(r"\]' (passed|failed) \(", line) for _, line in lines)
+                  if code is not None or now - launched > 240:
+                      break
+                  if os.environ['SAMPLED'] and next_sample and now >= next_sample and not ended:
+                      name = f'run-{number}-at-{now - began:04.1f}s'
+                      samplers.append(subprocess.Popen(
+                          ['sudo', '-n', 'sample', str(process.pid), '2', '-mayDie', '-file', str(out / (name + '.txt'))],
+                          stdout=subprocess.DEVNULL, stderr=(out / (name + '.err')).open('wb')))
+                      next_sample = now + 2.05
+                  time.sleep(0.02)
+              process.kill()
+              for sampler in samplers:
+                  try:
+                      sampler.wait(120)
+                  except subprocess.TimeoutExpired:
+                      pass
+              (out / f'run-{number}.json').write_text(json.dumps(lines))
+              print(f'run {number}: exit {code}, {len(samplers)} samples')
+              for at, line in lines:
+                  if 'Test Case' in line or 'error:' in line:
+                      print(f'  {at:7.3f} s  {line[:220]}', flush=True)
+          subprocess.run(['sudo', '-n', 'chmod', '-R', 'a+rX', str(out)])
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: pause-${{ matrix.what }}
+          path: pause
+          retention-days: 7
