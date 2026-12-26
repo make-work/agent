@@ -335,9 +335,7 @@ extension AgentModeViewModel {
         if sessions[tabID] == nil {
             removePendingUIRefresh(for: tabID)
             tabDraftText.removeValue(forKey: tabID)
-            if !target.archiving {
-                [tabID, target.origin.writer.sessionID].forEach { AgentUnsentTextStore.shared.discard($0, in: workspaceID) }
-            }
+            if !target.archiving { AgentUnsentTextStore.shared.discard(tabID, in: workspaceID) }
         }
         let host = runtimeHost
         let expectedRestoration = target.origin.writer.restoration

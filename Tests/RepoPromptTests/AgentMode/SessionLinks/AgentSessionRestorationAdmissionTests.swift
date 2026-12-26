@@ -1150,9 +1150,12 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         _ = await intentStore.insert(pair)
         let intentBefore = await intentStore.token(for: pair)
         let token = try XCTUnwrap(intentBefore)
+        // What a closing second window does with its field. The chat isn't deleted, only this tab goes.
+        AgentUnsentTextStore.shared.keep("Typed elsewhere", ofChat: sessionID, in: workspace.id)
 
         let result = await fixture.vm.removeUnavailableTab(target)
         XCTAssertEqual(result, .removed)
+        XCTAssertEqual(AgentUnsentTextStore.shared.takeKept(ofChat: sessionID, in: workspace.id), ["Typed elsewhere"])
         XCTAssertNil(fixture.vm.sessions[tabID])
         XCTAssertEqual(fixture.prompt.activeComposeTabID, next.id)
         XCTAssertEqual(try Data(contentsOf: siblingFile), siblingBytes)
