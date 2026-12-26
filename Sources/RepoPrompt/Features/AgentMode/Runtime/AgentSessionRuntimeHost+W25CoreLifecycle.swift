@@ -169,10 +169,6 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_setPendingTabDrafts(_ drafts: [UUID: AgentQueuedDraft]) async {
-        scope.drafts.pendingTabDrafts = drafts
-    }
-
     func w25_setDraftRestorationLedger(_ ledger: AgentComposerDraftRestorationLedger) async {
         scope.drafts.ledger = ledger
     }
@@ -542,7 +538,7 @@ extension AgentSessionRuntimeHost {
             scopeID: scope.id,
             routeID: routeID,
             skillCatalog: w25_resolvedSkillCatalog(),
-            hasWorkspaceActivation: workspaceActivation != nil,
+            workspaceActivation: workspaceActivation,
             isRetiring: scope.isRetiring,
             isPreservable: isPreservable,
             providerSwitchMutation: scope.handoff.providerSwitchMutation,

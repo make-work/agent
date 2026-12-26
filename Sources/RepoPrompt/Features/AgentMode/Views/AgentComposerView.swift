@@ -91,7 +91,9 @@ struct AgentComposerView: View, Equatable {
         }
         let store = viewModel.ui.runInteraction
         store.clearPendingCardFocus()
-        guard viewModel.hasPendingQuestionForFocus(tabID: tabID) else {
+        // First show can precede the normal interaction callback. Focus the card we publish.
+        viewModel.syncRunInteractionUIState()
+        guard store.snapshot.currentTabID == tabID, store.snapshot.pendingQuestionFocusKey != nil else {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }

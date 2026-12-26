@@ -980,9 +980,11 @@ final class MCPTabClientHostToolTests: XCTestCase {
             let id = UUID()
             try await saveChat(id, in: fixture, tabID: fixture.otherTabID, name: "User", message: "Keep this")
             fixture.oracle.settings.isClaudeCodeConnected = true
+            let routed = XCTestExpectation(description: "The detached run installed its route")
             fixture.oracle.claude = { _, tabID, _, _ in
                 MonitorFakeNativeController { receipt in
                     _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tabID)
+                    routed.fulfill()
                 }
             }
             let model = try XCTUnwrap(AgentModelCatalog.options(for: .claudeCode).first)
@@ -1007,6 +1009,9 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
                 }
                 XCTAssertFalse(isMCPOriginated)
+                // The detached start returns before the fake transport acquires its policy.
+                let installation = await XCTWaiter.fulfillment(of: [routed], timeout: 3)
+                XCTAssertEqual(installation, .completed)
                 let result = try await fixture.delete([id], as: fixture.client())
                 XCTAssertEqual(result.kept, [id: "not_mcp_originated"])
             }
@@ -2113,7 +2118,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                             vm.addPendingTaggedFile(tabID: tabID, relativePath: "Tagged.swift")
                             try? await AsyncTestWait.waitUntil("tagged file stored before commit") {
                                 await AgentSessionActor.run {
-                                    old.pendingTaggedFileAttachments.contains { $0.relativePath == "Tagged.swift" }
+                                    vm.test_drafts.pendingTabDrafts[tabID]?.tags.contains { $0.relativePath == "Tagged.swift" } == true
                                 }
                             }
                             await started.value
