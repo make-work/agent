@@ -2241,7 +2241,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         var workspaces: [WorkspaceModel] = []
-        for name in ["First", "Second", "Third"] {
+        for name in ["First", "Second", "Third", "Fourth"] {
             let tab = ComposeTabState(activeAgentSessionID: UUID())
             var workspace = WorkspaceModel(name: name, repoPaths: [], customStoragePath: directory.appendingPathComponent(name))
             workspace.composeTabs = [tab]
@@ -2252,7 +2252,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ), for: workspace)
             workspaces.append(workspace)
         }
-        let first = workspaces[0], second = workspaces[1], third = workspaces[2]
+        let first = workspaces[0], second = workspaces[1], third = workspaces[2], fourth = workspaces[3]
         let tabID = try XCTUnwrap(first.activeComposeTabID)
         let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
         let agent = window.agentModeViewModel
@@ -2393,6 +2393,25 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertFalse(
                 returned.w25CurrentUnsentTextStore.hasRecordedInput(for: movedTabID, in: second.id), "The text must not be saved twice"
             )
+        }
+
+        // Text for a workspace that can't start is saved there, and returns after a third one was open.
+        let fourthTabID = try XCTUnwrap(fourth.activeComposeTabID)
+        let prepareHost = agent.canonicalWorkspaceHostPreparation
+        agent.canonicalWorkspaceHostPreparation = { _, _, _ in throw CancellationError() }
+        try await activateVisibleLifetimeWorkspace(fourth, in: window, expectsHost: false)
+        agent.canonicalWorkspaceHostPreparation = prepareHost
+        editor().storeDraft(fourthTabID, "waiting", editor().loadDraft(fourthTabID).restorationSequence)
+        try await activateVisibleLifetimeWorkspace(first, in: window)
+        let unsentText = agent.runtimeHost.w25CurrentUnsentTextStore
+        XCTAssertFalse(unsentText.hasRecordedInput(for: fourthTabID, in: third.id), "The window was in the third workspace before")
+        XCTAssertTrue(unsentText.hasRecordedInput(for: fourthTabID, in: fourth.id))
+        try await activateVisibleLifetimeWorkspace(fourth, in: window)
+        let fourthHost = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(fourthHost)
+        _ = await agent.ensureSessionReady(tabID: fourthTabID, expectedWorkspaceID: fourth.id)
+        try await AsyncTestWait.waitUntil("show the text typed before the workspace could start", timeout: 10) {
+            await AgentSessionActor.run { fourthHost.scope.drafts.text(for: fourthTabID) } == "waiting"
         }
     }
 

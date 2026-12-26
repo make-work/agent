@@ -156,6 +156,15 @@ extension AgentModeViewModel {
             guard sessionIndexStore.isOwnerCurrent(owner) else { return }
         }
         let outgoing = runtimeHost
+        // The old host keeps the composer's text until the new one is there, or for good if this adoption gives up.
+        let newTabIDs = Set(workspace?.composeTabs.map(\.id) ?? [])
+        let newLocation = workspace.flatMap {
+            $0.isEphemeral || suppressesAgentSessionPersistence
+                ? nil : WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        }
+        outgoing.w25EnqueueDraftOp { host in
+            host.scope.drafts.expect(tabIDs: newTabIDs, of: owner.workspaceID, locate: { newLocation })
+        }
         let presenterWindowID = windowID
         let activityCoordinator = workspaceManager?.workspaceActivityCoordinator ?? WindowStatesManager.shared.workspaceActivityCoordinator
         let activationLease: WorkspaceActivityCoordinator.ActivationLease?

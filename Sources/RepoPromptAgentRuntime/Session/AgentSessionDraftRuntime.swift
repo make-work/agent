@@ -261,6 +261,8 @@ package final class AgentSessionDraftRuntime {
     }
 
     private var workspaceID: UUID?
+    /// The workspace being opened. Its tabs are typed into here until its own host is there.
+    private var incoming: (workspaceID: UUID, tabIDs: Set<UUID>)?
     private var isReturning = false
     private var workflow: @Sendable (String) -> AgentWorkflowDefinition? = { _ in nil }
     private var composerTextVersions: [UUID: UInt64] = [:]
@@ -316,6 +318,26 @@ package final class AgentSessionDraftRuntime {
                     takeUnsentText(for: session)
                 }
             }
+        }
+    }
+
+    /// Saves what is typed into these tabs under their own workspace, also if it can't be opened.
+    /// Text for the workspace that was being opened before stays saved there, for its next host.
+    package func expect(tabIDs: Set<UUID>, of workspaceID: UUID?, locate: @escaping AgentUnsentTextStore.Locate) {
+        if let incoming, incoming.workspaceID != workspaceID {
+            for tabID in incoming.tabIDs where pendingTabDrafts.removeValue(forKey: tabID) != nil {
+                releaseUnsentText(tabID, in: incoming.workspaceID)
+                refreshCachedDraft(tabID)
+            }
+        }
+        incoming = nil
+        guard let workspaceID, workspaceID != self.workspaceID else { return }
+        unsentTextStore.openIfNeeded(workspaceID, locate: locate)
+        incoming = (workspaceID, tabIDs)
+        // The composer shows the new tabs a moment before this.
+        for (tabID, draft) in pendingTabDrafts where tabIDs.contains(tabID) {
+            if let previous = self.workspaceID { unsentTextStore.record(nil, for: tabID, in: previous, by: self) }
+            unsentTextStore.record(draft, for: tabID, in: workspaceID, by: self)
         }
     }
 
@@ -499,7 +521,8 @@ package final class AgentSessionDraftRuntime {
         let previous = pendingTabDrafts[tabID]
         let draft = draft.isEmpty ? nil : draft
         pendingTabDrafts[tabID] = draft
-        guard let workspaceID else { return }
+        let isIncoming = incoming?.tabIDs.contains(tabID) == true
+        guard let workspaceID = isIncoming ? incoming?.workspaceID : self.workspaceID else { return }
         if previous == nil { releaseUnsentText(tabID, in: workspaceID) }
         unsentTextStore.record(draft, for: tabID, in: workspaceID, by: self)
     }
