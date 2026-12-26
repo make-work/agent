@@ -1394,44 +1394,31 @@ extension AgentSessionRuntimeStore {
         }
     }
 
-    struct W25RemoteIdlePollRun: Equatable, Sendable {
-        let owner: ObjectIdentifier
-        let sessionID: UUID?
-        let state: AgentSessionRunState
-        let startedAt: Date?
-    }
-
-    func w25RemoteIdlePollRuns(
-        for scopes: [AgentSessionRuntimeStore.Scope]
-    ) async -> [UUID: [UUID: W25RemoteIdlePollRun]] {
-        var result: [UUID: [UUID: W25RemoteIdlePollRun]] = [:]
-        for scope in scopes {
-            result[scope.id] = scope.sessions.mapValues { session in
-                W25RemoteIdlePollRun(
-                    owner: ObjectIdentifier(session),
-                    sessionID: session.activeAgentSessionID,
-                    state: session.runState,
-                    startedAt: session.activeAgentRunStartedAt
-                )
+    /// Whether a phone would list an active run. Selects each chat's owner as `remoteSessions` does:
+    /// a detached chat first, then the window entry updated last.
+    func w25RemoteHasActiveRun(
+        windows: [(scope: Scope, index: [UUID: AgentSessionIndexEntry])],
+        detached: [RemoteDetachedCanonicalHostResolver.ResolvedWriter]
+    ) async -> Bool {
+        var detachedIDs: Set<UUID> = []
+        for writer in detached {
+            if RemoteAvailabilityController.requiresSleepAssertion(
+                AgentModeRemoteSessionQueryService.mapRunState(writer.session.runState)
+            ) { return true }
+            detachedIDs.insert(writer.sessionID)
+        }
+        var latest: [UUID: (updatedAt: Date, isActive: Bool)] = [:]
+        for (scope, index) in windows {
+            for entry in index.values where !detachedIDs.contains(entry.id) {
+                let session = scope.sessions[entry.tabID].flatMap { $0.activeAgentSessionID == entry.id ? $0 : nil }
+                let updatedAt = max(entry.savedAt, session?.activeAgentRunStartedAt ?? .distantPast)
+                if let existing = latest[entry.id], existing.updatedAt >= updatedAt { continue }
+                let state = session.map { AgentModeRemoteSessionQueryService.mapRunState($0.runState) }
+                    ?? AgentModeRemoteSessionQueryService.mapPersistedRunState(entry.lastRunStateRaw)
+                latest[entry.id] = (updatedAt, RemoteAvailabilityController.requiresSleepAssertion(state))
             }
         }
-        return result
-    }
-
-    func w25RemoteIdlePollRuns(
-        forDetached writers: [RemoteDetachedCanonicalHostResolver.ResolvedWriter]
-    ) async -> [UUID: W25RemoteIdlePollRun] {
-        var result: [UUID: W25RemoteIdlePollRun] = [:]
-        for resolved in writers {
-            let session = resolved.session
-            result[resolved.sessionID] = W25RemoteIdlePollRun(
-                owner: resolved.ownerIdentity,
-                sessionID: session.activeAgentSessionID,
-                state: session.runState,
-                startedAt: session.activeAgentRunStartedAt
-            )
-        }
-        return result
+        return latest.values.contains { $0.isActive }
     }
 
     func w25ObserveDetachedSessionChanges(session: AgentTabSession) async -> AsyncStream<Void> {

@@ -1154,11 +1154,161 @@ final class RemoteIrohSecurityTests: XCTestCase {
         await gateway.test_refreshBeforeRemoteRead()
         XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
 
+        // With no phone connected, a change also waits for the next read.
         gateway.defaultAuthority = .danger
         await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+        await gateway.test_refreshBeforeRemoteRead()
         XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
         let events = await gateway.test_replayEvents(after: 0)
         XCTAssertTrue(events.contains { $0.type == .authorizationChanged })
+    }
+
+    func testActiveRunWithoutPhoneRebuildsNoChats() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 35, chatCount: 300)
+        let gateway = fixture.gateway
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        // Every build lists all the chats, so counting builds counts rebuilt entries.
+        let baseline = await gateway.test_snapshot()
+        XCTAssertEqual(baseline.sessions.count, 300)
+        let builds = gateway.test_snapshotBuildCount
+
+        for _ in 0 ..< 5 {
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+        }
+        XCTAssertEqual(gateway.test_snapshotBuildCount, builds)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        // Saves during a run update the index.
+        fixture.updateRunningEntry(in: 0) { $0.savedAt = Date() }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, builds)
+
+        // The run ends, while a second window still holds an older saved copy of the running chat.
+        fixture.updateRunningEntry(in: 1) {
+            $0.savedAt = .distantPast
+            $0.lastRunStateRaw = AgentSessionRunState.running.rawValue
+        }
+        await AgentSessionActor.run { fixture.session.runState = .completed }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, builds)
+        let ended = await gateway.test_snapshot()
+        XCTAssertEqual(ended.sessions.first { $0.sessionID == fixture.entry.id }?.runState, .completed)
+    }
+
+    func testChangeDuringActiveRunIsPublished() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 4)
+        let gateway = fixture.gateway
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+
+        // Deferred while no phone is connected, then published before the phone reads.
+        fixture.updateRunningEntry(in: 0) { $0.name = "Renamed offline" }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        let deferred = await gateway.test_replayEvents(after: 0)
+        XCTAssertTrue(deferred.isEmpty)
+        let ready = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(ready)
+        let read = await gateway.test_replayEvents(after: 0)
+        XCTAssertTrue(sessionNames(in: read).contains("Renamed offline"))
+
+        // The pass a connected phone gets publishes at once.
+        fixture.updateRunningEntry(in: 0) { $0.name = "Renamed online" }
+        await gateway.test_publishLiveStateChanges()
+        let live = await gateway.test_replayEvents(after: read.last?.sequence ?? 0)
+        XCTAssertTrue(sessionNames(in: live).contains("Renamed online"))
+    }
+
+    private func sessionNames(in events: [RemoteEvent]) -> [String] {
+        events.compactMap { event in
+            guard case let .session(summary) = event.payload else { return nil }
+            return summary.sessionName
+        }
+    }
+
+    @MainActor
+    private struct ActiveRunFixture {
+        let gateway: RemoteGatewayController
+        let windows: [WindowState]
+        let session: AgentTabSession
+        let entry: AgentSessionIndexEntry
+
+        func updateRunningEntry(in window: Int, _ update: (inout AgentSessionIndexEntry) -> Void) {
+            let agent = windows[window].agentModeViewModel
+            var index = agent.sessionIndex
+            var changed = index[entry.id] ?? entry
+            update(&changed)
+            index[entry.id] = changed
+            install(index, in: windows[window])
+        }
+
+        func install(_ index: [UUID: AgentSessionIndexEntry], in window: WindowState) {
+            guard let workspace = window.workspaceManager.activeWorkspace else {
+                return XCTFail("Expected an active workspace")
+            }
+            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+            window.agentModeViewModel.test_installSessionIndexSnapshot(
+                index, owner: owner, latestOwner: owner, activeWorkspace: workspace
+            )
+        }
+    }
+
+    /// Spreads the saved chats over the windows. The first chat runs live in the first window.
+    private func makeActiveRunFixture(windowCount: Int, chatCount: Int) async throws -> ActiveRunFixture {
+        let entries = (0 ..< chatCount).map { chat in
+            AgentSessionIndexEntry(
+                id: UUID(), tabID: UUID(), name: "Chat \(chat)", savedAt: Date(timeIntervalSince1970: 1000), itemCount: 1,
+                autoEditEnabled: false, hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+        }
+        let running = try XCTUnwrap(entries.first)
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("remote-active-run-\(UUID().uuidString).json")
+        )
+        let windows = (0 ..< windowCount).map { index in
+            let window = WindowState(windowStatesManager: manager)
+            var workspace = WorkspaceModel(name: "Remote \(index)", repoPaths: [])
+            if index == 0 {
+                workspace.composeTabs = [ComposeTabState(id: running.tabID, name: running.name, activeAgentSessionID: running.id)]
+            }
+            window.workspaceManager.workspaces = [workspace]
+            window.workspaceManager.setActiveWorkspaceID(workspace.id)
+            window.workspaceManager.completeInitialization()
+            manager.registerWindowState(window)
+            return window
+        }
+
+        let agent = windows[0].agentModeViewModel
+        await agent.test_ensureRuntimeBootstrapped()
+        let session = await AgentSessionActor.run { AgentTabSession(tabID: running.tabID) }
+        await agent.test_installLiveSession(session)
+        _ = await agent.test_installPersistentSessionBinding(sessionID: running.id, on: session)
+        await AgentSessionActor.run { session.runState = .running }
+
+        let suiteName = "RemoteIrohSecurityTests.activeRun.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let gateway = RemoteGatewayController(pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults)
+        gateway.configure(windowStatesManager: manager)
+        addTeardownBlock { @MainActor in
+            gateway.stop()
+            defaults.removePersistentDomain(forName: suiteName)
+            await AgentSessionActor.run { session.runState = .idle }
+            manager.setTerminatingForTesting(true)
+            for window in windows {
+                manager.unregisterWindowState(window)
+                await window.tearDown()
+            }
+        }
+
+        let fixture = ActiveRunFixture(gateway: gateway, windows: windows, session: session, entry: running)
+        for (index, window) in windows.enumerated() {
+            let share = entries.enumerated().filter { $0.offset % windowCount == index }.map(\.element)
+            fixture.install(Dictionary(uniqueKeysWithValues: share.map { ($0.id, $0) }), in: window)
+        }
+        return fixture
     }
 
     func testVersionOneStoragePreservesPairingWhenAnotherAttemptIsCancelled() throws {

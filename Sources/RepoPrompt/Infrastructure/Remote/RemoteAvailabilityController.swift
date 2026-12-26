@@ -60,9 +60,11 @@ final class RemoteAvailabilityController: ObservableObject {
     }
 
     func update(snapshot: RemoteSnapshot) {
-        let shouldPreventSleep = snapshot.sessions.contains { Self.requiresSleepAssertion($0.runState) }
+        update(hasActiveRun: snapshot.sessions.contains { Self.requiresSleepAssertion($0.runState) })
+    }
 
-        if shouldPreventSleep {
+    func update(hasActiveRun: Bool) {
+        if hasActiveRun {
             acquireSleepAssertionIfNeeded()
         } else {
             releaseSleepAssertionIfNeeded()
@@ -73,7 +75,7 @@ final class RemoteAvailabilityController: ObservableObject {
         releaseSleepAssertionIfNeeded()
     }
 
-    static func requiresSleepAssertion(_ state: RemoteRunState) -> Bool {
+    nonisolated static func requiresSleepAssertion(_ state: RemoteRunState) -> Bool {
         switch state {
         case .opening, .working, .waitingForInput, .blocked:
             true
