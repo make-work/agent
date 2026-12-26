@@ -41,6 +41,8 @@ extension AgentModeViewModel {
         var destructiveOwner: SessionIndexOwner?
         fileprivate var fencedLegacyHost: AgentSessionRuntimeHost?
         fileprivate var current: WorkspaceAdoption?
+        /// Newer adoptions waiting for one in its last steps to install its host. Nil when none is that far.
+        var installWaiters: [CheckedContinuation<Void, Never>]?
     }
 
     var workspaceAdoption: WorkspaceAdoption? {

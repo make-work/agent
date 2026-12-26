@@ -437,6 +437,9 @@
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+GitBranchSwitch.swift": {
       "main_actor": 1
     },
+    "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+HostSnapshotBridge.swift": {
+      "main_actor": 1
+    },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+InteractionActions.swift": {
       "main_actor": 1
     },
@@ -522,7 +525,7 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+WorkspaceAdoption.swift": {
-      "main_actor": 4
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+WorktreeMerge.swift": {
       "main_actor": 1

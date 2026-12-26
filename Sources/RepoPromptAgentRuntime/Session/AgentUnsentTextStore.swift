@@ -45,6 +45,11 @@ package actor AgentUnsentTextStore {
         workspaces.withLockUnchecked { $0[workspaceID, default: Workspace(locate: locate)].locate = locate }
     }
 
+    /// For a workspace without a host. One that was opened keeps its own `locate`.
+    package nonisolated func openIfNeeded(_ workspaceID: UUID, locate: @escaping Locate) {
+        workspaces.withLockUnchecked { if $0[workspaceID] == nil { $0[workspaceID] = Workspace(locate: locate) } }
+    }
+
     package nonisolated func isRead(_ workspaceID: UUID) -> Bool {
         workspaces.withLockUnchecked { $0[workspaceID]?.isRead == true }
     }
@@ -299,7 +304,7 @@ package actor AgentUnsentTextStore {
 
     /// Whether a tab has input that was never sent. `locate` serves a workspace that no window has opened.
     package func hasInput(for tabID: UUID, in workspaceID: UUID, locate: @escaping Locate) async throws -> Bool {
-        workspaces.withLockUnchecked { if $0[workspaceID] == nil { $0[workspaceID] = Workspace(locate: locate) } }
+        openIfNeeded(workspaceID, locate: locate)
         await synchronize(workspaceID)
         let known = workspaces.withLockUnchecked { (isRead: $0[workspaceID]?.isRead == true, entries: $0[workspaceID]?.tabs[tabID] ?? []) }
         if !known.isRead, let folder = locations[workspaceID]?.directory,
