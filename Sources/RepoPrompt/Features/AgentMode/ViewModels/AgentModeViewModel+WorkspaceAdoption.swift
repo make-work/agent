@@ -88,7 +88,9 @@ extension AgentModeViewModel {
 
     /// For a tab that is added while its workspace is loading or can't be opened.
     func expectUnsentTextInLoadingWorkspace() {
-        guard let workspace = workspaceManager?.activeWorkspace, workspaceAdoption?.owner.workspaceID == workspace.id else { return }
+        // While an earlier adoption moves its text, this would release that text. The waiting adoption calls it afterwards.
+        guard workspaceAdoptionState.installWaiters == nil,
+              let workspace = workspaceManager?.activeWorkspace, workspaceAdoption?.owner.workspaceID == workspace.id else { return }
         expectUnsentText(of: workspace)
     }
 

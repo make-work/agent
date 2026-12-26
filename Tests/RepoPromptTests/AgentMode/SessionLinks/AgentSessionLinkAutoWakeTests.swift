@@ -2401,15 +2401,23 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let adoptionsEnded = expectation(description: "\(target.name): both adoptions ended")
             adoptionsEnded.expectedFulfillmentCount = 2
             agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionsEnded.fulfill() }
+            var textBeforeMove: String?
             agent.test_beforeMovingDrafts = {
                 agent.test_beforeMovingDrafts = nil
                 // The move goes on as soon as the second switch has queued its own adoption.
                 await withCheckedContinuation { (move: CheckedContinuation<Void, Never>) in
                     agent.test_afterWorkspaceSwitchAdoptionQueued = { _ in
                         agent.test_afterWorkspaceSwitchAdoptionQueued = nil
+                        XCTAssertEqual(agent.workspaceAdoption?.owner.workspaceID, manager.activeWorkspace?.id)
+                        // What a tab change in the second workspace calls.
+                        agent.expectUnsentTextInLoadingWorkspace()
                         move.resume()
                     }
                     moveReached.fulfill()
+                }
+                textBeforeMove = await AgentSessionActor.run {
+                    left.w25DrainPendingDraftOps()
+                    return left.scope.drafts.text(for: movedTabID)
                 }
             }
             let switchToTarget = await manager.requestWorkspaceSwitch(to: target, reason: "draftMoveWitness", silent: true)
@@ -2422,6 +2430,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             await fulfillment(of: [adoptionsEnded], timeout: 10)
             agent.test_beforeMovingDrafts = nil
             agent.test_afterWorkspaceSwitchAdoptionCompleted = nil
+            XCTAssertEqual(textBeforeMove, "ab", "\(target.name): a tab change must not release text that is being moved")
             let leftBehind = await AgentSessionActor.run {
                 left.w25DrainPendingDraftOps()
                 return left.scope.drafts.text(for: movedTabID)
