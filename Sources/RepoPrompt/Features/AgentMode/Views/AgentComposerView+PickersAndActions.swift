@@ -1047,6 +1047,7 @@ extension AgentComposerView {
 
     func loadDraftFromSession(for tabID: UUID) {
         isSyncingDraftFromSession = true
+        loadedDraftOwner = (tabID, viewModel?.workspaceManager?.activeWorkspaceID)
         let snapshot = actions.loadDraft(tabID)
         acknowledgedDraftRestorationSequenceByTab[tabID] = snapshot.restorationSequence
         setLocalInputText(

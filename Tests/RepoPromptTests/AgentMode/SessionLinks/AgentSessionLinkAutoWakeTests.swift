@@ -2272,10 +2272,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         editor().storeDraft(tabID, "saved", editor().loadDraft(tabID).restorationSequence)
 
         for typed in ["", "typed"] {
+            let loaded = (tabID: tabID, workspaceID: agent.workspaceManager?.activeWorkspaceID)
+            let departing = editor().loadDraft(tabID)
             try await activateVisibleLifetimeWorkspace(second, in: window)
             let other = agent.runtimeHost
             XCTAssertFalse(other === host)
             await addVisibleLifetimeHostCleanup(other)
+            // The tab-change callback runs with the new actions but the old editor contents.
+            editor().storeLoadedDraft(tabID, departing.text, departing.restorationSequence, loaded: loaded, in: agent)
+            await other.w25DrainPendingDraftOps()
+            XCTAssertEqual(other.w25CachedDraftText(for: tabID), "", "Departure must not create a second copy")
             let early = editor().loadDraft(tabID)
             XCTAssertEqual(early.text, "")
             if !typed.isEmpty { editor().storeDraft(tabID, typed, early.restorationSequence) }

@@ -8,6 +8,15 @@ import RepoPromptWorkspaceContext
 
 @MainActor
 extension AgentComposerActions {
+    /// SwiftUI can deliver the previous editor's last change or departure after a workspace switch.
+    func storeLoadedDraft(
+        _ tabID: UUID, _ text: String, _ sequence: UInt64,
+        loaded: (tabID: UUID, workspaceID: UUID?)?, in viewModel: AgentModeViewModel?
+    ) {
+        guard let loaded, loaded.tabID == tabID, loaded.workspaceID == viewModel?.workspaceManager?.activeWorkspaceID else { return }
+        storeDraft(tabID, text, sequence)
+    }
+
     static func make(
         vm agentModeVM: AgentModeViewModel,
         subject: AgentComposerSubject,
