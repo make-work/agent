@@ -1300,6 +1300,30 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertEqual(sessions.first { $0.sessionID == other.id }?.runState, .idle)
     }
 
+    func testSavedRunningStateWithoutARunDoesNotKeepMacAwake() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 2)
+        let gateway = fixture.gateway
+        await AgentSessionActor.run { fixture.session.runState = .idle }
+        // The app quit during this chat's run, and nothing has reopened it since.
+        var interrupted = try XCTUnwrap(fixture.windows[1].agentModeViewModel.sessionIndex.values.first)
+        interrupted.lastRunStateRaw = AgentSessionRunState.running.rawValue
+        fixture.install([interrupted.id: interrupted], in: fixture.windows[1])
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        for state: AgentSessionRunState in [.running, .waitingForUser, .waitingForQuestion, .waitingForApproval] {
+            await AgentSessionActor.run { fixture.session.runState = state }
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+            XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+            await AgentSessionActor.run { fixture.session.runState = .completed }
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+            XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        }
+    }
+
     private func sessionNames(in events: [RemoteEvent]) -> [String] {
         events.compactMap { event in
             guard case let .session(summary) = event.payload else { return nil }
@@ -3357,17 +3381,6 @@ final class RemoteSnapshotProjectionTests: XCTestCase {
         XCTAssertEqual(payload.answersByQuestionID["mode"], ["None of the above", "user_note: Another mode"])
         XCTAssertEqual(payload.answersByQuestionID["code"], ["user_note: test-code"])
         XCTAssertNil(payload.text)
-    }
-
-    func testAvailabilityPolicyCoversActiveWaitingAndTerminalStates() {
-        XCTAssertTrue(RemoteAvailabilityController.requiresSleepAssertion(.opening))
-        XCTAssertTrue(RemoteAvailabilityController.requiresSleepAssertion(.working))
-        XCTAssertTrue(RemoteAvailabilityController.requiresSleepAssertion(.waitingForInput))
-        XCTAssertTrue(RemoteAvailabilityController.requiresSleepAssertion(.blocked))
-        XCTAssertFalse(RemoteAvailabilityController.requiresSleepAssertion(.idle))
-        XCTAssertFalse(RemoteAvailabilityController.requiresSleepAssertion(.completed))
-        XCTAssertFalse(RemoteAvailabilityController.requiresSleepAssertion(.failed))
-        XCTAssertFalse(RemoteAvailabilityController.requiresSleepAssertion(.cancelled))
     }
 
     func testFixtureProjectsOpeningBlockedAndCancelledTransitions() async {

@@ -733,30 +733,24 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         guard bypassRunningCheck || isRunning else { return }
         let generation = irohGeneration
         let detached = await syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
-        // The first pass still builds, so a phone resuming from an older cursor has a baseline.
-        if timerPoll, mayDeferSnapshot, lastPublishedSnapshot != nil {
-            let windows = (windowStatesManager?.allWindows ?? []).filter { window in
-                !window.isClosing
-                    && (window.agentModeViewModel.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID) != nil
-            }
-            let hasActiveRun = await AgentSessionRuntimeStore.shared.w25RemoteHasActiveRun(
-                windows: windows.map { (scope: $0.agentModeViewModel.runtimeSessionStore, index: $0.agentModeViewModel.sessionIndex) },
-                detached: detached
-            )
-            guard generation == irohGeneration, !Task.isCancelled else { return }
-            // A phone that started reading meanwhile is waiting for this pass to build.
-            if mayDeferSnapshot, baselineReaders.isEmpty {
-                availabilityController.update(hasActiveRun: hasActiveRun)
-                deferredIdleRefresh = true
-                return
-            }
+        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
+        let hasActiveRun = await AgentSessionRuntimeStore.shared.w25RemoteHasActiveRun(
+            windows: windows.map { (scope: $0.agentModeViewModel.runtimeSessionStore, index: $0.agentModeViewModel.sessionIndex) },
+            detached: detached
+        )
+        guard generation == irohGeneration, !Task.isCancelled else { return }
+        availabilityController.update(hasActiveRun: hasActiveRun)
+        // The first pass builds, so a phone resuming from an older cursor has a baseline. So does a
+        // pass that a phone started waiting for.
+        if timerPoll, mayDeferSnapshot, lastPublishedSnapshot != nil, baselineReaders.isEmpty {
+            deferredIdleRefresh = true
+            return
         }
         #if DEBUG
             await test_beforeLiveSnapshot?()
         #endif
         let current = await snapshot()
         guard generation == irohGeneration, !Task.isCancelled else { return }
-        availabilityController.update(snapshot: current)
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
             deferredIdleRefresh = false

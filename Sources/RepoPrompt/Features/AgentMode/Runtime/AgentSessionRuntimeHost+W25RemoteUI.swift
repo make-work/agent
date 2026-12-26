@@ -1392,31 +1392,18 @@ extension AgentSessionRuntimeStore {
         }
     }
 
-    /// Whether a phone would list an active run. Selects each chat's owner as `remoteSessions` does:
-    /// a detached chat first, then the window entry updated last.
+    /// Whether a listed chat is running or waiting for input. Runs exist only in loaded chats,
+    /// so this looks up a saved chat only for each active run.
     func w25RemoteHasActiveRun(
         windows: [(scope: Scope, index: [UUID: AgentSessionIndexEntry])],
         detached: [RemoteDetachedCanonicalHostResolver.ResolvedWriter]
     ) async -> Bool {
-        var detachedIDs: Set<UUID> = []
-        for writer in detached {
-            if RemoteAvailabilityController.requiresSleepAssertion(
-                AgentModeRemoteSessionQueryService.mapRunState(writer.session.runState)
-            ) { return true }
-            detachedIDs.insert(writer.sessionID)
-        }
-        var latest: [UUID: (updatedAt: Date, isActive: Bool)] = [:]
-        for (scope, index) in windows {
-            for entry in index.values where !detachedIDs.contains(entry.id) {
-                let session = scope.sessions[entry.tabID].flatMap { $0.activeAgentSessionID == entry.id ? $0 : nil }
-                let updatedAt = max(entry.savedAt, session?.activeAgentRunStartedAt ?? .distantPast)
-                if let existing = latest[entry.id], existing.updatedAt >= updatedAt { continue }
-                let state = session.map { AgentModeRemoteSessionQueryService.mapRunState($0.runState) }
-                    ?? AgentModeRemoteSessionQueryService.mapPersistedRunState(entry.lastRunStateRaw)
-                latest[entry.id] = (updatedAt, RemoteAvailabilityController.requiresSleepAssertion(state))
+        detached.contains { $0.session.runState.isActive } || windows.contains { scope, index in
+            scope.sessions.values.contains { session in
+                guard session.runState.isActive, let sessionID = session.activeAgentSessionID else { return false }
+                return index[sessionID]?.tabID == session.tabID
             }
         }
-        return latest.values.contains { $0.isActive }
     }
 
     func w25ObserveDetachedSessionChanges(session: AgentTabSession) async -> AsyncStream<Void> {
