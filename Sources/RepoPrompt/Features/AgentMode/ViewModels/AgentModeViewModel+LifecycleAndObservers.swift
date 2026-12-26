@@ -690,14 +690,15 @@ extension AgentModeViewModel {
                     bindingGeneration = local.persistentBinding?.generation
                     transitionGeneration = local.bindingTransitionGeneration
                     hasActiveRun = local.runState.isActive
-                } else if let sessionID,
-                          let entry = directoryEntry,
+                } else if let entry = directoryEntry,
                           entry.tabID == tab.id,
                           !entry.isRetiring,
-                          // After a workspace switch the last presenter still repairs its idle chats. A mirror never does.
-                          w25_runtimeScopeID == nil || entry.scopeID == w25_runtimeScopeID
-                          || presentedActivation?.lifecycleProjectionOwner === sessionIndexStore
+                          entry.isRepairedByPresenter || entry.scopeID == w25_runtimeScopeID
                 {
+                    // The last presenter still repairs its idle chats after a workspace switch. No other
+                    // window may put its older copy back, not even for a pin in its own workspace.
+                    guard !entry.isRepairedByPresenter || presentedActivation?.lifecycleProjectionOwner === sessionIndexStore
+                    else { return nil }
                     isLive = true
                     bindingGeneration = entry.bindingGeneration ?? localSnapshot?.persistentBinding?.generation
                     transitionGeneration = entry.bindingTransitionGeneration

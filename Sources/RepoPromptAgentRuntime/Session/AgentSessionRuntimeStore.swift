@@ -285,6 +285,7 @@ package final class AgentSessionRuntimeStore {
     /// save, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
     package struct ScopeAppHooks {
         package var retainedCarrierSessionID: @AgentSessionActor () -> UUID? = { nil }
+        package var isRepairedByPresenter: @AgentSessionActor () -> Bool = { false }
         package var applyPermissionProfileChange: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
         package var installSessionStateObservation: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
         package var adoptReadyApprovalPayload: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
@@ -843,6 +844,7 @@ package final class AgentSessionRuntimeStore {
             isLaneArchiving: isLaneArchiving,
             isAwaitingWorkspaceAdoption: scope.isAwaitingWorkspaceAdoption,
             isRetainedChild: isRetainedChild,
+            isRepairedByPresenter: scope.appHooks.isRepairedByPresenter(),
             title: scope.directoryTitle(for: session),
             runState: session.runState,
             runningStatusText: session.runningStatusText,

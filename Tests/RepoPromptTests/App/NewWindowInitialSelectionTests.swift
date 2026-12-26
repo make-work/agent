@@ -2887,6 +2887,8 @@ import XCTest
                         await window.promptManager.switchComposeTab(foreground.id)
                         XCTAssertNil(vm.ui.sharedSession.current)
                     }
+                    let entry = try XCTUnwrap(AgentSessionRuntimeStore.shared.directory.uniqueEntry(forSessionID: id))
+                    XCTAssertFalse(entry.isRepairedByPresenter, "A chat run from its saved copy has no presenter, so windows still protect its pin")
                     let beganTerminal = await AgentSessionActor.run { writer.session.runLifecycle.beginTerminalCommit() }
                     XCTAssertTrue(beganTerminal)
                     await window.promptManager.switchComposeTab(child.id)
@@ -9726,6 +9728,72 @@ import XCTest
                     XCTAssertEqual(repaired.composeTabs.first { $0.id == target.id }, target)
                     XCTAssertFalse(repaired.stashedTabs.contains { $0.tab.id == target.id })
                     XCTAssertGreaterThan(manager.debugStateVersionForWorkspace(Fixture.aardvarkID), originalVersion)
+                }
+            }
+        }
+
+        /// A window may repair only chats it presented last. It must not put its older copy back over another
+        /// window's rename, neither while its own switch away is unfinished nor for a pin in its open project.
+        func testWindowKeepsAnotherPresentersRename() async throws {
+            for isPinned in [false, true] {
+                let label = "pinned: \(isPinned)"
+                let foreground = ComposeTabState(name: "Foreground", activeAgentSessionID: UUID())
+                var chat = ComposeTabState(name: "Old name", activeAgentSessionID: UUID())
+                chat.isPinned = isPinned
+                let tabs = isPinned ? [foreground, chat] : [chat]
+                try await Fixture.run(seeds: aardvarkSeeds(tabs: tabs)) { [chat] fixture in
+                    let first = fixture.makeWindow()
+                    let workspace = try await openAardvark(in: first, fixture: fixture, savingSessionsFor: tabs)
+                    let vm = first.agentModeViewModel
+                    let host = vm.runtimeHost
+                    _ = await vm.ensureSessionReady(tabID: tabs[0].id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                    let second = fixture.makeWindow()
+                    let (held, adoption) = AsyncStream<Void>.makeStream()
+                    defer { adoption.finish() }
+                    let other = try XCTUnwrap(first.workspaceManager.workspace(withID: Fixture.requestedID))
+                    if isPinned {
+                        // The first window keeps the project open, but the second one runs the pinned chat.
+                        second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
+                    } else {
+                        vm.test_beforeWorkspaceSwitchAdoption = { _ in for await _ in held {} }
+                        let left = await first.workspaceManager.requestWorkspaceSwitch(to: other, saveState: false, silent: true)
+                        XCTAssertTrue(left.didSwitch)
+                    }
+                    _ = try await openAardvark(in: second, fixture: fixture)
+                    XCTAssertEqual(second.agentModeViewModel.runtimeHost === host, !isPinned, label)
+                    await second.promptManager.switchComposeTab(chat.id)
+                    _ = await second.agentModeViewModel.ensureSessionReady(
+                        tabID: chat.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
+                    )
+                    let sessionID = try XCTUnwrap(chat.activeAgentSessionID)
+                    try await AsyncTestWait.waitUntil("windows see the chat's host") {
+                        AgentSessionRuntimeStore.shared.directory.uniqueEntry(forSessionID: sessionID)?.isRepairedByPresenter == true
+                    }
+                    try await fixture.awaitCaughtUpWithCatalogBaseline(first)
+                    XCTAssertTrue(vm.runtimeHost === host, "The first window must still hold its old host")
+
+                    XCTAssertTrue(second.promptManager.renameComposeTab(chat.id, to: "New name"))
+                    await second.workspaceManager.debugDrainScheduledSaves()
+                    await second.workspaceManager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
+                    try await fixture.awaitCaughtUpWithCatalogBaseline(first)
+
+                    // An older row stored under the new revision would undo the rename on disk at the next save.
+                    let snapshot = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+                    let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(snapshot).document.documentBytes)
+                    let stored = try XCTUnwrap(first.workspaceManager.workspace(withID: workspace.id))
+                    // The first window still owns the foreground chat, so only the other chat has to match there.
+                    let (saved, kept) = isPinned
+                        ? (canonical.composeTabs.filter { $0.id == chat.id }, stored.composeTabs.filter { $0.id == chat.id })
+                        : (canonical.composeTabs, stored.composeTabs)
+                    XCTAssertEqual(saved.map(\.name), ["New name"], label)
+                    XCTAssertEqual(kept, saved, label)
+                    XCTAssertEqual(stored.stashedTabs, canonical.stashedTabs, label)
+
+                    adoption.finish()
+                    if !isPinned {
+                        let settled = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                        XCTAssertTrue(settled)
+                    }
                 }
             }
         }

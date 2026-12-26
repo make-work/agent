@@ -134,6 +134,9 @@ package final class AgentSessionDirectory {
         package let isLaneArchiving: Bool
         package let isAwaitingWorkspaceAdoption: Bool
         package let isRetainedChild: Bool
+        /// The host presents this chat's open tab, so only its last presenter may repair that tab.
+        /// False for a chat running from its saved copy, which never writes the tab.
+        package let isRepairedByPresenter: Bool
         package let title: String?
         package let runState: AgentSessionRunState
         package let runningStatusText: String?
@@ -168,6 +171,7 @@ package final class AgentSessionDirectory {
             isLaneArchiving: Bool = false,
             isAwaitingWorkspaceAdoption: Bool = false,
             isRetainedChild: Bool = false,
+            isRepairedByPresenter: Bool = false,
             title: String? = nil,
             runState: AgentSessionRunState = .idle,
             runningStatusText: String? = nil,
@@ -201,6 +205,7 @@ package final class AgentSessionDirectory {
             self.isLaneArchiving = isLaneArchiving
             self.isAwaitingWorkspaceAdoption = isAwaitingWorkspaceAdoption
             self.isRetainedChild = isRetainedChild
+            self.isRepairedByPresenter = isRepairedByPresenter
             self.title = title
             self.runState = runState
             self.runningStatusText = runningStatusText

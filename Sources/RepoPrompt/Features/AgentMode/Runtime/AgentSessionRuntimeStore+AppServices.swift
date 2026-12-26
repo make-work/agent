@@ -96,6 +96,9 @@ extension AgentSessionRuntimeStore.Scope {
         appHooks.retainedCarrierSessionID = { [weak self] in
             self?.executableHost?.workspaceActivation?.retainedCarrierSessionID
         }
+        appHooks.isRepairedByPresenter = { [weak self] in
+            self?.executableHost?.workspaceActivation.map { $0.savedCarrierSessionID == nil } ?? false
+        }
         appHooks.applyPermissionProfileChange = { [weak self] session in
             self?.executableHost?.applyPermissionProfileChange(to: session)
         }
