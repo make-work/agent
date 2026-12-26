@@ -310,6 +310,46 @@ final class WorkspaceSliceRebaseWorkerTests: XCTestCase {
         XCTAssertEqual(stored["BlockedMain.swift"]?.ranges, [LineRange(start: 7, end: 8)])
     }
 
+    func testReadAfterDiskWritePreservesOriginalForOneRangeMove() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let path = "Ranges.swift"
+        try Data(sampleLines.utf8).write(to: fixture.hiddenRootURL.appendingPathComponent(path))
+        let store = WorkspaceFileContextStore()
+        let worker = await store.configureSliceRebaseWorkerForTesting(sliceCoordinator: fixture.sliceCoordinator)
+        let root = try await store.loadRoot(path: fixture.hiddenRootURL.path, kind: .sessionWorktree)
+        defer { Task { await store.unloadRoot(id: root.id) } }
+
+        let original = try await store.readContent(rootID: root.id, relativePath: path)
+        XCTAssertEqual(original, sampleLines)
+        let edited = "added\n" + sampleLines
+        let observed = OSAllocatedUnfairLock(initialState: String?.none)
+        await store.setStoreEditDeferredPublicationDidRegisterHandlerForTesting { [weak store] rootID, relativePath in
+            do {
+                let text = try await store?.readContent(rootID: rootID, relativePath: relativePath)
+                observed.withLock { $0 = text }
+            } catch {
+                XCTFail("Read during edit failed: \(error)")
+            }
+        }
+        _ = try await store.editFile(rootID: root.id, relativePath: path, newContent: edited)
+        await store.setStoreEditDeferredPublicationDidRegisterHandlerForTesting(nil)
+        XCTAssertEqual(observed.withLock { $0 }, edited)
+
+        let fullPath = StandardizedPath.join(standardizedRoot: root.standardizedFullPath, standardizedRelativePath: path)
+        let state = await store.sliceRebasePathState(fullPath: fullPath)
+        let generation = try XCTUnwrap(state?.appliedIndexGeneration)
+        let summaries = await worker.waitForHandledSummaries(rootID: root.id, afterGeneration: 0, throughGeneration: generation)
+        let changes = summaries.flatMap(\.rebasedFiles)
+        XCTAssertEqual(changes.count, 1)
+        let change = try XCTUnwrap(changes.first)
+        XCTAssertEqual(change.sourceSnapshot?.text, sampleLines)
+        let ranges = await worker.rebaseRangesOffMain(
+            oldText: change.sourceSnapshot?.text, newText: change.loadedSnapshot.text, oldRanges: [LineRange(start: 5, end: 6)]
+        )
+        XCTAssertEqual(ranges, [LineRange(start: 6, end: 7)])
+    }
+
     func testReadContentSeedsBaselineForConsecutiveEditsAndSummaryReplay() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }

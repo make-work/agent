@@ -344,11 +344,17 @@ extension WorkspaceFileContextStore {
               state.lifetimeID == rootLifetimeID,
               self.file(rootID: file.rootID, relativePath: file.standardizedRelativePath)?.id == file.id
         else { return }
+        // A read can see the new bytes before the edit publishes its original text to the worker.
+        let epoch = WorkspaceCodemapRootEpoch(rootID: file.rootID, rootLifetimeID: rootLifetimeID)
+        let isChanging = pathMutationTokensByID.values.contains {
+            $0.rootEpoch == epoch && $0.standardizedRelativePaths.contains(file.standardizedRelativePath)
+        }
         sliceRebaseSourceCache.retain(
             content: content,
             modificationDate: modificationDate,
             file: file,
-            rootLifetimeID: rootLifetimeID
+            rootLifetimeID: rootLifetimeID,
+            preservingExisting: isChanging
         )
     }
 

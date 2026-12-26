@@ -52,7 +52,8 @@ package struct WorkspaceSliceRebaseSourceCache {
         content: String,
         modificationDate: Date,
         file: WorkspaceFileRecord,
-        rootLifetimeID: UUID
+        rootLifetimeID: UUID,
+        preservingExisting: Bool = false
     ) {
         let byteCost = content.utf8.count
         guard byteCost <= maxEntryBytes else { return }
@@ -62,6 +63,7 @@ package struct WorkspaceSliceRebaseSourceCache {
             fileID: file.id,
             relativePath: file.standardizedRelativePath
         )
+        if preservingExisting, entries[key] != nil { return }
         if let previous = entries.removeValue(forKey: key) {
             estimatedBytes -= previous.byteCost
         }
