@@ -10809,9 +10809,12 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let interactions = try await AgentSessionActor.run { try XCTUnwrap(vm.test_interactions) }
             @MainActor func createSession() async throws -> (session: AgentTabSession, tabID: UUID) {
                 let outcome = try await vm.createHumanSessionWithoutActivation(sessionName: nil, selection: selection, expectedWorkspaceID: workspace.id)
-                guard case let .created(id, _, binding) = outcome else {
+                guard case let .created(id, tabID, binding) = outcome else {
                     XCTFail("Expected a proven first save, got \(outcome)")
                     throw CancellationError()
+                }
+                try await AsyncTestWait.waitUntil("the window indexes the new session on its tab") {
+                    vm.ownerValidatedSessionIndex[id]?.tabID == tabID
                 }
                 return try await AgentSessionActor.run {
                     let owner = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: id))
