@@ -612,6 +612,44 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    /// The tab gets another chat while the restore waits for earlier draft operations.
+    func testWindowDraftIsRestoredOnlyIntoItsOwnChat() async throws {
+        for changesChat in [false, true] {
+            let fixture = try await makeFixture()
+            let vm = fixture.vm, host = vm.test_runtimeHost, workspaceID = fixture.workspaceID
+            let created = await vm.createAndActivateSessionTab()
+            let tabID = try XCTUnwrap(created)
+            let session = try XCTUnwrap(vm.sessions[tabID])
+            let boundID = await AgentSessionActor.run { session.activeAgentSessionID }
+            let sessionID = try XCTUnwrap(boundID)
+            let expectedID = changesChat ? UUID() : sessionID
+            vm.isAgentModeActive = true
+            let draft = vm.ui.sharedSession.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "mine"
+
+            let noticesBefore = await AgentSessionActor.run {
+                host.w25DrainPendingDraftOps()
+                host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
+                return vm.test_drafts.loadSnapshot(tabID: tabID).restorationSequence
+            }
+            if changesChat {
+                host.w25EnqueueDraftOp { _ in
+                    _ = session.beginPersistentBindingTransition()
+                    session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: expectedID, workspaceID: workspaceID))
+                }
+            }
+            await vm.ui.sharedSession.restoreDraftIfNeeded(tabID: tabID, expectedSessionID: sessionID, in: vm)
+
+            let (chat, text, notices) = await AgentSessionActor.run {
+                (session.activeAgentSessionID, session.draftText, vm.test_drafts.loadSnapshot(tabID: tabID).restorationSequence)
+            }
+            XCTAssertEqual(chat, expectedID)
+            XCTAssertEqual(text, changesChat ? "" : "mine")
+            XCTAssertEqual(notices == noticesBefore, changesChat)
+            XCTAssertEqual(draft.text, changesChat ? "mine" : "")
+        }
+    }
+
     func testVMHydrationProjectsRestoredIndexSortDateAndCurrentModel() async throws {
         let fixture = try await makeFixture()
         let created = await fixture.vm.createAndActivateSessionTab()

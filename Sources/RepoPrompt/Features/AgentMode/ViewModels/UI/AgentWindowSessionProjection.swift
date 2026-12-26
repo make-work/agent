@@ -730,7 +730,8 @@ final class AgentWindowSessionStore: ObservableObject {
                 tabID: tabID,
                 text: text,
                 message: "Your window’s draft was restored.",
-                strategy: .prependAlways
+                strategy: .prependAlways,
+                onlyIn: (sessionID, workspaceID)
             )
         }
         guard draft.text == text else { return }
