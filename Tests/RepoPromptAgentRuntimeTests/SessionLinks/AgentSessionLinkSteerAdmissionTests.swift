@@ -4,6 +4,44 @@ import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentSessionLinkSteerAdmissionTests: XCTestCase {
+    @AgentSessionActor
+    func testOneDispatchAndTwoObserversReceiveTheFirstSteerResult() async {
+        let tracker = CodexSteerAckTracker()
+        let id = tracker.beginAttempt()
+        tracker.authorizeDispatch(attemptID: id)
+        let authorized = await tracker.awaitDispatchAuthorization(attemptID: id)
+        XCTAssertTrue(authorized)
+        tracker.authorizeDispatch(attemptID: id)
+        let duplicate = await tracker.awaitDispatchAuthorization(attemptID: id)
+        XCTAssertFalse(duplicate)
+
+        let sink = AgentSessionLinkManagedSteerSink()
+        let waiting = expectation(description: "both pairs of observers started")
+        let finished = expectation(description: "every observer settled")
+        waiting.expectedFulfillmentCount = 4
+        finished.expectedFulfillmentCount = 4
+        for _ in 0 ..< 2 {
+            Task { @AgentSessionActor in
+                waiting.fulfill()
+                let result = await tracker.awaitTerminalState(attemptID: id, timeoutSeconds: 10)
+                XCTAssertEqual(result, .steerAccepted)
+                finished.fulfill()
+            }
+            Task { @AgentSessionActor in
+                waiting.fulfill()
+                let result = await sink.awaitOutcome(timeoutSeconds: 10)
+                XCTAssertEqual(result, .delivered(.steered))
+                finished.fulfill()
+            }
+        }
+        await fulfillment(of: [waiting], timeout: 3)
+        tracker.resolve(attemptID: id, state: .steerAccepted)
+        tracker.cancel(attemptID: id)
+        sink.resolve(.delivered(.steered))
+        sink.resolve(.notAccepted(message: "late"))
+        await fulfillment(of: [finished], timeout: 3)
+    }
+
     private func snapshot(
         _ mutate: (inout AgentSessionLinkDeliveryReadiness.Snapshot) -> Void = { _ in }
     ) -> AgentSessionLinkDeliveryReadiness.Snapshot {
