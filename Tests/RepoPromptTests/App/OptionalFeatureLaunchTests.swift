@@ -625,6 +625,29 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         stoppedDuringWrite.withLock { $0 = nil }
     }
 
+    func testSwitchingOffNeverRemovesADirectoryAtTheFilePath() async throws {
+        let fileURL = try makeTempDirectory().appendingPathComponent("AgentsMap/live-state.json")
+        let kept = fileURL.appendingPathComponent("kept.txt")
+        try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
+        try Data("kept".utf8).write(to: kept)
+        let projection = AgentsMapLiveStateProjection(
+            fileURL: fileURL,
+            registerAsActive: false,
+            captureSnapshot: { AgentsMapLiveStateProjection.Content(windows: [], sessions: [:]) }
+        )
+
+        projection.start()
+        projection.stop()
+        await projection.finishStop(throughGeneration: .max)
+        XCTAssertEqual(try Data(contentsOf: kept), Data("kept".utf8))
+
+        // Nothing at the path is fine, and the next start still writes there.
+        try FileManager.default.removeItem(at: fileURL)
+        await projection.finishStop(throughGeneration: .max)
+        let wrote = await projection.flushNow()
+        XCTAssertTrue(wrote)
+    }
+
     /// The live state used to be gathered chat by chat on the main thread, up to four times a second.
     func testLoadedChatsAddNoMainThreadWorkToACaptureAndUnchangedStateWritesNothing() async throws {
         let dir = try makeTempDirectory()
