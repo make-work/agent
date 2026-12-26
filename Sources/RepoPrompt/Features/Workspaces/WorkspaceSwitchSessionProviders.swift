@@ -31,7 +31,7 @@ final class ChatWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
         let expectedWorkspaceID = workspaceManager.activeWorkspaceID
         if let deletionToken, let expectedWorkspaceID {
             guard deletionToken.workspaceID == expectedWorkspaceID else { return }
-            let registry = OracleBackgroundInvocationRegistry.shared
+            let registry = await OracleBackgroundInvocationRegistry.shared
             let drain = await registry.closeAll(workspaceID: expectedWorkspaceID)
             // The deletion coordinator owns the deadline and cancels this token on timeout.
             if await !registry.isShuttingDown { await drain.value }
