@@ -439,17 +439,18 @@ final class AgentWindowSessionProjection: Identifiable {
 
     /// An explicit visit to a detached writer reuses the adoption transaction (for peer workspace hosts)
     /// or gracefully retires a settled retained child/saved host so this window loads the tab locally.
-    func resumeHere() async {
+    @discardableResult
+    func resumeHere() async -> Bool {
         if isRetainedSession {
             await handoffRetainedSessionToLocalTab()
-            return
+            return true
         }
         guard isCurrent(),
               await AgentSessionRuntimeStore.w25HasDetachedCanonicalHost(identity: identity, tabID: tabID),
               let destination,
               var workspace = destination.workspaceManager?.activeWorkspace,
               workspace.composeTabs.contains(where: { $0.id == tabID && $0.activeAgentSessionID == identity.sessionID })
-        else { return }
+        else { return false }
         workspace.activeComposeTabID = tabID
         await destination.handleWorkspaceSwitch(workspace)
         await destination.ui.sharedSession.restoreDraftIfNeeded(
@@ -457,6 +458,7 @@ final class AgentWindowSessionProjection: Identifiable {
             expectedSessionID: identity.sessionID,
             in: destination
         )
+        return true
     }
 
     private func handleSnapshotUpdated(_ snapshot: AgentRunningSessionTranscript.Snapshot) {

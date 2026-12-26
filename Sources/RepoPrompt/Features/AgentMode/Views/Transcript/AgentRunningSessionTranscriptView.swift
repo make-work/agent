@@ -374,11 +374,7 @@ struct AgentSharedSessionView: View {
                             Task { await projection.resumeHere() }
                         }
                     }
-                } else if transcript.isDetached {
-                    Button("Continue Here") {
-                        Task { await projection.resumeHere() }
-                    }
-                } else {
+                } else if !transcript.isDetached {
                     Button("Show Original Window") {
                         Task { await projection.reveal() }
                     }
@@ -405,7 +401,8 @@ struct AgentSharedSessionView: View {
                 turn: snapshot?.turn,
                 canSend: projection.canSend,
                 isActive: snapshot?.runState.isActive == true || snapshot?.turn.cancellation.expectedPendingComposerAttemptID != nil,
-                isStopping: snapshot?.isStopping == true
+                isStopping: snapshot?.isStopping == true,
+                isDetached: transcript.isDetached
             )
         }
     }
@@ -420,9 +417,15 @@ private struct AgentSharedSessionComposerBar: View {
     let canSend: Bool
     let isActive: Bool
     let isStopping: Bool
+    let isDetached: Bool
     @State private var sending = false
     @State private var stopping = false
+    @State private var resuming = false
     @State private var notice: String?
+
+    private var showsContinueHere: Bool {
+        !projection.isRetainedSession && isDetached
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -434,7 +437,7 @@ private struct AgentSharedSessionComposerBar: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
             }
-            if canSend || isActive {
+            if canSend || isActive || showsContinueHere {
                 HStack(alignment: .bottom, spacing: 8) {
                     if canSend {
                         TextField(
@@ -450,6 +453,14 @@ private struct AgentSharedSessionComposerBar: View {
                                 sending || stopping || isStopping
                                     || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             )
+                    } else if showsContinueHere {
+                        Button("Continue Here") {
+                            continueHere()
+                        }
+                        .disabled(resuming)
+                        Text("This chat isn't attached to a window. Continue here to send a message.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     } else {
                         Spacer()
                     }
@@ -495,6 +506,18 @@ private struct AgentSharedSessionComposerBar: View {
         Task {
             defer { stopping = false }
             _ = await projection.stop(target)
+        }
+    }
+
+    private func continueHere() {
+        guard !resuming else { return }
+        resuming = true
+        notice = nil
+        Task {
+            defer { resuming = false }
+            if await !projection.resumeHere() {
+                notice = "This chat can't continue here right now. Try again in a moment."
+            }
         }
     }
 }

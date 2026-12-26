@@ -1581,11 +1581,14 @@ import XCTest
                 XCTAssertEqual(manager.agentSessionLinkCandidates(includeLocation: false).count(where: { $0.sessionID == shared.session }), 1)
             }
             try await assertSingleEndpoint()
+            let refused = await projection.resumeHere()
+            XCTAssertFalse(refused)
             shared.writer.beginClose()
             await shared.writer.tearDown()
             manager.unregisterWindowState(shared.writer)
             try await waitUntil("peer can offer Continue Here") { projection.transcript.isDetached }
-            await projection.resumeHere()
+            let resumed = await projection.resumeHere()
+            XCTAssertTrue(resumed)
             XCTAssertTrue(vm.sessions[shared.tab] === original)
             XCTAssertNil(vm.ui.sharedSession.current)
             XCTAssertFalse(projection.isCurrent())
