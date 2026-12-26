@@ -292,18 +292,11 @@ public extension MCPFilesystemIdentity {
         }
     }
 
-    /// Names the generated Claude wrapper in its ownership marker and diagnostics.
-    var claudeWrapperLabel: String {
-        switch product {
-        case .repoPromptCE: "claude-rpce"
-        case .minibrainAgent: claudeWrapperCommandName
-        }
-    }
-
-    var claudeWrapperTemporaryPrefix: String {
+    /// Only products that offer installation stage a wrapper script.
+    var claudeWrapperInstallPrefix: String? {
         switch product {
         case .repoPromptCE: "claude-rp-"
-        case .minibrainAgent: "claude-mba-"
+        case .minibrainAgent: nil
         }
     }
 

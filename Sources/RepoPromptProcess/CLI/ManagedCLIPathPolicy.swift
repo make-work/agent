@@ -20,11 +20,12 @@ package enum ManagedCLIPathPolicy {
         case unmanaged
     }
 
-    package static func claudeWrapperMarker(for identity: MCPFilesystemIdentity = .current) -> String {
-        "# \(identity.claudeWrapperLabel): Claude Code wrapper configured for \(identity.productDisplayName)"
+    package static func claudeWrapperMarkers(for identity: MCPFilesystemIdentity = .current) -> [String] {
+        guard let label = identity.releaseCounterpart.claudeWrapperCommandName else { return [] }
+        return ["# \(label): Claude Code wrapper configured for \(identity.productDisplayName)"] + legacyClaudeWrapperMarkers(for: identity)
     }
 
-    package static func legacyClaudeWrapperMarkers(for identity: MCPFilesystemIdentity = .current) -> [String] {
+    private static func legacyClaudeWrapperMarkers(for identity: MCPFilesystemIdentity) -> [String] {
         switch identity.product {
         case .repoPromptCE:
             [
@@ -68,21 +69,17 @@ package enum ManagedCLIPathPolicy {
         identity: MCPFilesystemIdentity = .current,
         fileManager: FileManager = .default
     ) -> WrapperClassification {
+        let markers = claudeWrapperMarkers(for: identity)
+        guard !markers.isEmpty else { return .unmanaged }
         guard let type = fileType(atPath: path) else { return .missing }
         guard type == mode_t(S_IFREG),
-              let content = try? String(contentsOfFile: path, encoding: .utf8),
-              isManagedWrapper(content, identity: identity)
-        else { return .unmanaged }
+              let content = try? String(contentsOfFile: path, encoding: .utf8) else { return .unmanaged }
+        let lines = content.split(whereSeparator: \.isNewline).prefix(8).map(String.init)
+        guard markers.contains(where: { lines.contains($0) }) else { return .unmanaged }
         return content.trimmingCharacters(in: .whitespacesAndNewlines) ==
             expectedContent.trimmingCharacters(in: .whitespacesAndNewlines)
             ? .managedCurrent
             : .managedOutdated
-    }
-
-    package static func isManagedWrapper(_ content: String, identity: MCPFilesystemIdentity = .current) -> Bool {
-        let lines = content.split(whereSeparator: \.isNewline).prefix(8).map(String.init)
-        let markers = [claudeWrapperMarker(for: identity)] + legacyClaudeWrapperMarkers(for: identity)
-        return markers.contains { marker in lines.contains(marker) }
     }
 
     package static func managedDestinations(

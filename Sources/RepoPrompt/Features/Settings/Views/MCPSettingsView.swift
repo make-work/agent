@@ -65,7 +65,7 @@ struct MCPSettingsView: View {
 
     // CLI Installation state
     @State private var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
-    @State private var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    @State private var claudeRPInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @State private var commandProblem: String?
 
     // Inline feedback
@@ -645,40 +645,21 @@ struct MCPSettingsView: View {
             Text("CLI Tools")
                 .font(fontPreset.subHeadlineBoldFont)
 
-            // RepoPrompt CE CLI
-            HStack {
-                cliStatusIcon(for: cliInstallStatus)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(MCPIntegrationHelper.cliCommandName)
-                        .font(.system(size: fontPreset.rawValue, design: .monospaced))
-                        .fontWeight(.medium)
-                    Text(cliStatusText(for: cliInstallStatus))
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                cliActionButton(for: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
+            cliRow(MCPIntegrationHelper.cliCommandName, status: cliInstallStatus, install: installCLI, uninstall: uninstallCLI)
+            if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                cliRow(wrapper, status: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
             }
 
-            // claude-rp
-            HStack {
-                claudeRPStatusIcon(for: claudeRPInstallStatus)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(CLIPathInstaller.claudeRPCommandName)
-                        .font(.system(size: fontPreset.rawValue, design: .monospaced))
-                        .fontWeight(.medium)
-                    Text(claudeRPStatusText(for: claudeRPInstallStatus))
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
+            Group {
+                if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                    Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal. \(wrapper) is a Claude Code wrapper that uses RepoPrompt's MCP tools.")
+                } else {
+                    Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal.")
                 }
-                Spacer()
-                claudeRPActionButton(for: claudeRPInstallStatus, install: installClaudeRP, uninstall: uninstallClaudeRP)
             }
-
-            Text("\(MCPIntegrationHelper.cliCommandName) lets you run MCP commands from your terminal. \(CLIPathInstaller.claudeRPCommandName) is a Claude Code wrapper that uses RepoPrompt's MCP tools.")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .font(fontPreset.captionFont)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
 
             if let commandProblem {
                 Text(commandProblem)
@@ -693,9 +674,15 @@ struct MCPSettingsView: View {
             }
 
             #if DEBUG
-                Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName) and \(CLIPathInstaller.claudeRPCommandName).")
-                    .font(fontPreset.captionFont)
-                    .foregroundColor(.orange)
+                Group {
+                    if let wrapper = CLIPathInstaller.claudeRPCommandName {
+                        Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName) and \(wrapper).")
+                    } else {
+                        Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName).")
+                    }
+                }
+                .font(fontPreset.captionFont)
+                .foregroundColor(.orange)
             #endif
         }
     }
@@ -848,7 +835,22 @@ struct MCPSettingsView: View {
         }
     }
 
-    /// CLI status helpers
+    private func cliRow(_ name: String, status: CLIPathInstaller.InstallationStatus, install: @escaping () -> Void, uninstall: @escaping () -> Void) -> some View {
+        HStack {
+            cliStatusIcon(for: status)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.system(size: fontPreset.rawValue, design: .monospaced))
+                    .fontWeight(.medium)
+                Text(cliStatusText(for: status))
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            cliActionButton(for: status, install: install, uninstall: uninstall)
+        }
+    }
+
     @ViewBuilder
     private func cliStatusIcon(for status: CLIPathInstaller.InstallationStatus) -> some View {
         switch status {
@@ -887,44 +889,6 @@ struct MCPSettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private func claudeRPStatusIcon(for status: CLIPathInstaller.ClaudeRPInstallationStatus) -> some View {
-        switch status {
-        case .installed: Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-        case .installedButOutdated: Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-        case .notInstalled: Image(systemName: "circle").foregroundColor(.secondary)
-        case .installedByOther: Image(systemName: "xmark.circle.fill").foregroundColor(.red)
-        case .directoryMissing: Image(systemName: "folder.badge.questionmark").foregroundColor(.orange)
-        }
-    }
-
-    private func claudeRPStatusText(for status: CLIPathInstaller.ClaudeRPInstallationStatus) -> String {
-        switch status {
-        case .installed: "Installed"
-        case .installedButOutdated: "Needs update"
-        case .notInstalled: "Not installed"
-        case .installedByOther: "Exists but not managed"
-        case .directoryMissing: "Directory missing"
-        }
-    }
-
-    @ViewBuilder
-    private func claudeRPActionButton(for status: CLIPathInstaller.ClaudeRPInstallationStatus, install: @escaping () -> Void, uninstall: @escaping () -> Void) -> some View {
-        switch status {
-        case .notInstalled, .directoryMissing:
-            Button("Install") { install() }.buttonStyle(CustomButtonStyle())
-        case .installed:
-            Button("Uninstall") { uninstall() }.buttonStyle(CustomButtonStyle())
-        case .installedButOutdated:
-            HStack(spacing: 6) {
-                Button("Update") { install() }.buttonStyle(CustomButtonStyle())
-                Button("Uninstall") { uninstall() }.buttonStyle(CustomButtonStyle())
-            }
-        case .installedByOther:
-            EmptyView()
-        }
-    }
-
     private func installCLI() {
         Task {
             do {
@@ -950,11 +914,12 @@ struct MCPSettingsView: View {
     }
 
     private func installClaudeRP() {
+        guard let name = CLIPathInstaller.claudeRPCommandName else { return }
         Task {
             do {
                 try await CLIPathInstaller.installClaudeRP()
                 refreshInstallStatuses()
-                showFeedback("\(CLIPathInstaller.claudeRPCommandName) installed")
+                showFeedback("\(name) installed")
             } catch {
                 showFeedback("Install failed: \(error.localizedDescription)", isError: true)
             }
@@ -962,11 +927,12 @@ struct MCPSettingsView: View {
     }
 
     private func uninstallClaudeRP() {
+        guard let name = CLIPathInstaller.claudeRPCommandName else { return }
         Task {
             do {
                 try await CLIPathInstaller.uninstallClaudeRP()
                 refreshInstallStatuses()
-                showFeedback("\(CLIPathInstaller.claudeRPCommandName) removed")
+                showFeedback("\(name) removed")
             } catch {
                 showFeedback("Uninstall failed: \(error.localizedDescription)", isError: true)
             }
