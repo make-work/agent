@@ -51,6 +51,8 @@ extension CodexAgentModeCoordinator {
                       session.codexController != nil,
                       !session.isCodexComputerUseArmed,
                       session.pendingApproval == nil,
+                      // A message that is starting owns the chat before the chat counts as running.
+                      session.activeRunOwnership == nil,
                       !session.runState.isActive
                 else {
                     return

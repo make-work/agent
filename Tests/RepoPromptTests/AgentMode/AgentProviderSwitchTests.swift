@@ -210,6 +210,25 @@ import RepoPromptAgentRuntime
             XCTAssertEqual(providers.map { preferences.revision(for: $0) }, before.map { $0 + 1 })
         }
 
+        /// Every workspace hears about the change, so it must not keep idle processes alive.
+        @AgentSessionActor
+        func testNewCodexLevelLeavesTheIdleShutdownRunning() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let session = fixture.session
+            session.selectedAgent = .codexExec
+            session.codexController = WedgeFakeCodexController(runID: UUID(), responses: [])
+            session.codexNeedsReconnect = false
+            let coordinator = fixture.viewModel.test_runtimeHost.codexCoordinator
+            coordinator.scheduleCodexIdleShutdownIfNeeded(for: session, reason: "test")
+            await MainActor.run {
+                AgentProviderPermissionsSettingsViewModel().setPermissionLevel(.codex(CodexAgentToolPreferences.permissionLevel()))
+            }
+            XCTAssertTrue(session.codexNeedsReconnect)
+            XCTAssertTrue(coordinator.codexIdleShutdownTasksByTabID.hasTask(for: session.tabID))
+            await coordinator.shutdownCodexSession(session)
+        }
+
         @AgentSessionActor
         func testToolSwitchesAreStoredInTheClick() async throws {
             let fixture = try await AgentComposerTestFixture()
