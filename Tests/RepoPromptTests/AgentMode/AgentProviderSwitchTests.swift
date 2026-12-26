@@ -242,9 +242,22 @@ import RepoPromptAgentRuntime
         }
 
         @MainActor
+        func testTranscriptViewportClearsMeasuredPillsWithoutBanner() {
+            for height in [28, 32, 42] as [CGFloat] {
+                let geometry = AgentProviderSwitchComposerGeometry(
+                    bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: height
+                )
+                let pillTopFromBottom = geometry.statusPillBottomPadding + height
+                let viewportBottomFromBottom = 88 + geometry.effectiveComposerInset
+                XCTAssertEqual(viewportBottomFromBottom, pillTopFromBottom)
+                XCTAssertEqual(geometry.effectiveTranscriptClearance, geometry.effectiveComposerInset)
+            }
+        }
+
+        @MainActor
         func testProviderSwitchGeometryHiddenBannerResetsToComposerOnlyValues() {
             let hidden = AgentProviderSwitchComposerGeometry(
-                bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 42
+                bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 0
             )
             XCTAssertFalse(hidden.hasBanner)
             XCTAssertEqual(hidden.bannerGap, 0)

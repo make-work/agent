@@ -74,18 +74,21 @@ struct AgentProviderSwitchComposerGeometry: Equatable {
         bannerHeight >= Self.bannerVisibilityThreshold
     }
 
+    private var statusPillTopOverflow: CGFloat {
+        composerOnlyInset - Self.statusPillOverlap + statusPillHeight
+    }
+
+    /// Space above the fixed base bar occupied by controls at every scroll position.
     var effectiveComposerInset: CGFloat {
-        hasBanner ? bannerHeight + bannerGap : composerOnlyInset
+        hasBanner ? bannerHeight + bannerGap : max(composerOnlyInset, statusPillTopOverflow)
     }
 
     var effectiveTranscriptClearance: CGFloat {
-        hasBanner ? effectiveComposerInset + AgentComposerView.transcriptBottomExtraPadding : composerOnlyClearance
+        hasBanner ? effectiveComposerInset + AgentComposerView.transcriptBottomExtraPadding : max(effectiveComposerInset, composerOnlyClearance)
     }
 
     var bannerGap: CGFloat {
-        guard hasBanner else { return 0 }
-        let statusPillTopOverflow = composerOnlyInset - Self.statusPillOverlap + statusPillHeight
-        return max(rawOverflow, statusPillTopOverflow)
+        hasBanner ? max(rawOverflow, statusPillTopOverflow) : 0
     }
 
     var statusPillBottomPadding: CGFloat {

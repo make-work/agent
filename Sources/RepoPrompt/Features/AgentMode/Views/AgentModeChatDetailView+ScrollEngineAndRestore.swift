@@ -31,7 +31,8 @@ extension AgentTranscriptPaneView {
 
     var bottomTarget: some View {
         Color.clear
-            .frame(height: max(1, transcriptBottomClearance))
+            // The viewport already excludes the composer and its controls.
+            .frame(height: max(1, transcriptBottomClearance - composerBottomInset))
             .id(SwiftUITranscriptScrollDriver.bottomTargetID)
     }
 
