@@ -16,13 +16,13 @@ import RepoPromptAgentRuntime
 final class AgentSessionLinkAutoWakeSnoozeTestClock {
     typealias Instant = ContinuousClock.Instant
 
-    private struct Sleeper: Sendable {
+    private struct Sleeper {
         let id: UUID
         let deadline: Instant
         let continuation: CheckedContinuation<Void, Error>
     }
 
-    private struct State: Sendable {
+    private struct State {
         var instant: Instant
         var wallNow: Date
         var sleepers: [Sleeper] = []
@@ -33,11 +33,22 @@ final class AgentSessionLinkAutoWakeSnoozeTestClock {
 
     private nonisolated let state: OSAllocatedUnfairLock<State>
 
-    var instant: Instant { state.withLock(\.instant) }
-    var wallNow: Date { state.withLock(\.wallNow) }
+    var instant: Instant {
+        state.withLock(\.instant)
+    }
+
+    var wallNow: Date {
+        state.withLock(\.wallNow)
+    }
+
     /// Every sleep ever registered, so a test can prove a re-arm actually replaced the previous task.
-    var registeredSleepCount: Int { state.withLock(\.registeredSleepCount) }
-    var resumedSleepCount: Int { state.withLock(\.resumedSleepCount) }
+    var registeredSleepCount: Int {
+        state.withLock(\.registeredSleepCount)
+    }
+
+    var resumedSleepCount: Int {
+        state.withLock(\.resumedSleepCount)
+    }
 
     init(
         instant: Instant = ContinuousClock.now,

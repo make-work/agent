@@ -307,6 +307,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             syncOffMainSnapshot()
         }
     }
+
     var onSessionIndexMembershipChange: (@MainActor (SessionIndexMembershipChange) -> Void)?
 
     private var suppressDelegateNotifications = false
@@ -375,7 +376,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     // MARK: - Owner / epoch state
 
-    struct W25SessionIndexSnapshot: Sendable {
+    struct W25SessionIndexSnapshot {
         var latestOwner: SessionIndexOwner?
         var owner: SessionIndexOwner?
         var readyOwner: SessionIndexOwner?
@@ -494,11 +495,13 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             syncOffMainSnapshot()
         }
     }
+
     private(set) var sessionIndexOwner: SessionIndexOwner? {
         didSet {
             syncOffMainSnapshot()
         }
     }
+
     private(set) var sessionListSortDatesOwner: SessionIndexOwner?
     private(set) var sessionListCacheReadyOwner: SessionIndexOwner? {
         didSet {
@@ -522,7 +525,9 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private var sidebarRestoreDeadlineTask: Task<Void, Never>?
 
     deinit {
-        for observer in snapshotObservers.values { observer.finish() }
+        for observer in snapshotObservers.values {
+            observer.finish()
+        }
         sidebarRestoreDeadlineTask?.cancel()
     }
 

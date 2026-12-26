@@ -126,8 +126,8 @@ extension AgentRunHostAdmission {
                 from: self, message: request.message, selection: selection, parameters: parameters,
                 workflow: request.workflow, reviewSource: review, expiry: expiry, didActivate: didActivate
             )
-            return .init(
-                value: await makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
+            return await .init(
+                value: makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
                 sessionID: outcome.snapshot.sessionID, metadata: invocation.metadata, delivery: outcome.delivery,
                 running: outcome.snapshot.status == .running
             )
@@ -299,8 +299,8 @@ extension AgentRunHostAdmission {
                 return target
             }
         )
-        return .init(
-            value: await makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
+        return await .init(
+            value: makeHostToolService().decoratedRunValue(snapshot: outcome.snapshot, workflow: request.workflow, delivery: outcome.delivery),
             sessionID: sessionID, metadata: invocation.metadata, delivery: outcome.delivery, running: outcome.snapshot.status == .running
         )
     }

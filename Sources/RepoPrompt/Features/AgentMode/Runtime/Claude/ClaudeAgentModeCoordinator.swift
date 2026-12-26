@@ -726,7 +726,7 @@ final class ClaudeAgentModeCoordinator {
                 guard permissionUpdatesByTabID[tabID]?.id == updateID else { return }
                 _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { [weak self, weak session] appliedMode in
                     guard let self, let session else { return .stale }
-                    return await self.admitOpenPermissionRequest(
+                    return await admitOpenPermissionRequest(
                         receipt: receipt, appliedMode: appliedMode, controller: controller,
                         session: session, owner: owner, runID: runID
                     )

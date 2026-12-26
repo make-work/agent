@@ -855,7 +855,8 @@ extension AgentSessionLinkExecutionRuntime {
             // retain our unbound proof if it is later re-admitted under the same binding.
             if let proof = switchPreparation?.handoff.providerSwitchDispatch,
                liveSession.pendingHandoff.providerSwitchDelivery == .ready,
-               liveSession.pendingHandoff.providerSwitchDispatch == proof, !writer.isCurrent {
+               liveSession.pendingHandoff.providerSwitchDispatch == proof, !writer.isCurrent
+            {
                 liveSession.pendingHandoff.providerSwitchDispatch = nil
             }
         }
@@ -1189,7 +1190,8 @@ extension AgentSessionLinkExecutionRuntime {
         // The accepting() proof pointed at the removed row; a .ready handover must not keep it,
         // because the proof also participates in pendingHandoff equality and ownership checks.
         if session.pendingHandoff.providerSwitchDelivery == .ready,
-           session.pendingHandoff.providerSwitchDispatch?.acceptedInputID == itemID {
+           session.pendingHandoff.providerSwitchDispatch?.acceptedInputID == itemID
+        {
             session.pendingHandoff.providerSwitchDispatch = nil
         }
         scope?.turnTiming.rollbackAgentTurnUserAnchor(anchorRollback, session: session)

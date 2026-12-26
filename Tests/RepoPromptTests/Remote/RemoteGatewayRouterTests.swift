@@ -2659,11 +2659,11 @@ final class RemoteProducerParityTests: XCTestCase {
                 )
             }
         }
-        let first = try await service.saveAgentSession(await fixture(firstID), for: workspace)
+        let first = try await service.saveAgentSession(fixture(firstID), for: workspace)
         let indexed = try await service.indexedAgentSessionMetadataRecords(for: workspace)
         XCTAssertEqual(indexed.map(\.id), [firstID])
 
-        let incoming = try await service.saveAgentSession(await fixture(importedID), for: importWorkspace)
+        let incoming = try await service.saveAgentSession(fixture(importedID), for: importWorkspace)
         try FileManager.default.copyItem(
             at: incoming,
             to: first.deletingLastPathComponent().appendingPathComponent(incoming.lastPathComponent)

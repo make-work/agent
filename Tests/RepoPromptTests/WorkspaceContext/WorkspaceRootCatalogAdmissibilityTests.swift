@@ -2535,7 +2535,6 @@ final class WorkspaceContextRootSnapshotTests: XCTestCase {
         let url = try makeRoot(fileName: "Teardown.swift")
         defer { try? FileManager.default.removeItem(at: url) }
         var store: WorkspaceFileContextStore? = WorkspaceFileContextStore(
-
         )
         weak var weakStore = store
         do {

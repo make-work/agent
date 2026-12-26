@@ -212,7 +212,7 @@ enum AppSavedAgentSessionExecution {
         let availability: AgentModelCatalog.AvailabilityContext = if let available = host.workspaceActivation?.modelAvailability {
             available
         } else {
-            await W25AppHostMainActorBridge.agentModeAvailabilityContext(settings: try await makeProviderSettings())
+            try await W25AppHostMainActorBridge.agentModeAvailabilityContext(settings: makeProviderSettings())
         }
         try Task.checkCancellation()
         guard isStillAuthorized(), writer.isCurrent, !host.route.isClosing else {
@@ -237,8 +237,8 @@ enum AppSavedAgentSessionExecution {
         }
 
         let workspace = target.workspace
-        let loadablePaths = StandardizedPath.canonicalWorkspaceRootPaths(
-            await W25AppHostMainActorBridge.loadableRepoPaths(for: workspace)
+        let loadablePaths = await StandardizedPath.canonicalWorkspaceRootPaths(
+            W25AppHostMainActorBridge.loadableRepoPaths(for: workspace)
         )
         if !loadablePaths.isEmpty {
             let failure = try await WorkspaceRootDirectoryProbe().run(paths: loadablePaths, attemptID: UUID(), checkpoint: rootProbeCheckpoint)

@@ -307,6 +307,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
     }
+
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
         runtimeHost.w25_cachedProviderSwitchMutation()
     }
@@ -328,6 +329,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_providerSwitchStart: (@AgentSessionActor (TabSession, String, String) async -> Void)? {
             didSet { runtimeHost.w25_setProviderSwitchStartOverrideSync(test_providerSwitchStart) }
         }
+
         var test_beforeProviderSwitchBannerAction: (@Sendable () async -> Void)?
         var test_beforeProviderSwitchScheduledAdmission: W25SessionRetirementOverride?
         var test_afterExplicitTaggedFilePreparation: W25SessionRetirementOverride?
@@ -817,7 +819,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     lazy var ui = AgentModeUIFacades(perfRecorder: perfRecorder)
 
-    struct W25PresentationWindowSnapshot: Sendable {
+    struct W25PresentationWindowSnapshot {
         var runtimeHostObjectID: ObjectIdentifier?
         var workspaceOwnerWorkspaceID: UUID?
         var workspaceOwnerIsCurrent: Bool = false
@@ -1053,6 +1055,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         preconditionFailure("Skill catalog must be initialized via runtime host bootstrap.")
     }
+
     let connectionPolicyInstaller: ConnectionPolicyInstaller
     let mcpServerEnabler: MCPServerEnabler
     var mcpRunToolCanceller: MCPRunToolCanceller {
@@ -1089,6 +1092,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
     }
+
     var isActiveUISyncSuppressed: Bool {
         w25_activeUISyncSuppressionDepth > 0 || AgentSessionPresentationRuntime.isMainActorUISyncSuppressed
     }
@@ -1290,8 +1294,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var pendingFileIntakesByTabID: [UUID: Int] = [:]
-    // Workspace retry fallback only. The host consumes its own pending draft first, including
-    // imports completed since teardown handed this window its copy.
+    /// Workspace retry fallback only. The host consumes its own pending draft first, including
+    /// imports completed since teardown handed this window its copy.
     var tabDraftText: [UUID: AgentQueuedDraft] = [:]
 
     var peerIndexObservation: AnyCancellable?
@@ -1342,6 +1346,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard count > 0 else { return }
             w25_debugBindingCountersLock.withLock { $0.claimRows += count }
         }
+
         var test_sidebarSessionRowsBuildCount = 0
         var test_sidebarListProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.
@@ -1384,6 +1389,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             Task { [runtimeHost] in _ = await runtimeHost.w25_refreshAllSnapshotCaches() }
         }
     }
+
     let windowCloseState = WindowCloseState()
     /// The restore service has already loaded and projected all metadata before
     /// it begins yielding preferred rows. Publishing those rows in fixed-size
@@ -1811,7 +1817,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var w25_sessionDirectory = AgentSessionDirectory()
     var w25_runtimeScopeID: UUID?
     weak var w25_workspaceActivation: AgentSessionHostWorkspaceActivation?
-    var w25_hasCanonicalWorkspaceActivation: Bool { w25_workspaceActivation != nil }
+    var w25_hasCanonicalWorkspaceActivation: Bool {
+        w25_workspaceActivation != nil
+    }
+
     struct W25PresentedActivation {
         weak var value: AgentSessionHostWorkspaceActivation?
     }

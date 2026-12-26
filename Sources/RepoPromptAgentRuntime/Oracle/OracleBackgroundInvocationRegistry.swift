@@ -459,7 +459,7 @@ package final class OracleBackgroundInvocationRegistry {
         var truncated = false
     }
 
-    private struct OwnerReadState: Sendable {
+    private struct OwnerReadState {
         var liveOwners: Set<Owner> = []
         var closedOwners: Set<Owner> = []
         var awarenessByOwner: [Owner: (epoch: UUID?, generation: UInt64)] = [:]
@@ -487,9 +487,11 @@ package final class OracleBackgroundInvocationRegistry {
     private var entries: [UUID: Entry] = [:] {
         didSet { syncOwnerReadStateSnapshot() }
     }
+
     private var owners: [Owner: OwnerState] = [:] {
         didSet { syncOwnerReadStateSnapshot() }
     }
+
     private var discovery: [SessionKey: SessionDiscovery] = [:]
     private var activeSingles: [UUID: UUID] = [:]
     private var singleInvocations: [SingleHandle: UUID] = [:]

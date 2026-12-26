@@ -80,7 +80,7 @@ extension GlobalSettingsStore: GlobalIgnoreSettingsProviding {
 }
 
 package extension GlobalSettingsStore {
-    // Named here because the design system and the settings panes cannot import the product identity.
+    /// Named here because the design system and the settings panes cannot import the product identity.
     nonisolated static let fontScaleNotificationName = MCPFilesystemIdentity.current.fontScaleNotificationName
     /// The same in debug and release builds.
     nonisolated static let productName = MCPFilesystemIdentity.current.releaseCounterpart.productDisplayName

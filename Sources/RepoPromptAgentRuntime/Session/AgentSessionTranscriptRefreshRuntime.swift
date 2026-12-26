@@ -4,7 +4,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package enum AgentDerivedTranscriptRefreshReason: String, Sendable {
+package enum AgentDerivedTranscriptRefreshReason: String {
     case liveMutation
     case saveSession
     case coldLoad
@@ -185,7 +185,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
     }
 
     /// Everything one rebuild reads, copied on the main actor.
-    struct RebuildInput: Sendable {
+    struct RebuildInput {
         let tabID: UUID
         let reason: AgentDerivedTranscriptRefreshReason
         let items: [AgentChatItem]
@@ -212,7 +212,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let signpost: EditFlowPerf.IntervalState?
     }
 
-    struct RebuildOutput: Sendable {
+    struct RebuildOutput {
         let presentation: AgentBuiltTranscriptPresentation
         let fullDetailTurnEnvelopeChanged: Bool
         let containsExcludedLegacyItems: Bool

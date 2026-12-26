@@ -49,6 +49,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     private func currentAutomaticLinkTurnLimit() -> Int {
         (customSettings?.sessionSettings() ?? GlobalSettingsStore.sharedSessionSettings()).automaticLinkTurnLimit
     }
+
     private let writer: AgentSessionLinkTurnBudgetWriter
     private var settingsCancellable: AnyCancellable?
     private weak var bridge: AgentSessionLinkRuntimeBridge?
@@ -73,7 +74,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         backing: (any AgentSessionLinkTurnBudgetBacking)? = nil
     ) {
         self.bridge = bridge
-        self.customSettings = settings
+        customSettings = settings
         let initialBacking: any AgentSessionLinkTurnBudgetBacking = backing ?? InMemoryAgentSessionLinkTurnBudgetBacking()
         writer = AgentSessionLinkTurnBudgetWriter(backing: initialBacking)
         let initialLimit = (settings?.sessionSettings() ?? GlobalSettingsStore.sharedSessionSettings()).automaticLinkTurnLimit

@@ -167,7 +167,7 @@ enum AgentSessionHydrationRuntime {
         }
     }
 
-    private struct PersistedDraftSignature: Equatable, Sendable {
+    private struct PersistedDraftSignature: Equatable {
         let text: String
         let attachments: [AgentFileAttachment]
         let tags: [AgentTaggedFileAttachment]
@@ -357,7 +357,7 @@ enum AgentSessionHydrationRuntime {
         return entries.contains { PersistedDraftSignature($0) == signature }
     }
 
-    struct Selection: Equatable, Sendable {
+    struct Selection: Equatable {
         let agent: AgentProviderKind
         let modelRaw: String
         let explicitReasoningEffortRaw: String?
@@ -629,7 +629,9 @@ enum AgentSessionHydrationRuntime {
                 message: "Recovered queued messages for review"
             ), attempt.ownsBinding else { return nil }
             let returned = entries.indices.filter { entries[$0].pendingAgentsMapMessage == true }
-            for index in returned { entries[index].pendingAgentsMapMessage = nil }
+            for index in returned {
+                entries[index].pendingAgentsMapMessage = nil
+            }
             session.composerState.recoveredQueue = entries
             recoveredQueueEntries = entries
             session.noteReturnedAgentsMapMessages(returned.count)

@@ -339,7 +339,7 @@ extension AgentModeViewModel {
             ? AgentTranscriptPresentationSnapshot(revision: scopedPresentation.revision)
             : scopedPresentation
         let resolvedRecoveryNotice: AgentSessionRestorationRecoveryNotice? = if let tabID,
-            let observed = ui.transcript.observedRestorationRecoveryNotice(for: tabID)
+                                                                                let observed = ui.transcript.observedRestorationRecoveryNotice(for: tabID)
         {
             observed
         } else {

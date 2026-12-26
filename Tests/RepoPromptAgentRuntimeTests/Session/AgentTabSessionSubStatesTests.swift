@@ -178,7 +178,7 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
             let turn = AgentQueuedComposerTurn(displayText: text, tags: [], workflow: nil, workflowGeneration: 0, delivery: delivery)
             return .init(providerText: text, localDraftText: text, queuedTurn: turn)
         }
-        // Tasks on the session actor run in order, so this returns after any check already scheduled.
+        /// Tasks on the session actor run in order, so this returns after any check already scheduled.
         func settle() async {
             await Task { @AgentSessionActor in }.value
         }

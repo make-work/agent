@@ -1067,7 +1067,8 @@ extension CodexAgentModeCoordinator {
     ) {
         let key = commandRunningUpdateKey(runningUpdate)
         if let previous = session.pendingCommandRunningByKey[key]?.invocationID,
-           let incoming = runningUpdate.invocationID, previous != incoming {
+           let incoming = runningUpdate.invocationID, previous != incoming
+        {
             flushCommandExecutionRunningUpdates(session: session)
         }
         let didMerge = session.pendingCommandRunningByKey[key] != nil

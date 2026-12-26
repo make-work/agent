@@ -9,8 +9,8 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptMCPServer
-import RepoPromptSettingsCore
 @testable import RepoPromptMCPToolOutput
+import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
@@ -645,7 +645,9 @@ final class MCPTabClientHostToolTests: XCTestCase {
         // The lookup of the other tab's checkout comes right before the move.
         let resources = fixture.resources(checkout: {
             looked.withLock { $0 = true }
-            while ContinuousClock.now < expiring.editorDeadline { Thread.sleep(forTimeInterval: 0.01) }
+            while ContinuousClock.now < expiring.editorDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
             return .hydrated([])
         }, moving: {})
         let args: [String: Value] = try ["message": .string("Second question"), "chat_id": XCTUnwrap(started["chat_id"])]
@@ -673,7 +675,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     other, workspaceID: fixture.context.workspaceID, checkout: .notApplicable
                 ))
             }
-            fixture.route.undoMove(of: try XCTUnwrap(client.connection), clientName: nil, to: moved)
+            try fixture.route.undoMove(of: XCTUnwrap(client.connection), clientName: nil, to: moved)
             let expected = isBoundAgain ? other.id : fixture.context.contextID
             XCTAssertEqual(bindings[connectionID]?.tabID, expected)
 
@@ -1081,7 +1083,9 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 _ = try await fixture.run(fixture.client(), ["op": .string("steer"), "session_id": reference, "message": .string("Go on")])
                 try await AsyncTestWait.waitUntil("the agent got the second message") {
                     var sent = 0
-                    for controller in controllers { sent += await controller.sentMessages.count }
+                    for controller in controllers {
+                        sent += await controller.sentMessages.count
+                    }
                     return sent == 2
                 }
                 let cancelled = try await fixture.run(fixture.client(), ["op": .string("cancel"), "session_id": reference])
@@ -1108,7 +1112,9 @@ final class MCPTabClientHostToolTests: XCTestCase {
 
                 let connectionID = UUID()
                 let linksHost = WindowStatesManager.shared.agentSessionLinksHost
-                func boundTabID() -> UUID? { fixture.route.runRouteBindings.tabContextByConnectionID[connectionID]?.tabID }
+                func boundTabID() -> UUID? {
+                    fixture.route.runRouteBindings.tabContextByConnectionID[connectionID]?.tabID
+                }
                 @MainActor func retire(_ id: UUID) async throws -> AgentTabSession {
                     let (host, session) = try await AgentSessionActor.run {
                         guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id),
@@ -1941,7 +1947,9 @@ final class MCPTabClientHostToolTests: XCTestCase {
 
         func testAChangeReachesASecondWindowUnlessTheUserTypedSomethingElseThere() async throws {
             try await withWindows(2) { fixture, windows in
-                for window in windows { window.promptManager.promptText = "Shared" }
+                for window in windows {
+                    window.promptManager.promptText = "Shared"
+                }
                 let client = try await fixture.client(window: ObjectIdentifier(windows[0]))
                 _ = try await fixture.prompt(client, ["op": .string("append"), "text": .string(" text")])
                 XCTAssertEqual(windows.map(\.promptManager.promptText), ["Shared text", "Shared text"])
@@ -2152,10 +2160,14 @@ final class MCPTabClientHostToolTests: XCTestCase {
             let files = ["First", "Second"].map {
                 FileManager.default.temporaryDirectory.appendingPathComponent("\($0)-\(UUID()).txt")
             }
-            for file in files { try Data(file.lastPathComponent.utf8).write(to: file) }
+            for file in files {
+                try Data(file.lastPathComponent.utf8).write(to: file)
+            }
             defer {
                 AgentModeViewModel.attachmentIntakeDidImportForTesting = nil
-                for file in files { try? FileManager.default.removeItem(at: file) }
+                for file in files {
+                    try? FileManager.default.removeItem(at: file)
+                }
             }
             try await withWindows(1) { fixture, windows in
                 let window = try XCTUnwrap(windows.first)
@@ -2684,7 +2696,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
             identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
         )
         _ = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: route.identity.routeID).create(
-            workspace, fileURL: try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+            workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         let context = DomainContextIdentity(workspaceID: workspace.id, contextID: tab.id)
         var lease: AgentHostWorkspaceResources.Lease?

@@ -2263,7 +2263,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "test"
         ).snapshot.transcript
         XCTAssertTrue(saved.hasRequest(id))
-        XCTAssertEqual(saved.turns.flatMap(\.allActivities).filter { $0.text == "Output below" }.count, 1)
+        XCTAssertEqual(saved.turns.flatMap(\.allActivities).count(where: { $0.text == "Output below" }), 1)
     }
 
     private enum QueuedResetCase { case controlled, linked, linkedWithHandoff, leading, manual }

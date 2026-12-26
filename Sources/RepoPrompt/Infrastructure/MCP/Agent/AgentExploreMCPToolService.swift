@@ -137,7 +137,7 @@ struct AgentExploreMCPToolService {
                 if id == raceOutcome.expiredActivatedSessionID {
                     await snapshots.append(AgentRunMCPToolService.startExpirySnapshotAsync(sessionID: id, agentModeVM: agentModeVM))
                 } else {
-                    snapshots.append(await agentModeVM.mcpSnapshot(sessionID: id) ?? .expired(sessionID: id))
+                    await snapshots.append(agentModeVM.mcpSnapshot(sessionID: id) ?? .expired(sessionID: id))
                 }
             }
             var object = batchStartValue(sessionIDs: ids, result: "poll", snapshots: snapshots).objectValue ?? [:]

@@ -187,13 +187,13 @@ final class AgentSessionWorktreeRuntime {
         let retireProvider: @AgentSessionActor (AgentTabSession) async -> Void
     }
 
-    struct WorktreeBindingsChange: Equatable, Sendable {
+    struct WorktreeBindingsChange: Equatable {
         let tabID: UUID
         let sessionID: UUID?
         let bindingSummaries: [AgentSessionWorktreeBindingSummary]
     }
 
-    struct OversightLocationSnapshot: Equatable, Sendable {
+    struct OversightLocationSnapshot: Equatable {
         let windowID: Int
         let workspaceID: UUID
         let tabID: UUID
@@ -227,12 +227,12 @@ final class AgentSessionWorktreeRuntime {
         }
     }
 
-    struct CommitBindingsResult: Equatable, Sendable {
+    struct CommitBindingsResult: Equatable {
         let previousBindings: [AgentSessionWorktreeBinding]
         let change: WorktreeBindingsChange
     }
 
-    struct InAppGitBranchSwitchOutcome: Equatable, Sendable {
+    struct InAppGitBranchSwitchOutcome: Equatable {
         let didUpdateBinding: Bool
         let didAppendNote: Bool
         let change: WorktreeBindingsChange
@@ -750,7 +750,7 @@ final class AgentSessionWorktreeRuntime {
         } ?? (primaryWorkspacePath == nil && indicators.count == 1 ? indicators[0] : nil)
     }
 
-    struct ExecutionDestinationIdentity: Equatable, Sendable {
+    struct ExecutionDestinationIdentity: Equatable {
         let repositoryID: String?
         let worktreeID: String?
         let path: String?

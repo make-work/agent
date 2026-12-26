@@ -13,7 +13,7 @@ import RepoPromptPersistence
 
 @AgentSessionActor
 extension AgentRunMCPToolService {
-    struct RunReadAccess: Sendable {
+    struct RunReadAccess {
         let waitCursor: @AgentSessionActor @Sendable (UUID) async -> AgentRunSessionStore.WaitCursor?
         let snapshot: @AgentSessionActor @Sendable (UUID) async -> AgentRunMCPSnapshot
         let unavailable: @AgentSessionActor @Sendable (UUID) async -> AgentRunMCPSnapshot?
@@ -311,7 +311,7 @@ enum AgentSessionMCPBridge {
         let runtime = readMCPRuntime(sessionID: sessionID, localScope: localScope)
         let registration = runtime.registration(sessionID: sessionID)
         let hasLiveSnapshot = registration.flatMap { runtime.mcpSnapshot(registration: $0) } != nil
-        let isUnavailable: Bool = if case .unavailable = runtime.controlRead(sessionID: sessionID) {
+        let isUnavailable = if case .unavailable = runtime.controlRead(sessionID: sessionID) {
             true
         } else {
             false
@@ -462,8 +462,7 @@ enum AgentSessionMCPBridge {
         let runtime = localScope.mcp
         let localWriter: AgentSessionRuntimeStore.Writer? =
             if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
-               writer.scope === localScope, writer.session === session
-            {
+            writer.scope === localScope, writer.session === session {
                 writer
             } else {
                 nil
@@ -572,7 +571,7 @@ enum AgentSessionMCPBridge {
 
     // MARK: - AgentManageMCPToolService
 
-    struct LiveSessionSummarySnapshot: Sendable {
+    struct LiveSessionSummarySnapshot {
         let activeSessionID: UUID?
         let tabID: UUID
         let lastActivityAt: Date
@@ -798,7 +797,7 @@ enum AgentSessionMCPBridge {
         }
     }
 
-    struct CleanupLiveCandidateInfo: Sendable {
+    struct CleanupLiveCandidateInfo {
         let isLocalLive: Bool
         let tabID: UUID?
         let canonicalDisplayName: String?
@@ -864,7 +863,7 @@ enum AgentSessionMCPBridge {
         session?.activeAgentSessionID
     }
 
-    enum TranscriptWriterResolution: Sendable {
+    enum TranscriptWriterResolution {
         case none
         case local(writer: AgentSessionRuntimeStore.Writer, identity: AgentSessionRuntimeStore.WriterIdentity, tabID: UUID, session: AgentTabSession)
         case detached(writer: AgentSessionRuntimeStore.Writer, identity: AgentSessionRuntimeStore.WriterIdentity, tabID: UUID, session: AgentTabSession, displayName: String)
@@ -906,7 +905,7 @@ enum AgentSessionMCPBridge {
         }
     }
 
-    struct LiveTranscriptExportData: Sendable {
+    struct LiveTranscriptExportData {
         let parentSessionID: UUID?
         let transcript: AgentTranscript
         let tabID: UUID
@@ -954,7 +953,7 @@ enum AgentSessionMCPBridge {
         return (writer?.identity, AgentManageMCPToolService.writerBlocksCleanup(writer))
     }
 
-    struct SubagentCallerAnchor: Sendable {
+    struct SubagentCallerAnchor {
         let windowID: Int
         let windowIdentity: ObjectIdentifier
         let workspaceID: UUID
@@ -1042,7 +1041,7 @@ enum AgentSessionMCPBridge {
         return true
     }
 
-    enum SubagentArchiveValidationResult: Sendable {
+    enum SubagentArchiveValidationResult {
         case authorized
         case refused
         case becameActive(UUID)

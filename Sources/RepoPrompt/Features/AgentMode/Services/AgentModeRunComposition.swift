@@ -72,16 +72,24 @@ final class AgentRunProviderComposition {
     }
 
     private nonisolated let factories: Factories
-    private var headless: AgentRunExecutionContracts.HeadlessProviderFactory { factories.headless }
-    private var acp: AgentRunExecutionContracts.ACPProviderFactory { factories.acp }
-    private var controller: AgentRunExecutionContracts.ACPControllerFactory { factories.controller }
+    private var headless: AgentRunExecutionContracts.HeadlessProviderFactory {
+        factories.headless
+    }
+
+    private var acp: AgentRunExecutionContracts.ACPProviderFactory {
+        factories.acp
+    }
+
+    private var controller: AgentRunExecutionContracts.ACPControllerFactory {
+        factories.controller
+    }
 
     nonisolated init(
         headless: @escaping AgentRunExecutionContracts.HeadlessProviderFactory,
         acp: @escaping AgentRunExecutionContracts.ACPProviderFactory,
         controller: @escaping AgentRunExecutionContracts.ACPControllerFactory
     ) {
-        self.factories = Factories(headless: headless, acp: acp, controller: controller)
+        factories = Factories(headless: headless, acp: acp, controller: controller)
     }
 
     nonisolated static func live() -> AgentRunProviderComposition {

@@ -86,9 +86,9 @@ extension AgentSessionRuntimeHost {
             },
             isStillCurrent: { [weak self, weak expectedScope, weak expectedSession] in
                 guard let self, let expectedScope, let expectedSession else { return false }
-                return self.scope === expectedScope
-                    && !self.scope.isRetiring
-                    && self.scope.sessions[tabID] === expectedSession
+                return scope === expectedScope
+                    && !scope.isRetiring
+                    && scope.sessions[tabID] === expectedSession
                     && expectedSession.activeAgentSessionID == sessionID
                     && command.isCurrent
                     && command.identity.workspaceID == workspaceID
@@ -98,7 +98,7 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - Provider Bindings
 
-    enum W25ClaudeEffortResult: Equatable, Sendable {
+    enum W25ClaudeEffortResult: Equatable {
         case applied(tabID: UUID)
         case unsupported
         case notClaudeSession
@@ -114,7 +114,7 @@ extension AgentSessionRuntimeHost {
             .setAutoEditEnabled(enabled, for: session) != nil
     }
 
-    struct W25PermissionLevelUpdate: Equatable, Sendable {
+    struct W25PermissionLevelUpdate: Equatable {
         let providerID: AgentProviderBindingID
         let shouldNotifyChange: Bool
     }
@@ -196,8 +196,8 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - MCP Model Parameters
 
-    struct W25ModelParameterSelectionRollback: Equatable, Sendable {
-        struct Change: Equatable, Sendable {
+    struct W25ModelParameterSelectionRollback: Equatable {
+        struct Change: Equatable {
             let previousSelection: ACPModelParameterSelection?
             let stagedSelection: ACPModelParameterSelection
             let selectionRevision: UInt64
@@ -263,7 +263,7 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - Session Handoff
 
-    struct W25HandoffPayloadSource: Sendable {
+    struct W25HandoffPayloadSource {
         let agent: AgentProviderKind
         let modelRaw: String
         let transcript: AgentTranscript
@@ -516,12 +516,12 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - Model Selection & Run Presentation
 
-    struct W25CodexSelectionSnapshot: Equatable, Sendable {
+    struct W25CodexSelectionSnapshot: Equatable {
         let modelRaw: String
         let reasoningEffortRaw: String?
     }
 
-    struct W25RunPresentationSeed: Equatable, Sendable {
+    struct W25RunPresentationSeed: Equatable {
         let tabID: UUID
         let sessionObjectID: ObjectIdentifier
         let isActive: Bool
@@ -529,7 +529,7 @@ extension AgentSessionRuntimeHost {
         let activeAgentRunStartedAt: Date?
     }
 
-    struct W25RunPresentationCallbacks: Sendable {
+    struct W25RunPresentationCallbacks {
         let activityChanged: @MainActor @Sendable (UUID, ObjectIdentifier, Bool, Date?) -> Void
         let refresh: @MainActor @Sendable (UUID, ObjectIdentifier, Bool, AgentSessionPresentationRefreshScope) -> Void
         let turnComplete: @MainActor @Sendable (UUID, ObjectIdentifier, AgentAttentionSessionSnapshot, String?) -> Void
@@ -1513,7 +1513,7 @@ extension AgentSessionRuntimeHost {
         let testBeforeSave: (@AgentSessionActor (AgentTabSession) -> Void)?
     }
 
-    struct W25ApplyProviderSwitchCallbacks: Sendable {
+    struct W25ApplyProviderSwitchCallbacks {
         let notifyObjectWillChange: @MainActor @Sendable () -> Void
         let isPreviewCurrent: @MainActor @Sendable (_ content: Bool, _ mutationID: UUID) -> Bool
         let isPreviewStillPresented: @MainActor @Sendable () -> Bool

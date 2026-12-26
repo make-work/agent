@@ -140,7 +140,7 @@ package struct AgentSessionLinkCompactRequest: Equatable {
 /// sessions. Observer liveness and the target window's real teardown state are therefore facts the
 /// cross-window host must supply; the target view model previously asserted `isClosing: false`
 /// unconditionally, which is exactly the fact it cannot know.
-package struct AgentSessionLinkSendLiveness: Equatable, Sendable {
+package struct AgentSessionLinkSendLiveness: Equatable {
     /// The granted observer incarnation still exists byte-for-byte.
     package let observerEndpointIsLive: Bool
     /// The granted target incarnation still exists byte-for-byte.
@@ -180,7 +180,7 @@ package typealias AgentSessionLinkSendLivenessProbe = @AgentSessionActor () -> A
 
 /// Result of the authorization linearization fence, mirrored into the app layer so the target's
 /// MainActor never awaits the domain actor's own types.
-package enum AgentSessionLinkSendCommitOutcome: Equatable, Sendable {
+package enum AgentSessionLinkSendCommitOutcome: Equatable {
     case committed
     case linkRevoked
     /// A managed delivery lost the user's management delegation before the fence.
@@ -215,7 +215,7 @@ package enum AgentSessionLinkSendCommitOutcome: Equatable, Sendable {
 // MARK: - Outcomes
 
 /// Why a send settled without delivering. Raw values are the wire-stable `result` strings.
-package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
+package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     case workflowUnavailable = "workflow_unavailable"
     case endpointInvalidated = "endpoint_invalidated"
     case endpointHost = "endpoint_host"
@@ -464,7 +464,7 @@ package enum AgentSessionLinkSendTransactionOutcome: Equatable {
 // MARK: - Provider envelope
 
 /// Which fixed RepoPrompt-authored framing surrounds one cross-session body.
-package enum AgentSessionLinkMessageFraming: Equatable, Sendable {
+package enum AgentSessionLinkMessageFraming: Equatable {
     /// Ordinary attributed coordination (`send`). Byte-for-byte the historical envelope.
     case coordination
     /// Direction from an overseer the user delegated management of this session to (`steer`).

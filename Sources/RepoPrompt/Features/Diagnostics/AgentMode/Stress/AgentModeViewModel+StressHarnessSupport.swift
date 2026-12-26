@@ -7,7 +7,7 @@ import RepoPromptAgentRuntime
     // MARK: - Stress Harness Helpers
 
     extension AgentModeViewModel {
-        enum MockTranscriptRole: Sendable {
+        enum MockTranscriptRole {
             case user
             case assistant
             case assistantInline

@@ -819,7 +819,7 @@ enum AgentsMapDirectSendRouting {
 
     // MARK: - Live-state projection capture
 
-    struct OpenWindowLiveStateDescriptor: Sendable {
+    struct OpenWindowLiveStateDescriptor {
         let scope: AgentSessionRuntimeStore.Scope
         let workspaceID: UUID
         let workspaceName: String
@@ -1030,7 +1030,7 @@ extension WindowStatesManager {
         )
     }
 
-    struct AgentsMapVisualWindowOverlay: Sendable {
+    struct AgentsMapVisualWindowOverlay {
         let presentingWindowID: Int?
         let presentingWindowIsAmbiguous: Bool
         let hasHeadlessOwningWindow: Bool
@@ -1040,7 +1040,7 @@ extension WindowStatesManager {
         let toolsAllowed: Bool
     }
 
-    struct AgentsMapCreateVisualOverlay: Sendable {
+    struct AgentsMapCreateVisualOverlay {
         let hasVisualWindow: Bool
         let allAllowDirectSend: Bool
         let preferredAgent: AgentProviderKind?
@@ -1127,8 +1127,10 @@ extension WindowStatesManager {
 
     func agentsMapSyncCreatedSessionPresentation(host: AgentSessionRuntimeHost, workspaceID: UUID) async {
         let targets = allWindows.filter {
-            !$0.isClosing && ($0.agentModeViewModel.runtimeHost === host
-                || $0.workspaceManager.activeWorkspaceID == workspaceID)
+            !$0.isClosing && (
+                $0.agentModeViewModel.runtimeHost === host
+                    || $0.workspaceManager.activeWorkspaceID == workspaceID
+            )
         }
         for window in targets {
             _ = await window.domainWorkspacePresentationBridge?.refreshForAgentAdmission()

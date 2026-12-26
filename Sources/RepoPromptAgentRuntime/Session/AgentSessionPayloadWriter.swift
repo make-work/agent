@@ -43,10 +43,10 @@ package struct AgentSessionSaveCommitToken: Equatable {
 }
 
 @AgentSessionActor
-extension AgentSessionSaveCommitToken {
+package extension AgentSessionSaveCommitToken {
     /// Verifies session object, tab, binding incarnation, and save readiness without checking
     /// content or save-request generations.
-    package func matchesIdentity(
+    func matchesIdentity(
         _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil
     ) -> Bool {
         ObjectIdentifier(session) == sessionIdentity
@@ -60,13 +60,15 @@ extension AgentSessionSaveCommitToken {
     }
 
     /// Only a match after the write may mark the chat as saved, so only `beforeWrite` can skip the content.
-    package func matches(
+    func matches(
         _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil, beforeWrite: Bool = false
     ) -> Bool {
         matchesIdentity(session, creationHandle: creationHandle)
-            && (beforeWrite && allowsNewerContent || session.sourceItemsRevision == sourceItemsRevision
-                && session.persistenceMutationGeneration == persistenceMutationGeneration
-                && session.saveRequestGeneration == saveRequestGeneration)
+            && (
+                beforeWrite && allowsNewerContent || session.sourceItemsRevision == sourceItemsRevision
+                    && session.persistenceMutationGeneration == persistenceMutationGeneration
+                    && session.saveRequestGeneration == saveRequestGeneration
+            )
     }
 }
 
@@ -88,7 +90,7 @@ package enum AgentSessionPayloadWriter {
     package typealias StorageCurrencyCheck = @AgentSessionActor () async -> Bool
     package typealias PhaseObserver = @AgentSessionActor (AgentSessionRequiredSavePhase) -> Void
 
-    package enum Outcome: Sendable {
+    package enum Outcome {
         case rejectedBeforeWrite
         case supersededAfterWrite(URL)
         case written(URL)

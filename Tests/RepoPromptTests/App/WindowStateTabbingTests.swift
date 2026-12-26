@@ -894,8 +894,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertEqual(index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tabID), "here")
 
         let replacement = pane(session)
-        let tabID = self.tabID
-        let workspaceID = self.workspaceID
+        let tabID = tabID
+        let workspaceID = workspaceID
         await AgentSessionActor.run {
             let scope = store.makeScope()
             let writer = scope.makeSession(tabID: tabID)
@@ -1059,7 +1059,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         else { throw CocoaError(.featureUnsupported) }
         let reference = DomainAgentSessionLinkReference(linkID: link.grant.id, generation: link.grant.generation)
         let pair = AgentSessionOversightIntent(observerSessionID: observer, targetSessionID: peer, sourceScopeID: scope)
-        let workspaceID = self.workspaceID
+        let workspaceID = workspaceID
         await AgentSessionActor.run {
             AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference[reference] = .init(
                 pair: pair, token: .init(storeProcessGeneration: workspaceID, pair: pair, pairRevision: revision),
@@ -2629,9 +2629,9 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager: manager, workspace: WorkspaceModel(name: "Core", repoPaths: [])
         )
         func makeIndexer() async -> SpotlightWindowIndexer {
-            SpotlightWindowIndexer(
+            await SpotlightWindowIndexer(
                 windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
             )
@@ -2798,11 +2798,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.finishLoading(entries: [])
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(),
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -2823,11 +2823,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             adapter.available = false
             let appNC = NotificationCenter()
             let wsNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: appNC,
                 workspaceNotificationCenter: wsNC,
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -2934,11 +2934,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(),
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3024,11 +3024,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
                 code: CSIndexError.Code.indexingUnsupported.rawValue
             )
             let appNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: appNC,
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3050,11 +3050,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let indexer = SpotlightWindowIndexer(
+        let indexer = await SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
             scheduler: scheduler,
-            deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             notificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter(),
             domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3125,11 +3125,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
             let appNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: appNC,
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3208,11 +3208,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(),
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3288,11 +3288,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
         let appNC = NotificationCenter()
-        let indexer = SpotlightWindowIndexer(
+        let indexer = await SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
             scheduler: scheduler,
-            deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             notificationCenter: appNC,
             workspaceNotificationCenter: NotificationCenter(),
             domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3356,11 +3356,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         manager.restoreCoordinator.disable()
         let scheduler = ManualSpotlightWindowScheduler()
         let adapter = RecordingSpotlightIndexAdapter()
-        let indexer = SpotlightWindowIndexer(
+        let indexer = await SpotlightWindowIndexer(
             windowStatesManager: manager,
             adapter: adapter,
             scheduler: scheduler,
-            deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             notificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter(),
             domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3435,11 +3435,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
             let appNC = NotificationCenter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: appNC,
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3509,11 +3509,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(),
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3560,11 +3560,11 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             manager.restoreCoordinator.disable()
             let scheduler = ManualSpotlightWindowScheduler()
             let adapter = RecordingSpotlightIndexAdapter()
-            let indexer = SpotlightWindowIndexer(
+            let indexer = await SpotlightWindowIndexer(
                 windowStatesManager: manager,
                 adapter: adapter,
                 scheduler: scheduler,
-                deletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
                 notificationCenter: NotificationCenter(),
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
@@ -3672,9 +3672,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
     func testUserActivityValidationDeclinesForeignAndMalformed() async {
         let manager = SpotlightTestHelpers.makeManager()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
-            spotlightDeletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: NotificationCenter(),
             spotlightRevealOverride: { _, ctx in revealed.append(ctx) }
         )
@@ -3698,9 +3698,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         manager.restoreCoordinator.disable()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
         var staleHits: [SpotlightWindowItemID] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
-            spotlightDeletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: NotificationCenter(),
             spotlightRevealOverride: { _, ctx in revealed.append(ctx) }
         )
@@ -3748,9 +3748,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         ) { _ in composerActivations += 1 }
         defer { NotificationCenter.default.removeObserver(activationObserver) }
 
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
-            spotlightDeletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: NotificationCenter(),
             spotlightRevealOverride: { _, ctx in revealed.append(ctx) }
         )
@@ -3912,9 +3912,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let manager = SpotlightTestHelpers.makeManager()
         let appNC = NotificationCenter()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
-            spotlightDeletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: appNC,
             spotlightRevealOverride: { _, ctx in revealed.append(ctx) }
         )
@@ -3983,9 +3983,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let appNC = NotificationCenter()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
         var simulatedUserFocus = false
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
-            spotlightDeletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: appNC,
             spotlightRevealOverride: { _, ctx in revealed.append(ctx) },
             spotlightUserFocusCheck: { _ in simulatedUserFocus }
@@ -4161,9 +4161,9 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let manager = SpotlightTestHelpers.makeManager()
         let appNC = NotificationCenter()
         var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
-        let router = AppDeepLinkRouter(
+        let router = await AppDeepLinkRouter(
             windowStatesManager: manager,
-            spotlightDeletionRegistry: await .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
             spotlightNotificationCenter: appNC,
             spotlightRevealOverride: { _, ctx in revealed.append(ctx) },
             spotlightUserFocusCheck: { _ in false }
@@ -4253,10 +4253,21 @@ private final class OffMainSignalingSpotlightAdapter: SpotlightSearchableIndexAd
     private var _liveItems: [String: SpotlightSearchableItemPayload] = [:]
     private var _upsertSignal: DispatchSemaphore?
 
-    var operations: [Operation] { lock.withLock { _operations } }
-    var liveItems: [String: SpotlightSearchableItemPayload] { lock.withLock { _liveItems } }
-    func setUpsertSignal(_ semaphore: DispatchSemaphore?) { lock.withLock { _upsertSignal = semaphore } }
-    func isIndexingAvailable() -> Bool { true }
+    var operations: [Operation] {
+        lock.withLock { _operations }
+    }
+
+    var liveItems: [String: SpotlightSearchableItemPayload] {
+        lock.withLock { _liveItems }
+    }
+
+    func setUpsertSignal(_ semaphore: DispatchSemaphore?) {
+        lock.withLock { _upsertSignal = semaphore }
+    }
+
+    func isIndexingAvailable() -> Bool {
+        true
+    }
 
     func deleteSearchableItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
         lock.withLock {
@@ -4277,7 +4288,9 @@ private final class OffMainSignalingSpotlightAdapter: SpotlightSearchableIndexAd
     func indexSearchableItems(_ items: [SpotlightSearchableItemPayload]) async throws {
         let signal: DispatchSemaphore? = lock.withLock {
             _operations.append(.upsert(items))
-            for item in items { _liveItems[item.record.id.rawValue] = item }
+            for item in items {
+                _liveItems[item.record.id.rawValue] = item
+            }
             return _upsertSignal
         }
         signal?.signal()
@@ -4292,8 +4305,13 @@ private final class OffMainStubSpotlightCaptureSource: SpotlightCaptureSource, @
     private var _windowMainFlags: [Bool] = []
     private var _sessionMainFlags: [Bool] = []
 
-    var windowCaptureMainThreadFlags: [Bool] { lock.withLock { _windowMainFlags } }
-    var sessionCaptureMainThreadFlags: [Bool] { lock.withLock { _sessionMainFlags } }
+    var windowCaptureMainThreadFlags: [Bool] {
+        lock.withLock { _windowMainFlags }
+    }
+
+    var sessionCaptureMainThreadFlags: [Bool] {
+        lock.withLock { _sessionMainFlags }
+    }
 
     func configure(
         window: SpotlightRawWindowSnapshot?,

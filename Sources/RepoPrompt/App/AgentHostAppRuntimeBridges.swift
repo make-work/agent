@@ -208,7 +208,7 @@ enum W25AppHostMainActorBridge {
         of viewModel: AgentModeViewModel
     ) async -> (scope: AgentSessionRuntimeStore.Scope, mcp: AgentSessionMCPRuntime) {
         let scope = viewModel.runtimeSessionStore
-        return (scope, await scope.mcp)
+        return await (scope, scope.mcp)
     }
 
     static func discoveryAccepts(_ discovery: AppHostContextBuilderRun, connectionID: UUID) async -> Bool {

@@ -974,7 +974,8 @@ extension CodexAgentModeCoordinator {
         // report progress on another turn. A still-live process owns its remaining output.
         if case let .commandExecutionRunning(update) = event, update.afterCompletion,
            let id = update.invocationID,
-           existingBashExecutionLookup(invocationID: id, processID: nil, fallbackSignature: nil, session: session) == nil {
+           existingBashExecutionLookup(invocationID: id, processID: nil, fallbackSignature: nil, session: session) == nil
+        {
             if applyLateRunningOutputToTerminalBashResultIfNeeded(
                 invocationID: id, argsJSON: nil, processID: nil, appendedOutput: update.appendedOutput, session: session
             )?.didChange == true {

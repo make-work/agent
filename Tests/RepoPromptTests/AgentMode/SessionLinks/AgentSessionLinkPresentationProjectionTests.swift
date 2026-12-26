@@ -41,7 +41,7 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
             mcpServerEnabler: { true }
         )
         retainedViewModels.append(viewModel)
-        retainedWorkspaces.append(await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+        await retainedWorkspaces.append(AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel,
             tabID: tabID,
             name: "Overseer projection publication"
@@ -986,7 +986,7 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
             mcpServerEnabler: { true }
         )
         retainedViewModels.append(viewModel)
-        retainedWorkspaces.append(await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+        await retainedWorkspaces.append(AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel,
             tabID: tabID,
             name: "Status pill sync scope"

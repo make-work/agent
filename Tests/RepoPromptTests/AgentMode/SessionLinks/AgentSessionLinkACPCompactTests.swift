@@ -838,7 +838,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         return controller
     }
 
-    nonisolated private static let liveLiveness = AgentSessionLinkSendLiveness(
+    private nonisolated static let liveLiveness = AgentSessionLinkSendLiveness(
         observerEndpointIsLive: true,
         targetEndpointIsLive: true,
         targetWindowIsClosing: false

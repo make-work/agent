@@ -143,7 +143,7 @@ extension MCPBoundTab {
 
     private typealias Refusal = AgentReplies.CleanupAuthorityFailure
 
-    struct ChatToDelete: Sendable {
+    struct ChatToDelete {
         let name: String
         let isMCPOriginated: Bool
         let isBusy: Bool
@@ -312,7 +312,7 @@ extension MCPBoundTab {
     // MARK: Pins
 
     private func managePins(_ op: String, args: [String: Value], resources: MCPTabClientResources) async throws -> Value {
-        let content = content(resources), workspaceID = self.workspaceID
+        let content = content(resources), workspaceID = workspaceID
         let basis = try await content.basis(lookupSource, resources: resources)
         switch op {
         case "set_session_pin":
@@ -405,9 +405,11 @@ extension MCPTabContent {
         guard origin.holdsTab else { throw MCPFileToolAuthorityFailure.superseded }
         guard let workspace = manager.workspace(withID: workspaceID) else { return nil }
         let isActive = manager.activeWorkspaceID == workspace.id
-        let (reply, pins) = try decide(isActive
-            ? Sidebar(tabs: workspace.composeTabs, rows: { window.agentModeViewModel.sidebarSessions(for: $0) })
-            : Self.savedSidebar(workspace.composeTabs, records: records))
+        let (reply, pins) = try decide(
+            isActive
+                ? Sidebar(tabs: workspace.composeTabs, rows: { window.agentModeViewModel.sidebarSessions(for: $0) })
+                : Self.savedSidebar(workspace.composeTabs, records: records)
+        )
         guard !pins.isEmpty else { return reply }
         try check(basis, in: workspace)
         let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: Set(pins.keys)) { id, tab in
@@ -564,8 +566,8 @@ extension AgentRunHostAdmission {
     func createChat(_ args: [String: Value]) async throws -> Value {
         let workspace = try await writableWorkspace()
         // Check the model first, so a wrong one leaves no empty chat behind.
-        let availability = await W25AppHostMainActorBridge.agentModeAvailabilityContext(
-            settings: try await providerEnvironment().settings
+        let availability = try await W25AppHostMainActorBridge.agentModeAvailabilityContext(
+            settings: providerEnvironment().settings
         )
         let selection = try await AgentMCPSelectionResolver.resolve(
             modelID: AgentMCPToolHelpers.normalizedString(args["model_id"]), defaultTaskLabel: .engineer,
@@ -604,8 +606,8 @@ extension AgentRunHostAdmission {
         let (id, reference) = try await MCPBoundTab.chatReference(args)
         _ = try await canonicalSnapshot()
         try requireSpawnSource()
-        let availability = await W25AppHostMainActorBridge.agentModeAvailabilityContext(
-            settings: try await providerEnvironment().settings
+        let availability = try await W25AppHostMainActorBridge.agentModeAvailabilityContext(
+            settings: providerEnvironment().settings
         )
         let selection = try await AgentMCPSelectionResolver.resolve(
             modelID: AgentMCPToolHelpers.normalizedString(args["model_id"]),

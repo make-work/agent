@@ -1363,7 +1363,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
         XCTAssertEqual(draftText, Self.text)
     }
 
-    nonisolated private static let text = "Review the parser for correctness and edge cases"
+    private nonisolated static let text = "Review the parser for correctness and edge cases"
 
     private struct Fixture {
         let viewModel: AgentModeViewModel
@@ -2400,7 +2400,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                 }.value
                 return (
                     (chat.pendingComposerQueueRecovery ?? []) + entries,
-                    (chat.transcript?.turns ?? []).filter { $0.request?.text == "read this" }.count
+                    (chat.transcript?.turns ?? []).count(where: { $0.request?.text == "read this" })
                 )
             }
 

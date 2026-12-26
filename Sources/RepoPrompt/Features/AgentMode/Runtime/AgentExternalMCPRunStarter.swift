@@ -22,7 +22,7 @@ enum AgentExternalMCPRunStarter {
         let dispatch: @AgentSessionActor (_ requirePendingStart: @escaping @AgentSessionActor () throws -> Void) async throws -> AgentModeViewModel.MCPInstructionDispatch
         let snapshot: @AgentSessionActor () async -> AgentRunMCPSnapshot
         var requireAuthority: @AgentSessionActor () throws -> Void = {}
-        var requireAuthorityAsync: (@AgentSessionActor () async throws -> Void)? = nil
+        var requireAuthorityAsync: (@AgentSessionActor () async throws -> Void)?
     }
 
     static func finishPendingStart(

@@ -1025,8 +1025,8 @@ import XCTest
 
         // MARK: - Settings changes during active runs (#810)
 
-        // The stored UI question preference disagrees with the MCP one in both values, so a run
-        // that read it would capture the wrong permission.
+        /// The stored UI question preference disagrees with the MCP one in both values, so a run
+        /// that read it would capture the wrong permission.
         private static let desiredSettingsA = ContextBuilderBehaviorSettings(
             contextTokenBudget: 70000,
             analysisTokenBudget: 90000,

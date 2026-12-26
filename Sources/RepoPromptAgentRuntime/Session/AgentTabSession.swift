@@ -239,7 +239,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Lock-backed, value-only mirror of presentation-relevant session state so `@MainActor`
     /// projections and status pills read fresh values immediately after `@AgentSessionActor`
     /// mutations without moving runtime work back to `@MainActor` or using `assumeIsolated`.
-    package struct LiveProjectionMirror: Sendable {
+    package struct LiveProjectionMirror {
         package let tabID: UUID
         package let activeAgentSessionID: UUID?
         package let persistentBinding: AgentPersistentSessionBindingIdentity?
@@ -408,6 +408,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
+
     private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
 
     package var hasDraftIntake: Bool {
@@ -561,7 +562,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var runningStatusText: String? = nil {
+    package var runningStatusText: String? {
         didSet {
             guard runningStatusText != oldValue else { return }
             syncLiveProjectionMirror()
@@ -826,7 +827,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     /// Wait/question state
-    package var waitingPrompt: String? = nil {
+    package var waitingPrompt: String? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -836,7 +837,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var pendingAskUser: AgentAskUserPendingState? = nil {
+    package var pendingAskUser: AgentAskUserPendingState? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -846,7 +847,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var pendingUserInputRequest: AgentRequestUserInputRequest? = nil {
+    package var pendingUserInputRequest: AgentRequestUserInputRequest? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -858,7 +859,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package private(set) var pendingApprovals: [AgentApprovalRequest] = []
 
-    package private(set) var pendingApproval: AgentApprovalRequest? = nil {
+    package private(set) var pendingApproval: AgentApprovalRequest? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -949,7 +950,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         pendingApproval = head
     }
 
-    package var pendingCodexHookReview: AgentCodexHookReviewRequest? = nil {
+    package var pendingCodexHookReview: AgentCodexHookReviewRequest? {
         didSet {
             hookGateStateDidChangeSignal.send(())
             stateChangeSignal.send(())
@@ -973,6 +974,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             stateChangeSignal.send(())
         }
     }
+
     package var codexHookGateBindingMemo: CodexHookGateBindingIdentity?
     package var codexHookGateActiveBinding: CodexHookGateBindingIdentity? {
         didSet {
@@ -981,7 +983,8 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
-    package var pendingPermissionsRequest: AgentPermissionsRequest? = nil {
+
+    package var pendingPermissionsRequest: AgentPermissionsRequest? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -991,7 +994,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? = nil {
+    package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -1001,7 +1004,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var pendingApplyEditsReview: PendingApplyEditsReview? = nil {
+    package var pendingApplyEditsReview: PendingApplyEditsReview? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -1011,7 +1014,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
-    package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? = nil {
+    package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? {
         didSet {
             syncLiveProjectionMirror()
             interactionStateDidChangeSignal.send(())
@@ -1104,6 +1107,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
+
     package var queuedMCPElicitationRequests: [AgentMCPElicitationRequest] = [] {
         didSet {
             if oldValue.isEmpty != queuedMCPElicitationRequests.isEmpty {
@@ -1111,6 +1115,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
+
     package var askUserContinuation: CheckedContinuation<AgentAskUserResponse, Error>?
     package var askUserTimeoutTask: Task<Void, Never>?
     package var askUserDeadline: DomainInteractionBroker.Deadline?
@@ -1145,6 +1150,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package private(set) var codexComputerUseOwnershipTransitionHolds: Set<UUID> = [] {
         didSet { syncLiveProjectionMirror() }
     }
+
     package var codexComputerUseRevocationDepth = 0
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
@@ -1640,6 +1646,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
+
     package var pendingACPSteeringInstructions: [ACPSteeringInstruction] = [] {
         didSet {
             if oldValue.count != pendingACPSteeringInstructions.count {
@@ -1888,6 +1895,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var selectedReasoningEffortRaw: String? {
         didSet { if oldValue != selectedReasoningEffortRaw { syncLiveProjectionMirror() } }
     }
+
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
     package var selectedClaudeEffortRaw: String?
     package var persistedReasoningEffortRaw: String? {
@@ -1973,6 +1981,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if subscriptionAccountBinding != oldValue { syncLiveProjectionMirror() }
         }
     }
+
     package var providerTokenUsageByTurn: [AgentTokenUsagePersist] = []
     package var automationTurnAudit: [AgentAutomationTurnAudit] = []
 
@@ -1999,7 +2008,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         activeNonCodexTurnTokenAccumulator = .init()
     }
 
-    // Codex native session identifiers and metadata
+    /// Codex native session identifiers and metadata
     package var codexConversationID: String? {
         didSet {
             if (oldValue == nil) != (codexConversationID == nil) {
@@ -2007,13 +2016,15 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
+
     package var codexRolloutPath: String?
     package var codexModel: String?
     package var codexReasoningEffort: String?
-    package var codexContextUsage: AgentContextUsage? = nil {
+    package var codexContextUsage: AgentContextUsage? {
         didSet { stateChangeSignal.send(()) }
     }
-    package var contextUsageSnapshot: ContextUsageSnapshot? = nil {
+
+    package var contextUsageSnapshot: ContextUsageSnapshot? {
         didSet {
             if contextUsageSnapshot == nil {
                 batchingContextVouchSignals {
@@ -2479,6 +2490,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var bindingRestoration = AgentTabSessionRestorationState() {
         didSet { syncLiveProjectionMirror() }
     }
+
     package var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID
     }
@@ -2544,9 +2556,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             persistedLoadTaskLock.withLock { $0 = task }
         }
     }
-    nonisolated package func cancelPersistedLoadTask() {
+
+    package nonisolated func cancelPersistedLoadTask() {
         persistedLoadTaskLock.withLock { $0 }?.cancel()
     }
+
     package var activePersistedLoadID: UUID?
     package var lastActivityAt: Date = .init()
     package var lastUserMessageAt: Date?

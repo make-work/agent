@@ -377,7 +377,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertNil(message, "Cached official Codex must pass the production static-code validator")
     }
 
-    func testRuntimeRequirementRejectsArmingEvenWithCompanionPresent() async throws {
+    func testRuntimeRequirementRejectsArmingEvenWithCompanionPresent() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         let (viewModel, session) = await makeAdmissionFixture()
         let message = CodexComputerUseWorkflow.runtimeRequirementMessage

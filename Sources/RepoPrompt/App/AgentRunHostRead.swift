@@ -639,9 +639,9 @@ extension AgentRunHostAdmission {
     ) async -> AgentRunMCPToolService {
         let metadata = invocation.metadata
         let parentTabID = agent?.command.writer.session.tabID
-        let parentSessionID = self.parentSessionID
-        let invocation = self.invocation
-        let route = self.route
+        let parentSessionID = parentSessionID
+        let invocation = invocation
+        let route = route
         return await MainActor.run {
             AgentRunMCPToolService(
                 toolName: MCPWindowToolName.agentRun,

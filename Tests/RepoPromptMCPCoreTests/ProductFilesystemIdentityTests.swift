@@ -308,7 +308,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         XCTAssertEqual(debugLocations.releaseStateRoots, [releaseLocations.applicationSupportRoot, releaseLocations.savedPromptsRoot])
     }
 
-    func testCustomMetadataIsUsedAsSelectedByReleaseAndNamespacedByDebug() throws {
+    func testCustomMetadataIsUsedAsSelectedByReleaseAndNamespacedByDebug() {
         let selected = URL(fileURLWithPath: "/Volumes/Work/Custom", isDirectory: true)
         let releaseLocations = AppProfileLocations(identity: release, homeDirectory: home)
         let debugLocations = AppProfileLocations(identity: debug, homeDirectory: home, releaseCustomStorageRoots: [])

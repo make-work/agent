@@ -661,7 +661,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         do {
                             try await AsyncTestWait.waitUntil("group, main-only and mixed-root requests reached the provider", timeout: 20) {
                                 let tags = await oracleTransport.capturedCalls.map(\.tag)
-                                return tags.filter { $0 == "SIBLING_GROUP_A" }.count == 2
+                                return tags.count(where: { $0 == "SIBLING_GROUP_A" }) == 2
                                     && tags.contains("SIBLING_MAIN_ONLY") && tags.contains("SIBLING_MIXED_ROOT")
                             }
 
@@ -956,279 +956,279 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             connection: TestMCPServerConnection()
                         )
 
-                    @AgentSessionActor
-                    func bindCurrentPolicy() async throws {
-                        let resolve = try XCTUnwrap(host.captureProviderContext(runID: runID, tabID: session.tabID))
-                        let receipt = MCPRunRoutingCleanupReceipt(
-                            managerIdentity: managerIdentity,
-                            policyID: UUID(),
-                            runID: runID,
-                            routeID: host.routeID,
-                            routingAuthorityGeneration: 1,
-                            routingWaitGeneration: nil,
-                            routeOwner: host.route,
-                            providerContextResolver: resolve,
-                            usesExplicitProviderContext: true
-                        )
-                        let installed = await host.route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: session.tabID)
-                        let token = try XCTUnwrap(installed?.token)
-                        let committed = await host.route.canCommitPendingPolicy(receipt, token: token)
-                        XCTAssertTrue(committed)
-                        await manager.debugSeedConnectionRunRouting(
-                            connectionID: connectionID,
-                            runID: runID,
-                            purpose: .agentModeRun,
-                            windowID: host.routeID,
-                            registration: receipt
-                        )
-                    }
-                    try await bindCurrentPolicy()
-
-                    let store = try XCTUnwrap(host.workspaceActivation?.catalogFileLease?.resources.files)
-                    let chatData = ChatDataService(workspaceStorageDirectory: host.route.workspaceStorageDirectory)
-
-                    func askArgs(_ tag: String, extra: [String: Value] = [:]) -> [String: Value] {
-                        [
-                            "message": .string(tag),
-                            "model": .string(AIModel.gpt54Mini.rawValue),
-                            "additional_oracles": .array([])
-                        ].merging(extra) { _, new in new }
-                    }
-
-                    @AgentSessionActor
-                    func makeInvocation(_ name: String = MCPWindowToolName.askOracle) -> ToolInvocationContext {
-                        .trustedLocal(
-                            toolName: name,
-                            metadata: .init(connectionID: connectionID, clientName: nil, windowID: host.routeID, invocationID: UUID())
-                        )
-                    }
-
-                    // 1. Own unbind during streaming -> caught by 2-second watchdog with worktreeScopeUnavailable (not superseded), no saved history or export.
-                    do {
-                        let beforeChats = try await chatData.chatSessionFiles(for: workspace)
-                        let task = Task { @AgentSessionActor in
-                            try await host.executeHostOracle(
-                                name: MCPWindowToolName.askOracle,
-                                args: askArgs("LOSS_UNBIND_WATCHDOG", extra: ["export_response": .bool(true)]),
-                                invocation: makeInvocation()
+                        @AgentSessionActor
+                        func bindCurrentPolicy() async throws {
+                            let resolve = try XCTUnwrap(host.captureProviderContext(runID: runID, tabID: session.tabID))
+                            let receipt = MCPRunRoutingCleanupReceipt(
+                                managerIdentity: managerIdentity,
+                                policyID: UUID(),
+                                runID: runID,
+                                routeID: host.routeID,
+                                routingAuthorityGeneration: 1,
+                                routingWaitGeneration: nil,
+                                routeOwner: host.route,
+                                providerContextResolver: resolve,
+                                usesExplicitProviderContext: true
+                            )
+                            let installed = await host.route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: session.tabID)
+                            let token = try XCTUnwrap(installed?.token)
+                            let committed = await host.route.canCommitPendingPolicy(receipt, token: token)
+                            XCTAssertTrue(committed)
+                            await manager.debugSeedConnectionRunRouting(
+                                connectionID: connectionID,
+                                runID: runID,
+                                purpose: .agentModeRun,
+                                windowID: host.routeID,
+                                registration: receipt
                             )
                         }
-                        try await AsyncTestWait.waitUntil("unbind watchdog call reached provider", timeout: 10) {
-                            await oracleTransport.calls(matching: "LOSS_UNBIND_WATCHDOG").count == 1
-                        }
-                        session.worktreeBindings = []
-                        do {
-                            _ = try await task.value
-                            XCTFail("Unbinding own worktree must fail closed with worktreeScopeUnavailable")
-                        } catch let failure as MCPFileToolAuthorityFailure {
-                            XCTAssertEqual(failure, .worktreeScopeUnavailable)
-                        } catch {
-                            XCTFail("Sub-test 1 (unbind watchdog) threw unexpected error: \(type(of: error)): \(error)")
-                        }
-                        let afterChats = try await chatData.chatSessionFiles(for: workspace)
-                        XCTAssertEqual(Set(beforeChats), Set(afterChats), "Revoked turn must not save unauthorized chat history")
-                        session.worktreeBindings = [binding1A, binding2A]
-                    }
+                        try await bindCurrentPolicy()
 
-                    // 2. Own rebind during streaming with immediate provider release -> post-provider check rejects with worktreeScopeUnavailable.
-                    do {
-                        let task = Task { @AgentSessionActor in
-                            try await host.executeHostOracle(
-                                name: MCPWindowToolName.askOracle,
-                                args: askArgs("LOSS_REBIND_IMMEDIATE"),
-                                invocation: makeInvocation()
+                        let store = try XCTUnwrap(host.workspaceActivation?.catalogFileLease?.resources.files)
+                        let chatData = ChatDataService(workspaceStorageDirectory: host.route.workspaceStorageDirectory)
+
+                        func askArgs(_ tag: String, extra: [String: Value] = [:]) -> [String: Value] {
+                            [
+                                "message": .string(tag),
+                                "model": .string(AIModel.gpt54Mini.rawValue),
+                                "additional_oracles": .array([])
+                            ].merging(extra) { _, new in new }
+                        }
+
+                        @AgentSessionActor
+                        func makeInvocation(_ name: String = MCPWindowToolName.askOracle) -> ToolInvocationContext {
+                            .trustedLocal(
+                                toolName: name,
+                                metadata: .init(connectionID: connectionID, clientName: nil, windowID: host.routeID, invocationID: UUID())
                             )
                         }
-                        try await AsyncTestWait.waitUntil("rebind immediate call reached provider", timeout: 10) {
-                            await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE").count == 1
-                        }
-                        let calls = await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE")
-                        let call = try XCTUnwrap(calls.first)
-                        session.worktreeBindings = [binding1Alt, binding2A]
-                        await oracleTransport.complete(callID: call.id, text: "Should never be published")
+
+                        // 1. Own unbind during streaming -> caught by 2-second watchdog with worktreeScopeUnavailable (not superseded), no saved history or export.
                         do {
-                            _ = try await task.value
-                            XCTFail("Rebinding own worktree must fail closed on immediate post-provider check")
-                        } catch let failure as MCPFileToolAuthorityFailure {
-                            XCTAssertEqual(failure, .worktreeScopeUnavailable)
-                        } catch {
-                            XCTFail("Sub-test 2 (rebind immediate) threw unexpected error: \(type(of: error)): \(error)")
+                            let beforeChats = try await chatData.chatSessionFiles(for: workspace)
+                            let task = Task { @AgentSessionActor in
+                                try await host.executeHostOracle(
+                                    name: MCPWindowToolName.askOracle,
+                                    args: askArgs("LOSS_UNBIND_WATCHDOG", extra: ["export_response": .bool(true)]),
+                                    invocation: makeInvocation()
+                                )
+                            }
+                            try await AsyncTestWait.waitUntil("unbind watchdog call reached provider", timeout: 10) {
+                                await oracleTransport.calls(matching: "LOSS_UNBIND_WATCHDOG").count == 1
+                            }
+                            session.worktreeBindings = []
+                            do {
+                                _ = try await task.value
+                                XCTFail("Unbinding own worktree must fail closed with worktreeScopeUnavailable")
+                            } catch let failure as MCPFileToolAuthorityFailure {
+                                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                            } catch {
+                                XCTFail("Sub-test 1 (unbind watchdog) threw unexpected error: \(type(of: error)): \(error)")
+                            }
+                            let afterChats = try await chatData.chatSessionFiles(for: workspace)
+                            XCTAssertEqual(Set(beforeChats), Set(afterChats), "Revoked turn must not save unauthorized chat history")
+                            session.worktreeBindings = [binding1A, binding2A]
                         }
-                        session.worktreeBindings = [binding1A, binding2A]
-                    }
 
-                    // 3. Secondary-root loss (keep primary wt1A, unload secondary wt2A) -> fails closed with worktreeScopeUnavailable.
-                    do {
-                        let task = Task { @AgentSessionActor in
-                            try await host.executeHostOracle(
-                                name: MCPWindowToolName.askOracle,
-                                args: askArgs("LOSS_SECONDARY_ROOT"),
-                                invocation: makeInvocation()
-                            )
-                        }
-                        try await AsyncTestWait.waitUntil("secondary root loss call reached provider", timeout: 10) {
-                            await oracleTransport.calls(matching: "LOSS_SECONDARY_ROOT").count == 1
-                        }
-                        let calls = await oracleTransport.calls(matching: "LOSS_SECONDARY_ROOT")
-                        let call = try XCTUnwrap(calls.first)
-                        let secRef = await store.exactRootRef(path: binding2A.worktreeRootPath, kind: .sessionWorktree)
-                        let secRoot = try XCTUnwrap(secRef)
-                        await store.unloadRoot(id: secRoot.id)
-                        await oracleTransport.complete(callID: call.id, text: "Secondary lost")
+                        // 2. Own rebind during streaming with immediate provider release -> post-provider check rejects with worktreeScopeUnavailable.
                         do {
-                            _ = try await task.value
-                            XCTFail("Losing a secondary bound root must fail closed")
-                        } catch let failure as MCPFileToolAuthorityFailure {
-                            XCTAssertEqual(failure, .worktreeScopeUnavailable)
-                        } catch {
-                            XCTFail("Sub-test 3 (secondary root loss) threw unexpected error: \(type(of: error)): \(error)")
+                            let task = Task { @AgentSessionActor in
+                                try await host.executeHostOracle(
+                                    name: MCPWindowToolName.askOracle,
+                                    args: askArgs("LOSS_REBIND_IMMEDIATE"),
+                                    invocation: makeInvocation()
+                                )
+                            }
+                            try await AsyncTestWait.waitUntil("rebind immediate call reached provider", timeout: 10) {
+                                await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE").count == 1
+                            }
+                            let calls = await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE")
+                            let call = try XCTUnwrap(calls.first)
+                            session.worktreeBindings = [binding1Alt, binding2A]
+                            await oracleTransport.complete(callID: call.id, text: "Should never be published")
+                            do {
+                                _ = try await task.value
+                                XCTFail("Rebinding own worktree must fail closed on immediate post-provider check")
+                            } catch let failure as MCPFileToolAuthorityFailure {
+                                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                            } catch {
+                                XCTFail("Sub-test 2 (rebind immediate) threw unexpected error: \(type(of: error)): \(error)")
+                            }
+                            session.worktreeBindings = [binding1A, binding2A]
                         }
-                    }
 
-                    // 4. Retained background standalone: revoke scope during streaming -> collect returns unavailable + answer_ready=false,
-                    // and cold exact-handle re-collect after registry eviction also has answer_ready=false.
-                    do {
-                        let receipt = try await host.executeHostOracle(
-                            name: MCPWindowToolName.askOracle,
-                            args: askArgs("LOSS_BG_STANDALONE", extra: ["background": .bool(true)]),
-                            invocation: makeInvocation()
-                        )
-                        XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
-                        let chatID = try XCTUnwrap(receipt.objectValue?["chat_id"])
-                        let turnID = try XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
-                        try await AsyncTestWait.waitUntil("background standalone reached provider", timeout: 10) {
-                            await oracleTransport.calls(matching: "LOSS_BG_STANDALONE").count == 1
-                        }
-                        let calls = await oracleTransport.calls(matching: "LOSS_BG_STANDALONE")
-                        let call = try XCTUnwrap(calls.first)
-                        let owner = try XCTUnwrap(session.oracleBackgroundOwner)
-                        let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: owner).invocations.first?.reference)
-
-                        // Revoke by replacing the checkout directory at the same path (inode/identity replacement).
-                        let backup = directory.appendingPathComponent("wt2-backup", isDirectory: true)
-                        try FileManager.default.moveItem(at: wt2A, to: backup)
-                        try FileManager.default.createDirectory(at: wt2A, withIntermediateDirectories: true)
-                        await oracleTransport.complete(callID: call.id, text: "Unauthorized standalone bg answer")
-                        try await OracleBackgroundInvocationRegistry.shared.join(owner: owner, reference: ref)
-
-                        // Restore wt2A and release the replaced root's ownership before collecting so the
-                        // original owner's oracle_chat_log(collect) hydrates cleanly on the restored checkout.
-                        try FileManager.default.removeItem(at: wt2A)
-                        try FileManager.default.moveItem(at: backup, to: wt2A)
-                        await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
-
-                        let collected = try await host.executeHostOracle(
-                            name: MCPWindowToolName.oracleChatLog,
-                            args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
-                            invocation: makeInvocation(MCPWindowToolName.oracleChatLog)
-                        )
-                        XCTAssertEqual(collected.objectValue?["status"], .string("unavailable"))
-                        XCTAssertEqual(collected.objectValue?["answer_ready"], .bool(false))
-                        XCTAssertNil(collected.objectValue?["answer"])
-
-                        // Evict registry entry and re-collect by exact handle.
-                        await OracleBackgroundInvocationRegistry.shared.close(owner).value
-                        try OracleBackgroundInvocationRegistry.shared.remove(owner)
-                        let coldCollected = try await host.executeHostOracle(
-                            name: MCPWindowToolName.oracleChatLog,
-                            args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
-                            invocation: makeInvocation(MCPWindowToolName.oracleChatLog)
-                        )
-                        XCTAssertEqual(coldCollected.objectValue?["answer_ready"], .bool(false))
-                        XCTAssertNil(coldCollected.objectValue?["answer"])
-                    }
-
-                    // 5. Same-path retarget & directory deletion pre-dispatch -> zero provider calls.
-                    do {
-                        let countBefore = await oracleTransport.count
-                        await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
-                        let backup = directory.appendingPathComponent("wt1-deleted", isDirectory: true)
-                        try FileManager.default.moveItem(at: wt1A, to: backup)
-                        defer {
-                            if FileManager.default.fileExists(atPath: backup.path) {
-                                try? FileManager.default.removeItem(at: wt1A)
-                                try? FileManager.default.moveItem(at: backup, to: wt1A)
+                        // 3. Secondary-root loss (keep primary wt1A, unload secondary wt2A) -> fails closed with worktreeScopeUnavailable.
+                        do {
+                            let task = Task { @AgentSessionActor in
+                                try await host.executeHostOracle(
+                                    name: MCPWindowToolName.askOracle,
+                                    args: askArgs("LOSS_SECONDARY_ROOT"),
+                                    invocation: makeInvocation()
+                                )
+                            }
+                            try await AsyncTestWait.waitUntil("secondary root loss call reached provider", timeout: 10) {
+                                await oracleTransport.calls(matching: "LOSS_SECONDARY_ROOT").count == 1
+                            }
+                            let calls = await oracleTransport.calls(matching: "LOSS_SECONDARY_ROOT")
+                            let call = try XCTUnwrap(calls.first)
+                            let secRef = await store.exactRootRef(path: binding2A.worktreeRootPath, kind: .sessionWorktree)
+                            let secRoot = try XCTUnwrap(secRef)
+                            await store.unloadRoot(id: secRoot.id)
+                            await oracleTransport.complete(callID: call.id, text: "Secondary lost")
+                            do {
+                                _ = try await task.value
+                                XCTFail("Losing a secondary bound root must fail closed")
+                            } catch let failure as MCPFileToolAuthorityFailure {
+                                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                            } catch {
+                                XCTFail("Sub-test 3 (secondary root loss) threw unexpected error: \(type(of: error)): \(error)")
                             }
                         }
+
+                        // 4. Retained background standalone: revoke scope during streaming -> collect returns unavailable + answer_ready=false,
+                        // and cold exact-handle re-collect after registry eviction also has answer_ready=false.
                         do {
-                            _ = try await host.executeHostOracle(
+                            let receipt = try await host.executeHostOracle(
                                 name: MCPWindowToolName.askOracle,
-                                args: askArgs("LOSS_DELETE_DIR"),
+                                args: askArgs("LOSS_BG_STANDALONE", extra: ["background": .bool(true)]),
                                 invocation: makeInvocation()
                             )
-                            XCTFail("Deleted checkout directory must fail before provider dispatch")
-                        } catch let failure as MCPFileToolAuthorityFailure {
-                            XCTAssertEqual(failure, .worktreeScopeUnavailable)
-                        } catch {
-                            XCTFail("Pre-dispatch directory deletion threw unexpected error: \(type(of: error)): \(error)")
-                        }
-                        let countAfterDelete = await oracleTransport.count
-                        XCTAssertEqual(countAfterDelete, countBefore, "Pre-dispatch directory deletion must not call provider")
-                    }
+                            XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+                            let chatID = try XCTUnwrap(receipt.objectValue?["chat_id"])
+                            let turnID = try XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+                            try await AsyncTestWait.waitUntil("background standalone reached provider", timeout: 10) {
+                                await oracleTransport.calls(matching: "LOSS_BG_STANDALONE").count == 1
+                            }
+                            let calls = await oracleTransport.calls(matching: "LOSS_BG_STANDALONE")
+                            let call = try XCTUnwrap(calls.first)
+                            let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+                            let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: owner).invocations.first?.reference)
 
-                    // 6. Canonical lease loss during streaming -> cancels and joins, throws worktreeScopeUnavailable.
-                    do {
-                        await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
-                        let task = Task { @AgentSessionActor in
-                            try await host.executeHostOracle(
-                                name: MCPWindowToolName.askOracle,
-                                args: askArgs("LOSS_CANONICAL_LEASE"),
-                                invocation: makeInvocation()
+                            // Revoke by replacing the checkout directory at the same path (inode/identity replacement).
+                            let backup = directory.appendingPathComponent("wt2-backup", isDirectory: true)
+                            try FileManager.default.moveItem(at: wt2A, to: backup)
+                            try FileManager.default.createDirectory(at: wt2A, withIntermediateDirectories: true)
+                            await oracleTransport.complete(callID: call.id, text: "Unauthorized standalone bg answer")
+                            try await OracleBackgroundInvocationRegistry.shared.join(owner: owner, reference: ref)
+
+                            // Restore wt2A and release the replaced root's ownership before collecting so the
+                            // original owner's oracle_chat_log(collect) hydrates cleanly on the restored checkout.
+                            try FileManager.default.removeItem(at: wt2A)
+                            try FileManager.default.moveItem(at: backup, to: wt2A)
+                            await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
+
+                            let collected = try await host.executeHostOracle(
+                                name: MCPWindowToolName.oracleChatLog,
+                                args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
+                                invocation: makeInvocation(MCPWindowToolName.oracleChatLog)
                             )
-                        }
-                        defer {
-                            task.cancel()
-                            Task { await oracleTransport.finishAllHeld() }
-                        }
-                        try await AsyncTestWait.waitUntil("canonical lease loss call reached provider", timeout: 10) {
-                            await oracleTransport.calls(matching: "LOSS_CANONICAL_LEASE").count == 1
-                        }
-                        let calls = await oracleTransport.calls(matching: "LOSS_CANONICAL_LEASE")
-                        let call = try XCTUnwrap(calls.first)
-                        let primaryRef = await store.exactRootRef(path: repo1.path, kind: .primaryWorkspace)
-                        let primaryRoot = try XCTUnwrap(primaryRef)
-                        await store.unloadRoot(id: primaryRoot.id)
-                        await oracleTransport.complete(callID: call.id, text: "Should fail after canonical lease unload")
-                        do {
-                            _ = try await task.value
-                            XCTFail("Canonical root unload must fail closed with worktreeScopeUnavailable")
-                        } catch let failure as MCPFileToolAuthorityFailure {
-                            XCTAssertEqual(failure, .worktreeScopeUnavailable)
-                        } catch {
-                            XCTFail("Sub-test 6 (canonical lease loss) threw unexpected error: \(type(of: error)): \(error)")
-                        }
-                    }
+                            XCTAssertEqual(collected.objectValue?["status"], .string("unavailable"))
+                            XCTAssertEqual(collected.objectValue?["answer_ready"], .bool(false))
+                            XCTAssertNil(collected.objectValue?["answer"])
 
-                    // 7. Fresh store hydrates fresh authority cleanly.
-                    do {
-                        let freshStore = WorkspaceFileContextStore()
-                        let loadedFresh1 = try await freshStore.loadRoot(path: repo1.path, kind: .primaryWorkspace)
-                        let loadedFresh2 = try await freshStore.loadRoot(path: repo2.path, kind: .primaryWorkspace)
-                        let freshVisible = [
-                            WorkspaceRootRef(id: loadedFresh1.id, name: loadedFresh1.name, fullPath: loadedFresh1.standardizedFullPath),
-                            WorkspaceRootRef(id: loadedFresh2.id, name: loadedFresh2.name, fullPath: loadedFresh2.standardizedFullPath)
-                        ]
-                        let freshLookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
-                            source: AgentWorkspaceLookupContextSource(
-                                activeAgentSessionID: sessionID,
-                                worktreeBindings: [binding1A, binding2A]
-                            ),
-                            visibleRoots: freshVisible,
-                            store: freshStore
-                        )
-                        let freshProof = try await OracleBoundWorktreeScopeProof.capture(
-                            lookup: freshLookup,
-                            expectedSessionID: sessionID,
-                            expectedBindings: [binding1A, binding2A],
-                            store: freshStore
-                        )
-                        let unwrappedProof = try XCTUnwrap(freshProof)
-                        let valid = await unwrappedProof.isScopeCurrent(requireOpenWatcherIngress: true)
-                        XCTAssertTrue(valid)
-                        await freshStore.releaseSessionWorktreeOwnership(ownerID: sessionID)
-                        await freshStore.unloadRoots(ids: [loadedFresh1.id, loadedFresh2.id])
-                    }
-                    await cleanupOwnLossHost()
+                            // Evict registry entry and re-collect by exact handle.
+                            await OracleBackgroundInvocationRegistry.shared.close(owner).value
+                            try OracleBackgroundInvocationRegistry.shared.remove(owner)
+                            let coldCollected = try await host.executeHostOracle(
+                                name: MCPWindowToolName.oracleChatLog,
+                                args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
+                                invocation: makeInvocation(MCPWindowToolName.oracleChatLog)
+                            )
+                            XCTAssertEqual(coldCollected.objectValue?["answer_ready"], .bool(false))
+                            XCTAssertNil(coldCollected.objectValue?["answer"])
+                        }
+
+                        // 5. Same-path retarget & directory deletion pre-dispatch -> zero provider calls.
+                        do {
+                            let countBefore = await oracleTransport.count
+                            await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
+                            let backup = directory.appendingPathComponent("wt1-deleted", isDirectory: true)
+                            try FileManager.default.moveItem(at: wt1A, to: backup)
+                            defer {
+                                if FileManager.default.fileExists(atPath: backup.path) {
+                                    try? FileManager.default.removeItem(at: wt1A)
+                                    try? FileManager.default.moveItem(at: backup, to: wt1A)
+                                }
+                            }
+                            do {
+                                _ = try await host.executeHostOracle(
+                                    name: MCPWindowToolName.askOracle,
+                                    args: askArgs("LOSS_DELETE_DIR"),
+                                    invocation: makeInvocation()
+                                )
+                                XCTFail("Deleted checkout directory must fail before provider dispatch")
+                            } catch let failure as MCPFileToolAuthorityFailure {
+                                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                            } catch {
+                                XCTFail("Pre-dispatch directory deletion threw unexpected error: \(type(of: error)): \(error)")
+                            }
+                            let countAfterDelete = await oracleTransport.count
+                            XCTAssertEqual(countAfterDelete, countBefore, "Pre-dispatch directory deletion must not call provider")
+                        }
+
+                        // 6. Canonical lease loss during streaming -> cancels and joins, throws worktreeScopeUnavailable.
+                        do {
+                            await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
+                            let task = Task { @AgentSessionActor in
+                                try await host.executeHostOracle(
+                                    name: MCPWindowToolName.askOracle,
+                                    args: askArgs("LOSS_CANONICAL_LEASE"),
+                                    invocation: makeInvocation()
+                                )
+                            }
+                            defer {
+                                task.cancel()
+                                Task { await oracleTransport.finishAllHeld() }
+                            }
+                            try await AsyncTestWait.waitUntil("canonical lease loss call reached provider", timeout: 10) {
+                                await oracleTransport.calls(matching: "LOSS_CANONICAL_LEASE").count == 1
+                            }
+                            let calls = await oracleTransport.calls(matching: "LOSS_CANONICAL_LEASE")
+                            let call = try XCTUnwrap(calls.first)
+                            let primaryRef = await store.exactRootRef(path: repo1.path, kind: .primaryWorkspace)
+                            let primaryRoot = try XCTUnwrap(primaryRef)
+                            await store.unloadRoot(id: primaryRoot.id)
+                            await oracleTransport.complete(callID: call.id, text: "Should fail after canonical lease unload")
+                            do {
+                                _ = try await task.value
+                                XCTFail("Canonical root unload must fail closed with worktreeScopeUnavailable")
+                            } catch let failure as MCPFileToolAuthorityFailure {
+                                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                            } catch {
+                                XCTFail("Sub-test 6 (canonical lease loss) threw unexpected error: \(type(of: error)): \(error)")
+                            }
+                        }
+
+                        // 7. Fresh store hydrates fresh authority cleanly.
+                        do {
+                            let freshStore = WorkspaceFileContextStore()
+                            let loadedFresh1 = try await freshStore.loadRoot(path: repo1.path, kind: .primaryWorkspace)
+                            let loadedFresh2 = try await freshStore.loadRoot(path: repo2.path, kind: .primaryWorkspace)
+                            let freshVisible = [
+                                WorkspaceRootRef(id: loadedFresh1.id, name: loadedFresh1.name, fullPath: loadedFresh1.standardizedFullPath),
+                                WorkspaceRootRef(id: loadedFresh2.id, name: loadedFresh2.name, fullPath: loadedFresh2.standardizedFullPath)
+                            ]
+                            let freshLookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+                                source: AgentWorkspaceLookupContextSource(
+                                    activeAgentSessionID: sessionID,
+                                    worktreeBindings: [binding1A, binding2A]
+                                ),
+                                visibleRoots: freshVisible,
+                                store: freshStore
+                            )
+                            let freshProof = try await OracleBoundWorktreeScopeProof.capture(
+                                lookup: freshLookup,
+                                expectedSessionID: sessionID,
+                                expectedBindings: [binding1A, binding2A],
+                                store: freshStore
+                            )
+                            let unwrappedProof = try XCTUnwrap(freshProof)
+                            let valid = await unwrappedProof.isScopeCurrent(requireOpenWatcherIngress: true)
+                            XCTAssertTrue(valid)
+                            await freshStore.releaseSessionWorktreeOwnership(ownerID: sessionID)
+                            await freshStore.unloadRoots(ids: [loadedFresh1.id, loadedFresh2.id])
+                        }
+                        await cleanupOwnLossHost()
                     } catch {
                         await cleanupOwnLossHost()
                         throw error
@@ -1805,9 +1805,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                                     operationName: "agent_run.start", vcsService: .shared, gitTargetResolver: .init(),
                                     startupPhaseEventSink: AppWorktreeStartupPhaseEventSink()
                                 )
-                                return (
-                                    try coordinator.parseRequest(args: [:]),
-                                    try coordinator.parseRequest(args: ["worktree": .string("@main"), "worktree_repo_root": .string(otherRepo)])
+                                return try (
+                                    coordinator.parseRequest(args: [:]),
+                                    coordinator.parseRequest(args: ["worktree": .string("@main"), "worktree_repo_root": .string(otherRepo)])
                                 )
                             }
                             let origin = try await provisional.prepareWorktree(defaultRequest, from: spawn)

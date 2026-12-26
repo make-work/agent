@@ -42,7 +42,7 @@ extension AgentSessionRuntimeHost {
             throw MCPFileToolAuthorityFailure.superseded
         }
         let connection = try route.fileReadConnection(metadata: invocation.metadata)
-        let route = self.route
+        let route = route
         func validate() async throws -> DomainWorkspaceSnapshot {
             let snapshot = try await origin.currentWorkspace()
             let accepted = await W25AppHostMainActorBridge.discoveryAccepts(discovery, connectionID: connection.connectionID)

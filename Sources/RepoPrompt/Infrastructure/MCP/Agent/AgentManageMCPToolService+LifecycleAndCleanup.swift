@@ -210,7 +210,7 @@ extension AgentManageMCPToolService {
             expectedWorkspaceID: workspace.id
         )
         let precheck = await AgentSessionMCPBridge.sessionResumePrecheck(
-            await agentModeVM.session(for: target.tabID, createIfNeeded: false),
+            agentModeVM.session(for: target.tabID, createIfNeeded: false),
             sessionID: sessionID
         )
         let hadMatchingMCPControl = precheck.hadMatchingMCPControl
@@ -321,7 +321,7 @@ extension AgentManageMCPToolService {
             // A run admitted during awaited setup owns its live context and tab.
             // Settle this request's captured target without tearing down that newer owner.
             let catchState = await AgentSessionMCPBridge.sessionResumeCatchState(
-                await agentModeVM.session(for: target.tabID, createIfNeeded: false),
+                agentModeVM.session(for: target.tabID, createIfNeeded: false),
                 expectedToken: expectedConfigurationTarget
             )
             if catchState.isActiveOrChanged {

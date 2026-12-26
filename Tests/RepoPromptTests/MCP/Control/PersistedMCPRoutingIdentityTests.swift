@@ -695,7 +695,7 @@ import RepoPromptSettingsCore
                 return try XCTUnwrap(identity)
             }
             func starts(_ connectionID: UUID, _ identity: ServerNetworkManager.WindowToolDispatchIdentity) async -> Bool {
-                (try? await manager.withWindowToolOwnership(
+                await (try? manager.withWindowToolOwnership(
                     windowID: window.windowID, connectionID: connectionID, toolName: "git",
                     windowIdentity: identity, recordScope: false
                 ) { true }) ?? false
@@ -782,7 +782,7 @@ import RepoPromptSettingsCore
 
         /// Off-main readers see each step, so handing a saved entry to its window must not look finished between two.
         @MainActor
-        func testHandingASavedEntryToItsWindowNeverLooksFinished() throws {
+        func testHandingASavedEntryToItsWindowNeverLooksFinished() {
             let owner = WindowStatesManager.makeForTesting(
                 windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             )

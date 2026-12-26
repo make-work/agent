@@ -14,6 +14,7 @@ final class CodexNativeShutdownTests: XCTestCase {
         let fence = CodexManagedSessionFence()
         var originalAuth: CodexManagedSessionFence.Token?
     }
+
     private enum Observation: Equatable {
         case phase(CodexNativeSessionController.ShutdownPhase)
         case handlerReleased

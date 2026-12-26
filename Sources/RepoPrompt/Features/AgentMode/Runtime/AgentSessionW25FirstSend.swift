@@ -55,8 +55,8 @@ extension AgentSessionRuntimeHost {
         case .clear:
             "Clearing Codex goal…"
         }
-        let restoreState = AgentSessionComposerSubmitRuntime.beginNativeControlProgress(
-            progressText, for: session, wasMarkedActive: await bridge.isMarkedActive(session.tabID)
+        let restoreState = await AgentSessionComposerSubmitRuntime.beginNativeControlProgress(
+            progressText, for: session, wasMarkedActive: bridge.isMarkedActive(session.tabID)
         )
         await bridge.setMarkedActive(session.tabID, true)
         scope.presentation.requestUIRefresh(for: session, urgent: true)
@@ -93,12 +93,14 @@ extension AgentSessionRuntimeHost {
             await bridge.hydrate(tabID, session)
         }
         guard let hydratedSession = scope.sessions[tabID], hydratedSession === session,
-              hydratedSession.currentRestorationBindingToken == bindingToken else {
+              hydratedSession.currentRestorationBindingToken == bindingToken
+        else {
             await w25FinishNativeSlashControlProgress(progressRestoreState, session: scope.sessions[tabID], bridge: bridge)
             return nil
         }
         guard !Task.isCancelled, await inputIsCurrent(), scope.sessions[tabID] === hydratedSession,
-              hydratedSession.currentRestorationBindingToken == bindingToken else {
+              hydratedSession.currentRestorationBindingToken == bindingToken
+        else {
             await w25FinishNativeSlashControlProgress(progressRestoreState, session: hydratedSession, bridge: bridge)
             return nil
         }
@@ -415,7 +417,8 @@ extension AgentSessionRuntimeHost {
         else { return .blocked(message: bridge.prepared.staleMessage) }
         func rejected(_ message: String) -> W25TurnSubmissionResult {
             if isLocalComposerInput, originalWriter.ownsPersistentClaim, scope.sessions[tabID] === session,
-               providerSwitchClaim?.cancellation.isWithdrawn != true {
+               providerSwitchClaim?.cancellation.isWithdrawn != true
+            {
                 let submittedDraft = rawDraftText ?? trimmedText
                 _ = w25RestoreRejectedManualSubmissionComposerState(
                     tabID: tabID, session: session,
@@ -439,7 +442,8 @@ extension AgentSessionRuntimeHost {
         }
         await bridge.hydrate(tabID, session)
         guard await bridge.prepared.presenterIsCurrent(), originalWriter.isCurrent, scope.sessions[tabID] === session,
-              providerSwitchClaim?.ownsInput(to: session) != false else {
+              providerSwitchClaim?.ownsInput(to: session) != false
+        else {
             return rejected(bridge.prepared.staleMessage)
         }
         let hydratedSession = session
@@ -497,7 +501,8 @@ extension AgentSessionRuntimeHost {
         composerOrigin: AgentUserInputOrigin, stopFence: AgentRunStartStopFence? = nil, bridge: W25UserTurnBridge
     ) async -> W25TurnSubmissionResult {
         guard !Task.isCancelled, await bridge.prepared.presenterIsCurrent(), scope.sessions[tabID] === session, claim.ownsInput(to: session),
-              claim.keepsModelSelection(of: session), stopFence?.permitsStart(of: session) != false else {
+              claim.keepsModelSelection(of: session), stopFence?.permitsStart(of: session) != false
+        else {
             return .blocked(message: bridge.prepared.staleMessage)
         }
         var pending: Task<W25TurnSubmissionResult, Never>?
@@ -757,7 +762,7 @@ extension AgentSessionRuntimeHost {
         AgentSessionComposerSubmitRuntime.applyFirstSendSettings(snapshot.model, autoEditEnabled: snapshot.autoEditEnabled, to: session)
     }
 
-    struct W25FirstSendExecutionBridge: Sendable {
+    struct W25FirstSendExecutionBridge {
         let ensureReady: @Sendable (UUID) async -> ObjectIdentifier?
         let materialize: @Sendable (UUID) async -> ObjectIdentifier?
         let claim: @Sendable (AgentComposerSubmitAttempt) async -> AgentSessionComposerSubmitClaimResult

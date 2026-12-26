@@ -11,7 +11,7 @@ package typealias CodexHookTrustMutationExecutor = @Sendable (
     _ deadline: TimeInterval
 ) async throws -> CodexHookTrustMutationSettlement
 
-package struct CodexHookTrustService: Sendable {
+package struct CodexHookTrustService {
     package typealias RequestExecutor = @Sendable (
         _ method: String,
         _ params: [String: Any]?,

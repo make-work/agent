@@ -451,13 +451,17 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             } catch {
                 let toRevoke = grantsToRevoke
                 await AgentSessionActor.run {
-                    for id in toRevoke { scopes.revoke(scopeID: id) }
+                    for id in toRevoke {
+                        scopes.revoke(scopeID: id)
+                    }
                 }
                 throw error
             }
             let toRevoke = grantsToRevoke
             await AgentSessionActor.run {
-                for id in toRevoke { scopes.revoke(scopeID: id) }
+                for id in toRevoke {
+                    scopes.revoke(scopeID: id)
+                }
             }
         }
     }
@@ -2295,9 +2299,9 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 do {
                     let lane = try XCTUnwrap(viewModel.sessions[tabID])
                     let (sessionID, bindingToken, isCreating, isAuthoritative, itemsEmpty) = try await AgentSessionActor.run {
-                        (
-                            try XCTUnwrap(lane.activeAgentSessionID),
-                            try XCTUnwrap(lane.currentRestorationBindingToken),
+                        try (
+                            XCTUnwrap(lane.activeAgentSessionID),
+                            XCTUnwrap(lane.currentRestorationBindingToken),
                             lane.qualifiedRestorationReadiness.isCreating,
                             lane.restorationReadiness.isAuthoritative,
                             lane.items.isEmpty

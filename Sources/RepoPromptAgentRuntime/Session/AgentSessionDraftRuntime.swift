@@ -16,6 +16,7 @@ package final class AgentSessionDraftRuntime {
             }
         }
     }
+
     package var ledger = AgentComposerDraftRestorationLedger() {
         didSet {
             for tabID in Set(oldValue.tabs.keys).union(ledger.tabs.keys) where tabID != writingDraftTabID {
@@ -28,7 +29,7 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
-    package struct DraftSnapshotPayload: Equatable, Sendable {
+    package struct DraftSnapshotPayload: Equatable {
         package let text: String
         package let restorationSequence: UInt64
 
@@ -38,7 +39,7 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
-    package struct CachedDraftState: Equatable, Sendable {
+    package struct CachedDraftState: Equatable {
         package let snapshot: DraftSnapshotPayload
         package let composerTextVersion: UInt64
         package let replacementSequence: UInt64
@@ -85,14 +86,31 @@ package final class AgentSessionDraftRuntime {
         draftCache.withLock { $0[tabID] ?? .empty }
     }
 
-    package nonisolated func cachedText(for tabID: UUID) -> String { cachedDraftState(for: tabID).snapshot.text }
-    package nonisolated func cachedComposerTextVersion(for tabID: UUID) -> UInt64 { cachedDraftState(for: tabID).composerTextVersion }
-    package nonisolated func cachedReplacementSequence(for tabID: UUID) -> UInt64 { cachedDraftState(for: tabID).replacementSequence }
-    package nonisolated func cachedDraftSnapshot(for tabID: UUID) -> DraftSnapshotPayload { cachedDraftState(for: tabID).snapshot }
-    package nonisolated func cachedPendingAttachments(for tabID: UUID) -> [AgentFileAttachment] { cachedDraftState(for: tabID).pendingAttachments }
-    package nonisolated func cachedPendingTaggedFiles(for tabID: UUID) -> [AgentTaggedFileAttachment] { cachedDraftState(for: tabID).pendingTaggedFiles }
+    package nonisolated func cachedText(for tabID: UUID) -> String {
+        cachedDraftState(for: tabID).snapshot.text
+    }
 
-    package enum RestorationStrategyPayload: Sendable {
+    package nonisolated func cachedComposerTextVersion(for tabID: UUID) -> UInt64 {
+        cachedDraftState(for: tabID).composerTextVersion
+    }
+
+    package nonisolated func cachedReplacementSequence(for tabID: UUID) -> UInt64 {
+        cachedDraftState(for: tabID).replacementSequence
+    }
+
+    package nonisolated func cachedDraftSnapshot(for tabID: UUID) -> DraftSnapshotPayload {
+        cachedDraftState(for: tabID).snapshot
+    }
+
+    package nonisolated func cachedPendingAttachments(for tabID: UUID) -> [AgentFileAttachment] {
+        cachedDraftState(for: tabID).pendingAttachments
+    }
+
+    package nonisolated func cachedPendingTaggedFiles(for tabID: UUID) -> [AgentTaggedFileAttachment] {
+        cachedDraftState(for: tabID).pendingTaggedFiles
+    }
+
+    package enum RestorationStrategyPayload {
         case replaceIfEmpty, prependAlways, replaceAlways
 
         package init(_ strategy: AgentDraftRestorationStrategy) {
@@ -112,8 +130,8 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
-    package struct RestorationOperationPayload: Sendable {
-        private struct Fragment: Sendable {
+    package struct RestorationOperationPayload {
+        private struct Fragment {
             let sequence: UInt64
             let text: String
         }
@@ -138,12 +156,12 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
-    package struct StoreDraftOutcome: Sendable {
+    package struct StoreDraftOutcome {
         package let hadRuntime: Bool
         package let previousText: String
     }
 
-    package struct RestoreDraftOutcome: Sendable {
+    package struct RestoreDraftOutcome {
         package let draft: StoreDraftOutcome
         package let id: UUID
         package let tabID: UUID
@@ -157,7 +175,7 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
-    package struct RestoreRejectedSubmissionOutcome: Sendable {
+    package struct RestoreRejectedSubmissionOutcome {
         package let restored: Bool
         package let selectedWorkflow: AgentWorkflowDefinition?
     }
@@ -201,7 +219,9 @@ package final class AgentSessionDraftRuntime {
         await openUnsentText(in: workspaceID, workflow: workflow, locate: locate)?.value
     }
 
-    package func hasUnshownTextCommand(for tabID: UUID) async -> Bool { hasUnshownText(for: tabID) }
+    package func hasUnshownTextCommand(for tabID: UUID) async -> Bool {
+        hasUnshownText(for: tabID)
+    }
 
     package func attachCommand(_ files: [AgentFileAttachment], tags: [AgentTaggedFileAttachment], tabID: UUID) async {
         attach(files, tags: tags, tabID: tabID)
@@ -239,6 +259,7 @@ package final class AgentSessionDraftRuntime {
             scope?.noteUnsentTextStoreChanged(unsentTextStore)
         }
     }
+
     private var workspaceID: UUID?
     private var isReturning = false
     private var workflow: @Sendable (String) -> AgentWorkflowDefinition? = { _ in nil }
@@ -258,7 +279,9 @@ package final class AgentSessionDraftRuntime {
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
-        for tabID in scope.sessions.keys { refreshCachedDraft(tabID) }
+        for tabID in scope.sessions.keys {
+            refreshCachedDraft(tabID)
+        }
     }
 
     /// Keeps this workspace's unsent text from now on, and shows what was saved in the tabs already open.
@@ -1037,7 +1060,9 @@ package extension AgentTabSession {
             guard let name = group.first?.sourceDisplayName else { return nil }
             return group.count == 1 ? "A message from \(name) was not delivered." : "\(group.count) messages from \(name) were not delivered."
         }
-        for text in notices.sorted() { appendDeliveryNotice(text) }
+        for text in notices.sorted() {
+            appendDeliveryNotice(text)
+        }
         let drafts = messages.compactMap(\.agentsMapDraft)
         if !drafts.isEmpty {
             let texts = recovery.takeLocalDrafts(self, drafts.map { (draft: $0, peer: nil) })
@@ -1055,9 +1080,11 @@ package extension AgentTabSession {
     func noteReturnedAgentsMapMessages(_ count: Int, checkoutChanged: Bool = false) {
         guard count > 0 else { return }
         let reason = checkoutChanged ? " because the checkout changed" : ""
-        appendDeliveryNotice(count == 1
-            ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
-            : "\(count) messages from Agents Map were not sent\(reason). They’re back in the message box.")
+        appendDeliveryNotice(
+            count == 1
+                ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
+                : "\(count) messages from Agents Map were not sent\(reason). They’re back in the message box."
+        )
     }
 
     private func appendDeliveryNotice(_ text: String) {

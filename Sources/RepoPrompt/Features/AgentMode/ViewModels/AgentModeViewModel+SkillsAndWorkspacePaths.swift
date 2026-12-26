@@ -48,7 +48,7 @@ extension AgentModeViewModel {
         let fallbackAgent = selectedAgent
         let fallbackState = runState
         let paths = currentWorkspacePaths()
-        let rawSuggestions = await runtimeHost.w25_slashSkillSuggestions(
+        return await runtimeHost.w25_slashSkillSuggestions(
             query: query,
             explicitTabID: explicitTabID,
             currentTabID: currentTabSnapshot,
@@ -73,7 +73,6 @@ extension AgentModeViewModel {
                 ) ?? false
             }
         )
-        return rawSuggestions
     }
 
     /// Use advertised headless commands, not the interactive terminal's command catalog.
@@ -181,14 +180,13 @@ extension AgentModeViewModel {
         {
             return AgentWorktreeIndicatorResolver.indicator(for: binding.summary)
         }
-        let fallbackSummaries: [AgentSessionWorktreeBindingSummary]
-        if let scopeID = w25_runtimeScopeID,
-           let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
-           !entry.worktreeBindingSummaries.isEmpty
+        let fallbackSummaries: [AgentSessionWorktreeBindingSummary] = if let scopeID = w25_runtimeScopeID,
+                                                                         let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
+                                                                         !entry.worktreeBindingSummaries.isEmpty
         {
-            fallbackSummaries = entry.worktreeBindingSummaries
+            entry.worktreeBindingSummaries
         } else {
-            fallbackSummaries = worktreeBindingSummaries(forTabID: tabID)
+            worktreeBindingSummaries(forTabID: tabID)
         }
         let indicators = AgentWorktreeIndicatorResolver.indicators(for: fallbackSummaries)
         let primaryWorkspacePath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(fallbackWorkspacePath)

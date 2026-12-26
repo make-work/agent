@@ -442,7 +442,7 @@ package final class AgentSessionDirectory {
 
     package typealias DrainScheduler = @Sendable (@escaping @Sendable () -> Void) -> Void
 
-    private struct PendingMailbox: Sendable {
+    private struct PendingMailbox {
         var fullReplacement: [EntryKey: Entry]?
         var upserts: [EntryKey: Entry] = [:]
         var removals: Set<EntryKey> = []

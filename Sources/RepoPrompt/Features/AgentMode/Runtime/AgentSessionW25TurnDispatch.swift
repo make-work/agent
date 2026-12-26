@@ -8,9 +8,9 @@ import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
 extension AgentSessionRuntimeHost {
-    // The sync compatibility entrance still composes window callbacks. Actor-owned dispatch,
-    // receipts and rollback never move into the presenter.
-    struct W25EndpointIdentity: Equatable, Sendable {
+    /// The sync compatibility entrance still composes window callbacks. Actor-owned dispatch,
+    /// receipts and rollback never move into the presenter.
+    struct W25EndpointIdentity: Equatable {
         let windowID: Int
         let workspaceID: UUID
         let tabID: UUID
@@ -28,7 +28,7 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    struct W25PreparedTurnBridge: Sendable {
+    struct W25PreparedTurnBridge {
         let includeCleanupGuidance: Bool
         let staleMessage: String
         let workspaceID: @AgentSessionActor () -> UUID?
@@ -290,7 +290,7 @@ extension AgentSessionRuntimeHost {
                     do {
                         result = try await originatingInput.prepareUserInput(
                             wrappedText, taggedFileAttachments: taggedFilesToSend, agent: capturedAgent,
-                            workspacePaths: canonicalHost == nil ? await bridge.workspacePaths() : [],
+                            workspacePaths: canonicalHost == nil ? bridge.workspacePaths() : [],
                             workspace: {
                                 if let canonicalHost {
                                     return try await canonicalHost.captureCanonicalInput(session: session, command: canonicalCommand).workspace
@@ -432,7 +432,7 @@ extension AgentSessionRuntimeHost {
             let attachmentRestartFinished: (() -> Void)?
             #if DEBUG
                 afterRestartStop = bridge.afterAttachmentRestartStop
-                attachmentRestartFinished = bridge.attachmentRestartFinished.map { finished in { Task { await finished() }; return } }
+                attachmentRestartFinished = bridge.attachmentRestartFinished.map { finished in { Task { await finished() } } }
             #else
                 afterRestartStop = nil
                 attachmentRestartFinished = nil
@@ -451,7 +451,7 @@ extension AgentSessionRuntimeHost {
                 ),
                 claim: claim, host: originalHost,
                 rejectedPresentation: { [weak self] _ in
-                    guard let self, self.scope.sessions[tabID] === session else { return }
+                    guard let self, scope.sessions[tabID] === session else { return }
                     let workflow = session.selectedWorkflow
                     Task { await bridge.publishWorkflowAsync(tabID, workflow) }
                 },
@@ -529,7 +529,7 @@ extension AgentSessionRuntimeHost {
         {
             bridge.steeringLog("[AgentRunSteeringWake] manual active submit accepted tab=\(tabID) runState=\(session.runState.rawValue) agent=\(session.selectedAgent.displayName) runID=\(String(describing: session.runID)) hasMCPContext=\(session.mcpControlContext != nil)")
             if let steeringOriginIdentity = session.runID.map({ (runID: $0, attemptID: session.activeRunAttemptID) }),
-               (session.selectedAgent != .codexExec || codexCompactionInFlight)
+               session.selectedAgent != .codexExec || codexCompactionInFlight
             {
                 Task { [weak session] in
                     guard let session, await bridge.hasMCPServer() else { return }
@@ -570,7 +570,7 @@ extension AgentSessionRuntimeHost {
                 workflow: restorationSelectedWorkflow, workflowGeneration: restorationSelectedWorkflowMutationGeneration, localComposerCandidate: localComposerCandidate,
                 skipsSlashExpansion: providerSkipsSlashExpansion, sink: managedTurn?.sink ?? receipt,
                 rejectedPresentation: { [weak self] _ in
-                    guard let self, self.w25RequiredLinks === originalLinks else { return }
+                    guard let self, w25RequiredLinks === originalLinks else { return }
                     let workflow = session.selectedWorkflow
                     Task { await bridge.publishWorkflowAsync(tabID, workflow) }
                 }
@@ -667,20 +667,21 @@ extension AgentSessionRuntimeHost {
                 // at dispatch: this task runs after the serial gate, an in-place rebind in between
                 // must not receive direction the grant never covered, and a run that settled in
                 // between must not be restarted from here. Either refusal withdraws the row below.
-                let endpointMatches: Bool
-                if let turn = managedTurn {
+                let endpointMatches: Bool = if let turn = managedTurn {
                     if originalHost.workspaceActivation != nil {
-                        endpointMatches = originalScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) == turn.endpoint
+                        originalScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) == turn.endpoint
                     } else {
-                        endpointMatches = await bridge.legacyEndpoint(tabID, turn.endpoint.sessionID) == W25EndpointIdentity(turn.endpoint)
+                        await bridge.legacyEndpoint(tabID, turn.endpoint.sessionID) == W25EndpointIdentity(turn.endpoint)
                     }
                 } else {
-                    endpointMatches = true
+                    true
                 }
                 let dispatchIsCurrent = !Task.isCancelled && preparedTurnIsCurrent() && composerStart?.isWithdrawn != true
                     && producerStopFence.permitsStart(of: session) && endpointMatches
-                    && (managedTurn == nil || (session.runState.isActive
-                        && session.runID == managedSteerRunID && session.activeRunAttemptID == managedSteerAttemptID))
+                    && (managedTurn == nil || (
+                        session.runState.isActive
+                            && session.runID == managedSteerRunID && session.activeRunAttemptID == managedSteerAttemptID
+                    ))
                 sendOutcome = if dispatchIsCurrent {
                     if let activation = originalHost.workspaceActivation {
                         if let command = try? originalScope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID) {
@@ -698,8 +699,16 @@ extension AgentSessionRuntimeHost {
                             .preDispatchRejected(message: bridge.staleMessage)
                         }
                     } else if await bridge.presenterIsCurrent(), preparedTurnIsCurrent() {
-                        await bridge.start(tabID, wrappedText, attachmentsToSend, providerTaggedFiles, fallbackContext,
-                    activeWorkflow, AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence), acceptedSwitchPreparation)
+                        await bridge.start(
+                            tabID,
+                            wrappedText,
+                            attachmentsToSend,
+                            providerTaggedFiles,
+                            fallbackContext,
+                            activeWorkflow,
+                            AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                            acceptedSwitchPreparation
+                        )
                     } else {
                         .preDispatchRejected(message: bridge.staleMessage)
                     }
@@ -775,8 +784,16 @@ extension AgentSessionRuntimeHost {
                     return
                 }
                 let resumedFence = AgentRunStartStopFence(session: session)
-                _ = await bridge.start(tabID, wrappedText, attachmentsToSend, providerTaggedFiles, nil,
-                    activeWorkflow, AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText), acceptedSwitchPreparation)
+                _ = await bridge.start(
+                    tabID,
+                    wrappedText,
+                    attachmentsToSend,
+                    providerTaggedFiles,
+                    nil,
+                    activeWorkflow,
+                    AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                    acceptedSwitchPreparation
+                )
             }
             return W25TurnSubmissionResult.submitted
         }
@@ -834,8 +851,16 @@ extension AgentSessionRuntimeHost {
                     recoverRejectedPreparedTurn(draftText: draftText, message: bridge.staleMessage)
                     return
                 }
-                let outcome = await bridge.start(tabID, wrappedText, attachmentsToSend, providerTaggedFiles, nil,
-                    activeWorkflow, AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText), acceptedSwitchPreparation)
+                let outcome = await bridge.start(
+                    tabID,
+                    wrappedText,
+                    attachmentsToSend,
+                    providerTaggedFiles,
+                    nil,
+                    activeWorkflow,
+                    AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                    acceptedSwitchPreparation
+                )
                 if case let .preDispatchRejected(message)? = outcome, isLocalComposerInput, !attachmentsToSend.isEmpty, composerStart?.isWithdrawn != true {
                     recoverRejectedPreparedTurn(draftText: composerStart?.didRestoreDraft == true ? "" : restorationDraftText, message: message)
                 }
@@ -887,7 +912,7 @@ extension AgentSessionRuntimeHost {
         return W25TurnSubmissionResult.submitted
     }
 
-    struct W25StopFence: Sendable {
+    struct W25StopFence {
         private let tabID: UUID?
         private let sessionID: UUID?
         private let workspaceID: UUID?
@@ -1058,7 +1083,9 @@ extension AgentSessionRuntimeHost {
         return legacy()
     }
 
-    func w25HandoffRuntime() -> AgentSessionHandoffRuntime { scope.handoff }
+    func w25HandoffRuntime() -> AgentSessionHandoffRuntime {
+        scope.handoff
+    }
 
     func w25PrepareResumeRecoveryHandoff(
         for session: AgentTabSession, environment: AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,

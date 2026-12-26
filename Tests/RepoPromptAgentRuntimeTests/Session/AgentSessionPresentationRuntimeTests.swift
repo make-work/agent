@@ -7,7 +7,7 @@ import XCTest
 
 @AgentSessionActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
-    func testInvalidateWriterRunStateCoalescesBurstIntoSingleActorTurn() async throws {
+    func testInvalidateWriterRunStateCoalescesBurstIntoSingleActorTurn() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let first = UUID(), second = UUID(), third = UUID()
         let delivered = expectation(description: "coalesced writer run state changes")

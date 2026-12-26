@@ -62,8 +62,8 @@ public struct AppProfileLocations: Sendable {
     package static let currentDomainRuntimeWorkspaceDirectory = currentDomainRuntimeStorageDirectory
         .appendingPathComponent("Workspaces", isDirectory: true)
 
-    // Normalize the existing temp parent before appending the unique child. Foundation may
-    // retain /var; policy resolves the physical root and rejects symlinks below that root.
+    /// Normalize the existing temp parent before appending the unique child. Foundation may
+    /// retain /var; policy resolves the physical root and rejects symlinks below that root.
     private static let xctestRuntimeStorageDirectory = FileManager.default.temporaryDirectory
         .resolvingSymlinksInPath()
         .appendingPathComponent("RepoPrompt-DomainRuntime-XCTest-\(UUID().uuidString)", isDirectory: true)

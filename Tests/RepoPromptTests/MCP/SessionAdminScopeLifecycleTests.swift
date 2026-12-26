@@ -9114,7 +9114,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         }
     }
 
-    nonisolated private func projectionWorkspace(count: Int) -> HistoryWorkspaceScanResult {
+    private nonisolated func projectionWorkspace(count: Int) -> HistoryWorkspaceScanResult {
         let workspaceID = UUID()
         let records = (0 ..< count).map { index in
             AgentSessionMetadataRecord(
@@ -13884,7 +13884,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         }
     }
 
-    nonisolated private func directRecord(id: UUID, parent: UUID?, workspace: UUID?) -> AgentSessionMetadataRecord {
+    private nonisolated func directRecord(id: UUID, parent: UUID?, workspace: UUID?) -> AgentSessionMetadataRecord {
         AgentSessionMetadataRecord(
             id: id, filename: "AgentSession-\(id.uuidString).json", workspaceID: workspace, composeTabID: nil,
             name: "Exact member", savedAt: Date(), lastUserMessageAt: nil, itemCount: 0,

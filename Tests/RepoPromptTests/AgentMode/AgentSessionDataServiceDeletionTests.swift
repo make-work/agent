@@ -1762,7 +1762,7 @@ final class MinibrainImportedConversationAuthorityTests: XCTestCase {
         )
         var granted = Set<String>()
         for operation in [DomainAgentSessionTargetOperation.runSteer, .runCancel, .runRespond, .manageResume, .manageStop, .manageGetLog] {
-            if (try? await AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: provenance, reference: "x")) != nil {
+            if await (try? AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: provenance, reference: "x")) != nil {
                 granted.insert(operation.rawValue)
             }
         }

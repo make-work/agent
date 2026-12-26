@@ -21,7 +21,7 @@ enum OverseerGlobalAutoApprove {
         return identity.authorityChoice(key, in: .standard, default: identity.grantsOverseerFullAccessByDefault)
     }
 
-    private struct EnabledProviderBox: Sendable {
+    private struct EnabledProviderBox {
         var provider: @Sendable () -> Bool
     }
 

@@ -46,7 +46,9 @@ package enum AgentSessionLinkTranscriptExternalSource: String, Equatable {
     case externalClient = "external_client"
     case agentsMap = "agents_map"
 
-    package var isVerified: Bool { self == .agentsMap }
+    package var isVerified: Bool {
+        self == .agentsMap
+    }
 
     package init(origin: AgentExternalInputMetadata.Origin) {
         switch origin {

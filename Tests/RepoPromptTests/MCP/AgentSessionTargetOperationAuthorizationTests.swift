@@ -1867,7 +1867,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         )
         XCTAssertTrue(report.removedComposeTabIDs.isEmpty)
         let (firstTabSessionID, secondTabIsDirty) = try await AgentSessionActor.run {
-            (try XCTUnwrap(tabs[0].activeAgentSessionID), tabs[1].isDirty)
+            try (XCTUnwrap(tabs[0].activeAgentSessionID), tabs[1].isDirty)
         }
         XCTAssertEqual(saves, [firstTabSessionID])
         XCTAssertTrue(secondTabIsDirty)
@@ -2906,7 +2906,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         let accountingScope = grant(.tree(rootSessionID: root), grantee: UUID())
         let (accountingProjector, beforeInactive) = try await AgentSessionActor.run {
             let p = SpawnProvenanceDelegationMembershipProjector(source: OpenWindowsDelegationProvenanceSource(windows: { [first, second] }))
-            return (p, try XCTUnwrap(p.usageEvidence(of: accountingScope, spawnParentSessionID: nil)))
+            return try (p, XCTUnwrap(p.usageEvidence(of: accountingScope, spawnParentSessionID: nil)))
         }
         first.workspaceManager.workspaces.append(WorkspaceModel(
             name: "Unrelated inactive workspace", repoPaths: [], ephemeralFlag: true,
@@ -3812,7 +3812,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
     }
 
-    nonisolated private func grant(_ kind: DomainDelegationScopeKind, grantee: UUID) -> DomainDelegationScopeGrant {
+    private nonisolated func grant(_ kind: DomainDelegationScopeKind, grantee: UUID) -> DomainDelegationScopeGrant {
         .init(
             id: UUID(),
             granteeSessionID: grantee,
@@ -3824,7 +3824,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         )
     }
 
-    nonisolated private func row(_ id: UUID, workspace: UUID, parent: UUID? = nil, live: Bool = true, worktrees: Set<String> = []) -> DelegationSessionProvenance {
+    private nonisolated func row(_ id: UUID, workspace: UUID, parent: UUID? = nil, live: Bool = true, worktrees: Set<String> = []) -> DelegationSessionProvenance {
         .init(
             sessionID: id,
             workspaceID: workspace,

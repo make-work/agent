@@ -4,7 +4,7 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 /// Value projection of a session's restoration or initial-save recovery banner state.
-package enum AgentSessionRestorationRecoveryNotice: Equatable, Sendable {
+package enum AgentSessionRestorationRecoveryNotice: Equatable {
     case restoration(message: String, offersClose: Bool)
     case initialSaveFailed
     case configurationFailed(message: String)
@@ -47,6 +47,7 @@ package struct AgentTabSessionUIState {
             }
         }
     }
+
     package var quietTranscriptArchiveDisplayCacheStorage: Any?
     package var transcriptCanonicalVisibleRowCount: Int = 0
     package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero

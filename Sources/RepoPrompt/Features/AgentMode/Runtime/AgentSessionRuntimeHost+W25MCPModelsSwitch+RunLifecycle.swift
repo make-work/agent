@@ -87,7 +87,7 @@ extension AgentSessionRuntimeHost {
             workspacePaths: { [weak aux] in aux?.workspaceInputs.workspacePaths ?? [] },
             inputWorkspace: { [weak self, weak aux] session in
                 guard let self, let store = aux?.workspaceInputs.workspaceFileContextStore else { return nil }
-                return .init(store: store, lookupSource: self.w25_workspaceLookupContextSource(for: session))
+                return .init(store: store, lookupSource: w25_workspaceLookupContextSource(for: session))
             },
             initialThreadInput: { [weak self] session in
                 await self?.w25_captureLegacyInitialThreadInput(for: session)
@@ -116,7 +116,7 @@ extension AgentSessionRuntimeHost {
                     throw AgentHostWorkspaceResources.Failure.authorityUnavailable
                 }
                 let onCapture = aux?.presentationCallbacks?.onCaptureVisualWorkspace
-                return try await self.w25_captureVisualProviderLaunchInput(
+                return try await w25_captureVisualProviderLaunchInput(
                     for: command,
                     captureWorkspace: { workspaceID in
                         guard let onCapture else { return nil }
@@ -234,7 +234,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25VisualWorkspaceSnapshot: Sendable {
+    struct W25VisualWorkspaceSnapshot {
         let fallbackWorkspacePath: String?
         let isCurrent: @Sendable () -> Bool
     }
@@ -269,7 +269,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25RunStartEnvironmentCallbacks: Sendable {
+    struct W25RunStartEnvironmentCallbacks {
         let currentWorkspaceID: @AgentSessionActor () -> UUID?
         let prepareSession: @MainActor @Sendable (UUID, AgentTabSession) async -> Void
         let availabilityFailure: @Sendable (AgentProviderKind) -> String?
@@ -307,7 +307,7 @@ extension AgentSessionRuntimeHost {
             composition: callbacks.composition,
             captureVisualProviderLaunchInput: { [weak self] command in
                 guard let self else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-                return try await self.w25_captureVisualProviderLaunchInput(
+                return try await w25_captureVisualProviderLaunchInput(
                     for: command,
                     captureWorkspace: callbacks.captureVisualWorkspace
                 )
@@ -379,7 +379,7 @@ extension AgentSessionRuntimeHost {
         await execution.cancelRun(tabID: tabID, session: session, completion: completion, origin: origin)
     }
 
-    struct W25CancelTargetRejectionSnapshot: Sendable {
+    struct W25CancelTargetRejectionSnapshot {
         let reason: String
         let liveRunID: UUID?
         let liveAgentSessionID: UUID?
@@ -388,7 +388,7 @@ extension AgentSessionRuntimeHost {
         let liveRunStateRaw: String
     }
 
-    enum W25CancelTargetOutcome: Sendable {
+    enum W25CancelTargetOutcome {
         case cancelled
         case rejectedPendingStop
         case rejected(W25CancelTargetRejectionSnapshot)
@@ -489,7 +489,7 @@ extension AgentSessionRuntimeHost {
         return nil
     }
 
-    struct W25SubmitTargetSessionSnapshot: Sendable {
+    struct W25SubmitTargetSessionSnapshot {
         let sessionObjectID: ObjectIdentifier
         let runState: AgentSessionRunState
         let runID: UUID?
@@ -504,7 +504,7 @@ extension AgentSessionRuntimeHost {
         let isUnsentForegroundComposer: Bool
     }
 
-    struct W25SubmitClaimAcceptedSnapshot: Sendable {
+    struct W25SubmitClaimAcceptedSnapshot {
         let attemptID: UUID
         let sourceTabID: UUID
         let sourceTabSessionIdentityDescription: String
@@ -516,7 +516,7 @@ extension AgentSessionRuntimeHost {
         let bindingTransitionGeneration: UInt64
     }
 
-    struct W25SubmitClaimReleaseSnapshot: Sendable {
+    struct W25SubmitClaimReleaseSnapshot {
         let attemptID: UUID
         let sourceTabID: UUID
         let activeClaimID: UUID?

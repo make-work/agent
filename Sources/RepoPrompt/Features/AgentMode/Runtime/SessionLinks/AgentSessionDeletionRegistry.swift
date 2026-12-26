@@ -94,6 +94,7 @@ final class AgentSessionDeletionRegistry {
             }
         }
     }
+
     private let committed = PassthroughSubject<UUID, Never>()
 
     func observeDeletion(of sessionID: UUID, action: @escaping @AgentSessionActor () -> Void) -> AnyCancellable {
@@ -208,7 +209,8 @@ final class AgentSessionDeletionRegistry {
         ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: token.sessionID)
         statesBySession.removeValue(forKey: token.sessionID)
         if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: token.sessionID),
-           let text = writer.scope.drafts.pendingTabDrafts[writer.session.tabID]?.text, writer.session.draftText.isEmpty {
+           let text = writer.scope.drafts.pendingTabDrafts[writer.session.tabID]?.text, writer.session.draftText.isEmpty
+        {
             writer.scope.drafts.write(tabID: writer.session.tabID, text: text)
         }
         AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: token.sessionID)

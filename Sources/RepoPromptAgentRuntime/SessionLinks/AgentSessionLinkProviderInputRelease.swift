@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
-package enum OperatorPresenceState: String, Codable, Sendable {
+package enum OperatorPresenceState: String, Codable {
     case here, away
 
     package func prefixing(_ text: String) -> String {
@@ -11,8 +11,8 @@ package enum OperatorPresenceState: String, Codable, Sendable {
 }
 
 /// One immutable announcement. Its ID is also the ID of the transcript row that records it.
-package struct OperatorPresenceAnnouncement: Codable, Equatable, Sendable {
-    package enum Origin: Codable, Equatable, Sendable {
+package struct OperatorPresenceAnnouncement: Codable, Equatable {
+    package enum Origin: Codable, Equatable {
         case window
         case global
         case inactivity(minutes: Int)

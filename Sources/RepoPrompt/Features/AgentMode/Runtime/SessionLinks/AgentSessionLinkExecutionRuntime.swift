@@ -47,12 +47,15 @@ final class AgentSessionLinkExecutionRuntime {
 
     private final class W25WeakScopeBox: @unchecked Sendable {
         weak var scope: AgentSessionRuntimeStore.Scope?
-        init(_ scope: AgentSessionRuntimeStore.Scope) { self.scope = scope }
+        init(_ scope: AgentSessionRuntimeStore.Scope) {
+            self.scope = scope
+        }
     }
 
     nonisolated func w25LiveSessionMirror(forTabID tabID: UUID) -> AgentTabSession.LiveProjectionMirror? {
         w25ScopeMirrorBox.scope?.liveSessionMirror(forTabID: tabID)
     }
+
     struct PendingSendEffect {
         let sessionIdentity: ObjectIdentifier
         let task: Task<Void, Never>
@@ -111,6 +114,7 @@ final class AgentSessionLinkExecutionRuntime {
             }
         }
     }
+
     var agentSessionLinkPromptInventoryHoldsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold] = [:]
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
     var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:] {
@@ -125,6 +129,7 @@ final class AgentSessionLinkExecutionRuntime {
             }
         }
     }
+
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
     private(set) var customOperatorPresenceOwner: MainRead<OperatorPresenceCoordinator?>?
     var operatorPresenceOwner: MainRead<OperatorPresenceCoordinator?> {

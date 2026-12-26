@@ -10,13 +10,13 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct AgentSlashSkillToken: Equatable, Sendable {
+struct AgentSlashSkillToken: Equatable {
     let name: String
     let tokenRange: NSRange
     let argumentsRange: NSRange
 }
 
-struct AgentResolvedSlashSkillInvocation: Equatable, Sendable {
+struct AgentResolvedSlashSkillInvocation: Equatable {
     let definition: AgentSkillDefinition
     let token: AgentSlashSkillToken
 }

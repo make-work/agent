@@ -508,9 +508,9 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 // Exactly four outbound owners and ten grants; endpoint 1 is both-direction.
                 for (source, target) in [(0, 4), (0, 1), (1, 5), (1, 6), (2, 7), (2, 8), (2, 9), (3, 10), (3, 11), (3, 12)] {
                     let (sourceID, targetID) = try await AgentSessionActor.run {
-                        (
-                            try XCTUnwrap(participants[source].1.activeAgentSessionID),
-                            try XCTUnwrap(participants[target].1.activeAgentSessionID)
+                        try (
+                            XCTUnwrap(participants[source].1.activeAgentSessionID),
+                            XCTUnwrap(participants[target].1.activeAgentSessionID)
                         )
                     }
                     guard case .added = await bridge.addMonitorLink(observerSessionID: sourceID, rawTargetSessionID: targetID.uuidString) else {

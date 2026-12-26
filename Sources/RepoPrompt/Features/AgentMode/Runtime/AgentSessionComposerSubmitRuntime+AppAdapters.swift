@@ -207,11 +207,18 @@ extension AgentSessionComposerSubmitRuntime {
         let changes: [ModelParameterRollback.Change] = ACPModelParameterSelection.normalized(selections).compactMap { selection in
             guard let stagedSelection = stagedByIdentity[selection.identity],
                   previousByIdentity[selection.identity] != stagedSelection else { return nil }
-            return .init(previousSelection: previousByIdentity[selection.identity], stagedSelection: stagedSelection,
-                         selectionRevision: session.acpModelParameterSelectionRevision(for: selection.identity))
+            return .init(
+                previousSelection: previousByIdentity[selection.identity],
+                stagedSelection: stagedSelection,
+                selectionRevision: session.acpModelParameterSelectionRevision(for: selection.identity)
+            )
         }
-        return .init(session: session, sessionID: session.activeAgentSessionID,
-                     persistentBinding: session.persistentSessionBindingIdentity, changes: changes)
+        return .init(
+            session: session,
+            sessionID: session.activeAgentSessionID,
+            persistentBinding: session.persistentSessionBindingIdentity,
+            changes: changes
+        )
     }
 
     static func rollbackModelParameters(_ rollback: ModelParameterRollback, for session: AgentTabSession) -> Bool {

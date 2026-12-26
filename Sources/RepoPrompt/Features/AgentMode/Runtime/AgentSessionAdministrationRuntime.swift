@@ -165,7 +165,7 @@ final class AgentSessionAdministrationRuntime {
         return true
     }
 
-    struct ClearCursorModelParameterResult: Equatable, Sendable {
+    struct ClearCursorModelParameterResult: Equatable {
         let clearedModel: String?
     }
 
@@ -561,7 +561,7 @@ final class AgentSessionAdministrationRuntime {
 
     // MARK: - Reconnect
 
-    struct ReconnectCandidate: Sendable, Equatable {
+    struct ReconnectCandidate: Equatable {
         let target: AgentModeRunService.ReconnectTarget
         let isEnabled: Bool
     }

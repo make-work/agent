@@ -256,7 +256,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         next.drafts.takeUnsentText(for: first)
         XCTAssertEqual(first.draftText, message.text)
         XCTAssertEqual(first.pendingFileAttachments, [file])
-        XCTAssertEqual(first.items.filter { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }.count, 1)
+        XCTAssertEqual(first.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }), 1)
         XCTAssertFalse(first.hasDirectFollowUps)
         XCTAssertTrue(second.draftText.isEmpty)
         XCTAssertEqual(second.items.map(\.id), [delivered.id])
@@ -734,13 +734,13 @@ final class AgentUnsentTextStoreTests: XCTestCase {
 
             let saved = try XCTUnwrap(payload(of: session).pendingComposerQueueRecovery)
             XCTAssertEqual(saved.map(\.text), accepted ? ["second"] : ["first", "second"])
-            XCTAssertEqual(session.items.filter { $0.id == row.id }.count, accepted ? 1 : 0)
+            XCTAssertEqual(session.items.count(where: { $0.id == row.id }), accepted ? 1 : 0)
             if !accepted { XCTAssertEqual(saved.first?.queuedID, row.id) }
         }
     }
 
     /// The failed turn hands its waiting messages back just after quitting began.
-    func testMessagesThatAFailedTurnReturnsWhileQuittingKeepTheirOrderAndFiles() async throws {
+    func testMessagesThatAFailedTurnReturnsWhileQuittingKeepTheirOrderAndFiles() async {
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(UUID(), isBound: true)
         await open(window)?.value

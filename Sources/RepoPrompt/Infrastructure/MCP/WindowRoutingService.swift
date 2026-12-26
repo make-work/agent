@@ -1731,11 +1731,10 @@ extension WindowRoutingService {
             return existing
         }
 
-        let target: WindowState
-        if let preferred {
-            target = preferred
+        let target: WindowState = if let preferred {
+            preferred
         } else {
-            target = try await openRoutingWindow(matchingRestoreWorkspaceID: id)
+            try await openRoutingWindow(matchingRestoreWorkspaceID: id)
         }
         var keep = preferred != nil
         defer { if !keep { target.discardUnusedNavigationWindow() } }

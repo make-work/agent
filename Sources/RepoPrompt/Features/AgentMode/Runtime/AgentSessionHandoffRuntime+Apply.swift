@@ -135,7 +135,7 @@ extension AgentSessionHandoffRuntime {
                     removeProviderSwitchNotice(noticeID: notice.id, from: session)
                     isRolledBack = true
                 }
-                if !(await presentFailure(failure.message)) {
+                if await !presentFailure(failure.message) {
                     session.appendItem(.error(failure.message, sequenceIndex: session.nextSequenceIndex))
                 }
                 owner.presentation.bindingChanged(session)

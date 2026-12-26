@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 enum AgentSessionLaneMCPToolService {
     typealias Destination = AgentSessionLaneDestination
 
-    // Stays @MainActor at W4 — reads physical WindowState properties directly.
+    /// Stays @MainActor at W4 — reads physical WindowState properties directly.
     @MainActor
     static func resolveDestination(workspaceSelector: String?, callerWindow: WindowState) -> Destination? {
         let candidates = WindowStatesManager.shared.allWindows.compactMap { window -> Destination? in
@@ -23,7 +23,7 @@ enum AgentSessionLaneMCPToolService {
         ).destination
     }
 
-    // W4 `@AgentSessionActor` flip target.
+    /// W4 `@AgentSessionActor` flip target.
     @AgentSessionActor
     static func resolveDestination(
         workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,

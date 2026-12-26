@@ -4,7 +4,7 @@ import RepoPromptAgentRuntime
 
 /// Qualifies transcript presentation facts by owner, tab, session object, binding
 /// incarnation and transition. Presentation-only; never an authorization token.
-struct AgentSessionPresentationScope: Equatable, Sendable {
+struct AgentSessionPresentationScope: Equatable {
     let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
     let tabID: UUID
     let sessionIdentity: ObjectIdentifier?
@@ -12,7 +12,7 @@ struct AgentSessionPresentationScope: Equatable, Sendable {
     let bindingTransitionGeneration: UInt64
 }
 
-struct AgentPersistedLoadAttempt: Equatable, Sendable {
+struct AgentPersistedLoadAttempt: Equatable {
     let scope: AgentSessionPresentationScope
     let attemptID: UUID
     let sourceItemsRevision: Int
@@ -36,7 +36,7 @@ struct AgentPersistedLoadAttempt: Equatable, Sendable {
     }
 }
 
-enum AgentPersistedLoadExit: Equatable, Sendable {
+enum AgentPersistedLoadExit: Equatable {
     case payloadApplied
     case missingPayload
     case loadFailed
@@ -45,7 +45,7 @@ enum AgentPersistedLoadExit: Equatable, Sendable {
     case persistenceSuppressed
 }
 
-struct AgentMissingPayloadOrigin: Equatable, Sendable {
+struct AgentMissingPayloadOrigin: Equatable {
     let writer: AgentSessionRuntimeStore.WriterIdentity
     let directory: URL
     let document: URL
@@ -67,8 +67,8 @@ struct AgentMissingPayloadOrigin: Equatable, Sendable {
     }
 }
 
-struct AgentSessionPresentationRecord: Equatable, Sendable {
-    enum Phase: Equatable, Sendable {
+struct AgentSessionPresentationRecord: Equatable {
+    enum Phase: Equatable {
         case notStarted
         case loading(AgentPersistedLoadAttempt)
         case settled(AgentPersistedLoadAttempt, AgentPersistedLoadExit)
@@ -91,12 +91,12 @@ struct AgentSessionPresentationRecord: Equatable, Sendable {
 /// Lock-backed so `@MainActor` views/ViewModels and `@AgentSessionActor` runtime
 /// restoration helpers share a single race-free authority without cross-actor hops.
 final class AgentTranscriptRestorationStore: @unchecked Sendable {
-    struct Producer: Sendable {
+    struct Producer {
         let attempt: AgentPersistedLoadAttempt
         let task: Task<Void, Never>
     }
 
-    private struct State: Sendable {
+    private struct State {
         var records: [UUID: AgentSessionPresentationRecord] = [:]
         var producers: [UUID: Producer] = [:]
     }

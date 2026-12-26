@@ -2458,7 +2458,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertLessThanOrEqual(cold, 1_000_000, "Cold awareness must consume at most 1 ms of a 16 ms main-actor frame")
     }
 
-    nonisolated private func registryOwner() -> OracleBackgroundInvocationRegistry.Owner {
+    private nonisolated func registryOwner() -> OracleBackgroundInvocationRegistry.Owner {
         .init(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
     }
 
@@ -2476,7 +2476,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         )
     }
 
-    nonisolated private func registryTerminal(_ document: OracleGroupDocument, cancelSecondary: Bool = false) throws -> OracleGroupDocument {
+    private nonisolated func registryTerminal(_ document: OracleGroupDocument, cancelSecondary: Bool = false) throws -> OracleGroupDocument {
         let results = try document.members.map { member in
             try OracleLaneResult(
                 laneIndex: member.laneID.index, chatID: member.publicChatID, providerID: member.model.providerID, modelID: member.model.modelID,

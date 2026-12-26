@@ -325,6 +325,7 @@ final class AgentSessionLinkRuntimeBridge {
     var cachedMessagesPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkMessagesPeer]] = [:] {
         didSet { syncSidebarOversightMetadataToPresentation() }
     }
+
     let communicationRevisionStore = AgentSessionLinkCommunicationRevisionStore()
     /// Last snapshot accepted for each observed target.
     ///

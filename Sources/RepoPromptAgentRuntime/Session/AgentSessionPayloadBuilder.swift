@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 /// presentation objects do not participate in serializing a session's owned state.
 @AgentSessionActor
 package enum AgentSessionPayloadBuilder {
-    package enum ConfigurationEncodingError: LocalizedError, Sendable {
+    package enum ConfigurationEncodingError: LocalizedError {
         case invalidJSONObject
 
         package var errorDescription: String? {
@@ -205,7 +205,7 @@ package enum AgentSessionPayloadBuilder {
     }
 }
 
-package struct AgentPersistableTranscriptSnapshot: Sendable {
+package struct AgentPersistableTranscriptSnapshot {
     package let transcript: AgentTranscript
     package let projectionCounts: AgentTranscriptProjectionCounts
     package let canonicalVisibleRowCount: Int

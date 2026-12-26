@@ -69,8 +69,10 @@ final class AgentSessionRunStartRuntime {
         guard ObjectIdentifier(session) == target.expectedPendingComposerSession,
               let start = session.composerStartCancellation, start.attemptID == attemptID else { return false }
         let matchesSessionID = target.expectedActiveAgentSessionID == session.activeAgentSessionID
-            || (target.expectedActiveAgentSessionID == nil && start.source === session
-                && start.sourceWriterIdentity?.sessionID == session.activeAgentSessionID)
+            || (
+                target.expectedActiveAgentSessionID == nil && start.source === session
+                    && start.sourceWriterIdentity?.sessionID == session.activeAgentSessionID
+            )
         return matchesSessionID && start.canWithdraw(on: session)
     }
 

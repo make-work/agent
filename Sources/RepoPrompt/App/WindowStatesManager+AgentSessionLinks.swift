@@ -27,7 +27,7 @@ import RepoPromptShared
     /// Opt-in counters for the bounded actual-route catalog regression fixture.
     /// Lock-backed so both `@MainActor` tests and `@AgentSessionActor` runtime hosts can access it.
     enum AgentSessionLinkCatalogReadProbe {
-        private struct State: Sendable {
+        private struct State {
             var enabled = false
             var snapshot = [0, 0, 0, 0]
             var roleSnapshot = [0, 0, 0, 0]
@@ -403,7 +403,7 @@ extension WindowStatesManager {
 
     // MARK: - Run catalog forwarding (ServerNetworkManager -> Coordinator)
 
-    enum SelfConfigureWakeResolution: Sendable {
+    enum SelfConfigureWakeResolution {
         case resolved(Bool)
         case needsDebugFallback
     }

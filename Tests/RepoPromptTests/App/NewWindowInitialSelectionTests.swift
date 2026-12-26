@@ -598,7 +598,9 @@ import XCTest
                     activity.endActivation(lease)
                     open = nil
                     registry.setTerminatingForTesting(true)
-                    for window in registry.allWindows { registry.unregisterWindowState(window) }
+                    for window in registry.allWindows {
+                        registry.unregisterWindowState(window)
+                    }
                 }
                 var requests = 0
                 open = { intent in

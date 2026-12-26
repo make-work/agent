@@ -387,7 +387,7 @@ extension AgentModeViewModel {
         let workspaceID = workspaceManager?.activeWorkspaceID
         let workspaceDirectory = attachmentWorkspaceDirectoryURL()
         let preparation: AgentSessionRuntimeHost.W25AttachmentIntakePreparation = if let snap = runtimeHost.w25_cachedTabSnapshot(for: tabID) {
-            if !snap.bindingTransitionInProgress && snap.activeComposerSubmitAttemptID == nil {
+            if !snap.bindingTransitionInProgress, snap.activeComposerSubmitAttemptID == nil {
                 .ready(.init(
                     identity: snap.sessionObjectID,
                     tabID: snap.tabID,
@@ -642,12 +642,12 @@ extension AgentModeViewModel {
     }
 }
 
-struct AgentAttachmentFailure: Equatable, Sendable {
+struct AgentAttachmentFailure: Equatable {
     let fileName: String
     let reason: String
 }
 
-struct AgentAttachmentIntakeOutcome: Sendable {
+struct AgentAttachmentIntakeOutcome {
     var imported: [AgentFileAttachment]
     var failures: [AgentAttachmentFailure]
 }

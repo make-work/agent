@@ -62,7 +62,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25SessionHydrationState: Sendable {
+    struct W25SessionHydrationState {
         let activeSessionID: UUID?
         let hasLoadedPersistedState: Bool
         let bindingTransitionInProgress: Bool
@@ -392,7 +392,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25PresentedImageAttachmentResult: Sendable {
+    struct W25PresentedImageAttachmentResult {
         let session: AgentTabSession
         let attachment: AgentFileAttachment?
         let bindingWorkspaceID: UUID?
@@ -418,7 +418,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25DetachedImageReadResult: Sendable {
+    struct W25DetachedImageReadResult {
         let attachment: AgentFileAttachment?
         let retainedRoot: URL?
         let workspaceDirectory: URL?
@@ -457,7 +457,7 @@ extension AgentSessionRuntimeHost {
         }
         let sessionID = request.sessionID
         let canRead: @Sendable () async -> Bool = { [self, writer, configuration, location, live] in
-            await self.w25CanReadDetachedImage(
+            await w25CanReadDetachedImage(
                 configuration: configuration,
                 location: location,
                 live: live,
@@ -489,7 +489,7 @@ extension AgentSessionRuntimeHost {
             && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
     }
 
-    struct W25DetachedSavedImageReadResult: Sendable {
+    struct W25DetachedSavedImageReadResult {
         let retainedRoot: URL?
         let isLocationCurrent: @Sendable () async -> Bool
     }
@@ -504,7 +504,7 @@ extension AgentSessionRuntimeHost {
         return W25DetachedSavedImageReadResult(
             retainedRoot: location.retainedRoot,
             isLocationCurrent: { [self, configuration, location, session] in
-                await self.w25IsAttachmentLocationCurrent(configuration: configuration, location: location, session: session)
+                await w25IsAttachmentLocationCurrent(configuration: configuration, location: location, session: session)
             }
         )
     }
@@ -546,7 +546,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25ContinueRunPreflight: Sendable {
+    struct W25ContinueRunPreflight {
         let isActiveOrWaitingInstruction: Bool
         let hasBlockingPendingInteraction: Bool
         let isControlledWriter: Bool
@@ -569,7 +569,7 @@ extension AgentSessionRuntimeHost {
         session.tabID
     }
 
-    struct W25VoiceChatReadiness: Sendable {
+    struct W25VoiceChatReadiness {
         let permitsBoundOperationAndSave: Bool
         let activeSessionID: UUID?
         let operationAdmissionFailureMessage: String?
@@ -1055,7 +1055,7 @@ extension AgentSessionRuntimeStore {
         return stream
     }
 
-    struct W25RetireTarget: Sendable {
+    struct W25RetireTarget {
         let session: AgentTabSession
         let scope: AgentSessionRuntimeStore.Scope
     }
@@ -1129,7 +1129,7 @@ extension AgentSessionRuntimeStore {
         retainedExecutionHosts
     }
 
-    struct W25FinalShutdownPlan: Sendable {
+    struct W25FinalShutdownPlan {
         let retainedHostIDs: Set<ObjectIdentifier>
         let hostShutdown: Task<Void, Never>
     }
@@ -1157,13 +1157,13 @@ extension AgentSessionRuntimeStore {
         }
     }
 
-    struct W25SpotlightSessionRequest: Sendable {
+    struct W25SpotlightSessionRequest {
         let sessionID: UUID
         let agreedTabID: UUID
         let candidateScopeByWindowID: [Int: AgentSessionRuntimeStore.Scope]
     }
 
-    struct W25SpotlightSessionRuntimeFacts: Sendable {
+    struct W25SpotlightSessionRuntimeFacts {
         let isPermanentlyDeleted: Bool
         let writer: SpotlightSessionCaptureFacts.WriterState
         let uniqueWriterOwnerWindowID: Int?
@@ -1230,7 +1230,7 @@ extension AgentSessionRuntimeStore {
         return results
     }
 
-    struct W25SpotlightDeletionRegistration: Sendable {
+    struct W25SpotlightDeletionRegistration {
         let tokenBySessionID: [UUID: UUID]
         let writerStateBySessionID: [UUID: SpotlightSessionCaptureFacts.WriterState]
     }
@@ -1339,7 +1339,7 @@ extension AgentSessionRuntimeStore {
         }
     }
 
-    enum W25SpotlightPreHydrationDecision: Sendable {
+    enum W25SpotlightPreHydrationDecision {
         case proceed
         case stale
         case unavailable
@@ -1585,8 +1585,7 @@ extension AgentSessionRuntimeStore {
         if case let .unique(writer) = resolveWriter(
             sessionID: sessionID, expectedWorkspaceID: workspaceID
         ), writer.isCurrent,
-            windowScopes.contains(where: { $0 === writer.scope })
-        {
+        windowScopes.contains(where: { $0 === writer.scope }) {
             return writer.scope.id
         }
         return windowScopes.first(where: { scope in
@@ -1594,7 +1593,7 @@ extension AgentSessionRuntimeStore {
         })?.id
     }
 
-    struct W25WriterLocation: Sendable {
+    struct W25WriterLocation {
         let workspaceID: UUID
         let scopeID: UUID
     }

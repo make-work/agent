@@ -665,23 +665,23 @@ extension MCPServerViewModel {
                 }
             }
 
-            guard !Task.isCancelled, self.dashboardTaskID == taskID else { return }
-            self.dashboardSubscriptionID = subscriptionID
-            guard self.shouldObserveDashboardUpdates else { return }
+            guard !Task.isCancelled, dashboardTaskID == taskID else { return }
+            dashboardSubscriptionID = subscriptionID
+            guard shouldObserveDashboardUpdates else { return }
 
             let initialSnap = await service.dashboardSnapshot()
-            guard !Task.isCancelled, self.dashboardTaskID == taskID,
-                  self.shouldObserveDashboardUpdates else { return }
-            self.setDashboard(initialSnap)
+            guard !Task.isCancelled, dashboardTaskID == taskID,
+                  shouldObserveDashboardUpdates else { return }
+            setDashboard(initialSnap)
 
             for await _ in stream {
                 guard !Task.isCancelled else { break }
                 mcpServerViewModelDebugLog("Dashboard update notification received, fetching snapshot...")
                 let snap = await service.dashboardSnapshot()
                 mcpServerViewModelDebugLog("Dashboard snapshot fetched with \(snap.connections.count) connection(s)")
-                guard !Task.isCancelled, self.dashboardTaskID == taskID,
-                      self.shouldObserveDashboardUpdates else { return }
-                self.setDashboard(snap)
+                guard !Task.isCancelled, dashboardTaskID == taskID,
+                      shouldObserveDashboardUpdates else { return }
+                setDashboard(snap)
             }
         }
     }

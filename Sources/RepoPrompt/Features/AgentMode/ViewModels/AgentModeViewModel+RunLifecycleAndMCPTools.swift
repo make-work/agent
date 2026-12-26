@@ -71,7 +71,7 @@ extension AgentModeViewModel {
             if directStartOptions.periodicWakeID != nil {
                 guard sessions[tabID] != nil else { return nil }
             } else {
-                _ = await self.session(for: tabID)
+                _ = await session(for: tabID)
             }
             let environment = await makeRunStartEnvironment()
             return await host.w25_startDebugAgentRun(
@@ -105,9 +105,9 @@ extension AgentModeViewModel {
     func runtimeInputWorkspaceSource(session: TabSession) async -> AgentSessionProviderInputRuntime.WorkspaceSource? {
         guard workspaceManager?.activeWorkspaceID != nil,
               let store = promptManager?.workspaceFileContextStore else { return nil }
-        return .init(
+        return await .init(
             store: store,
-            lookupSource: await runtimeHost.w25_workspaceLookupContextSource(for: session)
+            lookupSource: runtimeHost.w25_workspaceLookupContextSource(for: session)
         )
     }
 
@@ -172,9 +172,9 @@ extension AgentModeViewModel {
             inputWorkspace: { [weak self] in await self?.runtimeInputWorkspaceSource(session: $0) },
             initialThreadInput: { [weak self] tabID, session in
                 guard let self else { return nil }
-                return captureInitialThreadInput(
+                return await captureInitialThreadInput(
                     tabID: tabID,
-                    workspace: await runtimeInputWorkspaceSource(session: session)
+                    workspace: runtimeInputWorkspaceSource(session: session)
                 )
             },
             composition: {

@@ -804,7 +804,7 @@ struct AgentSessionLinkMCPToolService {
             guard let endpoint = await resolveCanonicalObserverEndpoint(metadata) else { throw Self.unavailableError }
             return endpoint
         }
-        let requireTargetWindow = self.requireTargetWindow
+        let requireTargetWindow = requireTargetWindow
         let targetWindow = try await MainActor.run { try requireTargetWindow() }
         guard let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
             metadata: metadata,

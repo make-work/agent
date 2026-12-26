@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 /// Kind of the single top-priority interaction blocking an Agent Mode session.
 ///
 /// Raw values are part of the notification `userInfo` contract (`interaction_kind`); never rename them.
-enum AgentPendingInteractionKind: String, CaseIterable, Sendable {
+enum AgentPendingInteractionKind: String, CaseIterable {
     case hookReview = "hook_review"
     case applyEditsReview = "apply_edits_review"
     case worktreeMergeReview = "worktree_merge_review"

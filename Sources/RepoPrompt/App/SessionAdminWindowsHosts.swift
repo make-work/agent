@@ -562,7 +562,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
 
 @AgentSessionActor
 final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
-    struct PlannedWorktree: Sendable {
+    struct PlannedWorktree {
         let path: URL
         let appManagedContainer: URL
         let createRequest: GitWorktreeCreateRequest
@@ -1309,8 +1309,10 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
                 .ownerValidatedSessionIndex[sessionID]?.worktreeBindingSummaries ?? []
         }
         guard !capture.replicatedSessionIDs.contains(sessionID) else { return [] }
-        return (capture.uniqueLocations[sessionID]?.entry
-            ?? capture.metadata[sessionID]?.only?.entry)?
+        return (
+            capture.uniqueLocations[sessionID]?.entry
+                ?? capture.metadata[sessionID]?.only?.entry
+        )?
             .worktreeBindingSummaries ?? []
     }
 

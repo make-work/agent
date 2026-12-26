@@ -58,7 +58,7 @@ final class AgentSessionHostWorkspaceActivation {
     private var savedPrompt: (text: String, clearsOverride: Bool)?
     private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
-    // Catalog delivery can precede the writer's return. Both actors must see the same pending receipt.
+    /// Catalog delivery can precede the writer's return. Both actors must see the same pending receipt.
     private nonisolated let hostContextWritesByTabID = OSAllocatedUnfairLock(
         initialState: [UUID: AgentSessionLifecycleAuthority.HostContextWrites]()
     )
@@ -160,7 +160,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private(set) var isReleased = false
-    private struct WeakProjectionOwner: Sendable {
+    private struct WeakProjectionOwner {
         weak var value: AgentWorkspaceSessionIndexStore?
     }
 
@@ -228,7 +228,7 @@ final class AgentSessionHostWorkspaceActivation {
                 W25MainActorCancellables.cancel(id)
                 return
             }
-            self.availabilityCancellableID = id
+            availabilityCancellableID = id
         }
     }
 

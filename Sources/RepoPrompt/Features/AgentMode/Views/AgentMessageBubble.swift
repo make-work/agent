@@ -343,7 +343,6 @@ struct AgentMessageBubble: View {
         }
     }
 
-    @ViewBuilder
     private var assistantContent: some View {
         MarkdownTextView(
             text: item.text,

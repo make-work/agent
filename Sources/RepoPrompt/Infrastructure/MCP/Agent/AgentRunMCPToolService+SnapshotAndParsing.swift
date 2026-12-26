@@ -745,7 +745,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    nonisolated private static func parseAnswers(_ value: Value) throws -> ParsedAnswers {
+    private nonisolated static func parseAnswers(_ value: Value) throws -> ParsedAnswers {
         guard let object = value.objectValue else {
             throw MCPError.invalidParams("answers must be an object keyed by question ID.")
         }

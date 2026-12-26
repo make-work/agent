@@ -6,7 +6,7 @@ import RepoPromptAIContracts
 
 extension AgentModeRunService {
     /// An open menu can survive a rebind, process replacement, or even a complete warm turn.
-    struct ReconnectTarget: Equatable, Sendable {
+    struct ReconnectTarget: Equatable {
         let writer: AgentSessionRuntimeStore.WriterIdentity
         let provider: AgentProviderKind
         let controller: ObjectIdentifier

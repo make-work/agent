@@ -20,7 +20,7 @@ package enum AgentSessionCreationSave {
 package enum AgentSessionSaveRuntime {
     package typealias CurrentNameProvider = @AgentSessionActor () -> String
 
-    package struct PreparationFailure: LocalizedError, Sendable {
+    package struct PreparationFailure: LocalizedError {
         package let message: String
         package var errorDescription: String? {
             message

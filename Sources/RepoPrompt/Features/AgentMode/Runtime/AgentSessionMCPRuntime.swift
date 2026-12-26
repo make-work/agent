@@ -503,13 +503,13 @@ final class AgentSessionMCPRuntime {
 
     /// Main-only metadata facts passed in as plain values so MCP snapshot generation never needs
     /// to call back into `@MainActor` window/workspace state.
-    struct SnapshotMetadata: Equatable, Sendable {
+    struct SnapshotMetadata: Equatable {
         var sessionNamesByTabID: [UUID: String] = [:]
         var sessionNamesBySessionID: [UUID: String] = [:]
         var parentWorktreeBoundBySessionID: [UUID: Bool] = [:]
     }
 
-    struct ProvisionalClaimKey: Hashable, Sendable {
+    struct ProvisionalClaimKey: Hashable {
         let workspaceID: UUID
         let sessionID: UUID
     }

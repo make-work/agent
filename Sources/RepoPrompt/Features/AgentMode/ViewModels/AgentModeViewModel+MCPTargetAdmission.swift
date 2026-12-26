@@ -200,7 +200,7 @@ extension AgentModeViewModel {
         guard let workspaceID = expectedWorkspaceID ?? workspaceManager?.activeWorkspaceID else {
             throw MCPError.invalidParams("Workspace unavailable during Agent session creation.")
         }
-        return .fresh(await runtimeHost.w25_makeCreationClaim(workspaceID: workspaceID))
+        return await .fresh(runtimeHost.w25_makeCreationClaim(workspaceID: workspaceID))
     }
 
     private func revalidateNormalizedMCPSessionSelector(
@@ -519,11 +519,10 @@ extension AgentModeViewModel {
                 }
                 return provisionalTarget
             } catch {
-                let handleToFail: AgentSessionCreationHandle?
-                if let existing = provisionalTarget.creationHandle {
-                    handleToFail = existing
+                let handleToFail: AgentSessionCreationHandle? = if let existing = provisionalTarget.creationHandle {
+                    existing
                 } else {
-                    handleToFail = await runtimeHost.w25_creationHandle(for: creation)
+                    await runtimeHost.w25_creationHandle(for: creation)
                 }
                 failSessionCreation(handleToFail, message: "Session creation did not finish: \(error.localizedDescription)")
                 _ = await mcpDiscardSessionTarget(provisionalTarget)

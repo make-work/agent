@@ -240,7 +240,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         )
     }
 
-    nonisolated private static let observerEndpoint = DomainAgentSessionLinkEndpointIdentity(
+    private nonisolated static let observerEndpoint = DomainAgentSessionLinkEndpointIdentity(
         windowID: 2,
         workspaceID: UUID(),
         tabID: UUID(),
@@ -249,7 +249,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         bindingTransitionGeneration: 1
     )
 
-    nonisolated private static let liveLiveness = AgentSessionLinkSendLiveness(
+    private nonisolated static let liveLiveness = AgentSessionLinkSendLiveness(
         observerEndpointIsLive: true,
         targetEndpointIsLive: true,
         targetWindowIsClosing: false

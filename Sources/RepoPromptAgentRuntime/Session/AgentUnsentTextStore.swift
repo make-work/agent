@@ -131,7 +131,9 @@ package actor AgentUnsentTextStore {
             }
         }
         fields.append(String(draft.tags.count))
-        for tag in draft.tags { fields += [tag.relativePath, tag.displayName] }
+        for tag in draft.tags {
+            fields += [tag.relativePath, tag.displayName]
+        }
         fields += [draft.workflowID, draft.workflowName]
         return takeoverUUID(fields)
     }
@@ -144,7 +146,7 @@ package actor AgentUnsentTextStore {
     private static func recoveredTakeoverBatchID(_ ids: [UUID], sessionID: UUID?) -> UUID {
         if ids.count == 1, let id = ids.first { return id }
         let fields: [String?] = ["recovered-batch", sessionID?.uuidString]
-        return takeoverUUID(fields + ids.map { $0.uuidString })
+        return takeoverUUID(fields + ids.map(\.uuidString))
     }
 
     private static func takeoverUUID(_ fields: [String?]) -> UUID {
@@ -155,10 +157,26 @@ package actor AgentUnsentTextStore {
             if let field { hash.update(data: Data(field.utf8)) }
         }
         var bytes = Array(hash.finalize().prefix(16))
-        bytes[6] = (bytes[6] & 0x0f) | 0x80 // Custom UUID (version 8).
-        bytes[8] = (bytes[8] & 0x3f) | 0x80
-        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+        bytes[6] = (bytes[6] & 0x0F) | 0x80 // Custom UUID (version 8).
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3],
+            bytes[4],
+            bytes[5],
+            bytes[6],
+            bytes[7],
+            bytes[8],
+            bytes[9],
+            bytes[10],
+            bytes[11],
+            bytes[12],
+            bytes[13],
+            bytes[14],
+            bytes[15]
+        ))
     }
 
     package nonisolated func recordRecoveredTakeover(

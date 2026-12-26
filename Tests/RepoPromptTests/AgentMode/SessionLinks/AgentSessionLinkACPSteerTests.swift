@@ -2072,7 +2072,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         await fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
         let messages = ["Only for the original checkout", "Also for the original checkout"]
-        for message in messages { try await queueDirectSend(message, in: fixture) }
+        for message in messages {
+            try await queueDirectSend(message, in: fixture)
+        }
 
         // An execution-location change holds the queue until the old run ends and the new binding is published.
         session.isChangingExecutionLocation = true
@@ -3129,7 +3131,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let tabID = session.tabID
             let root = fixture.directory.appendingPathComponent("retained", isDirectory: true)
             await setSessionAttachmentsRootOverride(vm, root)
-            let first = firstPromptHasFile ? [try await managedFile(fixture, .image).file] : []
+            let first = try await firstPromptHasFile ? [managedFile(fixture, .image).file] : []
             session.pendingFileAttachments = first
             await vm.submitUserTurn(text: "Start working", tabID: tabID)
             _ = try await fixture.scheduler.waitForPrompt(1)
@@ -4049,7 +4051,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 await release.value()
             }
             defer { vm.acpTest_afterProviderInputAugmentation = nil }
-            let files = [try await managedFile(fixture, .image).file, try await managedFile(fixture, .image).file]
+            let files = try await [managedFile(fixture, .image).file, managedFile(fixture, .image).file]
             session.pendingFileAttachments = [files[0]]
             let submitResult = await vm.submitUserTurn(text: "Look at this", tabID: session.tabID)
             XCTAssertEqual(submitResult, .submitted)
@@ -4641,8 +4643,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 session.pendingNonCodexUserInputTokenQueue = [13, 17]
                 if viaCallback {
                     for instruction in instructions {
-                        XCTAssertTrue(vm.test_linkExecution.enqueueACPSteering(
-                            instruction, session: session, owner: vm.test_runtimeScope, service: try execution(vm), admitted: { valid }
+                        XCTAssertTrue(try vm.test_linkExecution.enqueueACPSteering(
+                            instruction, session: session, owner: vm.test_runtimeScope, service: execution(vm), admitted: { valid }
                         ))
                     }
                     valid = false

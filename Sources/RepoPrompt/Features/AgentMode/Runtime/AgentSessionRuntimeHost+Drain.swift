@@ -100,7 +100,7 @@ extension AgentSessionRuntimeHost {
         return drain
     }
 
-    private struct CancellationParticipant: Sendable {
+    private struct CancellationParticipant {
         let session: AgentTabSession
         let membership: AgentSessionRuntimeStore.Membership?
         let runID: UUID?

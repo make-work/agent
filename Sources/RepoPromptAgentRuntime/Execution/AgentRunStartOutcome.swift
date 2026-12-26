@@ -297,7 +297,7 @@ package final class AgentRunDispatchObservation: Sendable {
     package nonisolated func withdrawSynchronously() {
         withdrawnLock.withLock { $0 = true }
         Task { @AgentSessionActor [self] in
-            self.withdraw()
+            withdraw()
         }
     }
 

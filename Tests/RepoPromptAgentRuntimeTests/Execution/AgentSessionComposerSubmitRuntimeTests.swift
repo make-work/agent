@@ -577,17 +577,22 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         let target = try XCTUnwrap(runtime.programmaticTarget(command))
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "Original")
         guard case let .claimed(claim) = runtime.claim(attempt, command: command) else { throw CocoaError(.featureUnsupported) }
-        let refusedDuplicate: Bool
-        if case let .rejected(rejection) = runtime.claim(attempt, command: command) {
-            refusedDuplicate = rejection == .activeAttemptExists(activeAttemptID: attempt.id)
+        let refusedDuplicate: Bool = if case let .rejected(rejection) = runtime.claim(attempt, command: command) {
+            rejection == .activeAttemptExists(activeAttemptID: attempt.id)
         } else {
-            refusedDuplicate = false
+            false
         }
         let cleared = runtime.clearSubmittedDraft(claim) && session.draftText.isEmpty
         scope.drafts.store(tabID: session.tabID, text: "Newer typing")
         let withdrew = claim.cancellation.withdraw(on: session)
         let released = runtime.release(claim)
-        return (refusedDuplicate, cleared, withdrew, session.draftText, released,
-                claim.cancellation.isFinalized && session.composerStartCancellation == nil && session.activeComposerSubmitAttempt == nil)
+        return (
+            refusedDuplicate,
+            cleared,
+            withdrew,
+            session.draftText,
+            released,
+            claim.cancellation.isFinalized && session.composerStartCancellation == nil && session.activeComposerSubmitAttempt == nil
+        )
     }
 }

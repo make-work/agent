@@ -359,7 +359,7 @@ final class AgentSkillCatalog {
         #if DEBUG
             await test_beforePublish?()
         #endif
-        if let shouldPublishAsync, !(await shouldPublishAsync()) {
+        if let shouldPublishAsync, await !shouldPublishAsync() {
             return
         }
         // Check after the last suspension.

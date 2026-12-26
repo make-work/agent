@@ -8,7 +8,7 @@ import RepoPromptCodexProvider
 final class AgentModeProviderBindingService {
     let preferences: AgentProviderPreferenceSnapshotStore
 
-    nonisolated convenience init() {
+    convenience nonisolated init() {
         self.init(preferences: AgentProviderPreferenceSnapshotStore())
     }
 

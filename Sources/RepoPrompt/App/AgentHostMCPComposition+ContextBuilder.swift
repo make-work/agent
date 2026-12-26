@@ -158,7 +158,7 @@ extension AgentSessionRuntimeHost {
             command: origin.command,
             connectionID: origin.connection.connectionID,
             validatesOrigin: {
-                guard (try? await origin.requireCurrent()) != nil else { return false }
+                guard await (try? origin.requireCurrent()) != nil else { return false }
                 return await isCurrentOnMain()
             }
         )
@@ -237,7 +237,7 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
 
 @MainActor
 final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistration {
-    struct OriginDescriptor: Sendable {
+    struct OriginDescriptor {
         let host: AgentSessionRuntimeHost
         let hostObjectID: ObjectIdentifier
         let route: MCPHostRouteResources
@@ -556,7 +556,7 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
             selectionRevision: committedRevision,
             store: files
         ) : nil
-        let runID = self.runID
+        let runID = runID
         let lease = originLease
         let connection = originConnection
         let route = originRoute

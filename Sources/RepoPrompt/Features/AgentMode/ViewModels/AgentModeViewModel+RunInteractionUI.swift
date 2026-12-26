@@ -2,7 +2,7 @@ import Foundation
 
 /// Immutable value snapshot of live session identity/sequence fields read by run-interaction UI.
 /// Ready to be supplied directly by `AgentSessionDirectory`.
-struct AgentRunInteractionSessionSnapshot: Equatable, Sendable {
+struct AgentRunInteractionSessionSnapshot: Equatable {
     let activeRunID: UUID?
     let activeAgentSessionID: UUID?
     let activeRunAttemptID: UUID?

@@ -915,7 +915,7 @@ private func requireSessionLoadTask(
 
 private func cancelAndAwaitPendingLoads(in viewModel: AgentModeViewModel, gate: PrepareGate) async {
     let pendingLoads = await AgentSessionActor.run {
-        let tasks = viewModel.test_sessions.values.compactMap { $0.persistedLoadTask }
+        let tasks = viewModel.test_sessions.values.compactMap(\.persistedLoadTask)
         tasks.forEach { $0.cancel() }
         return tasks
     }
@@ -1125,7 +1125,7 @@ private extension XCTestCase {
         }
         trace.phase = "cancel-loads"
         let pendingLoads = await AgentSessionActor.run {
-            let tasks = viewModel.test_sessions.values.compactMap { $0.persistedLoadTask }
+            let tasks = viewModel.test_sessions.values.compactMap(\.persistedLoadTask)
             tasks.forEach { $0.cancel() }
             return tasks
         }
@@ -1146,7 +1146,7 @@ private extension XCTestCase {
         }
         // This counts debounce handles only, not pending workspace-listener flush tasks.
         trace.pendingSaveDebounceCountBeforeClose = await AgentSessionActor.run {
-            viewModel.test_sessions.values.compactMap { $0.saveDebounceTask }.count
+            viewModel.test_sessions.values.compactMap(\.saveDebounceTask).count
         }
         trace.phase = "close-agent-mode"
         await viewModel.test_retireAndCancelFixture()

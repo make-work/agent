@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Identifiers & Item Types
 
-enum SpotlightWindowItemID: Hashable, Sendable {
+enum SpotlightWindowItemID: Hashable {
     static let prefix = MCPFilesystemIdentity.current.spotlightItemPrefix
     static let indexName = "OpenWindows"
 
@@ -80,7 +80,7 @@ enum SpotlightWindowItemID: Hashable, Sendable {
     }
 }
 
-struct SpotlightWindowItemRecord: Equatable, Sendable {
+struct SpotlightWindowItemRecord: Equatable {
     let id: SpotlightWindowItemID
     let title: String
     let displayName: String
@@ -88,7 +88,7 @@ struct SpotlightWindowItemRecord: Equatable, Sendable {
     let keywords: [String]?
 }
 
-struct SpotlightSearchableItemPayload: Equatable, Sendable {
+struct SpotlightSearchableItemPayload: Equatable {
     let record: SpotlightWindowItemRecord
     let domainIdentifier: String
     let expirationDate: Date
@@ -316,7 +316,7 @@ final class SpotlightSearchableIndexDelegateBridge: NSObject, CSSearchableIndexD
 
 // MARK: - Off-Main Worker
 
-struct SpotlightRawWindowSnapshot: Equatable, Sendable {
+struct SpotlightRawWindowSnapshot: Equatable {
     let windowID: Int
     let sceneID: UUID
     let workspaceID: UUID
@@ -324,7 +324,7 @@ struct SpotlightRawWindowSnapshot: Equatable, Sendable {
     let workspaceBaseName: String
 }
 
-struct SpotlightRawAgentSnapshot: Equatable, Sendable {
+struct SpotlightRawAgentSnapshot: Equatable {
     let windowID: Int
     let sceneID: UUID
     let workspaceID: UUID
@@ -335,7 +335,7 @@ struct SpotlightRawAgentSnapshot: Equatable, Sendable {
     let workspaceBaseName: String
 }
 
-struct SpotlightCaptureDelta: Sendable {
+struct SpotlightCaptureDelta {
     var updatedWindows: [Int: SpotlightRawWindowSnapshot] = [:]
     var removedWindowIDs: Set<Int> = []
     var updatedAgents: [UUID: SpotlightRawAgentSnapshot] = [:]
@@ -346,7 +346,7 @@ struct SpotlightCaptureDelta: Sendable {
     }
 }
 
-enum SpotlightExternalTrigger: Sendable {
+enum SpotlightExternalTrigger {
     case appActivated
     case systemDidWake
 }

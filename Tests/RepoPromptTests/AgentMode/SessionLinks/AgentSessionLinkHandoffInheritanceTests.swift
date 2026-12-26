@@ -35,13 +35,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
     func testHandoffDurablySavesBeforeInheritanceAndActivation() async throws {
         try await withFixture { fixture in
             let (cutoffItemID, sourceSessionID, sourceAgent, sourceModelRaw, sourceReasoningEffortRaw, parentEndpoint) = try await AgentSessionActor.run {
-                (
-                    try XCTUnwrap(fixture.sourceSession.items.last?.id),
+                try (
+                    XCTUnwrap(fixture.sourceSession.items.last?.id),
                     fixture.sourceSession.activeAgentSessionID,
                     fixture.sourceSession.selectedAgent,
                     fixture.sourceSession.selectedModelRaw,
                     fixture.sourceSession.selectedReasoningEffortRaw,
-                    try XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.sourceTabID))
+                    XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: fixture.sourceTabID))
                 )
             }
             var events: [String] = []
@@ -96,8 +96,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
         try await withFixture { fixture in
             let (cutoffItemID, sourceSessionID, sourceAgent, sourceModelRaw, sourceReasoningEffortRaw) = try await AgentSessionActor.run {
-                (
-                    try XCTUnwrap(fixture.sourceSession.items.last?.id),
+                try (
+                    XCTUnwrap(fixture.sourceSession.items.last?.id),
                     fixture.sourceSession.activeAgentSessionID,
                     fixture.sourceSession.selectedAgent,
                     fixture.sourceSession.selectedModelRaw,
@@ -2213,7 +2213,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         if drift != "retirement" {
                             let (sessionID, writerIdentity) = try await AgentSessionActor.run {
                                 XCTAssertTrue(session.isDirty, "An acknowledged in-memory effect still needs durable acknowledgement")
-                                return (try XCTUnwrap(session.activeAgentSessionID), preparation.command.writer.identity)
+                                return try (XCTUnwrap(session.activeAgentSessionID), preparation.command.writer.identity)
                             }
                             let resolvedSuccessor = try await vm.runtimeCommand(sessionID: sessionID)
                             let successor = try XCTUnwrap(resolvedSuccessor)
@@ -2336,7 +2336,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let (savedResult, savedPhases, bindingToken) = try await onSessionActor { () -> (Result<Void, AgentSessionPersistenceFailure>, [AgentModeViewModel.RequiredSavePhase], AgentSessionRestorationBindingToken) in
                         var phases: [AgentModeViewModel.RequiredSavePhase] = []
                         let saved = await fixture.viewModel.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: workspaceID, observingSavePhase: { phases.append($0) })
-                        return (saved, phases, try XCTUnwrap(session.currentRestorationBindingToken))
+                        return try (saved, phases, XCTUnwrap(session.currentRestorationBindingToken))
                     }
                     guard case .success = savedResult else { return XCTFail("An unchanged write must retain ordinary required-save success") }
                     XCTAssertEqual(savedPhases, [.beforeWrite, .writeMayHaveCommitted, .writeReturned, .durablySaved(bindingToken)])
@@ -2352,8 +2352,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let session = fixture.sourceSession
                 try await installSwitch(fixture)
                 let (endpoint, rows) = try await AgentSessionActor.run {
-                    (
-                        try XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
+                    try (
+                        XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
                         session.items.map(\.id)
                     )
                 }
@@ -2481,7 +2481,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         XCTFail("The previewed draft must remain admissible")
                         throw CancellationError()
                     }
-                    return (try XCTUnwrap(preparation?.initialThreadInput), session.selfCompactState.parkedNote?.frame)
+                    return try (XCTUnwrap(preparation?.initialThreadInput), session.selfCompactState.parkedNote?.frame)
                 }
                 XCTAssertTrue(initial.contains("<current_prompt_content>\nInitial context from the workspace\n</current_prompt_content>"))
                 XCTAssertEqual(
@@ -4808,7 +4808,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await installSwitch(fixture)
                     let (rows, sessionID, stopFence) = try await AgentSessionActor.run {
                         session.draftText = "untouched draft"
-                        return (session.items.count, try XCTUnwrap(session.activeAgentSessionID), AgentRunStartStopFence(session: session))
+                        return try (session.items.count, XCTUnwrap(session.activeAgentSessionID), AgentRunStartStopFence(session: session))
                     }
                     var starts: [String] = []
                     vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("resident.json") }
@@ -4861,7 +4861,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await installSwitch(fixture, padding: padding)
                     let (rows, sessionID) = try await AgentSessionActor.run {
                         session.pendingHandoff.providerSwitchDelivery = delivery
-                        return (session.items.count, try XCTUnwrap(session.activeAgentSessionID))
+                        return try (session.items.count, XCTUnwrap(session.activeAgentSessionID))
                     }
                     let resolvedTarget = try await vm.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
                     let target = try XCTUnwrap(resolvedTarget)
@@ -4957,7 +4957,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     session.pendingHandoff.providerSwitchDelivery = .sending
                     session.pendingHandoff.isStagedForSend = true
                     XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
-                    return (item, try XCTUnwrap(session.activeAgentSessionID))
+                    return try (item, XCTUnwrap(session.activeAgentSessionID))
                 }
                 let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
                     tabID: session.tabID, sessionID: sessionID,
@@ -6446,7 +6446,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         session.selectedAgent = .codexExec
                         session.pendingCodexComputerUseActivation = initiallyArmed ? .init(id: UUID(), createdAt: Date()) : nil
                         XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
-                        return (session.items.map(\.id), try XCTUnwrap(session.activeAgentSessionID))
+                        return try (session.items.map(\.id), XCTUnwrap(session.activeAgentSessionID))
                     }
                     let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(tabID: session.tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false))
                     let observer = DomainAgentSessionLinkEndpointIdentity(windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(), persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1)
@@ -6674,8 +6674,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
                         let (sessionID, lastItemID, nextSeq, existingItems) = try await AgentSessionActor.run {
-                            (
-                                try XCTUnwrap(session.activeAgentSessionID),
+                            try (
+                                XCTUnwrap(session.activeAgentSessionID),
                                 session.items.last?.id,
                                 session.nextSequenceIndex,
                                 session.items
@@ -7273,8 +7273,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await installSwitch(fixture)
                     let (endpoint, rows) = try await AgentSessionActor.run {
                         session.pendingCodexComputerUseActivation = initiallyArmed ? .init(id: UUID(), createdAt: Date()) : nil
-                        return (
-                            try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
+                        return try (
+                            XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
                             session.items.map(\.id)
                         )
                     }
@@ -7339,10 +7339,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     await entered.value()
                     vm.renameSession(tabID: session.tabID, to: "User title during retirement")
                     let (sourceAgent, requestedGeneration, deferred) = try await AgentSessionActor.run {
-                        (
+                        try (
                             session.selectedAgent,
                             session.saveRequestGeneration,
-                            try XCTUnwrap(session.saveDebounceTask)
+                            XCTUnwrap(session.saveDebounceTask)
                         )
                     }
                     await deferred.value // Exercise the actual scheduled save's mutation gate.
@@ -7567,7 +7567,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
         private func routeCanonicalScriptedACPProvider(_ session: AgentTabSession) async throws {
             let (runID, controller) = try await AgentSessionActor.run {
-                (try XCTUnwrap(session.runID), try XCTUnwrap(session.acpController))
+                try (XCTUnwrap(session.runID), XCTUnwrap(session.acpController))
             }
             let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
             let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
@@ -7774,13 +7774,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let fixture = try await makeCanonicalWindowHostFixture()
             let vm = fixture.window.agentModeViewModel
             let (cutoffItemID, sourceSessionID, sourceAgent, sourceModelRaw, sourceReasoningEffortRaw, parentEndpoint, originalSaver) = try await AgentSessionActor.run {
-                (
-                    try XCTUnwrap(fixture.sourceSession.items.last?.id),
+                try (
+                    XCTUnwrap(fixture.sourceSession.items.last?.id),
                     fixture.sourceSession.activeAgentSessionID,
                     fixture.sourceSession.selectedAgent,
                     fixture.sourceSession.selectedModelRaw,
                     fixture.sourceSession.selectedReasoningEffortRaw,
-                    try XCTUnwrap(fixture.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: fixture.sourceTabID)),
+                    XCTUnwrap(fixture.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: fixture.sourceTabID)),
                     fixture.host.scope.persistence.saver
                 )
             }
@@ -8055,9 +8055,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let vm = fixture.window.agentModeViewModel
             let session = fixture.sourceSession
             let (sessionID, links, originalSaver) = try await AgentSessionActor.run {
-                (
-                    try XCTUnwrap(session.activeAgentSessionID),
-                    try XCTUnwrap(fixture.host.scope.linkExecution),
+                try (
+                    XCTUnwrap(session.activeAgentSessionID),
+                    XCTUnwrap(fixture.host.scope.linkExecution),
                     fixture.host.scope.persistence.saver
                 )
             }
@@ -8162,9 +8162,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let vm = fixture.window.agentModeViewModel
             let session = fixture.sourceSession
             let (sessionID, links, originalSaver) = try await AgentSessionActor.run {
-                (
-                    try XCTUnwrap(session.activeAgentSessionID),
-                    try XCTUnwrap(fixture.host.scope.linkExecution),
+                try (
+                    XCTUnwrap(session.activeAgentSessionID),
+                    XCTUnwrap(fixture.host.scope.linkExecution),
                     fixture.host.scope.persistence.saver
                 )
             }
@@ -8518,7 +8518,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         }
                         var ids: [UUID] = []
                         for node in nodes {
-                            ids.append(try XCTUnwrap(node.1.activeAgentSessionID))
+                            try ids.append(XCTUnwrap(node.1.activeAgentSessionID))
                         }
                         for targetID in ids.dropFirst() {
                             let result = await bridge.addMonitorLink(
@@ -8756,14 +8756,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         #if DEBUG
             if computerUseReady || pickerProviderConstruction != nil || rejectRunner != nil {
                 window = WindowState(agentModeViewModelFactory: { windowID, prompt, manager, server in
-                    let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?
-                    if let pickerProviderConstruction {
-                        claudeFactory = { _, _, _, _ in
+                    let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = if let pickerProviderConstruction {
+                        { _, _, _, _ in
                             pickerProviderConstruction()
                             preconditionFailure("Picker must never construct a native provider")
                         }
                     } else {
-                        claudeFactory = nil
+                        nil
                     }
                     let vm = AgentModeViewModel(
                         testWindowID: windowID,

@@ -656,8 +656,9 @@ final class AppDeepLinkRouter {
                 } == true && !deletionInProgress
             guard directReady || (
                 final.count == 1 && Self.presents(window, routeID: final.first?.windowID) && final.first?.tabID == tabID
-                && final.first?.eligibilityInput.hasLoadedPersistedState == true && final.first?.bindingTransitionInProgress == false
-                && final.first?.isDeletionInProgress == false) else { return }
+                    && final.first?.eligibilityInput.hasLoadedPersistedState == true && final.first?.bindingTransitionInProgress == false
+                    && final.first?.isDeletionInProgress == false
+            ) else { return }
             await focus(window, tabID: tabID)
         }
         /// When only one window has this chat in an open tab, act like a click on that tab: raise the
@@ -708,7 +709,7 @@ final class AppDeepLinkRouter {
                 return true
             }
             await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: live, isAvailable: {
-                guard Self.presents(window, routeID: $0.windowID) && $0.workspaceID == id && showing(window) else { return false }
+                guard Self.presents(window, routeID: $0.windowID), $0.workspaceID == id, showing(window) else { return false }
                 return await hasOpenCarrier(tabID: match.tabID, presenter: window)
             }, prepareNavigation: { target in
                 if window.promptManager.activeComposeTabID != target.tabID {

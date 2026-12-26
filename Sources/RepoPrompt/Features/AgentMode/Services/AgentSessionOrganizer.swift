@@ -178,7 +178,7 @@ extension AgentSessionOrganizingBackend {
     func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) async -> Set<UUID> {
         var changed: Set<UUID> = []
         for (id, group) in groups {
-            changed.formUnion(await setGroup(group.name, order: group.order, sessionIDs: [id]))
+            await changed.formUnion(setGroup(group.name, order: group.order, sessionIDs: [id]))
         }
         return changed
     }
@@ -404,7 +404,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         }
         // Read back one batch with the same carrier rules, including sessions
         // indexed by tab. A detached subscription can silently refuse a write.
-        let after = await locationsAsync(for: Set(attempted.keys), windows: await liveWindowsAsync(), writableOnly: true)
+        let after = await locationsAsync(for: Set(attempted.keys), windows: liveWindowsAsync(), writableOnly: true)
         return Set(attempted.compactMap { id, change -> UUID? in
             guard let current = after[id]?.location, current.stashedTabID == nil,
                   current.window === change.original.window, current.workspaceID == change.original.workspaceID,
@@ -547,7 +547,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             return .init(failure: "group_state_changed")
         }
         let proof = await AgentSessionCarrierResolver.captureAsync(
-            windows: await liveWindowsAsync(), sessionIDs: affectedSessionIDs
+            windows: liveWindowsAsync(), sessionIDs: affectedSessionIDs
         )
         guard await proof.isCurrentAsync(), proof.ambiguousSessionIDs.isDisjoint(with: affectedSessionIDs),
               affectedSessionIDs.allSatisfy({ id in
@@ -638,7 +638,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         let workspaceBeforeIsEphemeral = workspaceBefore.isEphemeral
         func currentProjection() async -> AgentSessionCarrierResolver.Snapshot? {
             let current = await AgentSessionCarrierResolver.captureAsync(
-                windows: await liveWindowsAsync(), sessionIDs: affectedSessionIDs, acknowledgedGroupOrders: transitions
+                windows: liveWindowsAsync(), sessionIDs: affectedSessionIDs, acknowledgedGroupOrders: transitions
             )
             guard await current.isCurrentAsync(), current.ambiguousSessionIDs.isDisjoint(with: affectedSessionIDs),
                   current.rows.count == expectedRowCount
@@ -850,8 +850,8 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         let expectedTabsBySession = Dictionary(uniqueKeysWithValues: expected.map { ($0.key, $0.value.location.tabID) })
         let validateOwnedBeforeSave: @AgentSessionActor () async -> Bool = { [weak self] in
             guard let self, isAuthorized() else { return false }
-            let currentWindows = await self.liveWindowsAsync()
-            let current = await self.locationsAsync(for: sessionIDs, windows: currentWindows, writableOnly: true)
+            let currentWindows = await liveWindowsAsync()
+            let current = await locationsAsync(for: sessionIDs, windows: currentWindows, writableOnly: true)
             guard expected.allSatisfy({ id, prior in
                 guard let found = current[id]?.location else { return false }
                 return found.window === window && found.workspaceID == workspaceID
@@ -953,12 +953,12 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     ) async -> AgentSessionUnarchiveOutcome {
         var outcome = AgentSessionUnarchiveOutcome()
         var byWindow: [Int: (WindowState, [(UUID, Location)])] = [:]
-        let initial = await locationsAsync(for: Set(sessionIDs), windows: await liveWindowsAsync(), writableOnly: true)
+        let initial = await locationsAsync(for: Set(sessionIDs), windows: liveWindowsAsync(), writableOnly: true)
         var seen: Set<UUID> = []
         for sessionID in sessionIDs where seen.insert(sessionID).inserted {
             guard let location = initial[sessionID]?.location else {
                 let evidence = await AgentSessionCarrierResolver.captureAsync(
-                    windows: await liveWindowsAsync(), sessionIDs: [sessionID]
+                    windows: liveWindowsAsync(), sessionIDs: [sessionID]
                 )
                 let reason = evidence.replicatedSessionIDs.contains(sessionID) ? "replicated_binding"
                     : evidence.ambiguousSessionIDs.contains(sessionID) ? "ambiguous_binding" : "archived_carrier_unavailable"
@@ -986,7 +986,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             }
             // Flush callbacks and the preceding window's save can change a same-workspace carrier.
             // Reuse the indexed resolver for this region, never the pre-await locations as authority.
-            let current = await locationsAsync(for: Set(entries.map(\.0)), windows: await liveWindowsAsync(), writableOnly: true)
+            let current = await locationsAsync(for: Set(entries.map(\.0)), windows: liveWindowsAsync(), writableOnly: true)
             let admitted = entries.filter { sessionID, original in
                 guard !Task.isCancelled, isAuthorized(sessionID) else {
                     outcome.failures[sessionID] = .init(reason: "scope_no_longer_current")
@@ -1073,7 +1073,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             // A queued save can win first and make this save unnecessary. Check the existing
             // persistence owner's exact workspace, rather than equating .notRequired with durability.
             let durable = ephemeral ? nil : await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
-            let readback = await locationsAsync(for: Set(changed.map(\.0)), windows: await liveWindowsAsync(), writableOnly: true)
+            let readback = await locationsAsync(for: Set(changed.map(\.0)), windows: liveWindowsAsync(), writableOnly: true)
             // Decode/read one workspace once; do not rescan its tab arrays for every requested ID.
             let durableTabs = Dictionary(grouping: durable?.composeTabs ?? [], by: \.id)
             let durableBindings = Dictionary(grouping: (durable?.composeTabs ?? []).filter { $0.activeAgentSessionID != nil }, by: \.activeAgentSessionID)
@@ -1267,7 +1267,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     private func locateAsync(_ sessionID: UUID) async -> Location? {
-        await locationsAsync(for: [sessionID], windows: await liveWindowsAsync(), writableOnly: true)[sessionID]?.location
+        await locationsAsync(for: [sessionID], windows: liveWindowsAsync(), writableOnly: true)[sessionID]?.location
     }
 
     /// Equal replicas may supply a read value. Writes additionally require one presentation
@@ -1335,7 +1335,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     private func activeLocationsByWindowAsync(_ sessionIDs: [UUID]) async -> [(WindowState, [LocatedSession])] {
         var order: [Int] = []
         var groups: [Int: (WindowState, [LocatedSession])] = [:]
-        let locations = await locationsAsync(for: Set(sessionIDs), windows: await liveWindowsAsync(), writableOnly: true)
+        let locations = await locationsAsync(for: Set(sessionIDs), windows: liveWindowsAsync(), writableOnly: true)
         for sessionID in sessionIDs {
             guard let location = locations[sessionID]?.location, location.stashedTabID == nil else { continue }
             let key = location.window.windowID

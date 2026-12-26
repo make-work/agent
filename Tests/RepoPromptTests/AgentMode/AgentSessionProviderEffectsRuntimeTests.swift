@@ -536,8 +536,8 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         let acceptedAfterRebind = await f.scope.stream.applyReroutedStreamResult(staleResult, to: command)
         XCTAssertFalse(acceptedAfterRebind)
         XCTAssertEqual(target.items.map(\.text), acceptedText)
-        let reboundCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
-            tabID: target.tabID, binding: try XCTUnwrap(target.persistentSessionBindingIdentity),
+        let reboundCommand = try AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: target.tabID, binding: XCTUnwrap(target.persistentSessionBindingIdentity),
             runID: targetRunID, runAttemptID: reboundOwner.attemptID
         )
 
@@ -555,8 +555,8 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertTrue(recycled.items.isEmpty)
         XCTAssertEqual(target.items.map(\.text), acceptedText)
 
-        let recycledCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
-            tabID: recycled.tabID, binding: try XCTUnwrap(recycled.persistentSessionBindingIdentity),
+        let recycledCommand = try AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: recycled.tabID, binding: XCTUnwrap(recycled.persistentSessionBindingIdentity),
             runID: targetRunID, runAttemptID: recycledOwner.attemptID
         )
         let acceptedBeforeRelease = await f.scope.stream.applyReroutedStreamResult(.init(type: "final_content", text: "before release"), to: recycledCommand)
@@ -3831,7 +3831,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
 }
 
 final class AgentSessionInteractionsOffMainTests: XCTestCase {
-    private struct OffMainOutcome: Sendable {
+    private struct OffMainOutcome {
         let answer: [String]
         let descriptorKind: AgentPendingInteractionKind?
         let snapshotSessionName: String?
@@ -4069,7 +4069,7 @@ final class AgentSessionInteractionsOffMainTests: XCTestCase {
 }
 
 final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
-    private struct OffMainOutcome: Sendable {
+    private struct OffMainOutcome {
         let bannerHasDelivery: Bool
         let bannerIsUnconfirmed: Bool
         let destinationAgentRaw: String

@@ -105,7 +105,7 @@ final class AgentSessionLinkStatusWakePollTests: XCTestCase {
 /// freshly fenced managed poll/wait may carry a redacted pending interaction.
 @AgentSessionActor
 final class AgentSessionLinkToolServiceTests: XCTestCase {
-    nonisolated override func setUp() {
+    override nonisolated func setUp() {
         super.setUp()
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
     }
@@ -5351,7 +5351,8 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                       let initialSnapshot,
                       case let .activated(activation) = await authority.activateLink(
                           reservation: reservation, initialSnapshot: initialSnapshot, sourcePublicationSequence: 1
-                      ) else {
+                      )
+                else {
                     await cleanUpSessions()
                     return XCTFail("Expected managed link")
                 }
@@ -5462,7 +5463,8 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                     guard case let .reserved(watchReservation, _) = await authority.reserveLink(observer: observerEndpoint, target: targetEndpoint, capabilities: DomainAgentSessionLinkCapability.version1),
                           case .activated = await authority.activateLink(
                               reservation: watchReservation, initialSnapshot: watchSnapshot, sourcePublicationSequence: 2
-                          ) else {
+                          )
+                    else {
                         await cleanUpSessions()
                         return XCTFail("Expected Watch-only link")
                     }
@@ -5552,7 +5554,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
 @AgentSessionActor
 final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
-    nonisolated override func setUp() {
+    override nonisolated func setUp() {
         super.setUp()
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
     }

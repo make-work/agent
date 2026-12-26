@@ -190,8 +190,8 @@ final class AgentWindowSessionProjection: Identifiable {
             return .blocked(message: "Session changed. Check the current chat before sending.")
         }
         let workspaceID = identity.workspaceID
-        let tabID = self.tabID
-        let sessionID = self.sessionID
+        let tabID = tabID
+        let sessionID = sessionID
         let store = destination?.ui.sharedSession
         let tookDraft = tookDraft ?? takeDraft(text)
         let windowStates = WindowStatesManager.shared
@@ -295,8 +295,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func submitWorktreeMergeReviewDecision(reviewID: UUID, decision: WorktreeMergeReviewDecision) {
         guard canInvokeInteraction() else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         Task {
             await AgentSessionRuntimeStore.w25SubmitWorktreeMergeReviewDecision(
                 identity: identity,
@@ -309,8 +309,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func submitApprovalDecision(requestID: UUID, decision: AgentApprovalDecision) {
         guard canInvokeInteraction() else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         Task {
             await AgentSessionRuntimeStore.w25SubmitApprovalDecision(
                 identity: identity,
@@ -323,8 +323,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func submitPermissionsDecision(requestID: UUID, decision: AgentApprovalDecision) {
         guard canInvokeInteraction() else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         Task {
             await AgentSessionRuntimeStore.w25SubmitPermissionsDecision(
                 identity: identity,
@@ -337,8 +337,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func submitMCPElicitationResponse(requestID: UUID, response: AgentMCPElicitationResponse) {
         guard canInvokeInteraction() else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         Task {
             await AgentSessionRuntimeStore.w25SubmitMCPElicitationResponse(
                 identity: identity,
@@ -351,8 +351,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func submitUserInputResponse(requestID: UUID, response: AgentRequestUserInputResponse) {
         guard canInvokeInteraction() else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         Task {
             await AgentSessionRuntimeStore.w25SubmitUserInputResponse(
                 identity: identity,
@@ -379,8 +379,8 @@ final class AgentWindowSessionProjection: Identifiable {
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
         guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
         pending.draftsByQuestionID[questionID] = draft
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         transcript.answerEdits.edit(pending) {
             await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
                 identity: identity,
@@ -395,8 +395,8 @@ final class AgentWindowSessionProjection: Identifiable {
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
         guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
         pending.currentQuestionIndex = index
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         transcript.answerEdits.edit(pending) {
             await AgentSessionRuntimeStore.w25UpdateAskUserQuestionIndex(
                 identity: identity,
@@ -409,8 +409,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func resolveAskUserResponse(interactionID: UUID, skipAll: Bool) {
         guard canInvokeInteraction(), let pending = shownQuestion(interactionID) else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         transcript.answerEdits.submit {
             await AgentSessionRuntimeStore.w25ResolveAskUserResponse(
                 identity: identity,
@@ -423,8 +423,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func noteAskUserCardActivity(interactionID: UUID) {
         guard canInvokeInteraction(checksRouting: false) else { return }
-        let identity = self.identity
-        let tabID = self.tabID
+        let identity = identity
+        let tabID = tabID
         Task {
             await AgentSessionRuntimeStore.w25NoteAskUserCardActivity(
                 identity: identity,
@@ -684,7 +684,7 @@ final class AgentWindowSessionStore: ObservableObject {
         else { return }
         let task = Task { [weak self, weak owner] in
             guard let self, let owner else { return }
-            await self.performRestoreDraft(
+            await performRestoreDraft(
                 draft: draft,
                 tabID: tabID,
                 sessionID: sessionID,

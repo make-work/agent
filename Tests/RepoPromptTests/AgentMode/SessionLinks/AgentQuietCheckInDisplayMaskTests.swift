@@ -18,7 +18,9 @@ private final class MainActorFlagBox {
 @MainActor
 private final class MainActorValueBox<T> {
     var value: T
-    init(_ value: T) { self.value = value }
+    init(_ value: T) {
+        self.value = value
+    }
 }
 
 @AgentSessionActor
@@ -32,16 +34,15 @@ private func publishSyncedTranscriptPresentation(
     let (host, revision, restorationStore) = await MainActor.run {
         (vm.w25_currentRuntimeHost, vm.activeTranscriptPresentation.revision, vm.transcriptRestoration)
     }
-    let snapshot: AgentW25SessionBindingsSnapshot
-    if refreshDerived {
-        snapshot = await host.w25RefreshDerivedTranscriptState(
+    let snapshot: AgentW25SessionBindingsSnapshot = if refreshDerived {
+        await host.w25RefreshDerivedTranscriptState(
             session: session,
             reason: reason,
             revision: revision,
             restorationStore: restorationStore
         )
     } else {
-        snapshot = host.w25BuildBindingsSnapshot(
+        host.w25BuildBindingsSnapshot(
             for: session,
             revision: revision,
             restorationStore: restorationStore

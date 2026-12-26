@@ -499,7 +499,7 @@ enum AgentSessionCarrierResolver {
                                   other.stashedTabID == nil,
                                   other.tab.id != tab.id,
                                   let sessionID = runtimeScope.sessions[other.tab.id]?.activeAgentSessionID
-                                      ?? other.tab.activeAgentSessionID,
+                                  ?? other.tab.activeAgentSessionID,
                                   candidateIDs.contains(sessionID)
                             else { continue }
                             presentedElsewhere.insert(sessionID)
@@ -560,7 +560,7 @@ enum AgentSessionCarrierResolver {
         #if DEBUG
             window.workspaceManager.w25_recordDebugCarrierRowVisits(direct.count)
         #endif
-        let tabIDs = Set(direct.map(\.tab.id)).union(liveTabIDsBySessionID.values.flatMap { $0 })
+        let tabIDs = Set(direct.map(\.tab.id)).union(liveTabIDsBySessionID.values.flatMap(\.self))
         let additional = workspaceSnapshot.sessionCarriers(
             sessionIDs: [], tabIDs: tabIDs, excludingSessionIDs: sessionIDs
         )

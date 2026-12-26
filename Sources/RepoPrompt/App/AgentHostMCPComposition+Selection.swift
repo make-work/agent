@@ -12,7 +12,7 @@ import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
     func makeHostFileReadResources(_ lease: AgentHostWorkspaceResources.Lease) async -> MCPFileReadResources {
-        let route = self.route
+        let route = route
         let settings = modelRouterSettingsStore
         let hostObjectID = ObjectIdentifier(self)
         let savedCarrierTab: ComposeTabState? = if let activation = workspaceActivation,

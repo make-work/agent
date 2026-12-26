@@ -35,6 +35,7 @@ class HostContextBuilderRun {
             discoveryClosedMirror.withLock { $0 = value }
         }
     }
+
     private(set) var admittedConnectionID: UUID?
     private(set) var detachedConnectionID: UUID?
     private(set) var routeSession: MCPRunRouteSession?
@@ -150,11 +151,11 @@ extension HostContextBuilderRun {
         let expectedID = id
         let expectedTabID = tab.id
         return { [weak self] runID, tabID in
-            guard let self, runID == expectedID, tabID == expectedTabID, self.isDiscoveryOpenSnapshot else { return nil }
+            guard let self, runID == expectedID, tabID == expectedTabID, isDiscoveryOpenSnapshot else { return nil }
             return { [weak self] in
                 guard let self else { return nil }
                 let allowed = await MainActor.run { self.current && !self.closedDiscovery }
-                guard allowed, await (try? self.requireCurrent()) != nil else { return nil }
+                guard allowed, await (try? requireCurrent()) != nil else { return nil }
                 let transfer = await MainActor.run { ProviderSnapshotTransfer(snapshot: snapshot()) }
                 return .init(
                     snapshot: transfer.snapshot,

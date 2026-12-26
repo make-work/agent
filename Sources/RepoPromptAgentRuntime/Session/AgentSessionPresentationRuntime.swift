@@ -5,7 +5,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// In-memory projection scope; no persisted or reflected type identity is changed.
-package enum AgentSessionPresentationRefreshScope: String, Equatable, Hashable, Sendable {
+package enum AgentSessionPresentationRefreshScope: String, Equatable, Hashable {
     case full
     case transcriptRuntime
     case runtimeMetrics
@@ -592,7 +592,7 @@ package final class AgentSessionPresentationRuntime {
         notifyTranscriptReaders()
     }
 
-    package struct Attachment: Equatable, Sendable {
+    package struct Attachment: Equatable {
         fileprivate let sessionIdentity: ObjectIdentifier
         fileprivate let generation: UUID
     }

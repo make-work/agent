@@ -295,7 +295,7 @@ extension AgentModeViewModel {
     ) async {
         guard let parentSessionID,
               let session = sessions[tabID],
-              (try? await requireSessionConfigurationAdmission(session, creationHandle: creationHandle)) != nil
+              await (try? requireSessionConfigurationAdmission(session, creationHandle: creationHandle)) != nil
         else { return }
         let authoritativeParentTabID: UUID? = {
             guard case let .unique(parentTabID) = persistentBindingResolution(
@@ -649,7 +649,7 @@ extension AgentModeViewModel {
         return true
     }
 
-    struct ActiveRunSteeringOriginIdentity: Equatable, Sendable {
+    struct ActiveRunSteeringOriginIdentity: Equatable {
         let tabID: UUID
         let runID: UUID
         let runAttemptID: UUID?
@@ -709,9 +709,8 @@ extension AgentModeViewModel {
                     if tabID == currentTabID { selectedWorkflow = previousSelectedWorkflow }
                 }
                 var pendingSwitchSubmission: Task<UserTurnSubmissionResult, Never>?
-                let result: UserTurnSubmissionResult
-                if let nativePreparedTurn, let session = sessions[tabID] {
-                    result = await submitPreparedUserTurn(
+                let result: UserTurnSubmissionResult = if let nativePreparedTurn, let session = sessions[tabID] {
+                    await submitPreparedUserTurn(
                         tabID: tabID,
                         session: session,
                         trimmedText: trimmedText,
@@ -725,7 +724,7 @@ extension AgentModeViewModel {
                         scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 }
                     )
                 } else {
-                    result = await submitUserTurn(
+                    await submitUserTurn(
                         text: trimmedText,
                         tabID: tabID,
                         codexAttemptID: codexAttemptID,

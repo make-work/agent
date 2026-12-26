@@ -135,9 +135,9 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             _ = try XCTUnwrap(installedBinding)
             let (isAuthoritative, scopeSessionID) = try await AgentSessionActor.run {
                 session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                return (
+                return try (
                     session.qualifiedRestorationReadiness.isAuthoritative,
-                    try XCTUnwrap(session.activeAgentSessionID)
+                    XCTUnwrap(session.activeAgentSessionID)
                 )
             }
             XCTAssertTrue(isAuthoritative)
@@ -216,10 +216,10 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(unlinked.hasAgentSessionLink, surfaceTransition == .upgrade)
             XCTAssertEqual(unlinked.hasActiveOutboundLink, false)
             let (initialObservedGeneration, hasInitialController, sessionID) = try await AgentSessionActor.run {
-                (
+                try (
                     session.codexSessionLinkCatalogRepairCycle?.observedControllerGeneration,
                     session.codexController != nil,
-                    try XCTUnwrap(session.activeAgentSessionID)
+                    XCTUnwrap(session.activeAgentSessionID)
                 )
             }
             XCTAssertNil(initialObservedGeneration)
@@ -1721,8 +1721,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     case let .repeatDisplay(tools):
                         try await w2TokenTerminal(window: window, session: observer, connection: connection, runID: runID, w4BaselineTools: tools, admittedPolicy: heldPolicy)
                         let (turnID, hasQuietCertificate) = try await AgentSessionActor.run {
-                            (
-                                try XCTUnwrap(observer.transcript.turns.last?.id),
+                            try (
+                                XCTUnwrap(observer.transcript.turns.last?.id),
                                 observer.items.contains { $0.quietCheckInWakeID != nil }
                             )
                         }
@@ -2702,7 +2702,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             var frameGate: TestReleaseFence?
             var gatedRefresh: Task<Void, Never>?
             let peers = [first, second]
-            let ids = Set(peers.compactMap { $0.activeAgentSessionID })
+            let ids = Set(peers.compactMap(\.activeAgentSessionID))
             var accepted: [String] = []
             var codexControllers: [MonitorFakeCodexController] = []
             var closes: [W3CauseClose] = []

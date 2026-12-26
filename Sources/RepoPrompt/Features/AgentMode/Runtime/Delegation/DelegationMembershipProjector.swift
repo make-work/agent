@@ -506,7 +506,7 @@ struct SpawnProvenanceDelegationMembershipProjector: DelegationMembershipProject
 
 /// Display names for delegation cards and the "Active delegations" list. Presentation only.
 enum DelegationDisplayNames {
-    private struct CacheState: Sendable {
+    private struct CacheState {
         var sessionTitles: [UUID: String] = [:]
         var workspaceNames: [UUID: String] = [:]
     }

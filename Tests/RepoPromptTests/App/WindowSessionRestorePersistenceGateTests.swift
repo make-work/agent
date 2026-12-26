@@ -269,7 +269,7 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertTrue(gate.shouldPersistNow(reason: "workspaceSwitch"))
     }
 
-    private struct OffMainTabSessionOutcome: Sendable, Equatable {
+    private struct OffMainTabSessionOutcome: Equatable {
         let notices: [AgentSessionRestorationRecoveryNotice?]
         let runStateCallbacks: Int
         let sourceItemCallbacks: Int
@@ -1494,7 +1494,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(fields["failed"], 0)
             XCTAssertEqual(fields["blocked"], 0)
 
-            manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: childStates)
 
@@ -1613,7 +1613,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(fields["failed"], 0)
             XCTAssertEqual(fields["blocked"], 0)
 
-            manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: childStates)
 
@@ -1682,7 +1682,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .opening)
             XCTAssertEqual(manager.restoreCoordinator.ownerWindowID(for: keyPreferred), host.windowID)
 
-            manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: [])
 
@@ -1738,7 +1738,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 }
                 if alreadyEntered { continuation.resume() }
             }
-            loadingManager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await loadingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             releaseRead.signal()
             await loadingManager.persistFrozenWindowSession()
             XCTAssertEqual(try Data(contentsOf: loadingURL), priorBytes)
@@ -1771,7 +1771,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             await fulfillment(of: [settled], timeout: 5)
             XCTAssertTrue(suppressedManager.isSessionWritesSuppressedForTesting)
             await suppressedManager.persistWindowSessionImmediately(reason: "suppressedAfterRestore")
-            suppressedManager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await suppressedManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await suppressedManager.persistFrozenWindowSession()
             await tearDownHostAndWindows(manager: suppressedManager, hosts: [host], windows: [window], extraStates: [])
             XCTAssertEqual(try Data(contentsOf: suppressedURL), priorBytes)
@@ -2604,7 +2604,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 group.removeWindow(windows[1])
                 XCTAssertTrue(windows.allSatisfy { ($0.tabGroup?.windows.count ?? 0) < 2 })
             }
-            owner.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await owner.persistFrozenWindowSession()
             for state in owner.allWindows {
                 state.attachWindow(nil)
@@ -2631,7 +2631,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         try bytes.write(to: url)
         let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
         manager.restoreCoordinator.beginLoading()
-        manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: url), bytes)
 
@@ -2801,7 +2801,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
         await manager.persistWindowSessionImmediately(reason: "testAttemptOverwrite")
-        manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: sessionURL), futurePayload, "Newer-version snapshot must remain byte-identical")
     }
@@ -3173,7 +3173,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         manager.persistWindowSession(reason: "afterSettle")
         await manager.persistWindowSessionImmediately(reason: "immediate")
-        manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
 
@@ -3197,7 +3197,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         )
         terminatingManager.loadWindowRestoreSessionIfNeeded()
         try await waitUntil("read entered") { readEntered.withLock { $0 } }
-        terminatingManager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await terminatingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         releaseRead.signal()
         await terminatingManager.persistFrozenWindowSession()
         XCTAssertEqual(terminatedAckCalls.withLock { $0 }, 0)
@@ -3404,7 +3404,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
     /// Quits and returns the windows the next launch will find.
     private func quit(_ manager: WindowStatesManager, savedAt url: URL) async throws -> [WindowSessionEntry] {
-        manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await manager.persistFrozenWindowSession()
         for window in manager.allWindows {
             window.attachWindow(nil)
@@ -3557,7 +3557,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
             _ = await openWindow(on: WorkspaceModel(name: "New", repoPaths: []), in: manager)
             await manager.persistWindowSessionImmediately(reason: "afterUnreadable")
-            manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             for window in manager.allWindows {
                 manager.unregisterWindowState(window)
@@ -3571,7 +3571,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url, launchMigration: .protectedChooser)
             if startsLoading { manager.loadWindowRestoreSessionIfNeeded() }
             XCTAssertEqual(manager.isLoadingWindowRestoreSnapshot, startsLoading)
-            manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+            await manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await manager.persistFrozenWindowSession()
             XCTAssertEqual(try Data(contentsOf: url), valid)
         }
@@ -3608,7 +3608,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(failedReadAcks.withLock { $0 }, 0)
         XCTAssertTrue(failedReadManager.isSessionWritesSuppressedForTesting)
-        failedReadManager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await failedReadManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await failedReadManager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: sessionURL), validBytes)
         let backupsAfterReadFailure = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
@@ -3656,7 +3656,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(corruptFirstAcks.withLock { $0 }, 1, "Corrupt JSON on Launch 1 must acknowledge ready -> done")
         XCTAssertTrue(corruptFirst.isSessionWritesSuppressedForTesting)
         await corruptFirst.persistWindowSessionImmediately(reason: "blockedOnLaunch1")
-        corruptFirst.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await corruptFirst.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await corruptFirst.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: corruptURL), corruptBytes)
         XCTAssertTrue(
@@ -3702,7 +3702,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(ackFailManager.isSessionWritesSuppressedForTesting)
         await ackFailManager.persistWindowSessionImmediately(reason: "blockedAfterAckFail")
-        ackFailManager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await ackFailManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await ackFailManager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: ackFailURL), validBytes)
     }
@@ -3888,7 +3888,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(v7Manager.isSessionWritesSuppressedForTesting)
         await v7Manager.persistWindowSessionImmediately(reason: "v7Blocked")
-        v7Manager.signalTermination(oracleInvocations: await OracleBackgroundInvocationRegistry())
+        await v7Manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await v7Manager.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: v7URL), v7Payload)
 

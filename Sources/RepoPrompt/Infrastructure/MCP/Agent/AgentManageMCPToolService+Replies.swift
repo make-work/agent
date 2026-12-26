@@ -7,7 +7,7 @@ import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptShared
 
-// W4 `@AgentSessionActor` flip target — session-domain summary, stop, and cleanup helpers.
+/// W4 `@AgentSessionActor` flip target — session-domain summary, stop, and cleanup helpers.
 @AgentSessionActor
 extension AgentManageMCPToolService {
     /// `savedParentID` stands in until a chat that is still loading knows its own parent.

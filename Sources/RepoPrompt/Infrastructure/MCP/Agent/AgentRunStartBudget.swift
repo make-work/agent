@@ -2,7 +2,7 @@ import Foundation
 import os
 
 final class AgentRunStartExpiry: @unchecked Sendable {
-    private struct State: Sendable {
+    private struct State {
         var activatedSessionID: UUID?
         var expiredBeforeActivation = false
     }

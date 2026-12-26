@@ -8,9 +8,9 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-struct OperatorPresencePreferences: Equatable, Sendable {
-    enum Scope: String, Sendable { case overseersAndOptedIn, optedInOnly }
-    enum Mode: String, CaseIterable, Sendable { case auto, on, off }
+struct OperatorPresencePreferences: Equatable {
+    enum Scope: String { case overseersAndOptedIn, optedInOnly }
+    enum Mode: String, CaseIterable { case auto, on, off }
 
     static let scopeKey = "agentModeOperatorPresenceScope"
     static let inactivityKey = "agentModeOperatorPresenceInactivityMinutes"
@@ -228,7 +228,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     private final class WeakCoordinatorBox: @unchecked Sendable {
         weak var value: OperatorPresenceCoordinator?
-        init(_ value: OperatorPresenceCoordinator) { self.value = value }
+        init(_ value: OperatorPresenceCoordinator) {
+            self.value = value
+        }
     }
 
     private static func handleWriterInvalidated(_ box: WeakCoordinatorBox, id: UUID) {
@@ -441,8 +443,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         let presenter = presenters[sessionID]?.allObjects.first { $0.target?.windowID == windowID }
         let listedTarget: (windowID: Int, workspaceID: UUID, mode: OperatorPresencePreferences.Mode)? =
             if let target = presenter?.target, presenter?.record === record, shares(record),
-               let mode = mode(for: sessionID)
-            {
+            let mode = mode(for: sessionID) {
                 (target.windowID, target.workspaceID, mode)
             } else {
                 nil
@@ -1046,7 +1047,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 observation: pendingObservation,
                 revalidate: { [weak self, weak record] in
                     guard let self, let record else { return false }
-                    return await self.revalidateOpenTabForAnnouncement(record)
+                    return await revalidateOpenTabForAnnouncement(record)
                 },
                 stillCurrent: { [weak self] in
                     self?.isAnnouncementSlotCurrent(
@@ -1188,7 +1189,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
                         }
                         return busy
                     }
-                    for id in busyIDs { sampled[id] = "busy" }
+                    for id in busyIDs {
+                        sampled[id] = "busy"
+                    }
                 }
                 initialRefusals = sampled
             } else {
@@ -1247,7 +1250,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             endpoint: endpoint,
             revalidate: { [weak self, weak record] in
                 guard let self, let record else { return false }
-                return await self.revalidateOpenTabForAnnouncement(record)
+                return await revalidateOpenTabForAnnouncement(record)
             },
             stillCurrent: { [weak self] in
                 self?.isAnnouncementSlotCurrent(

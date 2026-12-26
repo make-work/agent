@@ -151,7 +151,7 @@ extension AgentSessionRuntimeHost {
             || workspaceMatchingTabIDs.contains(liveSession.tabID)
     }
 
-    enum W25WorkspaceTargetCheckResult: Sendable {
+    enum W25WorkspaceTargetCheckResult {
         case admittedEarly
         case requiresLifecycleAdmission
     }
@@ -362,7 +362,7 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    struct W25SpawnParentIndexSnapshot: Sendable {
+    struct W25SpawnParentIndexSnapshot {
         let lastUserMessageAt: Date?
         let lastActivityAt: Date
         let lastRunStateRaw: String
@@ -380,7 +380,7 @@ extension AgentSessionRuntimeHost {
         let isMCPOriginated: Bool
     }
 
-    struct W25ApplySpawnParentOutcome: Sendable {
+    struct W25ApplySpawnParentOutcome {
         let sessionID: UUID
         let effectiveParentSessionID: UUID
         let assignedParent: Bool
@@ -474,7 +474,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25MCPConfigureSessionOutcome: Sendable {
+    struct W25MCPConfigureSessionOutcome {
         let permissionProfileChanged: Bool
         let parametersChanged: Bool
     }

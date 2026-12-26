@@ -424,8 +424,8 @@ extension AgentSessionRuntimeHost {
         guard let session = explicitSession ?? scope.sessions[tabID] else {
             return .init(binding: nil, previousSessionID: nil, creationHandle: nil, snapshot: nil)
         }
-        // A first save belongs to the unbound incarnation that requested it, even if the
-        // workspace publishes a replacement with the same tab ID during the actor hop.
+        /// A first save belongs to the unbound incarnation that requested it, even if the
+        /// workspace publishes a replacement with the same tab ID during the actor hop.
         func stillOwnsDraft() -> Bool {
             guard let expectedMembership else { return true }
             return expectedMembership.permitsBindingPreparation && session.activeAgentSessionID == nil
@@ -502,7 +502,8 @@ extension AgentSessionRuntimeHost {
             }
             if resolvedFreshCreation != nil {
                 guard previousSessionID == nil, session.persistentSessionBindingIdentity == previousBinding,
-                      session.bindingTransitionGeneration == previousGeneration, !session.bindingTransitionInProgress else {
+                      session.bindingTransitionGeneration == previousGeneration, !session.bindingTransitionInProgress
+                else {
                     return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
                 }
                 deferredCreationWorkspaceID = workspaceID
@@ -549,7 +550,8 @@ extension AgentSessionRuntimeHost {
                 false
             }
             guard session.persistentSessionBindingIdentity == binding,
-                  session.bindingTransitionGeneration == installedGeneration else {
+                  session.bindingTransitionGeneration == installedGeneration
+            else {
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
             guard committed else {
@@ -796,7 +798,7 @@ extension AgentSessionRuntimeHost {
             preparedContexts.append(context)
         }
 
-        let activeTabIDs = scope.sessions.values.filter { $0.runState.isActive }.map(\.tabID)
+        let activeTabIDs = scope.sessions.values.filter(\.runState.isActive).map(\.tabID)
         for tabID in activeTabIDs {
             guard await adoptionIsCurrent() else { return nil }
             guard scope.sessions[tabID] != nil else { continue }
@@ -962,7 +964,7 @@ extension AgentSessionRuntimeHost {
             )
         }
 
-        if let operationIsCurrent, !(await operationIsCurrent()) {
+        if let operationIsCurrent, await !operationIsCurrent() {
             return .abort(.init(
                 stage: .requiredSessionFlush,
                 tabID: nil,
@@ -986,7 +988,7 @@ extension AgentSessionRuntimeHost {
             }
             let exactOperationIsCurrent: (@AgentSessionActor () async -> Bool)? = if hasExactProof {
                 { [weak self] in
-                    if let operationIsCurrent, !(await operationIsCurrent()) { return false }
+                    if let operationIsCurrent, await !operationIsCurrent() { return false }
                     return self?.scope.isRetiring == false
                 }
             } else {
@@ -999,7 +1001,7 @@ extension AgentSessionRuntimeHost {
                 operationIsCurrent: exactOperationIsCurrent
             ) {
             case .success:
-                if let operationIsCurrent, !(await operationIsCurrent()) {
+                if let operationIsCurrent, await !operationIsCurrent() {
                     return .abort(.init(
                         stage: .requiredSessionFlush,
                         tabID: tabID,
@@ -1011,7 +1013,7 @@ extension AgentSessionRuntimeHost {
                 let flushed = claim(for: tabID)
                 if let expected = expectedClaims?[tabID],
                    expected.sessionIdentity != flushed.sessionIdentity || expected.sourceItemsRevision != flushed.sourceItemsRevision
-                    || (expected.binding != nil && (expected.binding != flushed.binding || expected.bindingTransitionGeneration != flushed.bindingTransitionGeneration))
+                   || (expected.binding != nil && (expected.binding != flushed.binding || expected.bindingTransitionGeneration != flushed.bindingTransitionGeneration))
                 {
                     return .abort(.init(stage: .requiredSessionFlush, tabID: tabID, message: "The target changed during required persistence."))
                 }

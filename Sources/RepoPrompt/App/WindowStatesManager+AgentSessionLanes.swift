@@ -81,10 +81,9 @@ extension WindowStatesManager {
             forSessionID: endpoint.sessionID,
             workspaceID: endpoint.workspaceID
         ), entry.tabID == endpoint.tabID, !entry.runState.isActive, !entry.isRetiring,
-            !workspaceActivityCoordinator.hasPresentedComposeTab(
-                workspaceID: endpoint.workspaceID, tabIDs: [endpoint.tabID]
-            )
-        {
+        !workspaceActivityCoordinator.hasPresentedComposeTab(
+            workspaceID: endpoint.workspaceID, tabIDs: [endpoint.tabID]
+        ) {
             return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
         }
         #if DEBUG

@@ -240,7 +240,7 @@ extension AgentModeViewModel {
                 suppressesPersistence: suppresses
             )
             guard let self else { return }
-            await self.w25RunPreparedRetryTranscriptRestoration(
+            await w25RunPreparedRetryTranscriptRestoration(
                 host: host,
                 session: session,
                 replacement: replacement,

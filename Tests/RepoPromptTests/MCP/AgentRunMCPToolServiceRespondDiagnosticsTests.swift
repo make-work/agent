@@ -781,7 +781,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         @discardableResult
         func installWorktreeMergeReview() async -> UUID {
             let id = UUID()
-            let windowID = self.windowID
+            let windowID = windowID
             let preview = Self.makePreview()
             await AgentSessionActor.run {
                 session.pendingWorktreeMergeReview = PendingWorktreeMergeReview(

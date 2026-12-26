@@ -35,7 +35,7 @@ final class AgentSessionLinkLifecycleInvalidationTests: XCTestCase {
         try await super.tearDown()
     }
 
-    private struct Recorded: Equatable, Sendable {
+    private struct Recorded: Equatable {
         let windowID: Int
         let tabID: UUID
         let reason: DomainAgentSessionLinkRevocationReason

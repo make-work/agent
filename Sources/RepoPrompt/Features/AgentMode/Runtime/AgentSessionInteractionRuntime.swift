@@ -12,7 +12,7 @@ protocol AgentRunInteractionStateObserving: AnyObject {
     func runInteractionStateChanged(for session: AgentTabSession, reason: AgentRunInteractionStateChangeReason)
 }
 
-enum AgentRunInteractionStateChangeReason: String, Equatable, Sendable {
+enum AgentRunInteractionStateChangeReason: String, Equatable {
     case userInputResponseSubmitted
     case pendingQuestionCancelled
     case pendingApprovalCancelled

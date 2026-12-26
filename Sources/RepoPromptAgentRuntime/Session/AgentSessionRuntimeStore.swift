@@ -11,16 +11,25 @@ import RepoPromptInstrumentation
 /// is duplicated here: those remain with the domain store and attempt/terminal owners.
 @AgentSessionActor
 package final class AgentSessionRuntimeStore {
-    private struct StoreCallbacks: Sendable {
+    private struct StoreCallbacks {
         let deletionStatus: @AgentSessionActor @Sendable (UUID) -> AgentSessionDeletionStatus
         let reconcileContextWindow: @AgentSessionActor @Sendable (AgentTabSession) -> Void
         let configureScope: @AgentSessionActor @Sendable (Scope) -> Void
     }
 
     private nonisolated let callbacks: StoreCallbacks
-    package nonisolated var deletionStatus: @AgentSessionActor (UUID) -> AgentSessionDeletionStatus { callbacks.deletionStatus }
-    private nonisolated var reconcileContextWindow: @AgentSessionActor (AgentTabSession) -> Void { callbacks.reconcileContextWindow }
-    private nonisolated var configureScope: @AgentSessionActor (Scope) -> Void { callbacks.configureScope }
+    package nonisolated var deletionStatus: @AgentSessionActor (UUID) -> AgentSessionDeletionStatus {
+        callbacks.deletionStatus
+    }
+
+    private nonisolated var reconcileContextWindow: @AgentSessionActor (AgentTabSession) -> Void {
+        callbacks.reconcileContextWindow
+    }
+
+    private nonisolated var configureScope: @AgentSessionActor (Scope) -> Void {
+        callbacks.configureScope
+    }
+
     /// Read-only main-thread snapshot for UI rows, badges, and titles. Updated in coalesced
     /// batches; never consulted by writer resolution, settlement, or command admission.
     package nonisolated let directory: AgentSessionDirectory
@@ -67,7 +76,7 @@ package final class AgentSessionRuntimeStore {
         }
     }
 
-    private struct BackgroundProjectHostsState: Sendable {
+    private struct BackgroundProjectHostsState {
         var hostsByScopeID: [UUID: BackgroundProjectHostSnapshot] = [:]
         var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
     }
@@ -83,7 +92,7 @@ package final class AgentSessionRuntimeStore {
         configureScope: @escaping @AgentSessionActor @Sendable (Scope) -> Void = { _ in },
         directory: AgentSessionDirectory = AgentSessionDirectory()
     ) {
-        self.callbacks = StoreCallbacks(
+        callbacks = StoreCallbacks(
             deletionStatus: deletionStatus,
             reconcileContextWindow: reconcileContextWindow,
             configureScope: configureScope
@@ -803,21 +812,20 @@ package final class AgentSessionRuntimeStore {
         let isConflicting = sessionID.map { hasOtherIndexedClaim(sessionID: $0, scope: scope, session: session) } ?? false
         let isLaneArchiving = sessionID.map { laneArchiveTargets[$0] != nil } ?? false
         let isRetiring = scope.isRetiring || scope.sessionRemovalDrains[ObjectIdentifier(session)] != nil
-        let isUniqueLiveWriter: Bool
-        if let sessionID,
-           let binding,
-           binding.workspaceID != nil,
-           !session.bindingTransitionInProgress,
-           session.currentRestorationBindingToken != nil,
-           incarnationID != nil,
-           !isConflicting,
-           !isRetiring,
-           !scope.isAwaitingWorkspaceAdoption,
-           deletionStatus(sessionID) == .live
+        let isUniqueLiveWriter = if let sessionID,
+                                    let binding,
+                                    binding.workspaceID != nil,
+                                    !session.bindingTransitionInProgress,
+                                    session.currentRestorationBindingToken != nil,
+                                    incarnationID != nil,
+                                    !isConflicting,
+                                    !isRetiring,
+                                    !scope.isAwaitingWorkspaceAdoption,
+                                    deletionStatus(sessionID) == .live
         {
-            isUniqueLiveWriter = true
+            true
         } else {
-            isUniqueLiveWriter = false
+            false
         }
         let isRetainedChild = sessionID != nil && scope.appHooks.retainedCarrierSessionID() == sessionID
         let hasPendingInteraction = session.waitingPrompt != nil

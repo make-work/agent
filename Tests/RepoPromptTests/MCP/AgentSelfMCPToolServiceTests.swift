@@ -992,6 +992,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
             get { originLock.withLock { $0 } }
             set { originLock.withLock { $0 = newValue } }
         }
+
         var resolvedEndpoint: DomainAgentSessionLinkEndpointIdentity?
         var snapshot: AgentSelfContextSnapshot? = .init(context: nil, selfCompact: nil)
         var state = AgentSelfCompactState()

@@ -4,7 +4,7 @@ import os
 /// One non-reusing integer namespace for the existing transport wire format. A host route is
 /// not a presentation window; allocating one must not change the latest physical window ID.
 enum MCPRouteIdentityAllocator {
-    private struct State: Sendable {
+    private struct State {
         var nextID = 0
         var latestWindowID = 0
     }

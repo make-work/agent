@@ -22,7 +22,7 @@ struct AgentTranscriptUISnapshot: Equatable {
     var archivedBlocks: [AgentTranscriptRenderBlock]
     var panePresentation: AgentTranscriptPanePresentation
     var paneTarget: AgentTranscriptPaneTarget
-    var restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice? = nil
+    var restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
 
     static let empty = AgentTranscriptUISnapshot(
         currentTabID: nil,

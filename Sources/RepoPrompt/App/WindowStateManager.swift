@@ -257,7 +257,9 @@ class WindowStatesManager: ObservableObject {
 
     private final class WeakWindowBox: @unchecked Sendable {
         weak var window: WindowState?
-        init(_ window: WindowState) { self.window = window }
+        init(_ window: WindowState) {
+            self.window = window
+        }
     }
 
     private nonisolated static let sharedLiveWindowsLock = OSAllocatedUnfairLock<[WeakWindowBox]>(initialState: [])
@@ -1220,8 +1222,8 @@ class WindowStatesManager: ObservableObject {
                 if restoreCoordinator.discardedSceneIDs.contains(state.sceneID) {
                     state.unusedNavigationRequest = state.sceneID
                 } else if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
-                   let owner = window(withID: ownerID), !owner.isClosing,
-                   owner.openIntent == .restore(slotID: state.sceneID)
+                          let owner = window(withID: ownerID), !owner.isClosing,
+                          owner.openIntent == .restore(slotID: state.sceneID)
                 {
                     state.unusedNavigationRequest = state.sceneID
                 }
@@ -1729,9 +1731,9 @@ class WindowStatesManager: ObservableObject {
     }
 
     func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult {
-        let participants = Self.managedCodexLogoutParticipants(
+        let participants = await Self.managedCodexLogoutParticipants(
             presenters: allWindows.map(\.agentModeViewModel),
-            retainedHosts: await AgentSessionRuntimeStore.shared.w25RetainedExecutionHosts()
+            retainedHosts: AgentSessionRuntimeStore.shared.w25RetainedExecutionHosts()
         )
         return await CodexManagedLogoutCoordinator.shared.stopSessionsAndSignOut(
             participants: participants,
@@ -1768,7 +1770,9 @@ class WindowStatesManager: ObservableObject {
             let observations = Array(preparedOversightRunObservations.values)
             preparedOversightRunObservations.removeAll()
             if !observations.isEmpty {
-                Task { for observation in observations { await observation.invalidate() } }
+                Task { for observation in observations {
+                    await observation.invalidate()
+                } }
             }
             preparedOversightPendingVisits.removeAll()
             preparedOversightPreparationInFlight.removeAll()

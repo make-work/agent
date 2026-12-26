@@ -645,16 +645,15 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 let liveSnapshot = liveSnapshotsBySessionID[entry.id]
                 let runState = liveSnapshot.map { Self.mapRunState($0.runState) }
                     ?? Self.mapPersistedRunState(entry.lastRunStateRaw)
-                let transcriptRevision: UInt64?
-                if let liveSnapshot {
-                    transcriptRevision = revisionTracker?.observeLive(
+                let transcriptRevision: UInt64? = if let liveSnapshot {
+                    revisionTracker?.observeLive(
                         sessionID: entry.id,
                         transcript: liveSnapshot.transcript,
                         mutationRevision: liveSnapshot.transcriptMutationRevision,
                         ownerToken: liveSnapshot.ownerToken
                     )
                 } else if let cached = revisionTracker?.cachedPersistedRevision(sessionID: entry.id, savedAt: entry.savedAt) {
-                    transcriptRevision = cached
+                    cached
                 } else if bootstrapIDs == nil, revisionTracker?.revision(for: entry.id) != nil,
                           case .absent = await RemoteDetachedCanonicalHostResolver.resolveWriter(sessionID: entry.id, windows: windows),
                           let workspace = context.workspaceManager.workspace(withID: workspaceID),
@@ -662,12 +661,12 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                           case .absent = await RemoteDetachedCanonicalHostResolver.resolveWriter(sessionID: entry.id, windows: windows)
                 {
                     // A detached live owner must not alternate between saved and live revisions.
-                    transcriptRevision = revisionTracker?.observePersisted(
+                    revisionTracker?.observePersisted(
                         sessionID: entry.id, savedAt: entry.savedAt,
                         fingerprint: .persisted(transcript: persisted.transcript ?? .empty)
                     )
                 } else {
-                    transcriptRevision = nil
+                    nil
                 }
                 let selectionCapabilities: AgentSessionSelectionCapabilities? = if let liveSnapshot {
                     await context.agentMode.mcpSessionSelectionCapabilitiesAsync(
@@ -991,7 +990,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
             let hasRetainedCodexRun = await AgentSessionRuntimeStore.shared.w25HasActiveRetainedCodexRun()
             var allMutable = true
             for mode in agentModes {
-                if !(await mode.remoteCodexToolBindingAsync().isMutable) {
+                if await !(mode.remoteCodexToolBindingAsync().isMutable) {
                     allMutable = false
                     break
                 }

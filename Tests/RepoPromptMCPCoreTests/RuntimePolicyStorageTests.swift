@@ -27,7 +27,8 @@ final class RuntimePolicyStorageTests: XCTestCase {
                 openedProfileLease = try MinibrainProfileAdmission.open(locations)
             }
         } else {
-            XCTAssertFalse(root.resolvingSymlinksInPath().pathComponents.starts(with:
+            XCTAssertFalse(root.resolvingSymlinksInPath().pathComponents.starts(
+                with:
                 locations.applicationSupportRoot.resolvingSymlinksInPath().pathComponents
             ))
         }

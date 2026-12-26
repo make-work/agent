@@ -236,9 +236,17 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         final class InstantBox: @unchecked Sendable {
             private let lock = NSLock()
             private var value: ContinuousClock.Instant
-            init(_ value: ContinuousClock.Instant) { self.value = value }
-            func get() -> ContinuousClock.Instant { lock.withLock { value } }
-            func advance(by duration: Duration) { lock.withLock { value += duration } }
+            init(_ value: ContinuousClock.Instant) {
+                self.value = value
+            }
+
+            func get() -> ContinuousClock.Instant {
+                lock.withLock { value }
+            }
+
+            func advance(by duration: Duration) {
+                lock.withLock { value += duration }
+            }
         }
         for (fallback, change) in [(false, Change.away), (true, .expire), (false, .stayHere)] {
             let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
@@ -891,6 +899,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         var lastWorkspaceID: UUID? {
             lock.withLock { storedLastWorkspaceID }
         }
+
         func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
             lock.withLock { storedLastWorkspaceID = workspaceID }
             return workspaceID == strictWorkspaceID
@@ -1251,9 +1260,17 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             private var storedReadySave: AgentSession?
             private var storedRefusedSave = false
 
-            var inputID: UUID? { lock.withLock { storedInputID } }
-            var readySave: AgentSession? { lock.withLock { storedReadySave } }
-            var refusedSave: Bool { lock.withLock { storedRefusedSave } }
+            var inputID: UUID? {
+                lock.withLock { storedInputID }
+            }
+
+            var readySave: AgentSession? {
+                lock.withLock { storedReadySave }
+            }
+
+            var refusedSave: Bool {
+                lock.withLock { storedRefusedSave }
+            }
 
             func shouldRefuseSave(isSaveFailure: Bool, saved: AgentSession) -> Bool {
                 lock.withLock {

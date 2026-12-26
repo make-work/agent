@@ -14,14 +14,19 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
 
     let agent: AgentProviderKind = .claudeCode
     private nonisolated let callbacks: Callbacks
-    private var tokenEstimator: @AgentSessionActor (String) -> Int { callbacks.tokenEstimator }
-    private var contextUsageBuilder: @AgentSessionActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage? { callbacks.contextUsageBuilder }
+    private var tokenEstimator: @AgentSessionActor (String) -> Int {
+        callbacks.tokenEstimator
+    }
+
+    private var contextUsageBuilder: @AgentSessionActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage? {
+        callbacks.contextUsageBuilder
+    }
 
     nonisolated init(
         tokenEstimator: @escaping @AgentSessionActor (String) -> Int,
         contextUsageBuilder: @escaping @AgentSessionActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
     ) {
-        self.callbacks = Callbacks(tokenEstimator: tokenEstimator, contextUsageBuilder: contextUsageBuilder)
+        callbacks = Callbacks(tokenEstimator: tokenEstimator, contextUsageBuilder: contextUsageBuilder)
     }
 
     @discardableResult

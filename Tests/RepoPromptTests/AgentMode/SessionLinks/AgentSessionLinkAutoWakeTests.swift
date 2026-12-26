@@ -69,7 +69,7 @@ func displayOperatorPresence(
     defaults.set(announcesAway, forKey: OperatorPresencePreferences.announcesAwayKey)
     defaults.set(mode.map { [endpoint.sessionID.uuidString: $0] }, forKey: OperatorPresencePreferences.sessionModesKey)
     let (binding, bindingTransitionGeneration, sessionIdentity) = try await AgentSessionActor.run {
-        (try XCTUnwrap(session.persistentSessionBindingIdentity), session.bindingTransitionGeneration, ObjectIdentifier(session))
+        try (XCTUnwrap(session.persistentSessionBindingIdentity), session.bindingTransitionGeneration, ObjectIdentifier(session))
     }
     let indexOwner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
     let carrier = OperatorPresenceCoordinator.Carrier(
@@ -4889,9 +4889,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let originSnapshot = originWorkspace
             let nextSnapshot = nextWorkspace
             let (originDocURL, nextDocURL) = try await MainActor.run {
-                (
-                    try CanonicalSavedWorkspaceFixture.documentURL(for: originSnapshot),
-                    try CanonicalSavedWorkspaceFixture.documentURL(for: nextSnapshot)
+                try (
+                    CanonicalSavedWorkspaceFixture.documentURL(for: originSnapshot),
+                    CanonicalSavedWorkspaceFixture.documentURL(for: nextSnapshot)
                 )
             }
             _ = try await authority.create(originWorkspace, fileURL: originDocURL)
@@ -10595,8 +10595,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         // and let physical acquisition apply the same exception rather than trusting the stale
         // routine-selection projection.
         XCTAssertTrue(fixture.session.oversight.autoWakeTargetSessionIDs.isEmpty)
-        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.automaticUpdates(
-            false), for: endpoint
+        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(
+            .automaticUpdates(
+                false
+            ),
+            for: endpoint
         ))
         XCTAssertFalse(fixture.session.oversight.autoWakeOnUpdates)
         XCTAssertTrue(fixture.session.oversight.autoWakeTargetSessionIDs.isEmpty)
@@ -10782,8 +10785,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             endpoint: endpoint,
             command: .set(durationSeconds: 600)
         ))
-        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.automaticUpdates(
-            false), for: endpoint
+        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(
+            .automaticUpdates(
+                false
+            ),
+            for: endpoint
         ))
         XCTAssertFalse(fixture.session.oversight.autoWakeOnUpdates)
         XCTAssertTrue(fixture.session.oversight.autoWakeTargetSessionIDs.isEmpty)
@@ -11342,8 +11348,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             observerA.viewModel,
             tabID: observerA.tabID
         )
-        XCTAssertTrue(observerA.viewModel.test_runtimeHost.w25SetWakePolicySync(.automaticUpdates(
-            false), for: endpointA
+        XCTAssertTrue(observerA.viewModel.test_runtimeHost.w25SetWakePolicySync(
+            .automaticUpdates(
+                false
+            ),
+            for: endpointA
         ))
         observerA.session.oversight.autoWakeTargetSessionIDs = []
 
@@ -11580,8 +11589,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, reserved.wakeID)
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .cancelledBeforeDispatch)
 
-        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.selectedTargets(
-            [Self.targetID(0)]), for: endpoint
+        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(
+            .selectedTargets(
+                [Self.targetID(0)]
+            ),
+            for: endpoint
         ))
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, reserved.wakeID)
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .cancelledBeforeDispatch)
@@ -11628,8 +11640,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.selectedTargets(
-            [Self.targetID(0)]), for: endpoint
+        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(
+            .selectedTargets(
+                [Self.targetID(0)]
+            ),
+            for: endpoint
         ))
         XCTAssertNil(
             fixture.session.oversight.pendingAutoWake,
@@ -11981,8 +11996,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 fixture.session.oversight.pendingAutoWake?.requiredAttentionOccurrence,
                 attention.occurrence
             )
-            XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.automaticUpdates(
-                false), for: routeToken.observerEndpoint
+            XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(
+                .automaticUpdates(
+                    false
+                ),
+                for: routeToken.observerEndpoint
             ))
             XCTAssertFalse(fixture.session.oversight.autoWakeOnUpdates)
             XCTAssertTrue(fixture.session.oversight.autoWakeTargetSessionIDs.isEmpty)
@@ -13571,7 +13589,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             observerEndpoint: endpoint,
             instant: nowInstant
         )
-        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(.routineInterval(enabled: true, seconds: 300), for: endpoint
+        XCTAssertTrue(fixture.viewModel.test_runtimeHost.w25SetWakePolicySync(
+            .routineInterval(enabled: true, seconds: 300),
+            for: endpoint
         ))
         XCTAssertNil(
             fixture.session.oversight.pendingAutoWake,
@@ -13601,12 +13621,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             .cancelledBeforeDispatch
         )
 
-        fenced.session.oversight.lastOversightWakeDispatch = AgentSessionLinkOversightWakeDispatch(
+        fenced.session.oversight.lastOversightWakeDispatch = await AgentSessionLinkOversightWakeDispatch(
             observerEndpoint: fencedEndpoint,
-            instant: await fencedClock.instant
+            instant: fencedClock.instant
         )
         for seconds in [300, 900] {
-            XCTAssertTrue(fenced.viewModel.test_runtimeHost.w25SetWakePolicySync(.routineInterval(enabled: true, seconds: seconds), for: fencedEndpoint
+            XCTAssertTrue(fenced.viewModel.test_runtimeHost.w25SetWakePolicySync(
+                .routineInterval(enabled: true, seconds: seconds),
+                for: fencedEndpoint
             ))
             XCTAssertEqual(
                 fenced.session.oversight.pendingAutoWake?.phase,
@@ -13890,9 +13912,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             fixture.viewModel,
             tabID: fixture.tabID
         )
-        fixture.session.oversight.lastOversightWakeDispatch = AgentSessionLinkOversightWakeDispatch(
+        fixture.session.oversight.lastOversightWakeDispatch = await AgentSessionLinkOversightWakeDispatch(
             observerEndpoint: endpoint,
-            instant: await clock.instant
+            instant: clock.instant
         )
         fixture.session.oversight.routineWakeIntervalEnabled = true
         fixture.session.oversight.routineWakeIntervalSeconds = seconds
@@ -16772,10 +16794,12 @@ extension AgentSessionLinkAutoWakeTests {
             var calls: [(provider: String, seconds: TimeInterval)] = []
             await a.nativeController.setFailSendAfterRecord(true)
             await a.nativeController.setSendSuspension {
-                let wallNow = await clock.wallNow; await AgentSessionActor.run { calls.append(("Claude", wallNow.timeIntervalSince(start))) }
+                let wallNow = await clock.wallNow
+                await AgentSessionActor.run { calls.append(("Claude", wallNow.timeIntervalSince(start))) }
             }
             codex.setStartFailure(true) {
-                let wallNow = await clock.wallNow; await AgentSessionActor.run { calls.append(("Codex", wallNow.timeIntervalSince(start))) }
+                let wallNow = await clock.wallNow
+                await AgentSessionActor.run { calls.append(("Codex", wallNow.timeIntervalSince(start))) }
             }
             for fixture in [a, b] {
                 fixture.session.oversight.snoozeClock = await clock.clock

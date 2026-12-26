@@ -78,8 +78,7 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
             for: destination.tabID,
             workspaceID: workspaceID
         )
-        let flushFailed: Bool
-        if case .failure = flushResult { flushFailed = true } else { flushFailed = false }
+        let flushFailed = if case .failure = flushResult { true } else { false }
         return (gated, flushFailed)
     }
 

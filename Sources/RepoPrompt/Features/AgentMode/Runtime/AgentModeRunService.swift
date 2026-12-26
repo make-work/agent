@@ -1180,7 +1180,7 @@ final class AgentModeRunService {
         var unsent = (followUps + takeScheduledACPFollowUps(session)).flatMap(\.restorableDrafts)
         unsent += session.pendingACPSteeringInstructions
             .filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }.map(\.returnedInput)
-        session.withdrawUnsentRows(Set(unsent.compactMap { $0.draft.queuedID }))
+        session.withdrawUnsentRows(Set(unsent.compactMap(\.draft.queuedID)))
         let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
         withdrawUnsentClaudeRows(claude, session: session)
         unsent += claude.map(\.returnedInput)
@@ -1190,7 +1190,7 @@ final class AgentModeRunService {
             unsent.append(entry.returnedInput)
         }
         // Each return lands above the window's current text, so go backwards to keep the order sent.
-        return unsent.reversed().filter { !$0.draft.isEmpty && $0.peer?.input.restore() != true }.reversed().map { $0.draft }
+        return unsent.reversed().filter { !$0.draft.isEmpty && $0.peer?.input.restore() != true }.reversed().map(\.draft)
     }
 
     /// The task keeps a follow-up it has installed; only that task knows whether it was written.

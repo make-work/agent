@@ -281,7 +281,9 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
 
     private final class Box<T> {
         var value: T
-        init(_ value: T) { self.value = value }
+        init(_ value: T) {
+            self.value = value
+        }
     }
 }
 

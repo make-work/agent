@@ -2117,7 +2117,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         XCTAssertTrue(provider.promptedMessages.isEmpty)
     }
 
-    nonisolated override func setUp() {
+    override nonisolated func setUp() {
         super.setUp()
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
     }

@@ -119,7 +119,7 @@ extension AgentSessionRuntimeHost {
     ) async -> W25WorktreeBindingLookupResult {
         if isRefusedOrCanonical {
             let resolution = scope.resolveWriter(sessionID: sessionID)
-            let handleShared: Bool = if !hasRefusedActivation {
+            let handleShared = if !hasRefusedActivation {
                 switch resolution {
                 case .unavailable(.absent): false
                 case let .unique(writer) where writer.scope === scope: false
@@ -454,11 +454,11 @@ extension AgentSessionRuntimeHost {
         force: Bool,
         shouldPublishOnMain: (@Sendable () async -> Bool)? = nil
     ) async {
-        let scope = self.scope
+        let scope = scope
         let resolvedAgent = agentKind
             ?? currentTabID.flatMap { scope.sessions[$0]?.selectedAgent }
             ?? fallbackAgent
-        if let shouldPublishOnMain, !(await shouldPublishOnMain()) { return }
+        if let shouldPublishOnMain, await !shouldPublishOnMain() { return }
         let catalog = w25_resolvedSkillCatalog()
         let shouldPublishAsync: (@AgentSessionActor () async -> Bool)? = shouldPublishOnMain.map { check in
             { await check() }

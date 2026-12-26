@@ -434,7 +434,7 @@ extension AgentSessionRuntimeHost {
         return (false, nil, startRevision, nil, true, scope.isRetiring)
     }
 
-    enum W25PersistedLoadBeginOutcome: Sendable {
+    enum W25PersistedLoadBeginOutcome {
         case started
         case joinExisting(Task<Void, Never>)
         case skip
@@ -1688,13 +1688,12 @@ extension AgentSessionRuntimeHost {
         var didUpdateAny = false
         for (tabID, session) in scope.sessions {
             guard let existing = session.selectedWorkflow else { continue }
-            let reconciled: AgentWorkflowDefinition
-            if let customID = existing.customID,
-               let match = customWorkflows.first(where: { $0.customID == customID })
+            let reconciled: AgentWorkflowDefinition = if let customID = existing.customID,
+                                                         let match = customWorkflows.first(where: { $0.customID == customID })
             {
-                reconciled = match
+                match
             } else {
-                reconciled = existing
+                existing
             }
             guard reconciled != existing else { continue }
             session.selectedWorkflow = reconciled

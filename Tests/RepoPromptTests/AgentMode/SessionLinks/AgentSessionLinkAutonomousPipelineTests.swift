@@ -29,7 +29,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     private var deliveredRunFences: [TestReleaseFence] = []
     private var runCatalogRevision: UInt64 = 0
 
-    nonisolated override func tearDown() async throws {
+    override nonisolated func tearDown() async throws {
         // A delivered attempt the test never completed must not stay parked in its run lease.
         await AgentSessionActor.run {
             deliveredRunFences.forEach { $0.release() }

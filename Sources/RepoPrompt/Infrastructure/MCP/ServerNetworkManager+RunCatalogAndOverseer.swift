@@ -183,8 +183,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
 
     private func matchesWindowServer(_ server: ObjectIdentifier, route: MCPHostRouteResources) -> Bool {
         server == windowIdentity.serverViewModelIdentity
-            || (!route.isClosing && ObjectIdentifier(route) == windowIdentity.serverViewModelIdentity
-                && route.catalogHandle == windowIdentity.catalogRegistrationHandle)
+            || (
+                !route.isClosing && ObjectIdentifier(route) == windowIdentity.serverViewModelIdentity
+                    && route.catalogHandle == windowIdentity.catalogRegistrationHandle
+            )
     }
 
     /// Called under the proof lock. Validate the owner captured by admission,
@@ -196,9 +198,11 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
             guard let owner = registration.routeOwner,
                   !owner.isClosing,
                   ObjectIdentifier(owner) == windowIdentity.serverViewModelIdentity,
-                  (ObjectIdentifier(owner) == windowIdentity.windowStateIdentity
-                      || MCPRoutingInventory.shared.snapshot.window(withID: endpoint.windowID)
-                          .map { $0.route === owner && $0.windowIdentity == windowIdentity.windowStateIdentity } == true),
+                  (
+                      ObjectIdentifier(owner) == windowIdentity.windowStateIdentity
+                          || MCPRoutingInventory.shared.snapshot.window(withID: endpoint.windowID)
+                          .map { $0.route === owner && $0.windowIdentity == windowIdentity.windowStateIdentity } == true
+                  ),
                   owner.catalogHandle == windowIdentity.catalogRegistrationHandle else { return false }
             return owner.registeredModelObserverEndpoint(
                 registration: registration, connectionID: routeToken.connectionID,
@@ -1562,7 +1566,7 @@ extension ServerNetworkManager {
         )
     }
 
-    private struct RunCatalogEndpointProjection: Equatable, Sendable {
+    private struct RunCatalogEndpointProjection: Equatable {
         let connectionID: UUID
         let endpoint: DomainAgentSessionLinkEndpointIdentity
     }
@@ -1582,11 +1586,10 @@ extension ServerNetworkManager {
                 return RunCatalogEndpointProjection(connectionID: connectionID, endpoint: endpoint)
             }
         }
-        let coordinator: AgentSessionLinksHostCoordinator
-        if let existing = AgentSessionLinksHostCoordinator.currentShared {
-            coordinator = existing
+        let coordinator: AgentSessionLinksHostCoordinator = if let existing = AgentSessionLinksHostCoordinator.currentShared {
+            existing
         } else {
-            coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+            await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
         }
         guard let fallback = await coordinator.legacyRunCatalogEndpoint(
             runID: runID, windowID: windowID, tabID: tabID

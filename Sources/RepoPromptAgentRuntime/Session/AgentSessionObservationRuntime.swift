@@ -3,7 +3,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package enum AgentSourceItemsMutation: Sendable {
+package enum AgentSourceItemsMutation {
     case append(index: Int, itemKind: AgentChatItemKind)
     case replace(index: Int, previousKind: AgentChatItemKind, currentKind: AgentChatItemKind)
     case mutate(index: Int, itemKind: AgentChatItemKind)
@@ -51,7 +51,7 @@ package enum AgentSourceItemsMutation: Sendable {
     }
 }
 
-package struct AgentPendingSourceItemsMutationSummary: Equatable, Sendable {
+package struct AgentPendingSourceItemsMutationSummary: Equatable {
     package var earliestChangedIndex: Int
     package var latestChangedIndex: Int
     package var containsRemoval: Bool

@@ -935,7 +935,7 @@ final class AgentComposerQueueTests: XCTestCase {
                 vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)),
                 resetBox: resetBox
             )
-                .frame(width: 640, height: 300)
+            .frame(width: 640, height: 300)
         }
         vm.storeDraftText(for: other, "other draft")
         let host = NSHostingView(rootView: composer(tab))

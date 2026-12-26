@@ -124,7 +124,7 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             let sourceTabID = try XCTUnwrap(createdSourceTabID)
             let source = try XCTUnwrap(vm.sessions[sourceTabID])
             let (sourceID, sourceBinding) = try await AgentSessionActor.run {
-                (try XCTUnwrap(source.activeAgentSessionID), source.persistentSessionBindingIdentity)
+                try (XCTUnwrap(source.activeAgentSessionID), source.persistentSessionBindingIdentity)
             }
             let replacementID = UUID()
             let replacement = AgentSession(id: replacementID, workspaceID: workspace.id, composeTabID: sourceTabID, name: "New selection")

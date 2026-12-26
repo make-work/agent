@@ -55,7 +55,7 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         case accepted
     }
 
-    private struct LockedState: Sendable {
+    private struct LockedState {
         var state: State = .provisional
         var recoveryMutation: RecoveryMutation = .removeTab
     }

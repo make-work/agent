@@ -64,11 +64,11 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         self.resolver = resolver
     }
 
-    nonisolated convenience init(canonicalCommand: @escaping @AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
+    convenience nonisolated init(canonicalCommand: @escaping @AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
         self.init(canonicalCommand: canonicalCommand, tabClient: nil)
     }
 
-    nonisolated convenience init(tab: MCPBoundTab, resources: MCPTabClientResources) {
+    convenience nonisolated init(tab: MCPBoundTab, resources: MCPTabClientResources) {
         self.init(canonicalCommand: nil, tabClient: (tab, resources))
     }
 
@@ -117,7 +117,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         return nil
     }
 
-    // Stays @MainActor at W4 — conforms to @MainActor protocol MCPAppToolProviding.
+    /// Stays @MainActor at W4 — conforms to @MainActor protocol MCPAppToolProviding.
     @MainActor
     func buildTools() -> [Tool] {
         guard let runtime else { return [] }
@@ -831,7 +831,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
     }
 
-    // Stays @MainActor at W4 — writes GlobalSettingsStore.shared and serves sync tests.
+    /// Stays @MainActor at W4 — writes GlobalSettingsStore.shared and serves sync tests.
     @MainActor
     static func persistPlannedVisualIdentity(
         _ identity: WorktreeVisualIdentity,
@@ -1156,12 +1156,18 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         if let (tab, resources) = tabClient {
             let source = try await tab.source(resources)
             let roots = await source.files.rootRefs(scope: source.lookup.rootScope)
-            return await DiscoveryContext(metadata: invocationContext.metadata, election: .init(
-                workspaceID: tab.workspaceID, declaredRepoPaths: source.lease.snapshot.document.metadata.repoPaths,
-                bindingSource: tab.lookupSource, lookupContext: source.lookup, lookupRoots: roots
-            ), allRepos: discoverGitRepos(in: roots), visibleRoots: roots, lookupContext: source.lookup,
-            mutationRootMappings: source.lookup.domainMutationPhysicalRootMappings(store: source.files),
-            validate: { try await tab.requireCurrent(source) })
+            return await DiscoveryContext(
+                metadata: invocationContext.metadata,
+                election: .init(
+                    workspaceID: tab.workspaceID, declaredRepoPaths: source.lease.snapshot.document.metadata.repoPaths,
+                    bindingSource: tab.lookupSource, lookupContext: source.lookup, lookupRoots: roots
+                ),
+                allRepos: discoverGitRepos(in: roots),
+                visibleRoots: roots,
+                lookupContext: source.lookup,
+                mutationRootMappings: source.lookup.domainMutationPhysicalRootMappings(store: source.files),
+                validate: { try await tab.requireCurrent(source) }
+            )
         }
         let dependencies = try physicalDependencies()
         let hasActiveWorkspace = await MainActor.run { dependencies.context.workspaceManager?.activeWorkspace != nil }

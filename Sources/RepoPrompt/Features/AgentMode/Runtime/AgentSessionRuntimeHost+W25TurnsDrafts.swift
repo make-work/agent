@@ -56,7 +56,7 @@ extension AgentSessionRuntimeHost {
             && session.persistentSessionBindingIdentity == binding
     }
 
-    struct W25OracleBackgroundTarget: Sendable {
+    struct W25OracleBackgroundTarget {
         let workspaceID: UUID
         let tabID: UUID
         let sessionID: UUID
@@ -456,7 +456,7 @@ extension AgentSessionRuntimeHost {
         AgentImageAttachmentGuard.blockReason(hasTab: tabID != nil, providerSupportsImages: agent.acceptsFileAttachments, providerName: agent.displayName)
     }
 
-    struct W25AttachmentIntakeFence: Sendable {
+    struct W25AttachmentIntakeFence {
         let identity: ObjectIdentifier
         let tabID: UUID
         let sessionID: UUID?
@@ -478,7 +478,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25AttachmentIntakeHold: Sendable {
+    struct W25AttachmentIntakeHold {
         let fence: W25AttachmentIntakeFence
         let release: AsyncStream<Void>.Continuation
     }
@@ -490,7 +490,8 @@ extension AgentSessionRuntimeHost {
               scope.sessions[tabID] === session || scope.drafts.isLeaving(session) else { return nil }
         let fence = w25AttachmentFence(session)
         if let preparedFence,
-           (preparedFence.identity != fence.identity || preparedFence.binding != fence.binding || preparedFence.generation != fence.generation) {
+           preparedFence.identity != fence.identity || preparedFence.binding != fence.binding || preparedFence.generation != fence.generation
+        {
             return nil
         }
         let hold = session.beginDraftAttachmentIntake()
@@ -502,7 +503,7 @@ extension AgentSessionRuntimeHost {
         return .init(fence: fence, release: release)
     }
 
-    enum W25AttachmentIntakePreparation: Sendable {
+    enum W25AttachmentIntakePreparation {
         case missing, blocked, ready(W25AttachmentIntakeFence)
     }
 
@@ -527,7 +528,7 @@ extension AgentSessionRuntimeHost {
         tabID: UUID, fence: W25AttachmentIntakeFence, composeTabExists: Bool, requiresImages: Bool
     ) -> Bool {
         if let session = scope.sessions[tabID], ObjectIdentifier(session) == fence.identity {
-            if requiresImages && !w25AllowsAttachmentIntake(session) { return false }
+            if requiresImages, !w25AllowsAttachmentIntake(session) { return false }
             if scope.drafts.isLeaving(session) { return composeTabExists }
             return session.persistentSessionBindingIdentity == fence.binding && session.bindingTransitionGeneration == fence.generation
         }
@@ -739,10 +740,17 @@ extension AgentSessionRuntimeHost {
         claim.scope.submissions.captureSubmittedDraft(claim)
     }
 
-    func w25ComposerAttemptID(_ claim: AgentSessionComposerSubmitClaim) -> UUID { claim.attempt.id }
-    func w25ComposerSourceTabID(_ session: AgentTabSession) -> UUID { session.tabID }
+    func w25ComposerAttemptID(_ claim: AgentSessionComposerSubmitClaim) -> UUID {
+        claim.attempt.id
+    }
 
-    func w25ComposerSourceTabIDCommand(_ session: AgentTabSession) async -> UUID { session.tabID }
+    func w25ComposerSourceTabID(_ session: AgentTabSession) -> UUID {
+        session.tabID
+    }
+
+    func w25ComposerSourceTabIDCommand(_ session: AgentTabSession) async -> UUID {
+        session.tabID
+    }
 
     func w25WithdrawPresentedComposerSubmission(id: UUID, sourceTabID: UUID, explicitCancellation: Bool) -> Bool {
         guard let session = scope.sessions[sourceTabID],
@@ -750,7 +758,8 @@ extension AgentSessionRuntimeHost {
               let claim = scope.submissions.cleanupClaim(attempt: attempt, session: session) else { return false }
         // Once a canonical writer is bound, navigation releases presentation only.
         if !explicitCancellation, claim.canonicalHost != nil,
-           claim.attempt.target.route == .existingAgentSession || claim.sourceSession.isUnsentForegroundComposer {
+           claim.attempt.target.route == .existingAgentSession || claim.sourceSession.isUnsentForegroundComposer
+        {
             return false
         }
         // The receipt restores the editor without releasing the producer's finalization hold.
@@ -894,15 +903,15 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - Composer queue
 
-    enum W25QueueResult: Equatable, Sendable {
+    enum W25QueueResult: Equatable {
         case queued
         case notEligible
         case refused(message: String)
     }
 
-    // Presentation admission for composer callers. Queue state and
-    // reservation completion remain owned here, including after prepared input suspends.
-    struct W25QueueAdmission: Sendable {
+    /// Presentation admission for composer callers. Queue state and
+    /// reservation completion remain owned here, including after prepared input suspends.
+    struct W25QueueAdmission {
         let input: @AgentSessionActor () -> AgentSessionProviderInputRuntime
         let disabledReason: @AgentSessionActor (UUID, AgentTabSession) -> String?
         let publishWorkflow: @Sendable (UUID, AgentWorkflowDefinition?) -> Void
@@ -1289,7 +1298,7 @@ extension AgentSessionRuntimeHost {
             scope.sessions[tabID] === session && instruction.stopFence?.binding == session.persistentSessionBindingIdentity
         }
         var returnedToQueue = false
-        // Reading tagged files suspends. The opening an automatic send started from may have closed.
+        /// Reading tagged files suspends. The opening an automatic send started from may have closed.
         func mayStillSend() -> Bool {
             guard !mayInterrupt, let links = scope.linkExecution else { return true }
             switch links.inputRouting(for: session, hasImages: !turn.attachments.isEmpty).composer {
@@ -1339,16 +1348,17 @@ extension AgentSessionRuntimeHost {
             mayStillSend: mayStillSend,
             scheduledProviderSwitchSubmission: { task in
                 scheduled = true
-                Task { finish(await task.value) }
+                Task { await finish(task.value) }
             },
             bridge: admission.prepared
         )
         if !scheduled { finish(result) }
         return result
     }
-    // ID-only commands operate on a restored canonical writer, not a presenter carrier.
-    // They do not materialize tabs or borrow the window's interview/file selection state.
-    enum W25QueueDelivery: Sendable {
+
+    /// ID-only commands operate on a restored canonical writer, not a presenter carrier.
+    /// They do not materialize tabs or borrow the window's interview/file selection state.
+    enum W25QueueDelivery {
         case afterTurn, steerWhenReady
 
         fileprivate var delivery: AgentQueuedComposerTurn.Delivery {
@@ -1359,8 +1369,13 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    private func w25CanonicalPresenterIsCurrent() -> Bool { workspaceActivation?.isCurrent == true }
-    private func w25CanonicalWorkspaceID() -> UUID? { workspaceActivation?.key.owner.workspaceID }
+    private func w25CanonicalPresenterIsCurrent() -> Bool {
+        workspaceActivation?.isCurrent == true
+    }
+
+    private func w25CanonicalWorkspaceID() -> UUID? {
+        workspaceActivation?.key.owner.workspaceID
+    }
 
     private func w25CanonicalQueueAdmission() -> W25QueueAdmission? {
         guard let activation = workspaceActivation, activation.isCurrent, !route.isClosing, !scope.isRetiring,
@@ -1416,7 +1431,8 @@ extension AgentSessionRuntimeHost {
     ) async -> W25TurnSubmissionResult {
         guard let admission = w25CanonicalQueueAdmission(), let session = scope.sessions[tabID],
               let availability = workspaceActivation?.modelAvailability,
-              let target = admission.makeTarget(tabID, session) else {
+              let target = admission.makeTarget(tabID, session)
+        else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
         let attempt = AgentComposerSubmitAttempt(
@@ -1447,7 +1463,8 @@ extension AgentSessionRuntimeHost {
         workflow: AgentWorkflowDefinition? = nil, rawDraftText: String? = nil
     ) async -> W25TurnSubmissionResult {
         guard let admission = w25CanonicalQueueAdmission(), let session = scope.sessions[tabID],
-              let target = admission.makeTarget(tabID, session) else {
+              let target = admission.makeTarget(tabID, session)
+        else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
         let attempt = AgentComposerSubmitAttempt(

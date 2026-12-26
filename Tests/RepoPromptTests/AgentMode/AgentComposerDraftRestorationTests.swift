@@ -431,9 +431,9 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(snapshot.restorationSequence, 1)
         await storeDraft(on: host, tabID: tab.id, "edited", acknowledgingThrough: snapshot.restorationSequence)
         let (finalText, finalPending) = try await AgentSessionActor.run {
-            (
+            try (
                 host.test_drafts.text(for: tab.id),
-                try XCTUnwrap(host.test_drafts.ledger.tabs[tab.id]).pendingFragments.isEmpty
+                XCTUnwrap(host.test_drafts.ledger.tabs[tab.id]).pendingFragments.isEmpty
             )
         }
         XCTAssertEqual(finalText, "edited")
@@ -455,8 +455,8 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             await storeDraft(on: host, tabID: tabID, "queued\ntyped", acknowledgingThrough: sequence)
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, beforeAck)
             let (pendingEmpty, pendingDraftText) = try await AgentSessionActor.run {
-                (
-                    try XCTUnwrap(host.test_drafts.ledger.tabs[tabID]).pendingFragments.isEmpty,
+                try (
+                    XCTUnwrap(host.test_drafts.ledger.tabs[tabID]).pendingFragments.isEmpty,
                     host.test_drafts.pendingTabDrafts[tabID]?.text
                 )
             }

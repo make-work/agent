@@ -535,7 +535,7 @@ public enum RepoPromptApplication {
         // Before defaults migration, provider launch snapshots, property wrappers,
         // or any settings/session singleton can observe or normalize this profile.
         switch MCPFilesystemIdentity.current.product {
-        case .repoPromptCE: Self.checkDebugStateBoundary()
+        case .repoPromptCE: checkDebugStateBoundary()
         case .minibrainAgent: MinibrainProfileBootstrap.admitOrExit()
         }
         // A launch that is refused, or that waits for the user, is not a startup to time.

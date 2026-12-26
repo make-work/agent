@@ -577,7 +577,7 @@ package actor ACPAgentSessionController {
     var suppressSessionLoadReplayUpdates = false
     var fallbackResumeSessionIDForPromptClearing: String?
     var autoApproveAllToolPermissions: Bool
-    struct AntigravityFullAccessAuthorityBox: Sendable {
+    struct AntigravityFullAccessAuthorityBox {
         var provider: (@Sendable () -> Bool)?
     }
 

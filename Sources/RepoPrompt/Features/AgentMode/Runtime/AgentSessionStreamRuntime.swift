@@ -245,7 +245,7 @@ final class AgentSessionStreamRuntime {
             let changed = session.setRunningStatus(pendingText, source: .reasoning)
             Self.claudeReasoningDebug("flush preview tab=\(session.tabID.uuidString) changed=\(changed) pending=\(Self.claudeReasoningDebugSnippet(pendingText)) statusAfter=\(session.runningStatusText ?? "nil") sourceAfter=\(String(describing: session.runningStatusSource))")
             if changed {
-                self.presentation.makeRunHooks().requestUIRefresh(session, false)
+                presentation.makeRunHooks().requestUIRefresh(session, false)
             }
         }
         return false
@@ -741,7 +741,7 @@ final class AgentSessionStreamRuntime {
                     clearPendingAssistantDelta(session)
                     return
                 }
-                self.flushPendingAssistantDelta(session)
+                flushPendingAssistantDelta(session)
             }
         }
     }

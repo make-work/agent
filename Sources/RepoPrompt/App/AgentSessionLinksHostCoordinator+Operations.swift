@@ -965,6 +965,7 @@ extension AgentSessionLinksHostCoordinator {
     }
 
     // MARK: - Lane retirement presentation fence (W4 adapter seam)
+
     //
     // `AgentSessionLaneRetirement.init(reservePresentation:editorsMatch:)` and
     // `AgentSessionLinkPresentationHost.agentSessionLinkClaimLaneRetirement(endpoint:)` are
@@ -1215,13 +1216,12 @@ extension AgentSessionLinksHostCoordinator {
                       of: endpoint.sessionID, in: agentRuntimeStore.liveLaneChildRetirementRecords()
                   )
             else { return false }
-            let canAdmitSave = windowSnapshot.withLockUnchecked { snapshot -> Bool in
+            return windowSnapshot.withLockUnchecked { snapshot -> Bool in
                 if let entry = snapshot.debugWindowRuntimesByWindowID[endpoint.windowID] {
                     return entry.admittableLifecycleSaveWorkspaceIDs.contains(endpoint.workspaceID)
                 }
                 return window.workspaces.first(where: { $0.id == endpoint.workspaceID })?.isEphemeral == true
             }
-            return canAdmitSave
         #else
             return false
         #endif

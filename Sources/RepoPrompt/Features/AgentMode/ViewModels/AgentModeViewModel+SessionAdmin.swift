@@ -800,13 +800,13 @@ extension AgentModeViewModel {
             guard let workspaceID = workspaceManager?.activeWorkspaceID,
                   let sessionID = target.sessionID,
                   await runtimeHost.w25CheckCommittedTargetAdmission(tabID: target.tabID, sessionID: sessionID),
-                  (try? await requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
+                  await (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
             return true
         }
         guard let workspaceID = workspaceManager?.activeWorkspaceID,
-              (try? await requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil,
+              await (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil,
               await commitConfiguredSessionCreation(handle: handle),
-              (try? await requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
+              await (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
         // Configured durability is the completed-creation boundary. Later caller cancellation
         // must not invoke provisional rollback against the acknowledged new session.
         mcpAcceptSessionTarget(target)

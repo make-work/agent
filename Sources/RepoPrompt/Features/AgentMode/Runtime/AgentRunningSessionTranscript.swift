@@ -22,7 +22,7 @@ struct AgentW25RunningTranscriptRefreshState: Equatable {
     let disposition: Disposition
 }
 
-enum AgentW25RunningTranscriptSignal: Sendable {
+enum AgentW25RunningTranscriptSignal {
     case changed
     case deleted
 }
@@ -30,7 +30,7 @@ enum AgentW25RunningTranscriptSignal: Sendable {
 /// Lock-protected main-actor selection and draft-recovery gate passed from
 /// `AgentWindowSessionProjection` into `AgentWindowSessionPeerInput`.
 final class AgentW25MainSelectionGate: Sendable {
-    private struct State: Sendable {
+    private struct State {
         var isCurrentOnMain: Bool
         var isClosedOrTerminating: Bool
     }
@@ -169,7 +169,9 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         let identity = writerIdentity
         let (initialDoneStream, initialDoneContinuation) = AsyncStream<Void>.makeStream()
         initialRefreshTask = Task {
-            for await _ in initialDoneStream { break }
+            for await _ in initialDoneStream {
+                break
+            }
         }
         let driver = Task { [weak self] in
             // Subscribe before initial refresh so hydration/run-state signals emitted while the

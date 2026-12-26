@@ -12,7 +12,7 @@ final class AgentModeNotificationAttentionTracker {
 }
 
 /// Immutable value snapshot of live session attention metadata; ready for `AgentSessionDirectory`.
-struct AgentAttentionSessionSnapshot: Equatable, Sendable {
+struct AgentAttentionSessionSnapshot: Equatable {
     let tabID: UUID
     let activeAgentSessionID: UUID?
     let interaction: AgentPendingInteractionDescriptor?

@@ -248,7 +248,7 @@ extension MCPBoundTab {
         case let .sessions(request):
             let content = content(resources)
             let workspace = try await content.workspace()
-            let tabID = request.inTab ? request.tabID ?? self.tabID : nil
+            let tabID = request.inTab ? request.tabID ?? tabID : nil
             if request.inTab, tabID == nil {
                 throw MCPError.invalidParams("scope=tab requires an active compose tab or an explicit context_id")
             }

@@ -3,8 +3,8 @@ import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package struct AgentSessionPersistenceFailure: Error, Equatable, Sendable {
-    package enum Operation: String, Equatable, Sendable { case save, delete }
+package struct AgentSessionPersistenceFailure: Error, Equatable {
+    package enum Operation: String, Equatable { case save, delete }
     package let operation: Operation
     package let tabID: UUID
     package let message: String
@@ -16,13 +16,13 @@ package struct AgentSessionPersistenceFailure: Error, Equatable, Sendable {
     }
 }
 
-package enum AgentSessionSaveResult: Sendable {
+package enum AgentSessionSaveResult {
     case saved, notRequired
     case deferred(String)
     case failed(AgentSessionPersistenceFailure)
 }
 
-package enum AgentSessionSaveKind: Sendable {
+package enum AgentSessionSaveKind {
     case required, periodic, quitting
 }
 
@@ -60,7 +60,7 @@ package final class AgentSessionPersistenceRuntime {
         }
     }
 
-    package struct Admission: Sendable {
+    package struct Admission {
         package let sessionID: UUID
         package let creation: AgentSessionCreationHandle?
 
@@ -72,7 +72,7 @@ package final class AgentSessionPersistenceRuntime {
 
     /// A point read from the existing canonical authority. No cached workspace or new catalog
     /// is kept here; IO placement is re-read before the write and before acknowledgment.
-    package struct CanonicalStorage: Sendable {
+    package struct CanonicalStorage {
         package typealias WorkspaceReader = @Sendable (UUID) async -> (any AgentSessionWorkspaceTarget)?
 
         package let workspaceID: UUID
@@ -626,7 +626,8 @@ package final class AgentSessionPersistenceRuntime {
             }
         }
         guard session.activeAgentSessionID == sessionID,
-              originalToken == nil || session.currentRestorationBindingToken == originalToken else {
+              originalToken == nil || session.currentRestorationBindingToken == originalToken
+        else {
             return .deferred("The originating writer changed before persistence.")
         }
         if let failure = synchronousAdmissionFailure() { return failure }
@@ -718,7 +719,7 @@ package final class AgentSessionPersistenceRuntime {
                   renameGenerations[sessionID] ?? 0 == renameGeneration,
                   token.matchesIdentity(session, creationHandle: nil),
                   session.sourceItemsRevision != token.sourceItemsRevision
-                      || session.persistenceMutationGeneration != token.persistenceMutationGeneration
+                  || session.persistenceMutationGeneration != token.persistenceMutationGeneration
             else { return nil }
             guard let refreshed = await composition?.readWorkspace(withID: token.workspaceID),
                   refreshed.id == token.workspaceID,
@@ -746,7 +747,7 @@ package final class AgentSessionPersistenceRuntime {
         var highestObservedWriteRank = 0
         let forwardPhase: AgentSessionPayloadWriter.PhaseObserver? = observingPhase.map { observer in
             { phase in
-                let rank: Int = switch phase {
+                let rank = switch phase {
                 case .beforeWrite: 0
                 case .writeMayHaveCommitted: 1
                 case .writeReturned: 2

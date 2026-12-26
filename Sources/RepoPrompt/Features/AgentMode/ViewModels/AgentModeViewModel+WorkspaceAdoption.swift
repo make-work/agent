@@ -1171,7 +1171,7 @@ extension AgentModeViewModel {
                 teardownObserver: teardownObserver,
                 releaseWorktreeOwnership: { [weak self] resolvedID in
                     guard let self else { return }
-                    await self.releaseSessionWorktreeOwnership(sessionID: resolvedID)
+                    await releaseSessionWorktreeOwnership(sessionID: resolvedID)
                 }
             )
             let currentRemovalWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID })
@@ -1735,7 +1735,9 @@ extension AgentModeViewModel {
 
     final class W25WeakViewModelBox: @unchecked Sendable {
         weak var value: AgentModeViewModel?
-        init(_ value: AgentModeViewModel) { self.value = value }
+        init(_ value: AgentModeViewModel) {
+            self.value = value
+        }
     }
 
     private static func w25_captureInitialThreadPresentationInput(
@@ -1939,6 +1941,7 @@ extension AgentModeViewModel {
         guard runtimeHost === host else { return }
         w25_applyBootstrapSnapshot(snapshot)
     }
+
     // MARK: - Main-Actor Listener & Restoration Presentation Stores
 
     /// Main-actor listener-token registry owned by `AgentModeViewModel`.

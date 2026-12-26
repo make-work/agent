@@ -439,7 +439,7 @@ import RepoPromptAgentRuntime
             }
         }
 
-        nonisolated private func compacted(_ item: AgentChatItem) throws -> AgentChatItem {
+        private nonisolated func compacted(_ item: AgentChatItem) throws -> AgentChatItem {
             let sanitized = try XCTUnwrap(AgentToolResultPersistencePolicy.sanitizedToolResult(for: item))
             var result = item
             result.text = sanitized.text
@@ -448,7 +448,7 @@ import RepoPromptAgentRuntime
             return result
         }
 
-        nonisolated private func fixture(resultCount: Int) -> [AgentChatItem] {
+        private nonisolated func fixture(resultCount: Int) -> [AgentChatItem] {
             let timestamp = Date(timeIntervalSince1970: 1000)
             var items = [AgentChatItem(id: id(1), timestamp: timestamp, kind: .user, text: "Synthetic request", sequenceIndex: 0)]
             for index in 0 ..< resultCount {
@@ -481,7 +481,7 @@ import RepoPromptAgentRuntime
             return viewModel
         }
 
-        nonisolated private func id(_ value: Int) -> UUID {
+        private nonisolated func id(_ value: Int) -> UUID {
             UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value))!
         }
     }
@@ -2129,8 +2129,8 @@ import RepoPromptAgentRuntime
 
                 let expectedBytes = Self.totalDeltasPerSession * Self.deltaByteLength
                 let (liveAssistantText, liveTurnCount) = try await AgentSessionActor.run {
-                    (
-                        try XCTUnwrap(session.items.last(where: { $0.kind == .assistant })?.text),
+                    try (
+                        XCTUnwrap(session.items.last(where: { $0.kind == .assistant })?.text),
                         session.transcript.turns.count
                     )
                 }

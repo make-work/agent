@@ -52,7 +52,7 @@ extension AgentSessionRuntimeStore {
         return store
     }()
 
-    nonisolated convenience init() {
+    convenience nonisolated init() {
         self.init(
             deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
             reconcileContextWindow: AgentTabSession.reconcileAppContextWindow,

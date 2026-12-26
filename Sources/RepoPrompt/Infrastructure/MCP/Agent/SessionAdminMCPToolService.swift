@@ -74,7 +74,7 @@ struct SessionAdminMCPToolService {
 
     nonisolated static let inventoryGuidance = "Use covering grants directly. If authority is missing for cleanup or organizing, request observe together with needed mutation capabilities, then use inventory to select targets. A workspace scope covers only that workspace; history is not a scope inventory."
 
-    nonisolated private static let lifecycleKeys: [String: Set<String>] = [
+    private nonisolated static let lifecycleKeys: [String: Set<String>] = [
         "request_scope": ["op", "kind", "workspace", "session_id", "capabilities", "guardrails", "reason", "idempotency_key"],
         "scope_status": ["op", "scope_id", "request_id"],
         "release_scope": ["op", "scope_id", "request_id"],
@@ -83,7 +83,7 @@ struct SessionAdminMCPToolService {
     ]
 
     /// Target selectors a scope-level operation reads (never authorized per target).
-    nonisolated private static let scopeLevelSelectorKeys: [String: Set<String>] = [
+    private nonisolated static let scopeLevelSelectorKeys: [String: Set<String>] = [
         "inventory": ["filter"],
         "tree": ["session_id"],
         "worktree_inventory": ["session_id"],
@@ -142,18 +142,18 @@ struct SessionAdminMCPToolService {
             }
             return (endpoint, nil)
         }
-        let requireTargetWindow = self.requireTargetWindow
+        let requireTargetWindow = requireTargetWindow
         let window = try await MainActor.run {
             let window = try requireTargetWindow()
             guard !window.isClosing else { throw Self.unavailableError }
             return window
         }
         guard let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
-                  metadata: metadata,
-                  targetWindow: window,
-                  resolveObserverEndpoint: resolveObserverEndpoint
-              ),
-              endpoint.hasResolvedPersistentBinding
+            metadata: metadata,
+            targetWindow: window,
+            resolveObserverEndpoint: resolveObserverEndpoint
+        ),
+            endpoint.hasResolvedPersistentBinding
         else { throw Self.unavailableError }
         return (endpoint, window)
     }
@@ -780,11 +780,11 @@ struct SessionAdminMCPToolService {
         return SessionAdminAdoptCardProjection.agentCardValue(card, rendered: .object(value))
     }
 
-    nonisolated private static func capabilitiesValue(_ capabilities: Set<DomainDelegationScopeCapability>) -> Value {
+    private nonisolated static func capabilitiesValue(_ capabilities: Set<DomainDelegationScopeCapability>) -> Value {
         .array(DomainDelegationScopeCapability.allCases.filter(capabilities.contains).map { .string($0.rawValue) })
     }
 
-    nonisolated private static func guardrailsValue(_ guardrails: DomainDelegationScopeGuardrails) -> Value {
+    private nonisolated static func guardrailsValue(_ guardrails: DomainDelegationScopeGuardrails) -> Value {
         var value: [String: Value] = [
             "bulk_confirmation_threshold": .int(guardrails.bulkConfirmationThreshold)
         ]

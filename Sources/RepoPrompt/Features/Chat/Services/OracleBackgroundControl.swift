@@ -5,7 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-struct OracleBackgroundCaller: Sendable {
+struct OracleBackgroundCaller {
     let owner: OracleBackgroundInvocationRegistry.Owner
     let runID: UUID
     let validate: @AgentSessionActor @Sendable () -> Bool
@@ -1032,7 +1032,7 @@ struct OracleBackgroundControl {
                 )
             }
             guard item.phase.isLive else { return Self.backgroundEnvelope(.notRunning, reference: item.reference, caller: caller) }
-            guard (try? await registry.cancel(owner: caller.owner, reference: item.reference)) == true else {
+            guard await (try? registry.cancel(owner: caller.owner, reference: item.reference)) == true else {
                 return Self.backgroundEnvelope(.notFound, caller: caller)
             }
             return Self.backgroundEnvelope(.cancelling, reference: item.reference, caller: caller)

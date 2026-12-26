@@ -19,7 +19,7 @@ actor AgentsMapLiveStateProjection {
             .appendingPathComponent("live-state.json", isDirectory: false)
     }
 
-    private struct ActiveState: Sendable {
+    private struct ActiveState {
         var projection: AgentsMapLiveStateProjection?
     }
 
@@ -36,7 +36,7 @@ actor AgentsMapLiveStateProjection {
 
     // MARK: - Wire Schema
 
-    struct WindowEntry: Equatable, Sendable, Encodable {
+    struct WindowEntry: Equatable, Encodable {
         let workspaceID: String
         let workspaceName: String
         let primaryRepoPath: String?
@@ -67,7 +67,7 @@ actor AgentsMapLiveStateProjection {
         }
     }
 
-    struct SessionEntry: Equatable, Sendable, Encodable {
+    struct SessionEntry: Equatable, Encodable {
         let workspaceID: String
         let tabID: String
         let name: String
@@ -126,12 +126,12 @@ actor AgentsMapLiveStateProjection {
     }
 
     /// Semantic projection payload compared off-main so unchanged ticks perform zero disk writes.
-    struct Content: Equatable, Sendable {
+    struct Content: Equatable {
         let windows: [WindowEntry]
         let sessions: [String: SessionEntry]
     }
 
-    struct Document: Encodable, Sendable {
+    struct Document: Encodable {
         let version: Int
         let appEpoch: String
         let pid: Int32
@@ -151,7 +151,7 @@ actor AgentsMapLiveStateProjection {
 
     // MARK: - Coalescing & Off-Main Atomic Writer State
 
-    private struct GateState: Sendable {
+    private struct GateState {
         var isStarted = false
         var isFrozen = false
         var hasScheduledFlush = false

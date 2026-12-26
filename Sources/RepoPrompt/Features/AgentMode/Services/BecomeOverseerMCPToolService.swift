@@ -62,7 +62,7 @@ struct BecomeOverseerMCPToolService {
         self.captureRequestMetadata = captureRequestMetadata
         self.resolveObserverEndpoint = resolveObserverEndpoint
         self.resolveRoutedEndpointForRefusal = resolveRoutedEndpointForRefusal
-        self.overrides = CustomOverrides(
+        overrides = CustomOverrides(
             isEnabled: isEnabled,
             bridge: bridge,
             prepareActivationCommit: prepareActivationCommit

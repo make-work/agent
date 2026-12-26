@@ -368,7 +368,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private struct AutomaticWakeObservers: Sendable {
+    private struct AutomaticWakeObservers {
         var pause: [UUID: @Sendable (Bool) -> Void] = [:]
         var turnLimit: [UUID: @Sendable (Int) -> Void] = [:]
     }
@@ -415,13 +415,17 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
                 let observers = automaticWakeObserversLock.withLock { Array($0.pause.values) }
-                for observer in observers { observer(paused) }
+                for observer in observers {
+                    observer(paused)
+                }
             }
             let turnLimit = automaticLinkTurnLimit()
             if turnLimit != Self.normalizedAutomaticLinkTurnLimit(oldValue.agentMode?.automaticLinkTurnLimit) {
                 automaticLinkTurnLimitSubject.send(turnLimit)
                 let observers = automaticWakeObserversLock.withLock { Array($0.turnLimit.values) }
-                for observer in observers { observer(turnLimit) }
+                for observer in observers {
+                    observer(turnLimit)
+                }
             }
             guard scalarPreferences.ui != oldValue.ui else { return }
             let shown = shownOptionalToolbarButtons

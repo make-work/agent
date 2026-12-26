@@ -4,7 +4,7 @@ import RepoPromptSettingsCore
 
 /// Proactive maintenance is based on a live Claude occupancy count and a provider-vouched
 /// window. No catalog defaults, transcript estimates, or aggregate billed usage are eligible.
-package struct ClaudeWakeContextPressure: Equatable, Sendable {
+package struct ClaudeWakeContextPressure: Equatable {
     package let used: Int
     package let capacity: Int
     package let effectiveWindow: Int
@@ -15,7 +15,7 @@ package struct ClaudeWakeContextPressure: Equatable, Sendable {
         self.effectiveWindow = effectiveWindow
     }
 
-    package struct Presentation: Equatable, Sendable {
+    package struct Presentation: Equatable {
         package let pressure: ClaudeWakeContextPressure?
         package let episodeSpent: Bool
 

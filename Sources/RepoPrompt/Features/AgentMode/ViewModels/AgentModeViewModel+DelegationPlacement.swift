@@ -90,9 +90,9 @@ extension AgentModeViewModel {
     /// creator's lane that the start would move.
     func delegationSpawnTarget(tabID: UUID?, creatorSessionID: UUID?) async -> DelegationSpawnTarget {
         guard let tabID, let sessionID = boundSessionID(for: tabID) else { return .newSession }
-        return DelegationSpawnTarget.classify(
+        return await DelegationSpawnTarget.classify(
             sessionID: sessionID,
-            placement: await delegationSpawnTargetPlacement(sessionID: sessionID),
+            placement: delegationSpawnTargetPlacement(sessionID: sessionID),
             creatorSessionID: creatorSessionID
         )
     }

@@ -65,7 +65,7 @@ extension AgentModeViewModel {
         }
         guard contextIsCurrent() else { return .refused(changed) }
         let resident = sessions[tabID]
-        let hasNotStartedRecord: Bool = if case .notStarted? = transcriptRestoration.record(for: tabID)?.phase {
+        let hasNotStartedRecord = if case .notStarted? = transcriptRestoration.record(for: tabID)?.phase {
             true
         } else {
             false
@@ -96,7 +96,7 @@ extension AgentModeViewModel {
         }
         guard contextIsCurrent(), sessions[tabID] === resident else { return .refused(changed) }
         if resident != nil {
-            let recheckNotStarted: Bool = if case .notStarted? = transcriptRestoration.record(for: tabID)?.phase {
+            let recheckNotStarted = if case .notStarted? = transcriptRestoration.record(for: tabID)?.phase {
                 true
             } else {
                 false

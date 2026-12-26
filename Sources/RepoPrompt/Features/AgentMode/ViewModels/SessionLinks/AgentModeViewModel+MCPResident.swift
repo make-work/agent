@@ -8,7 +8,7 @@ import RepoPromptSettingsCore
 import RepoPromptShared
 
 /// An exact resident binding, not a control registration or a session-link grant.
-struct MCPResidentTarget: Sendable {
+struct MCPResidentTarget {
     let session: AgentTabSession
     let endpoint: DomainAgentSessionLinkEndpointIdentity
     /// Strong, action-scoped incarnation anchor. Absence at admission is not window loss.
@@ -241,7 +241,7 @@ extension AgentModeViewModel {
         remoteAttachments: [AgentFileAttachment] = [],
         windowIsAvailable: @escaping @MainActor () -> Bool
     ) async throws -> MCPInstructionDispatch {
-        return try await runtimeHost.w25SubmitBoundTaskInput(
+        try await runtimeHost.w25SubmitBoundTaskInput(
             tabID: target.endpoint.tabID,
             endpoint: target.endpoint,
             displayText: text,
@@ -257,7 +257,7 @@ extension AgentModeViewModel {
                 guard let self else { return false }
                 let windowReady = await MainActor.run { windowIsAvailable() }
                 guard windowReady else { return false }
-                return await self.mcpResidentTargetIsCurrent(target)
+                return await mcpResidentTargetIsCurrent(target)
             }
         )
     }
@@ -285,7 +285,7 @@ extension AgentModeViewModel {
         tabID: UUID, sessionID: UUID, workspaceID: UUID, text: String,
         attachments: [AgentFileAttachment], validateDispatch: @escaping W25ThrowingMainCheck
     ) async throws -> MCPInstructionDispatch {
-        return try await runtimeHost.w25SubmitRemoteSessionMessage(
+        try await runtimeHost.w25SubmitRemoteSessionMessage(
             tabID: tabID,
             sessionID: sessionID,
             workspaceID: workspaceID,

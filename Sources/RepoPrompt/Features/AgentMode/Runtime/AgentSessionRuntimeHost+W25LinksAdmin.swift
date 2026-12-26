@@ -54,7 +54,7 @@ extension AgentSessionRuntimeHost {
 
     // MARK: - Sendable Snapshots
 
-    struct W25ForkSourceSnapshot: Equatable, Sendable {
+    struct W25ForkSourceSnapshot: Equatable {
         let tabID: UUID
         let workspaceID: UUID
         let cutoff: UUID
@@ -63,7 +63,7 @@ extension AgentSessionRuntimeHost {
         let persistedReasoningEffortRaw: String?
     }
 
-    struct W25RemoteSessionSnapshot: Equatable, Sendable {
+    struct W25RemoteSessionSnapshot: Equatable {
         let tabID: UUID
         let activeAgentSessionID: UUID?
         let selectedAgent: AgentProviderKind
@@ -76,7 +76,7 @@ extension AgentSessionRuntimeHost {
         let allowedAgents: [AgentProviderKind]
     }
 
-    struct W25CarrierWorkspaceProjection: Equatable, Sendable {
+    struct W25CarrierWorkspaceProjection: Equatable {
         let activeWorkspaceMatches: Bool
         let hasMatchingCarrier: Bool
         let isStashed: Bool
@@ -85,19 +85,19 @@ extension AgentSessionRuntimeHost {
         let carrierActiveAgentSessionID: UUID?
     }
 
-    struct W25OwnedSubagentDeletionBinding: Equatable, Sendable {
+    struct W25OwnedSubagentDeletionBinding: Equatable {
         let tabID: UUID
         let sessionID: UUID
         let bindingGeneration: UUID
         let bindingTransitionGeneration: UInt64
     }
 
-    struct W25DeleteSessionPreparation: Equatable, Sendable {
+    struct W25DeleteSessionPreparation: Equatable {
         let hadLiveSession: Bool
         let hasDraftIntake: Bool
     }
 
-    struct W25OversightPolicySnapshot: Equatable, Sendable {
+    struct W25OversightPolicySnapshot: Equatable {
         let tabID: UUID
         let sessionID: UUID
         let autoWakeOnUpdates: Bool
@@ -108,7 +108,7 @@ extension AgentSessionRuntimeHost {
         let periodicIdleWakeIntervalSeconds: Int
     }
 
-    struct W25ModelConfigurationSnapshot: Equatable, Sendable {
+    struct W25ModelConfigurationSnapshot: Equatable {
         let tabID: UUID
         let selectedModelRaw: String
         let selectedReasoningEffortRaw: String?
@@ -1153,7 +1153,7 @@ extension AgentSessionRuntimeHost {
             environmentProvider: environmentProvider, claimIdleTurn: claimIdleTurn,
             revalidateTarget: { [weak self, weak session] in
                 guard let self, let session else { return false }
-                return (try? await validateDispatch()) != nil
+                return await (try? validateDispatch()) != nil
                     && w25LinkExecution.admit(endpoint: endpoint)?.writer.session === session
             }
         )

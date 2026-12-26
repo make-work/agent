@@ -7,13 +7,13 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 struct AgentMCPInteractionResponsePayload: Equatable {
-    enum ResponseArgument: Equatable, Sendable {
+    enum ResponseArgument: Equatable {
         case missing
         case scalar(String)
         case nonScalar
     }
 
-    enum AnswerValueShape: Equatable, Sendable {
+    enum AnswerValueShape: Equatable {
         case scalarString
         case stringArray
         case structuredObject

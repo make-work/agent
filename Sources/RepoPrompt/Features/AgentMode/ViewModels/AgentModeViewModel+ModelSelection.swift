@@ -443,7 +443,7 @@ extension AgentModeViewModel {
         host: AgentSessionRuntimeHost,
         workspaceOwner: SessionIndexOwner?
     ) -> AgentSessionRuntimeHost.W25RunPresentationCallbacks {
-        return AgentSessionRuntimeHost.W25RunPresentationCallbacks(
+        AgentSessionRuntimeHost.W25RunPresentationCallbacks(
             activityChanged: { [weak self] tabID, objectID, isActive, startedAt in
                 guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 publishAgentRunActivity(tabID: tabID, startedAt: startedAt, isActive: isActive)

@@ -87,7 +87,7 @@ extension AgentSessionRuntimeHost {
             requireCurrent: origin.requireCurrent,
             requireRetained: { _ = try await origin.requireRetainedWorkspace() }
         )
-        let routeID = self.routeID
+        let routeID = routeID
         let tool = await MainActor.run {
             MCPAgentOracleTool(
                 capture: { [self] request in

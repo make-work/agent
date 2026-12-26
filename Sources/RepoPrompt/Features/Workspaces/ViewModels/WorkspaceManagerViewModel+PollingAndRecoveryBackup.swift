@@ -1060,7 +1060,7 @@ extension WorkspaceManagerViewModel {
     nonisolated static let savedMarkerLimit = 256
     private nonisolated static let savedMarkerReads = SavedMarkerReads()
     #if DEBUG
-        struct SavedMarkerReadHookBox: Sendable {
+        struct SavedMarkerReadHookBox {
             var handler: (@Sendable (String) -> Void)?
         }
 

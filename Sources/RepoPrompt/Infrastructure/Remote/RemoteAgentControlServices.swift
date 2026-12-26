@@ -1076,7 +1076,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     private func hasActiveCodexToolLock() async -> Bool {
         if let manager = windowStatesManager {
             for window in manager.allWindows where !window.isClosing {
-                if !(await window.agentModeViewModel.remoteCodexToolBindingAsync().isMutable) {
+                if await !(window.agentModeViewModel.remoteCodexToolBindingAsync().isMutable) {
                     return true
                 }
             }

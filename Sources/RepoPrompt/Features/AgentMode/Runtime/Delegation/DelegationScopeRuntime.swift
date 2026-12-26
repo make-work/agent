@@ -1548,10 +1548,10 @@ final class DelegationScopeRuntime {
                     Task { @AgentSessionActor [weak self, weak session] in
                         guard let self else { return }
                         guard session?.activeAgentSessionID == sessionID else {
-                            self.decisions.removeValue(forKey: sessionID)
+                            decisions.removeValue(forKey: sessionID)
                             return
                         }
-                        self.drainDecisions(sessionID: sessionID)
+                        drainDecisions(sessionID: sessionID)
                     }
                 }
             decisions[sessionID] = DecisionDelivery(tabID: tabID, stopFence: AgentRunStartStopFence(session: session), messages: [], observation: observation)

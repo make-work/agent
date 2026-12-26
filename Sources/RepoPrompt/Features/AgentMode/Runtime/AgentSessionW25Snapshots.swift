@@ -41,6 +41,7 @@ struct W25HostWorkspaceInputs {
     var liveAgentAvailability: AgentModelCatalog.AvailabilityContext? {
         agentAvailabilityProvider?() ?? agentAvailability
     }
+
     var bypassesSuppressionForTesting: Bool = false
     var isRestoringState: Bool = false
     var currentTabID: UUID?
@@ -49,6 +50,7 @@ struct W25HostWorkspaceInputs {
         if let currentTabProvider { return currentTabProvider() }
         return currentTabID
     }
+
     var provisionalClaims: Set<AgentSessionMCPRuntime.ProvisionalClaimKey> = []
     var attachmentWorkspaceDirectory: URL?
     var attachmentRootOverride: URL?
@@ -119,7 +121,7 @@ struct W25TabSessionSnapshot: Equatable {
     var latestUserSequenceIndex: Int?
     var reconnectCandidate: AgentSessionAdministrationRuntime.ReconnectCandidate?
     var isComposerSubmissionInFlight: Bool = false
-    var composerSubmissionToken: UUID = UUID()
+    var composerSubmissionToken: UUID = .init()
     var writerIdentity: AgentSessionRuntimeStore.WriterIdentity?
     var admittedRestoredWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     var composerSessionSnapshot: AgentComposerSessionSnapshot?
@@ -241,8 +243,8 @@ struct W25SelectionChangeResult: Equatable {
     let snapshot: W25TabSessionSnapshot?
 }
 
-struct W25ComputerUseToggleResult: Equatable, Sendable {
-    enum Action: Equatable, Sendable {
+struct W25ComputerUseToggleResult: Equatable {
+    enum Action: Equatable {
         case ignored
         case revoked
         case needsArming
@@ -269,7 +271,7 @@ struct W25ComputerUseArmingPrepResult: Equatable {
     let outcome: Outcome
 }
 
-struct W25WorkflowReconcileResult: Equatable, Sendable {
+struct W25WorkflowReconcileResult: Equatable {
     let updatedCurrentTabWorkflow: AgentWorkflowDefinition?
     let didUpdateAny: Bool
 }
@@ -285,12 +287,12 @@ struct W25TabActivationResult {
     let action: Action
 }
 
-struct W25ReconnectNeeds: Equatable, Sendable {
+struct W25ReconnectNeeds: Equatable {
     let needsCodexReconnect: Bool
     let needsClaudeReconnect: Bool
 }
 
-struct W25RunStartPrepResult: Equatable, Sendable {
+struct W25RunStartPrepResult: Equatable {
     let needsDiskLoad: Bool
     let activeSessionID: UUID?
 }
@@ -318,14 +320,14 @@ struct W25WorkspaceSwitchTeardownResult {
     let tabIDsRemoved: [UUID]
 }
 
-struct W25DepartingOriginSummary: Equatable, Sendable {
+struct W25DepartingOriginSummary: Equatable {
     let routeID: Int
     let departingWorkspaceID: UUID?
     let shouldPauseOversight: Bool
     let wasPreservable: Bool
 }
 
-enum W25SidebarDeleteResidentStatus: Equatable, Sendable {
+enum W25SidebarDeleteResidentStatus: Equatable {
     case absent
     case ordinary
     case missing
@@ -333,13 +335,13 @@ enum W25SidebarDeleteResidentStatus: Equatable, Sendable {
     case refused(String)
 }
 
-enum W25SidebarDeleteLoadedStatus: Equatable, Sendable {
+enum W25SidebarDeleteLoadedStatus: Equatable {
     case ordinary
     case missing
     case refused(String)
 }
 
-struct W25WorktreeBindingLookupResult: Equatable, Sendable {
+struct W25WorktreeBindingLookupResult: Equatable {
     let state: AgentSessionWorktreeBindingState
     let isSharedLiveOwner: Bool
 }
@@ -352,7 +354,7 @@ struct W25GitBranchSwitchResult: Equatable {
     let snapshot: W25TabSessionSnapshot?
 }
 
-struct W25StressStreamingFlushMetrics: Equatable, Sendable {
+struct W25StressStreamingFlushMetrics: Equatable {
     let sourceItemsRevision: Int
     let flushGeneration: UInt64
     let request: AgentModeViewModel.AssistantPresentationRequest
@@ -370,7 +372,7 @@ struct W25RemovalPreflightClaim: Equatable {
     let saveRequestGeneration: UInt64
 }
 
-struct W25InitialThreadPresentationInput: Sendable {
+struct W25InitialThreadPresentationInput {
     let selection: StoredSelection
     let promptText: String?
 }

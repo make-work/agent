@@ -353,7 +353,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
             await viewModel.test_ensureRuntimeBootstrapped()
             viewModel.test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = true
             closed = viewModel
-            return (viewModel.runtimeHost, await viewModel.session(for: UUID()))
+            return await (viewModel.runtimeHost, viewModel.session(for: UUID()))
         }()
         defer { withExtendedLifetime(host) {} }
         XCTAssertNil(closed, "precondition: only the host keeps the chat")

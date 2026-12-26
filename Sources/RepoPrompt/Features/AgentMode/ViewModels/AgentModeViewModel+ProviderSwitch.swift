@@ -804,7 +804,8 @@ extension AgentModeViewModel {
                       expectedSessionObjectID: preview.sessionObjectID,
                       expectedBinding: preview.binding,
                       destination: preview.destination
-                  ) else {
+                  )
+            else {
                 providerSwitchPreview?.building = false
                 providerSwitchPreview?.failure = AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
                 return

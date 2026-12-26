@@ -4728,7 +4728,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             while ContinuousClock.now < deadline {
                 let state = await session.runState
                 let hasTask = await session.agentTask != nil
-                if state == .completed && !hasTask && writes.count >= 1 {
+                if state == .completed, !hasTask, writes.count >= 1 {
                     return true
                 }
                 await Task.yield()

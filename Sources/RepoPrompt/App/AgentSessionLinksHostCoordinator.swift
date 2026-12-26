@@ -9,7 +9,7 @@ import RepoPromptShared
 
 /// Pure value projection of delegation placement metadata pushed from the runtime coordinator
 /// to `@MainActor` `WindowStatesManager` session indexes.
-struct AgentSessionDelegationPlacementProjection: Equatable, Sendable {
+struct AgentSessionDelegationPlacementProjection: Equatable {
     let sessionID: UUID
     let workspaceID: UUID
     let tabID: UUID
@@ -17,7 +17,7 @@ struct AgentSessionDelegationPlacementProjection: Equatable, Sendable {
     let delegationScopeID: UUID?
 }
 
-fileprivate struct AgentSessionLaneBindingLocation: Hashable {
+private struct AgentSessionLaneBindingLocation: Hashable {
     let workspaceID: UUID
     let tabID: UUID
 }
@@ -104,12 +104,12 @@ struct AgentSessionLaneBindingCensus {
 /// so `AgentSessionLinksHostCoordinator` can answer synchronous launch/host queries without
 /// crossing onto `@MainActor`.
 struct AgentSessionLinksHostWindowSnapshot {
-    struct WeakSheetWindow: Sendable {
+    struct WeakSheetWindow {
         weak var window: NSWindow?
     }
 
     #if DEBUG
-        struct WeakDebugWindowRuntime: Sendable {
+        struct WeakDebugWindowRuntime {
             weak var runtimeHost: AgentSessionRuntimeHost?
             let admittableLifecycleSaveWorkspaceIDs: Set<UUID>
         }
@@ -144,12 +144,12 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
     static let agentHostRecoveryWarningPrefix = "agent-host-recovery:"
     typealias SavedOversightPreparationFailure = AgentSavedSessionTargetLoader.Failure
 
-    private struct RegistryEntry: Sendable {
+    private struct RegistryEntry {
         weak var manager: WindowStatesManager?
         let coordinator: AgentSessionLinksHostCoordinator
     }
 
-    private struct PreparedVisitState: Sendable {
+    private struct PreparedVisitState {
         var coordinatorPreparationInFlight: [UUID: Int] = [:]
         var managerPreparationInFlight: [UUID: Int] = [:]
         var uiVisits: Set<UUID> = []
@@ -727,11 +727,10 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
             let result = try await AppSavedAgentSessionExecution.compose(
                 target: lookup.target, catalog: lookup.catalog, domain: domain,
                 installRoute: { host in
-                    let transport: MCPService
-                    if let injected = environment?.mcpTransport {
-                        transport = injected
+                    let transport: MCPService = if let injected = environment?.mcpTransport {
+                        injected
                     } else {
-                        transport = await MainActor.run { AppGlobalMCPServiceComposition.transport }
+                        await MainActor.run { AppGlobalMCPServiceComposition.transport }
                     }
                     try await host.registerHostCatalog(service: transport)
                 }, providerEnvironment: environment, rootProbeCheckpoint: rootProbeCheckpoint, isStillAuthorized: authorized
@@ -862,7 +861,7 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
         guard preparedOversightCleanupTask == nil else { return }
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.drainPreparedOversightCleanupLoop()
+            await drainPreparedOversightCleanupLoop()
         }
         preparedOversightCleanupTask = task
         Task { @MainActor [weak windowStatesManager] in

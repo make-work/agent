@@ -775,7 +775,7 @@ struct AgentManageMCPToolService {
                 tabNamesByTabID[tabID] = name
             }
         }
-        let includeChildListingGuidance: Bool = if case .directChildren = discoveryScope { true } else { false }
+        let includeChildListingGuidance = if case .directChildren = discoveryScope { true } else { false }
         let overlay = await AgentSessionMCPBridge.listSessionsLiveOverlay(
             localSessions: Array(agentModeVM.sessions.values),
             tabNamesByTabID: tabNamesByTabID,

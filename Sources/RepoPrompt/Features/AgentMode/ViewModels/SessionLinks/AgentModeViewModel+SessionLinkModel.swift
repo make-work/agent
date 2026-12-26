@@ -50,7 +50,7 @@ extension AgentModeViewModel {
             guard let self,
                   let snapshot = await host.w25ModelConfigurationSnapshotSync(for: session, selection: selection)
             else { return }
-            self.publishSessionLinkModelConfiguration(snapshot)
+            publishSessionLinkModelConfiguration(snapshot)
         }
     }
 

@@ -1239,8 +1239,8 @@ extension AgentSessionRuntimeHost {
         restorationStore: AgentTranscriptRestorationStore,
         owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner?, baseRevision: Int
     ) async -> AgentW25PersistedLoadResult {
-        // A retained host can be presented again under a new activation epoch. Qualify
-        // this load against the presenter that issued it, including after the disk read.
+        /// A retained host can be presented again under a new activation epoch. Qualify
+        /// this load against the presenter that issued it, including after the disk read.
         func presenterIsCurrent() -> Bool {
             guard let activation = workspaceActivation else { return true }
             guard let owner, let presenter = activation.lifecycleProjectionOwner else { return activation.isPresenterCurrent }
@@ -1313,7 +1313,9 @@ extension AgentSessionRuntimeHost {
 
         let expectedSessionID = hydrationToken?.requestedSessionID
         if let hydration, !hydration.ownsBinding { return settleEarlyExit() }
-        if suppressesPersistence { session.hasLoadedPersistedState = true; return settled(.persistenceSuppressed) }
+        if suppressesPersistence { session.hasLoadedPersistedState = true
+            return settled(.persistenceSuppressed)
+        }
         guard let workspace else {
             if expectedSessionID == nil {
                 session.hasLoadedPersistedState = true
@@ -1366,14 +1368,18 @@ extension AgentSessionRuntimeHost {
             guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return .init(outcome: .ignored, bindingsSnapshot: nil) }
             return settled(.loadFailed)
         case let .payload(payload) where isOpeningFromLink
-            && (payload.persistedSession.composeTabID ?? session.tabID != session.tabID
-                || payload.persistedSession.workspaceID ?? workspace.id != workspace.id):
+            && (
+                payload.persistedSession.composeTabID ?? session.tabID != session.tabID
+                    || payload.persistedSession.workspaceID ?? workspace.id != workspace.id
+            ):
             guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return .init(outcome: .ignored, bindingsSnapshot: nil) }
             return settled(.loadFailed)
         case let .payload(payload):
             guard !session.hasLoadedPersistedState else { return .init(outcome: .ignored, bindingsSnapshot: nil) }
             let mayApply = !Task.isCancelled && presenterIsCurrent() && scope.sessions[session.tabID] === session
-            if !mayApply, hydration.isCurrent { session.recordRestorationInterrupted(); return settled(.cancelled) }
+            if !mayApply, hydration.isCurrent { session.recordRestorationInterrupted()
+                return settled(.cancelled)
+            }
             guard mayApply, hydration.writer.session === session, hydration.isCurrent,
                   payload.sessionID == hydrationToken.requestedSessionID, hydrationToken.transition.matches(session)
             else { return settleEarlyExit() }

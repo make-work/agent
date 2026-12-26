@@ -678,7 +678,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             try await withStopCarrierWindows(count: 2) { windows, _, tab, target in
                 var sessions: [AgentModeViewModel.TabSession] = []
                 for (offset, window) in windows.enumerated() {
-                    sessions.append(try await installStopRun(
+                    try await sessions.append(installStopRun(
                         in: window, tabID: tab.id, sessionID: target, injectConflictingWriter: offset > 0
                     ))
                 }

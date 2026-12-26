@@ -577,7 +577,7 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             XCTAssertNil(idleEntry.pendingInteractionID)
             let wroteIdle = await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: idleEntry]))
             XCTAssertTrue(wroteIdle)
-            let idleRaw = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: liveStateURL)) as? [String: Any])
+            let idleRaw = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: liveStateURL)) as? [String: Any])
             let idleSessions = try XCTUnwrap(idleRaw["sessions"] as? [String: [String: Any]])
             let idleEncoded = try XCTUnwrap(idleSessions[sessionID.uuidString])
             XCTAssertTrue(idleEncoded["active_turn_id"] is NSNull)

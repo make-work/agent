@@ -6,7 +6,7 @@ import RepoPromptAgentRuntime
 /// Coalesced, strictly ordered bridge from session-actor detached notifications to `@MainActor`
 /// `AgentNotificationCoordinator`. Never touches `NotificationService.shared` off the main actor.
 private final class DetachedNotificationRelay: Sendable {
-    private struct State: Sendable {
+    private struct State {
         var pendingStates: [AgentAttentionState]?
         var hasScheduledFlush = false
         var isCleared = false

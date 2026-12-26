@@ -310,14 +310,13 @@ extension AgentModeViewModel {
         let host = runtimeHost
         let revision = activeTranscriptPresentation.revision
         let restorationStore = transcriptRestoration
-        let publishedImmediately: Bool
-        if let tabID = w25TabID(for: session),
-           let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
-           cached.sessionIdentity == ObjectIdentifier(session)
+        let publishedImmediately: Bool = if let tabID = w25TabID(for: session),
+                                            let cached = ui.statusPills.cachedBindingsSnapshot(for: tabID),
+                                            cached.sessionIdentity == ObjectIdentifier(session)
         {
-            publishedImmediately = publishTranscriptPresentation(from: cached, forceRevision: forceRevision)
+            publishTranscriptPresentation(from: cached, forceRevision: forceRevision)
         } else {
-            publishedImmediately = false
+            false
         }
         Task { [weak self] in
             let fresh = await host.w25BuildBindingsSnapshot(
@@ -446,7 +445,7 @@ extension AgentModeViewModel {
         guard let snapshot = await host.w25SetCompressedHistoryVisibility(
             tabID: tabID, isRevealed: isRevealed, revision: activeTranscriptPresentation.revision, restorationStore: transcriptRestoration
         ), ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
-            w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
+        w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
         else { return }
         _ = publishTranscriptPresentation(from: snapshot)
     }
@@ -462,7 +461,7 @@ extension AgentModeViewModel {
         guard let snapshot = await host.w25SetTranscriptWindowExpanded(
             tabID: tabID, isExpanded: isExpanded, revision: activeTranscriptPresentation.revision, restorationStore: transcriptRestoration
         ), ObjectIdentifier(runtimeHost) == ObjectIdentifier(host),
-            w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
+        w25CanBuildOrPublishActiveTranscriptBindings(for: snapshot)
         else { return }
         _ = publishTranscriptPresentation(from: snapshot)
     }
@@ -484,7 +483,7 @@ extension AgentModeViewModel {
         let host = runtimeHost
         let revision = activeTranscriptPresentation.revision
         let restorationStore = transcriptRestoration
-        let currentTabID = self.currentTabID
+        let currentTabID = currentTabID
         let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
         let presentationTabID = activeTranscriptPresentation.tabID
         let hasWorkspaceManager = workspaceManager != nil
@@ -687,7 +686,7 @@ extension AgentModeViewModel {
 
     func applySessionToBindingsAsync(_ session: TabSession) async {
         let host = runtimeHost
-        let currentTabID = self.currentTabID
+        let currentTabID = currentTabID
         let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
         let presentationTabID = activeTranscriptPresentation.tabID
         let hasWorkspaceManager = workspaceManager != nil
@@ -1107,7 +1106,7 @@ extension AgentModeViewModel {
             return
         }
         let host = runtimeHost
-        let currentTabID = self.currentTabID
+        let currentTabID = currentTabID
         let allowHeadless = allowsHeadlessActiveTranscriptBindingPublication
         let presentationTabID = activeTranscriptPresentation.tabID
         let hasWorkspaceManager = workspaceManager != nil

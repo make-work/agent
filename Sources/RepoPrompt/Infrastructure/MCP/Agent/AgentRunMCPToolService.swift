@@ -226,7 +226,7 @@ struct AgentRunMCPToolService {
         detach || timeoutSeconds <= 0 ? capturedDefaultWaitSeconds : timeoutSeconds
     }
 
-    struct StartResult: Sendable {
+    struct StartResult {
         let value: Value
         let sessionID: UUID
         let metadata: MCPRequestMetadata
@@ -234,7 +234,7 @@ struct AgentRunMCPToolService {
         let running: Bool
     }
 
-    private enum StartRaceOutcome: Sendable {
+    private enum StartRaceOutcome {
         case started(StartResult)
         case expired(UUID)
     }

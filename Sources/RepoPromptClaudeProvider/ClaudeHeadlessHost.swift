@@ -10,7 +10,7 @@ package protocol ClaudeHeadlessConfigPreparing: Actor {
 }
 
 /// One synchronous preference snapshot, taken at the original stream evaluation site.
-package struct ClaudeHeadlessPromptDelivery: Sendable {
+package struct ClaudeHeadlessPromptDelivery {
     package let userMessage: @Sendable (String, String) -> String
     package let nativeSystemPromptOverride: @Sendable (String) -> String?
 

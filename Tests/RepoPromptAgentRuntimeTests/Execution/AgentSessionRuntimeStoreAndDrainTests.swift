@@ -102,7 +102,9 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let session = scope.makeSession(tabID: tab)
         session.installPersistentSessionBinding(.init(tabID: tab, sessionID: id, workspaceID: workspace))
         scope.replaceSessions([tab: session])
-        func state() -> AgentSessionWorktreeBindingState { store.checkout(of: id, in: workspace).state }
+        func state() -> AgentSessionWorktreeBindingState {
+            store.checkout(of: id, in: workspace).state
+        }
         XCTAssertEqual(state(), .unhydrated)
         session.hasLoadedPersistedState = true
         XCTAssertEqual(state(), .hydrated([]))

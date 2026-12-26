@@ -40,7 +40,7 @@ struct DefaultApplicationOpener {
 }
 
 /// Lightweight value representation of a selected file derived from `StoredSelection`.
-struct WorkspaceSelectedFile: Identifiable, Equatable, Hashable, Sendable {
+struct WorkspaceSelectedFile: Identifiable, Equatable, Hashable {
     let id: UUID
     let fullPath: String
     let relativePath: String

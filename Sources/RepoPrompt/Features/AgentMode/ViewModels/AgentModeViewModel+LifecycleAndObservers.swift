@@ -176,7 +176,7 @@ extension AgentModeViewModel {
             workspacePaths: workspacePaths,
             startLegacyLaunch: { [weak self] targetTabID, text, attachments, tags, options, startOutcome in
                 guard let self else { return }
-                _ = await self.startAgentRun(
+                _ = await startAgentRun(
                     tabID: targetTabID,
                     initialMessage: text,
                     attachments: attachments,
@@ -421,7 +421,7 @@ extension AgentModeViewModel {
         listeners.addToken(
             promptManager.setComposeTabsRemovalPreflight(prepareExactStash: { [weak self] bindings, workspaceID in
                 guard let self else { return { [] } }
-                return await self.prepareExactStashRuntimeCleanup(bindings: bindings, workspaceID: workspaceID)
+                return await prepareExactStashRuntimeCleanup(bindings: bindings, workspaceID: workspaceID)
             }) { [weak self] tabIDs, reason, workspaceID in
                 guard let self else { return .proceed }
                 return await preflightComposeTabsRemoval(tabIDs, reason: reason, workspaceID: workspaceID)
@@ -995,11 +995,11 @@ extension AgentModeViewModel {
     func installPromptManagerCascadeResolvers(_ promptManager: PromptViewModel) {
         promptManager.composeTabCascadeResolver = { [weak self] tabIDs, reason in
             guard let self else { return .init() }
-            return await self.sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
+            return await sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
         }
         promptManager.stashedTabCascadeResolver = { [weak self] stashedTabIDs in
             guard let self else { return .init() }
-            return await self.sessionTreeCascadePlan(stashedTabIDs: stashedTabIDs)
+            return await sessionTreeCascadePlan(stashedTabIDs: stashedTabIDs)
         }
         promptManager.agentSessionCascadeSnapshotResolver = makeAgentSessionCascadeSnapshotResolver()
     }
@@ -1463,7 +1463,7 @@ extension AgentModeViewModel {
             approvalStore: applyEditsApprovalStore,
             cancelRun: { [weak self] tabID in
                 guard let self else { return }
-                await self.cancelAgentRun(tabID: tabID, origin: .internalLifecycle)
+                await cancelAgentRun(tabID: tabID, origin: .internalLifecycle)
             },
             releaseWorktree: { [weak self] sessionID in
                 guard let self else { return }

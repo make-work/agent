@@ -30,7 +30,7 @@ extension CodexAgentModeCoordinator {
 
     typealias BeforeShutdownAction = @AgentSessionActor () async -> Void
 
-    struct FeaturePreferences: Equatable, Sendable {
+    struct FeaturePreferences: Equatable {
         let goalSupportEnabled: Bool
         let computerUseEnabled: Bool
         let reasoningSummariesEnabled: Bool

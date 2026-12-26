@@ -221,9 +221,17 @@ extension AgentModeViewModel {
         )
     }
 
-    private func w25PresenterIsCurrent(_ host: AgentSessionRuntimeHost) -> Bool { runtimeHost === host }
-    private func w25LiveWorkspaceID() -> UUID? { workspaceManager?.activeWorkspaceID }
-    private func w25HasMCPServer() -> Bool { mcpServer != nil }
+    private func w25PresenterIsCurrent(_ host: AgentSessionRuntimeHost) -> Bool {
+        runtimeHost === host
+    }
+
+    private func w25LiveWorkspaceID() -> UUID? {
+        workspaceManager?.activeWorkspaceID
+    }
+
+    private func w25HasMCPServer() -> Bool {
+        mcpServer != nil
+    }
 
     private func w25PublishWorkflowIfCurrent(tabID: UUID, workflow: AgentWorkflowDefinition?, host: AgentSessionRuntimeHost) {
         guard runtimeHost === host, currentTabID == tabID else { return }
@@ -429,7 +437,7 @@ extension AgentModeViewModel {
         }
 
         let store = promptManager.workspaceFileContextStore
-        let lookupContext = await agentWorkspaceLookupContext(tabID: tabID, session: await session(for: tabID, createIfNeeded: false))
+        let lookupContext = await agentWorkspaceLookupContext(tabID: tabID, session: session(for: tabID, createIfNeeded: false))
         let resolvedPaths = await resolvedWorkspaceTaggedSelectionPaths(
             rawPaths: rawPaths,
             store: store,
@@ -567,7 +575,9 @@ extension AgentModeViewModel {
         return result.text
     }
 
-    private func w25EvalPredicate(_ predicate: () -> Bool) -> Bool { predicate() }
+    private func w25EvalPredicate(_ predicate: () -> Bool) -> Bool {
+        predicate()
+    }
 
     func providerInputRuntimeAsync() async -> AgentSessionProviderInputRuntime {
         let host = runtimeHost

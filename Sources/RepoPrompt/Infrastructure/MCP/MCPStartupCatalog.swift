@@ -6,7 +6,7 @@ import RepoPromptMCPServer
 
 /// The UI-owned portion of a catalog sample. Never includes grants from the link authority.
 struct MCPCatalogRoleInputs {
-    private struct SessionActorRoleSnapshot: Sendable {
+    private struct SessionActorRoleSnapshot {
         let bootstrapState: AgentSessionOverseerBootstrapState?
         let transientRefusal: Bool
         let globalOverseer: Bool

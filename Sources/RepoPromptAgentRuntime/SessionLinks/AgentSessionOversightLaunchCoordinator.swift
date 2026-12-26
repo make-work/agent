@@ -8,7 +8,7 @@ import RepoPromptInstrumentation
 /// `AgentSessionOversightLaunchCoordinator`, allowing any-actor readers (such as
 /// `OperatorPresenceCoordinator`) to check parked status synchronously without stale caches.
 package final class AgentSessionOversightParkedReferenceIndex: Sendable {
-    package struct Key: Hashable, Sendable {
+    package struct Key: Hashable {
         package let pair: AgentSessionOversightIntent
         package let token: AgentSessionOversightIntentToken
         package let assertionGeneration: UInt64
@@ -274,18 +274,17 @@ package final class AgentSessionOversightLaunchCoordinator {
         }
 
         private func syncParkedReference(for pair: AgentSessionOversightIntent, entry: Entry?) {
-            let next: (key: AgentSessionOversightParkedReferenceIndex.Key, reference: DomainAgentSessionLinkReference)?
-            if let entry,
-               let parked = entry.parkedReference,
-               entry.closedReferences.contains(parked),
-               let token = entry.token
+            let next: (key: AgentSessionOversightParkedReferenceIndex.Key, reference: DomainAgentSessionLinkReference)? = if let entry,
+                                                                                                                             let parked = entry.parkedReference,
+                                                                                                                             entry.closedReferences.contains(parked),
+                                                                                                                             let token = entry.token
             {
-                next = (
+                (
                     key: .init(pair: pair, token: token, assertionGeneration: entry.assertionGeneration),
                     reference: parked
                 )
             } else {
-                next = nil
+                nil
             }
             let previous = activeParkedByPair[pair]
             if previous?.key == next?.key, previous?.reference == next?.reference {

@@ -444,9 +444,8 @@ final class MCPHostRouteResources {
         initialState.ownerLifetime = lifetime
         routeState = OSAllocatedUnfairLock(uncheckedState: initialState)
         runRouteBindings = MCPRunRouteBindings(ownerLifetime: lifetime)
-        let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)?
-        if !isLeaseManaged {
-            scheduleChange = { notify in
+        let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = if !isLeaseManaged {
+            { notify in
                 if Thread.isMainThread {
                     notify()
                 } else {
@@ -454,7 +453,7 @@ final class MCPHostRouteResources {
                 }
             }
         } else {
-            scheduleChange = nil
+            nil
         }
         toolExecutionRuntime = MCPToolExecutionRuntime(scheduleChange: scheduleChange)
     }
@@ -944,7 +943,7 @@ final class MCPHostRouteResources {
         return await installLegacyPendingPolicy(receipt, connectionID: connectionID, clientName: clientName, tabID: tabID)
     }
 
-    // Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting.
+    /// Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting.
     @MainActor
     private func installLegacyPendingPolicy(
         _ receipt: MCPRunRoutingCleanupReceipt, connectionID: UUID, clientName: String?, tabID: UUID?
@@ -1005,7 +1004,7 @@ final class MCPHostRouteResources {
         return handle.bindingKind == expectedBinding
     }
 
-    // Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting and nonisolated rollbackProviderContext.
+    /// Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting and nonisolated rollbackProviderContext.
     @MainActor
     func rollbackPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken, clientName: String?) -> MCPRunRouteBindings.PendingPolicyRollbackResult? {
         guard receipt.routeOwner === self else { return nil }
@@ -1037,7 +1036,7 @@ final class MCPHostRouteResources {
         releaseContextOwnerIfUnregisteredAndDrained()
     }
 
-    // Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting.
+    /// Stays @MainActor at W4 — bridges MCPServerViewModel.RunRouting.
     @MainActor
     private func consumeLegacyCleanup(_ receipt: MCPRunRoutingCleanupReceipt) {
         let routing = routeState.withLockUnchecked { $0.runRouting }

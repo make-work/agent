@@ -440,7 +440,7 @@ private final class ReconnectCodexController: CodexSessionControllerPassiveStubD
 }
 
 final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
-    private struct OffMainRunOwnerOutcome: Sendable {
+    private struct OffMainRunOwnerOutcome {
         let followedUpPrompt: String?
         let acceptedResource: Int?
         let refusalSettledCount: Int

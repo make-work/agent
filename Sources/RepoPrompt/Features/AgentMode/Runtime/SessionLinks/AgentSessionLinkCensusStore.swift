@@ -262,7 +262,7 @@ final class AgentSessionLinkCensusStore {
         changed.send([parent])
     }
 
-    // A rebuild consumes snapshots. Only an index publication can request another read.
+    /// A rebuild consumes snapshots. Only an index publication can request another read.
     private func observeIndex(_ index: AgentWorkspaceSessionIndexStore, id: ObjectIdentifier) {
         #if DEBUG
             indexObservationStarts += 1

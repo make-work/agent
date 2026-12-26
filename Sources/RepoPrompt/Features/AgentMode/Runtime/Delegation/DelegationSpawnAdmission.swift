@@ -265,7 +265,7 @@ enum DelegationSpawnAdmission {
               scopes.isCurrent(lease)
         else { return false }
         if let creationHandle {
-            return (try? await viewModel.stageCreationDelegationPlacementIfUnplaced(
+            return await (try? viewModel.stageCreationDelegationPlacementIfUnplaced(
                 creationHandle: creationHandle,
                 sessionID: newSessionID,
                 creatorSessionID: admission.creatorSessionID,

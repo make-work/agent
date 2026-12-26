@@ -38,6 +38,7 @@ final class WorkspaceActivityCoordinator {
             deletionLeaseMirror.withLock { $0 = snapshot }
         }
     }
+
     private struct LaneRetirementClaim {
         let id: UUID
         var tabIDs: Set<UUID> = []
@@ -129,7 +130,9 @@ final class WorkspaceActivityCoordinator {
 
     private func resumeActivationWaiters(_ leaseID: UUID) {
         guard let waiters = activationWaiters.removeValue(forKey: leaseID) else { return }
-        for waiter in waiters.values { waiter.finish() }
+        for waiter in waiters.values {
+            waiter.finish()
+        }
     }
 
     func beginWindowActivation(workspaceID: UUID, ownerID: UUID, isSystemWorkspace: Bool) -> ActivationLease? {

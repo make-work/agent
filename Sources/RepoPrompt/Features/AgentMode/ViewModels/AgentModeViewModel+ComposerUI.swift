@@ -60,8 +60,12 @@ extension AgentModeViewModel {
         guard let session = target.session else { return false }
         let host = runtimeHost
         let cancelled = await host.w25CancelOracleBackground(
-            .init(owner: target.owner, epoch: target.epoch, sessionIdentity: ObjectIdentifier(session),
-                  parentTerminalCommitID: target.parentTerminalCommitID)
+            .init(
+                owner: target.owner,
+                epoch: target.epoch,
+                sessionIdentity: ObjectIdentifier(session),
+                parentTerminalCommitID: target.parentTerminalCommitID
+            )
         ) { [weak self] target in
             await self?.w25IsOracleBackgroundTargetCurrent(target, host: host) == true
         }
@@ -155,7 +159,7 @@ extension AgentModeViewModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 _ = await self.session(for: tabID)
-                self.syncComposerUIState(tabID: tabID)
+                syncComposerUIState(tabID: tabID)
             }
         }
         guard let resolvedSession,

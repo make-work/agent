@@ -539,7 +539,7 @@ import XCTest
                         admitsStart: { await $0.admitsStart() },
                         backgroundControl: { controlArgs, invocation, cancel in
                             try await backgroundControl.executeBackgroundOracleControl(
-                                args: controlArgs, caller: await backgroundCaller(invocation: invocation), cancel: cancel
+                                args: controlArgs, caller: backgroundCaller(invocation: invocation), cancel: cancel
                             )
                         },
                         startBackground: { chatArgs, tabContext, caller, invocationID, handoff in
@@ -572,7 +572,7 @@ import XCTest
 
                 func executeOracleChatLog(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
                     try await backgroundControl.executeBackgroundOracleControl(
-                        args: args, caller: await backgroundCaller(invocation: invocationContext), cancel: false
+                        args: args, caller: backgroundCaller(invocation: invocationContext), cancel: false
                     )
                 }
             }

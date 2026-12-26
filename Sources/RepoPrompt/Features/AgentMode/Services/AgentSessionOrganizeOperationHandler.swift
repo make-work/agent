@@ -489,7 +489,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             for id in ids {
                 writtenOrder[id] = order
             }
-            changed.formUnion(await backend.setGroup(group, order: order, sessionIDs: ids))
+            await changed.formUnion(backend.setGroup(group, order: order, sessionIDs: ids))
         }
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
@@ -827,17 +827,17 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             return true
         }
         let currentNames = names.filter { isCurrent($0.key) }
-        if !currentNames.isEmpty { changed.formUnion(await backend.rename(currentNames)) }
+        if !currentNames.isEmpty { await changed.formUnion(backend.rename(currentNames)) }
         for pinned in [false, true] {
             let ids = (pins[pinned] ?? []).filter(isCurrent)
-            if !ids.isEmpty { changed.formUnion(await backend.setPinned(pinned, sessionIDs: ids)) }
+            if !ids.isEmpty { await changed.formUnion(backend.setPinned(pinned, sessionIDs: ids)) }
         }
         let restoredRanks = ranksAfterPin.filter { changed.contains($0.key) && isCurrent($0.key) }
         if !restoredRanks.isEmpty { _ = await backend.setPinnedRanks(restoredRanks) }
         let currentRanks = pinRanks.filter { isCurrent($0.key) }
-        if !currentRanks.isEmpty { changed.formUnion(await backend.setPinnedRanks(currentRanks)) }
+        if !currentRanks.isEmpty { await changed.formUnion(backend.setPinnedRanks(currentRanks)) }
         let currentGroups = groups.filter { isCurrent($0.key) }
-        if !currentGroups.isEmpty { changed.formUnion(await backend.setGroups(currentGroups)) }
+        if !currentGroups.isEmpty { await changed.formUnion(backend.setGroups(currentGroups)) }
         let currentOrders = groupOrders.filter { isCurrent($0.key) }
         if !currentOrders.isEmpty {
             let byWorkspace = Dictionary(grouping: Array(currentOrders.keys), by: { states[$0]?.workspaceID })

@@ -266,7 +266,7 @@ enum CodexComputerUseWorkflow {
 
     private static let approvalLogger = Logger(subsystem: "com.repoprompt.agents", category: "CodexComputerUse")
 
-    enum ApprovalDecisionPath: String, Sendable {
+    enum ApprovalDecisionPath: String {
         case mcpElicitation
         case permissions
         case approval

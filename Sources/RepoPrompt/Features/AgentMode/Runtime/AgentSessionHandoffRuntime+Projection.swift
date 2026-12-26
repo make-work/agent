@@ -5,8 +5,8 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 extension AgentSessionHandoffRuntime {
-    struct ClaudeOverflowBannerProjection: Equatable, Sendable {
-        enum State: Equatable, Sendable {
+    struct ClaudeOverflowBannerProjection: Equatable {
+        enum State: Equatable {
             case none
             case prepared
             case recovering(holdID: UUID)
