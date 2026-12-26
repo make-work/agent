@@ -217,11 +217,19 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
     func testNewClaudeSessionPreservesExplicitEncodedEffortOverLastUsedDefault() async {
         await withClaudeDefaults {
             let viewModel = await effortViewModel()
-            viewModel.selectedAgent = .claudeCode
+            // The picker only accepts a model while a chat is open.
+            let currentTabID = UUID()
+            viewModel.test_setCurrentTabIDOverride(currentTabID)
+            let current = await viewModel.session(for: currentTabID)
             viewModel.selectModel(rawModel: "claude-opus-5-5:low")
+            // The new chat opens straight away, without waiting for the pick to reach the current one.
             let session = await viewModel.session(for: UUID())
+            await viewModel.modelSelectionTask?.value
             addTeardownBlock {
-                await AgentSessionActor.run { session.saveDebounceTask?.cancel() }
+                await AgentSessionActor.run {
+                    current.saveDebounceTask?.cancel()
+                    session.saveDebounceTask?.cancel()
+                }
             }
 
             let (effort, persistedRaw, selectedModelRaw) = await AgentSessionActor.run {
