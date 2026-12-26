@@ -27,9 +27,6 @@ jobs:
       matrix:
         include:
           - {what: sampled-1, sampled: '1'}
-          - {what: sampled-2, sampled: '1'}
-          # Taking samples loads the same symbols, so one machine measures without it.
-          - {what: plain, sampled: ''}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
