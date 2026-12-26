@@ -351,6 +351,9 @@
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeRuntime.swift": {
       "main_actor_run": 5
     },
+    "Sources/RepoPrompt/Features/AgentMode/Runtime/ProviderBindings/AgentProviderPreferenceSnapshotStore.swift": {
+      "main_actor": 1
+    },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLanePolicy.swift": {
       "main_actor_run": 1
     },
@@ -457,7 +460,7 @@
       "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ProviderBindings.swift": {
-      "main_actor": 7
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ProviderSwitch.swift": {
       "main_actor": 9
