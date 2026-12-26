@@ -90,6 +90,7 @@ enum WindowStateCompositionFactory {
     static func make(
         windowID: Int,
         sharedMCPService: MCPService,
+        windowRegistry: WindowStatesManager = .shared,
         deferWindowTools: Bool = false,
         restoredToolsRequest: Bool? = nil,
         restoredToolsExplicitlyDisabled: Bool = false,
@@ -177,7 +178,7 @@ enum WindowStateCompositionFactory {
             workspaceSearchService: workspaceSearchService,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
             workspaceCatalogStore: workspaceCatalogStore,
-            windowRegistry: WindowStatesManager.shared,
+            windowRegistry: windowRegistry,
             switchTimingPolicy: workspaceSwitchTimingPolicy,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
         )

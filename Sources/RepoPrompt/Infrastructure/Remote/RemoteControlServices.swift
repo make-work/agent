@@ -487,16 +487,24 @@ final class WorkspaceManagerRemoteActivationService: WorkspaceActivationService 
             return .failure(.workspaceNotFound)
         }
 
-        let existingWindow = WindowStatesManager.shared.findWindowState(showing: workspaceID)
-        let result = await manager.switchWorkspace(to: workspace, saveState: true, reason: "remote")
-        guard result.didSwitch || manager.activeWorkspaceID == workspaceID else {
-            return .failure(.activationBlocked(result.message ?? "Workspace activation was blocked."))
+        let windows = manager.windowOpenCoordinator
+        guard await windows?.beginWorkspaceOpen(workspaceID) != false else { return .failure(.activationBlocked("Opening was cancelled.")) }
+        defer { windows?.workspaceNavigation.end(workspaceID) }
+        let existingWindow = windows?.findWindowState(showing: workspaceID)
+        if let existingWindow {
+            guard existingWindow.isSettledShowingWorkspace(workspaceID) else { return .failure(.activationBlocked("Workspace is changing.")) }
+        } else {
+            let result = await manager.switchWorkspace(to: workspace, saveState: true, reason: "remote")
+            guard result.didSwitch || manager.activeWorkspaceID == workspaceID else {
+                return .failure(.activationBlocked(result.message ?? "Workspace activation was blocked."))
+            }
         }
+        let destination = existingWindow?.workspaceManager.activeWorkspace ?? workspace
 
         return .success(
             RemoteWorkspaceActivationResult(
                 workspaceID: workspaceID,
-                composeTabID: workspace.activeComposeTabID ?? workspace.composeTabs.first?.id,
+                composeTabID: destination.activeComposeTabID ?? destination.composeTabs.first?.id,
                 windowID: existingWindow?.windowID,
                 reusedExistingWindow: existingWindow != nil
             )

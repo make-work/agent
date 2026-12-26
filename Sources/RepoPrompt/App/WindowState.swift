@@ -335,7 +335,7 @@ class WindowState: ObservableObject {
     enum CommandHandlingOutcome {
         case terminal(AppCommandExecutionResult)
         case retry(expectedRoot: WorkspaceRootSetKey, failure: AppCommandExecutionFailure)
-        case forward(WindowState, FolderRouteState)
+        case forward(WindowState, FolderRouteState, workspaceID: UUID)
     }
 
     enum FolderTargetResolution {
@@ -391,6 +391,7 @@ class WindowState: ObservableObject {
     var isProcessingCommandQueue = false
     #if DEBUG
         var automaticallyProcessesEnqueuedCommands = true
+        var commandFilesResolvedForTesting: (@MainActor () async -> Void)?
         var persistentFolderCreationCommitDidRecordHandlerForTesting: ((UUID) -> Void)?
 
         func setAutomaticCommandProcessingForTesting(_ enabled: Bool) {
@@ -717,6 +718,7 @@ class WindowState: ObservableObject {
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
+            windowRegistry: manager,
             deferWindowTools: sceneSample != nil,
             restoredToolsRequest: savedRestoreEntry.map {
                 $0.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
@@ -1154,8 +1156,19 @@ class WindowState: ObservableObject {
         }
     }
 
+    func isSettledShowingWorkspace(_ id: UUID) -> Bool {
+        !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
+            && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
+            && workspaceManager.activeWorkspace?.id == id
+    }
+
     /// Attempts to bring this window to the front if possible
     func focusWindowIfPossible() {
+        guard !isClosing else { return }
+        if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == windowID {
+            MCPBackgroundModeCoordinator.shared.restore()
+        }
+        if nsWindow?.isMiniaturized == true { nsWindow?.deminiaturize(nil) }
         NSApplication.shared.activate(ignoringOtherApps: true)
         nsWindow?.makeKeyAndOrderFront(nil)
     }

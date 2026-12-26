@@ -1034,6 +1034,11 @@ final class WorkspaceFilesViewModel: ObservableObject {
         if paths.isEmpty, !allowEmpty {
             return
         }
+        let next = await resolveFileSelection(paths, clear: clear)
+        await applyResolvedFileSelection(next)
+    }
+
+    func resolveFileSelection(_ paths: [String], clear: Bool = true) async -> StoredSelection {
         var nextPaths: [String] = clear ? [] : storedSelection.selectedPaths
         var existingSet = Set(nextPaths.map(StandardizedPath.absolute))
         for raw in paths {
@@ -1050,15 +1055,19 @@ final class WorkspaceFilesViewModel: ObservableObject {
                 nextPaths.append(resolvedPath)
             }
         }
-        let next = StoredSelection(
+        return StoredSelection(
             selectedPaths: nextPaths,
             manualCodemapPaths: clear ? [] : storedSelection.manualCodemapPaths,
             slices: clear ? [:] : storedSelection.slices,
             codemapAutoEnabled: storedSelection.codemapAutoEnabled
         )
+    }
+
+    func applyResolvedFileSelection(_ next: StoredSelection) async {
+        let identity = selectionCoordinator?.activeSelectionIdentity()
         installStoredSelection(next)
-        if let selectionCoordinator {
-            _ = await selectionCoordinator.persistActiveSelection(next, source: .runtimeMutation, mirrorToUI: false)
+        if let selectionCoordinator, let identity, selectionCoordinator.activeSelectionIdentity() == identity {
+            _ = await selectionCoordinator.persistSelection(next, for: identity, source: .runtimeMutation, mirrorToUIIfActive: false)
         }
     }
 
