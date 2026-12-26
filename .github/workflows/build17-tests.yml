@@ -1,0 +1,113 @@
+name: Build 17 tests
+
+on:
+  push:
+    branches: ['ci/build17-*']
+
+concurrency:
+  group: build17-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  repeat:
+    name: Repeat ${{ matrix.what }}
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - what: class
+            filter: RepoPromptTests.AgentSessionLinkExecutionRuntimeTests
+            most: 1000
+            minutes: 12
+          - what: test
+            filter: RepoPromptTests.AgentSessionLinkExecutionRuntimeTests/testAuthorizedRetirementStartsRetainedDrainBeforeWaiting
+            most: 200
+            minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-minibrain
+          # Round 14, which built the same sources.
+          run-id: 51969563570
+          github-token: ${{ github.token }}
+      - name: Repeat
+        env:
+          FILTER: ${{ matrix.filter }}
+          MOST: ${{ matrix.most }}
+          MINUTES: ${{ matrix.minutes }}
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          python3 - <<'PY'
+          import json, os, re, shutil, subprocess, sys, tempfile, time
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import ROOT, product_directory
+          wanted = os.environ['FILTER']
+          suite = wanted.split('/')[0]
+          out = Path('repeat')
+          out.mkdir()
+          bundles = runner.resolve_bundle_selection(
+              swift_binary='swift', cwd=None, suites=[suite], prebuilt_bin_path=product_directory(ROOT))
+          command = [wanted if part == suite else part for part in
+                     runner.command_for_suite(suite, swift_binary='swift', bundle_selection=bundles)]
+          assert wanted in command, command
+          print('command:', *command, flush=True)
+          dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
+          deadline = time.monotonic() + int(os.environ['MINUTES']) * 60
+          results = []
+          def attempt(number):
+              if time.monotonic() > deadline:
+                  return
+              sandbox = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
+              domain = f'com.repoprompt.ce.test-sandbox.repeat.{number}'
+              environment = runner.isolated_suite_environment(
+                  sandbox, suite, userdefaults_dylib=dylib, userdefaults_suite=domain)
+              environment['SWIFT_TESTING_ENABLED'] = '0'
+              log = out / f'run-{number:03}.log'
+              began, start = time.time(), time.monotonic()
+              with log.open('wb') as output:
+                  try:
+                      code = subprocess.run(
+                          command, env=environment, stdout=output, stderr=subprocess.STDOUT, timeout=300).returncode
+                  except subprocess.TimeoutExpired:
+                      code = 124
+              text = log.read_text(errors='replace')
+              cases = re.findall(r"Test Case '-\[\S+ (\w+)\]' (passed|failed|skipped) \(([0-9.]+) seconds\)", text)
+              results.append({'run': number, 'began': began, 'seconds': round(time.monotonic() - start, 3), 'code': code,
+                              'cases': [(name, end, float(took)) for name, end, took in cases]})
+              if code:
+                  print(f'run {number} ended with {code}:', *[name for name, end, _ in cases if end == 'failed'], flush=True)
+              runner.cleanup_userdefaults_suite(domain)
+              shutil.rmtree(sandbox, ignore_errors=True)
+          # Two at a time, like the test groups.
+          with ThreadPoolExecutor(2) as pool:
+              list(pool.map(attempt, range(1, int(os.environ['MOST']) + 1)))
+          (out / 'results.json').write_text(json.dumps(sorted(results, key=lambda r: r['run'])))
+          bad = [r for r in results if r['code'] or not r['cases']]
+          print(f'{len(results)} runs, {len(bad)} not clean')
+          sys.exit(bool(bad) or not results)
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: repeat-${{ matrix.what }}
+          path: repeat
+          retention-days: 7
