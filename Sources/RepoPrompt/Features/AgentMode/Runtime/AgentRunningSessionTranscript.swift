@@ -38,14 +38,14 @@ final class AgentW25MainSelectionGate: Sendable {
     private let state: OSAllocatedUnfairLock<State>
     private let isClosedProvider: (@Sendable () -> Bool)?
     private let onAccepted: @Sendable () -> Void
-    private let onRestore: @Sendable (String) -> Void
+    private let onRestore: @Sendable (String) -> Bool
 
     init(
         isCurrentOnMain: Bool,
         isClosedOrTerminating: Bool,
         isClosedProvider: (@Sendable () -> Bool)? = nil,
         onAccepted: @escaping @Sendable () -> Void,
-        onRestore: @escaping @Sendable (String) -> Void
+        onRestore: @escaping @Sendable (String) -> Bool
     ) {
         state = OSAllocatedUnfairLock(
             initialState: State(
@@ -77,7 +77,7 @@ final class AgentW25MainSelectionGate: Sendable {
         onAccepted()
     }
 
-    func notifyRestore(_ text: String) {
+    func notifyRestore(_ text: String) -> Bool {
         onRestore(text)
     }
 }

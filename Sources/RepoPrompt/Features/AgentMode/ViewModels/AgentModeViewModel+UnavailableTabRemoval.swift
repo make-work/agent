@@ -236,7 +236,7 @@ extension AgentModeViewModel {
               !snapshot.isDirty,
               snapshot.draftText.isEmpty,
               tabDraftText[tabID]?.isEmpty != false,
-              draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty != false,
+              runtimeHost.w25CachedDraftText(for: tabID).isEmpty,
               snapshot.pendingUserTurnState.attachments.isEmpty,
               snapshot.pendingUserTurnState.taggedFileAttachments.isEmpty,
               !saveInFlightSessionIDs.contains(origin.writer.sessionID),
@@ -335,7 +335,6 @@ extension AgentModeViewModel {
         if sessions[tabID] == nil {
             removePendingUIRefresh(for: tabID)
             tabDraftText.removeValue(forKey: tabID)
-            draftRestorationLedger.remove(tabID: tabID)
             if !target.archiving { AgentUnsentTextStore.shared.discard(tabID, in: workspaceID) }
         }
         let host = runtimeHost

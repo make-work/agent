@@ -676,6 +676,33 @@ final class WindowOperatorPresenceTests: XCTestCase {
         return index
     }
 
+    #if DEBUG
+        func testQueuedPresenceRefreshFinishesOnceWhenQuitStarts() async throws {
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let index = try OperatorPresenceCoordinator(defaults: XCTUnwrap(UserDefaults(suiteName: suite)))
+            index.start(in: owner)
+            defer { index.stop() }
+            let presence = WindowOperatorPresence(index: index)
+            // Quit in the same turn, before the queued writer lookup can run.
+            presence.install(windowID: 1, pane: pane(UUID()))
+            owner.setTerminatingForTesting(true)
+            let refreshed = XCTestExpectation(description: "Queued presence refresh settled")
+            var refreshes = 0
+            let observation = presence.objectWillChange.sink {
+                refreshes += 1
+                if refreshes == 1 { refreshed.fulfill() }
+            }
+            defer { observation.cancel() }
+            let result = await XCTWaiter.fulfillment(of: [refreshed], timeout: 3)
+            XCTAssertEqual(result, .completed)
+            // A recursive refresh queues its successor before publishing to the pane.
+            await Task { @MainActor in }.value
+            XCTAssertEqual(refreshes, 1)
+        }
+    #endif
+
     func testSwitchingPresenceOffLeavesNoMonitorAndOnRestoresOne() throws {
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

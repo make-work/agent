@@ -126,10 +126,7 @@ extension AgentComposerActions {
             },
             storeDraft: { tabID, text, sequence in
                 guard isCurrent() else { return }
-                let minSequence = max(
-                    agentModeVM.draftRestorationLedger.tabs[tabID]?.replacementSequence ?? 0,
-                    agentModeVM.runtimeHost.w25CachedDraftState(for: tabID).replacementSequence
-                )
+                let minSequence = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID).replacementSequence
                 guard sequence >= minSequence else { return }
                 agentModeVM.storeDraftText(for: tabID, text, acknowledgingThrough: sequence)
             },
@@ -141,14 +138,11 @@ extension AgentComposerActions {
                     : (agentModeVM.tabDraftText[tabID]?.text
                         ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
                         ?? "")
-                let restorationSequence = max(
-                    cached.snapshot.restorationSequence,
-                    agentModeVM.draftRestorationLedger.tabs[tabID]?.storedDraftSequence ?? 0
-                )
-                agentModeVM.draftRestorationLedger.acknowledge(tabID: tabID, through: restorationSequence)
+                let restorationSequence = cached.snapshot.restorationSequence
                 if restorationSequence > 0 {
-                    let host = agentModeVM.runtimeHost
-                    Task { await host.w25AcknowledgeDraftLedger(tabID: tabID, through: restorationSequence) }
+                    agentModeVM.runtimeHost.w25EnqueueDraftOp { host in
+                        host.w25AcknowledgeDraftLedger(tabID: tabID, through: restorationSequence)
+                    }
                 }
                 return AgentComposerDraftSnapshot(text: text, restorationSequence: restorationSequence)
             },

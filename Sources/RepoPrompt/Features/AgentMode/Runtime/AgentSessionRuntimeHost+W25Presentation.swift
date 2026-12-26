@@ -60,8 +60,7 @@ final class AgentWindowSessionPeerInput: AgentPeerComposerInput {
         restored = true
         guard !gate.isClosedOrTerminating else { return false }
         guard consumed else { return true }
-        gate.notifyRestore(text)
-        return true
+        return gate.notifyRestore(text)
     }
 }
 

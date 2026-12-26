@@ -513,7 +513,7 @@ extension AgentModeViewModel {
             },
             oversightProjection: { [weak self] tabID, objectID, monitorProps in
                 guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
-                w25_applyMonitorPillPropsFromHost(monitorProps)
+                monitorPillPropsByEndpoint = monitorProps
                 agentSessionLinkProjectionDidChange()
             },
             oversightPolicy: { [weak self] tabID, objectID in

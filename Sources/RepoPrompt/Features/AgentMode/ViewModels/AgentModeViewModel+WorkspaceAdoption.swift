@@ -271,7 +271,6 @@ extension AgentModeViewModel {
             boundSessionIDsToRelease = teardown.boundSessionIDsToRelease
             tabDraftText = teardown.retryDraftsByTabID
             w25_clearSessionMirrorsOnly()
-            draftRestorationLedger.removeAll()
         }
         #if DEBUG
             restorePerfRecorder.event(
@@ -1195,7 +1194,6 @@ extension AgentModeViewModel {
             {
                 removeSessionIndex(forTabID: tabID)
                 tabDraftText.removeValue(forKey: tabID)
-                draftRestorationLedger.remove(tabID: tabID)
                 sessionIndexStore.removeSortDate(forTabID: tabID)
             }
             #if DEBUG

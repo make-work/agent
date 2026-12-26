@@ -837,23 +837,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         w25_presentationWindowState.withLock { $0 = snapshot }
     }
 
-    private var w25_isSyncingMonitorPillPropsFromHost = false
-    var monitorPillPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:] {
-        didSet {
-            guard !w25_isSyncingMonitorPillPropsFromHost else { return }
-            let next = monitorPillPropsByEndpoint
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setMonitorPillProps(next)
-            }
-        }
-    }
-
-    func w25_applyMonitorPillPropsFromHost(_ props: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps]) {
-        guard monitorPillPropsByEndpoint != props else { return }
-        w25_isSyncingMonitorPillPropsFromHost = true
-        defer { w25_isSyncingMonitorPillPropsFromHost = false }
-        monitorPillPropsByEndpoint = props
-    }
+    /// Presentation only. The runtime owns the projections for every writer in its scope.
+    var monitorPillPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
 
     /// In-memory palette-slot assignments for overseer sessions, reconciled inside the
     /// projection mutation boundary so a row re-rendered by the oversight-change notification
@@ -886,35 +871,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// discarded rather than allowed to settle a successor's level.
     var agentSessionLinkDiscoveryCompletedGeneration: UInt64?
 
-    /// Latest authoritative outbound link inventory per endpoint session, published by the same
-    /// bridge pass that rebuilds `monitorPillPropsByEndpoint`.
-    ///
-    /// Read synchronously by the provider dispatch adapters, which cannot afford an actor hop while a
-    /// user turn is already committed. Membership is authoritative for *what the prompt says*; every
-    /// actual tool call is still authorized live against the domain authority.
-    ///
-    /// Each entry carries the exact incarnation it was published to, so a rebound tab reusing the
-    /// same session UUID is refused the previous incarnation's inventory rather than inheriting it.
-    var agentSessionLinkPromptInventoryBySessionID: [UUID: AgentSessionLinkPublishedPromptInventory] = [:] {
-        didSet {
-            let next = agentSessionLinkPromptInventoryBySessionID
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkPromptInventory(next)
-            }
-        }
-    }
-
     /// Latest server-observed MCP catalog projection for each exact observer incarnation.
     var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] {
-        get {
-            runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint }
-        }
-        set {
-            runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint = newValue }
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkRunCatalogProjection(newValue)
-            }
-        }
+        runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint }
     }
 
     #if DEBUG
@@ -997,52 +956,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Routes isolated native fixtures to their real authority; final Manage fences remain production-owned.
         var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
     #endif
-
-    /// Endpoints whose prompt inventory is fenced while one or more membership writes that will change
-    /// it are in flight.
-    ///
-    /// Held here rather than in the caller performing the write, because the fence has to be visible
-    /// to *every* publisher: the bridge's ordinary projection refresh publishes an inventory it read
-    /// from the authority before the fence went up, and a fence that is only a local variable in the
-    /// writing function cannot stop it.
-    var agentSessionLinkPromptInventoryHoldsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold] = [:] {
-        didSet {
-            let next = agentSessionLinkPromptInventoryHoldsByEndpoint
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkPromptInventoryHolds(next)
-            }
-        }
-    }
-
-    /// Monotonic, never reset: it only has to distinguish the concurrent participants in one
-    /// endpoint's fence, so no writer can settle another's participation or lower a fence others are
-    /// still relying on.
-    var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0 {
-        didSet {
-            let next = agentSessionLinkNextPromptInventoryHoldToken
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkNextPromptInventoryHoldToken(next)
-            }
-        }
-    }
-
-    /// Latest passive status-notice queue per endpoint session, published by the same bridge pass
-    /// that rebuilds `agentSessionLinkPromptInventoryBySessionID`.
-    ///
-    /// Cached beside the inventory rather than inside it: membership is authority state that decides
-    /// what the agent may be told, while this is observer-local delivery state that is joined to the
-    /// inventory at dispatch only while their link-set revisions still match.
-    ///
-    /// Each snapshot carries the exact incarnation it was reduced for, so a rebound tab reusing the
-    /// same session UUID is refused the previous incarnation's queue rather than inheriting it.
-    var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:] {
-        didSet {
-            let next = agentSessionLinkPassiveNoticesBySessionID
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkPassiveNotices(next)
-            }
-        }
-    }
 
     /// Host liveness is read synchronously at every periodic admission/fence; injectable for clock tests.
     var agentSessionLinkPeriodicObserverIsLive: (DomainAgentSessionLinkEndpointIdentity) -> Bool = { _ in false }
@@ -1344,15 +1257,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     // Workspace retry fallback only. The host consumes its own pending draft first, including
     // imports completed since teardown handed this window its copy.
     var tabDraftText: [UUID: AgentQueuedDraft] = [:]
-
-    var draftRestorationLedger = AgentComposerDraftRestorationLedger() {
-        didSet {
-            let next = draftRestorationLedger
-            Task { [runtimeHost] in
-                await runtimeHost.w25_setDraftRestorationLedger(next)
-            }
-        }
-    }
 
     var peerIndexObservation: AnyCancellable?
     var pendingPeerBindings: [UUID: AnyCancellable] = [:]

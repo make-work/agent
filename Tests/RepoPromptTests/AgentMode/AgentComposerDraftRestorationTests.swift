@@ -177,6 +177,30 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(otherPending, ["X"])
     }
 
+    func testLoadingDraftBetweenTwoRefusalsPreservesBothRecoverySequences() async throws {
+        let vm = await makeViewModel()
+        let tab = UUID(), other = UUID()
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        await restoreDraft(on: vm, tabID: tab, text: "First", message: "", strategy: .prependAlways)
+        await restoreDraft(on: vm, tabID: other, text: "Other tab", message: "", strategy: .prependAlways)
+        let loaded = actions.loadDraft(tab)
+        XCTAssertEqual(loaded.text, "First")
+        XCTAssertGreaterThan(loaded.restorationSequence, 0)
+        await vm.w25_drainPendingDraftWrites()
+
+        await restoreDraft(on: vm, tabID: tab, text: "Second", message: "", strategy: .prependAlways)
+        let operation = try XCTUnwrap(vm.draftRestorationEvent?.operation)
+        // The editor has only seen the first return. Its next save must keep the second one.
+        actions.storeDraft(tab, "Still typing", loaded.restorationSequence)
+        await vm.w25_drainPendingDraftWrites()
+        let (stored, remaining) = await AgentSessionActor.run {
+            (vm.test_drafts.text(for: tab), vm.test_drafts.ledger.tabs[other]?.pendingFragments.map(\.text))
+        }
+        XCTAssertEqual(operation.fragments.map(\.sequence), [loaded.restorationSequence + 1])
+        XCTAssertEqual(stored, "Second\nStill typing")
+        XCTAssertEqual(remaining, ["Other tab"])
+    }
+
     func testStaleEditorStorePreservesRecoveryPendingAtTabSwitch() async {
         let viewModel = await makeViewModel()
         let tabID = UUID()
@@ -437,6 +461,28 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             XCTAssertGreaterThan(host.test_syncComposerCallCount, syncs)
         }
     #endif
+
+    func testPeerRestoreSurvivesReaderCloseOnEitherSideOfDelivery() async throws {
+        for closeBeforeDelivery in [true, false] {
+            let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+            let reader = AgentWindowSessionStore()
+            let draft = reader.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "Newer typing"
+            reader.enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: "Returned message")
+            if !closeBeforeDelivery {
+                try await AsyncTestWait.waitUntil("reader received the returned message") {
+                    draft.text == "Returned message\nNewer typing"
+                }
+            }
+            reader.closeForWindow()
+
+            let next = AgentWindowSessionStore()
+            let reopened = next.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            XCTAssertEqual(reopened.text, "Returned message\nNewer typing")
+            let other = AgentWindowSessionStore()
+            XCTAssertEqual(other.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).text, "")
+        }
+    }
 
     @AgentSessionActor
     func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() async {
