@@ -19,6 +19,11 @@ final class AgentComposerUIStore: ObservableObject {
         willSet { objectWillChange.send() }
     }
 
+    /// Reserve the editor snapshot synchronously, before Queue or Return hops to the session actor.
+    var pendingQueueRestorationSequence: [UUID: UInt64] = [:] {
+        willSet { objectWillChange.send() }
+    }
+
     /// Asks this tab's composer to take keyboard focus.
     let focusRequests = PassthroughSubject<UUID, Never>()
 

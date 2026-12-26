@@ -493,6 +493,16 @@ final class AgentComposerQueueTests: XCTestCase {
 
     @MainActor
     func testQueueClearsFocusedComposerTextStorage() async throws {
+        try await exerciseFocusedQueue()
+    }
+
+    @MainActor
+    func testRepeatedQueueBeforeYieldConsumesOneSnapshotAndPreservesNewTyping() async throws {
+        try await exerciseFocusedQueue(repeatAndEdit: true)
+    }
+
+    @MainActor
+    private func exerciseFocusedQueue(repeatAndEdit: Bool = false) async throws {
         let fixture = try await AgentComposerTestFixture()
         addTeardownBlock { await AgentSessionActor.run { fixture.cleanUp() } }
         let (vm, session, tab) = try await AgentSessionActor.run {
@@ -531,6 +541,21 @@ final class AgentComposerQueueTests: XCTestCase {
         editor.setSelectedRange(NSRange(location: draft.utf16.count, length: 0))
         let queueReturn = try XCTUnwrap(editor.queueReturnHandler)
         XCTAssertTrue(queueReturn())
+        if repeatAndEdit {
+            // Stay on the same main-actor turn until both clicks and the edit have happened.
+            XCTAssertFalse(queueReturn())
+            editor.insertText("next", replacementRange: editor.selectedRange())
+            try await AsyncTestWait.waitUntil("the original draft queues and the new draft is stored") {
+                host.layoutSubtreeIfNeeded()
+                guard editor.string == "next" else { return false }
+                return await AgentSessionActor.run { !session.pendingInstructions.isEmpty && session.draftText == "next" }
+            }
+            host.layoutSubtreeIfNeeded()
+            let queued = await AgentSessionActor.run { session.pendingInstructions.map(\.localDraftText) }
+            XCTAssertEqual(queued, [draft])
+            XCTAssertEqual(editor.string, "next")
+            return
+        }
         try await AsyncTestWait.waitUntil("focused composer clears queued draft") {
             host.layoutSubtreeIfNeeded()
             let hasInstruction = await AgentSessionActor.run { !session.pendingInstructions.isEmpty }
