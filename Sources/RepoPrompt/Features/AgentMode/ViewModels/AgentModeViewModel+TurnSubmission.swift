@@ -194,13 +194,14 @@ extension AgentModeViewModel {
         )
     }
 
-    private func w25CloseCarrier(tabID: UUID, host: AgentSessionRuntimeHost, isCurrent: @escaping () -> Bool) async {
+    private func w25CloseCarrier(tabID: UUID, host: AgentSessionRuntimeHost, isCurrent: @escaping @AgentSessionActor @Sendable () -> Bool) async {
         guard runtimeHost === host else { return }
         _ = await promptManager?.closeComposeTab(
             tabID, deletionOrigin: .automaticDiscard,
             isMutationContextCurrent: { [weak self] in
-                self?.runtimeHost === host && self?.workspaceManager?.composeTab(with: tabID)?.isPinned != true && isCurrent()
-            }
+                self?.runtimeHost === host && self?.workspaceManager?.composeTab(with: tabID)?.isPinned != true
+            },
+            postPreflightAsyncValidation: { await isCurrent() }
         )
     }
 
