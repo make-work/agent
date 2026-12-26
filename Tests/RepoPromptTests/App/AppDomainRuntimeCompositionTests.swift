@@ -31,14 +31,14 @@ private final class CompositionSessionActorBox<Value> {
 @MainActor
 private final class NotificationReplyLog {
     private(set) var inputs: [String] = []
-    private(set) var failures = 0
+    private(set) var failures: [String] = []
 
     func recordInput(_ text: String) {
         inputs.append(text)
     }
 
-    func recordFailure() {
-        failures += 1
+    func recordFailure(_ message: String) {
+        failures.append(message)
     }
 }
 
@@ -3140,20 +3140,20 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             if isPresented {
                 outcome = await host.w25DispatchPresentedNotificationAction(
                     request, preferences: preferences, approvalStore: ApplyEditsApprovalStore(),
-                    isTerminating: { false }, replyWasNotConfirmed: { await log.recordFailure() }
+                    isTerminating: { false }, reportFailedReply: { await log.recordFailure($0) }
                 )
             } else {
-                let dispatcher = LiveAgentNotificationActionDispatcher(postFeedback: { _, _, _ in log.recordFailure() })
+                let dispatcher = LiveAgentNotificationActionDispatcher(postFeedback: { _, body, _ in log.recordFailure(body) })
                 outcome = await dispatcher.dispatch(request, route: route, preferences: preferences)
             }
             XCTAssertEqual(outcome, .applied)
             try await AsyncTestWait.waitUntil("reply settled", timeout: 10) {
                 let hasClaim = await AgentSessionActor.run { session.activeComposerSubmitAttempt != nil }
-                return !hasClaim && (!log.inputs.isEmpty || log.failures > 0)
+                return !hasClaim && (!log.inputs.isEmpty || !log.failures.isEmpty)
             }
             XCTAssertEqual(log.inputs.count, 1, "presented: \(isPresented)")
             XCTAssertTrue(log.inputs.first?.contains("carry on") == true)
-            XCTAssertEqual(log.failures, 0, "presented: \(isPresented)")
+            XCTAssertEqual(log.failures, [], "presented: \(isPresented)")
             await AgentSessionActor.run {
                 XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["carry on"])
             }
@@ -3161,7 +3161,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
-    func testPresentedReplySupersededDuringAdmissionReportsOnceWithoutAppending() async throws {
+    func testPresentedReplySupersededDuringAdmissionReturnsToTheDraftWithOneNotice() async throws {
         let (_, host, session, _, route) = try await makeDetachedNotificationFixture()
         let marker = await AgentSessionActor.run {
             session.runState = .completed
@@ -3174,7 +3174,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         )
         var preferences = NotificationPreferences.defaults
         preferences.replyFromCompletion = true
-        var failures = 0
+        let log = NotificationReplyLog()
         let outcome = await host.w25DispatchPresentedNotificationAction(
             request, preferences: preferences, approvalStore: ApplyEditsApprovalStore(),
             isTerminating: {
@@ -3186,19 +3186,78 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 }
                 return false
             },
-            replyWasNotConfirmed: { @MainActor in failures += 1 }
+            reportFailedReply: { await log.recordFailure($0) }
         )
         XCTAssertEqual(outcome, .applied)
-        try await AsyncTestWait.waitUntil("reply failure reported") { failures > 0 }
+        try await AsyncTestWait.waitUntil("reply failure reported") { !log.failures.isEmpty }
         await AgentSessionActor.run {
             XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.text, "newer")
             XCTAssertFalse(session.items.contains { $0.text == "late reply" })
+            XCTAssertEqual(session.draftText, "late reply")
         }
-        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(log.failures, [DetachedAgentNotificationTarget.returnedReplyMessage])
+
+        // Now the newer turn is there from the start, so the reply is refused before it is submitted.
+        let second = AgentNotificationActionRequest(
+            notificationKind: .turnComplete, tabID: route.tabID, sessionID: route.sessionID,
+            interaction: nil, action: .reply, userText: "second reply", turnMarker: marker
+        )
+        let refused = await host.w25DispatchPresentedNotificationAction(
+            second, preferences: preferences, approvalStore: ApplyEditsApprovalStore(),
+            isTerminating: { false }, reportFailedReply: { await log.recordFailure($0) }
+        )
+        XCTAssertEqual(refused, .replyReturned)
+        await AgentSessionActor.run { XCTAssertEqual(session.draftText, "second reply\nlate reply") }
+        XCTAssertEqual(log.failures.count, 1, "The outcome itself is this reply's one notice")
     }
 
     @MainActor
-    func testNotificationReplyReachesDetachedInstructionWaitOrReportsThatItDidNot() async throws {
+    func testReplyThatCannotBeSentReturnsToTheDraftWithOneNotice() async throws {
+        enum Obstacle: CaseIterable {
+            case windowCloses, submissionIsBlocked, submissionIsBlockedWithoutAWindow
+        }
+        for obstacle in Obstacle.allCases {
+            // Saves fail here, so a submission is blocked after its row was added.
+            let (_, host, session, _, route) = try await makeDetachedNotificationFixture()
+            let log = NotificationReplyLog()
+            host.w25_setProviderSwitchStartOverrideSync { _, text, _ in await log.recordInput(text) }
+            let marker = await AgentSessionActor.run {
+                session.selectedAgent = .openCode
+                session.runState = .completed
+                session.draftText = "newer typing"
+                host.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+                return AgentNotificationTurnMarker.make(from: session)
+            }
+            let request = AgentNotificationActionRequest(
+                notificationKind: .turnComplete, tabID: route.tabID, sessionID: route.sessionID,
+                interaction: nil, action: .reply, userText: "carry on", turnMarker: marker
+            )
+            var preferences = NotificationPreferences.defaults
+            preferences.replyFromCompletion = true
+            let outcome: AgentNotificationActionOutcome
+            if obstacle == .submissionIsBlockedWithoutAWindow {
+                let dispatcher = LiveAgentNotificationActionDispatcher(postFeedback: { _, body, _ in log.recordFailure(body) })
+                outcome = await dispatcher.dispatch(request, route: route, preferences: preferences)
+            } else {
+                let closes = obstacle == .windowCloses
+                outcome = await host.w25DispatchPresentedNotificationAction(
+                    request, preferences: preferences, approvalStore: ApplyEditsApprovalStore(),
+                    isTerminating: { closes }, reportFailedReply: { await log.recordFailure($0) }
+                )
+            }
+            XCTAssertEqual(outcome, .applied)
+            try await AsyncTestWait.waitUntil("reply settled: \(obstacle)", timeout: 10) { !log.failures.isEmpty }
+            XCTAssertEqual(log.failures, [DetachedAgentNotificationTarget.returnedReplyMessage], "\(obstacle)")
+            XCTAssertEqual(log.inputs, [], "\(obstacle)")
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.draftText, "carry on\nnewer typing", "\(obstacle)")
+                XCTAssertFalse(session.items.contains { $0.kind == .user }, "\(obstacle)")
+            }
+        }
+    }
+
+    @MainActor
+    func testNotificationReplyReachesDetachedInstructionWaitOrComesBack() async throws {
         let (_, host, session, command, route) = try await makeDetachedNotificationFixture()
         let (links, attemptBox) = try await AgentSessionActor.run {
             let links = try XCTUnwrap(host.scope.linkExecution)
@@ -3236,11 +3295,12 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let lateOutcome = await dispatcher.dispatch(late, route: route, preferences: .defaults)
             XCTAssertEqual(lateOutcome, .applied)
             await AgentSessionActor.run { AgentSessionInteractionRuntime.cancelPendingInstruction(for: session) }
-            try await AsyncTestWait.waitUntil("unconfirmed reply reported") {
-                feedback == [DetachedAgentNotificationTarget.unconfirmedReplyMessage]
+            try await AsyncTestWait.waitUntil("refused reply reported") {
+                feedback == [DetachedAgentNotificationTarget.returnedReplyMessage]
             }
             await AgentSessionActor.run {
                 XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "too late" })
+                XCTAssertEqual(session.draftText, "too late")
             }
             _ = await cancelled.result
         } catch {

@@ -1046,12 +1046,14 @@ extension AgentSessionRuntimeHost {
         return result
     }
 
-    /// Puts the text above whatever the composer has now. A closing chat saves it instead.
-    private func w25ReturnComposerText(_ text: String, tabID: UUID, message: String) {
+    /// Puts the text above whatever the composer has now. A closing chat saves it instead, with the composer's
+    /// files if they belong to this text.
+    func w25ReturnComposerText(_ text: String, tabID: UUID, message: String, ownsFiles: Bool = true) {
         if let session = scope.sessions[tabID] {
             let draft = AgentQueuedDraft(
-                text: text, attachments: session.pendingFileAttachments, tags: session.pendingTaggedFileAttachments,
-                workflow: session.selectedWorkflow, queuedID: UUID()
+                text: text, attachments: ownsFiles ? session.pendingFileAttachments : [],
+                tags: ownsFiles ? session.pendingTaggedFileAttachments : [],
+                workflow: ownsFiles ? session.selectedWorkflow : nil, queuedID: UUID()
             )
             guard !scope.drafts.park(draft, for: session) else { return }
         }

@@ -159,7 +159,7 @@ extension AgentSessionRuntimeHost {
         preferences: NotificationPreferences,
         approvalStore: ApplyEditsApprovalStore,
         isTerminating: @escaping @Sendable () async -> Bool,
-        replyWasNotConfirmed: @escaping @Sendable () async -> Void
+        reportFailedReply: @escaping @Sendable (String) async -> Void
     ) async -> AgentNotificationActionOutcome {
         if let session = scope.sessions[request.tabID] {
             scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
@@ -173,11 +173,31 @@ extension AgentSessionRuntimeHost {
                       command.writer.session === scope.sessions[tabID] else { return false }
                 return W25DetachedAgentNotificationTarget.submitInstruction(
                     command: command, host: self, text: text,
-                    isTerminating: isTerminating, replyWasNotConfirmed: replyWasNotConfirmed
+                    isTerminating: isTerminating, reportFailedReply: reportFailedReply
                 )
             }
         )
-        return AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
+        return returningRefusedReply(
+            request, session: scope.sessions[request.tabID],
+            outcome: AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
+        )
+    }
+
+    /// The user typed this text, so a refusal must not throw it away.
+    private func returningRefusedReply(
+        _ request: AgentNotificationActionRequest, session: AgentTabSession?, outcome: AgentNotificationActionOutcome
+    ) -> AgentNotificationActionOutcome {
+        guard outcome != .applied, let text = request.userText, let session, let sessionID = request.sessionID,
+              w25ReturnReply(text, to: session, sessionID: sessionID) else { return outcome }
+        return .replyReturned
+    }
+
+    /// False if the text is blank or the chat is no longer the one the reply was for.
+    fileprivate func w25ReturnReply(_ text: String, to session: AgentTabSession, sessionID: UUID) -> Bool {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              scope.sessions[session.tabID] === session, session.activeAgentSessionID == sessionID else { return false }
+        w25ReturnComposerText(text, tabID: session.tabID, message: "", ownsFiles: false)
+        return true
     }
 
     func w25DispatchPresentedNotificationAction(
@@ -196,19 +216,19 @@ extension AgentSessionRuntimeHost {
         resolved: RemoteDetachedCanonicalHostResolver.ResolvedWriter,
         preferences: NotificationPreferences,
         isTerminating: @escaping @Sendable () async -> Bool,
-        replyWasNotConfirmed: @escaping @Sendable () async -> Void
+        reportFailedReply: @escaping @Sendable (String) async -> Void
     ) async -> AgentNotificationActionOutcome {
         guard let target = W25DetachedAgentNotificationTarget(
             resolved,
             isTerminating: isTerminating,
-            replyWasNotConfirmed: replyWasNotConfirmed
-        ) else { return .windowUnavailable }
+            reportFailedReply: reportFailedReply
+        ) else { return returningRefusedReply(request, session: resolved.session, outcome: .windowUnavailable) }
         resolved.writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: resolved.session, reason: .liveMutation)
         let outcome = AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
         if outcome == .applied {
             resolved.writer.scope.mcp.handleObservedMCPStateChange(for: resolved.session)
         }
-        return outcome
+        return returningRefusedReply(request, session: resolved.session, outcome: outcome)
     }
 
     static func w25CurrentLiveTranscriptStateSync(
@@ -868,12 +888,12 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
     private let command: AgentSessionRuntimeStore.Command
     private let interactions: AgentSessionInteractionRuntime
     private let isTerminating: @Sendable () async -> Bool
-    private let replyWasNotConfirmed: @Sendable () async -> Void
+    private let reportFailedReply: @Sendable (String) async -> Void
 
     init?(
         _ resolved: RemoteDetachedCanonicalHostResolver.ResolvedWriter,
         isTerminating: @escaping @Sendable () async -> Bool,
-        replyWasNotConfirmed: @escaping @Sendable () async -> Void
+        reportFailedReply: @escaping @Sendable (String) async -> Void
     ) {
         guard let interactions = resolved.writer.scope.installedInteractions,
               let command = try? resolved.writer.admitCommand().get()
@@ -883,7 +903,7 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
         self.command = command
         self.interactions = interactions
         self.isTerminating = isTerminating
-        self.replyWasNotConfirmed = replyWasNotConfirmed
+        self.reportFailedReply = reportFailedReply
     }
 
     private var session: AgentTabSession {
@@ -949,7 +969,7 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
     func notificationSubmitInstruction(tabID _: UUID, text: String) -> Bool {
         Self.submitInstruction(
             command: command, host: host, text: text,
-            isTerminating: isTerminating, replyWasNotConfirmed: replyWasNotConfirmed
+            isTerminating: isTerminating, reportFailedReply: reportFailedReply
         )
     }
 
@@ -957,7 +977,7 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
     static func submitInstruction(
         command: AgentSessionRuntimeStore.Command, host: AgentSessionRuntimeHost, text: String,
         isTerminating: @escaping @Sendable () async -> Bool,
-        replyWasNotConfirmed: @escaping @Sendable () async -> Void
+        reportFailedReply: @escaping @Sendable (String) async -> Void
     ) -> Bool {
         let writer = command.writer
         let session = writer.session
@@ -972,11 +992,12 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
             guard await !isTerminating(), isCurrent() else { throw CancellationError() }
         }
         Task {
+            var rowID: UUID?
             do {
                 if let instructionID {
                     _ = try await AgentMCPCanonicalSessionResolver.submitDetachedActiveInput(
                         writer: writer, host: host, command: command, text: text, workflow: nil,
-                        expectedInstructionID: instructionID,
+                        expectedInstructionID: instructionID, noteAppended: { rowID = $0 },
                         isTargetCurrent: isCurrent, revalidateTarget: revalidate
                     )
                 } else {
@@ -987,11 +1008,17 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
                             isCurrent() && !session.runState.isActive && pendingInteractionID(for: session) == nil
                                 && AgentNotificationTurnMarker.make(from: session) == turnMarker
                         },
+                        noteAppended: { rowID = $0 },
                         isTargetCurrent: isCurrent, revalidateTarget: revalidate
                     )
                 }
             } catch {
-                await replyWasNotConfirmed()
+                // While its row is in the chat, the reply is saved there and the agent may have it.
+                let isInChat = session.items.contains { $0.id == rowID }
+                let isReturned = !isInChat && host.w25ReturnReply(text, to: session, sessionID: writer.identity.sessionID)
+                await reportFailedReply(
+                    isReturned ? DetachedAgentNotificationTarget.returnedReplyMessage : DetachedAgentNotificationTarget.unconfirmedReplyMessage
+                )
             }
         }
         return true
