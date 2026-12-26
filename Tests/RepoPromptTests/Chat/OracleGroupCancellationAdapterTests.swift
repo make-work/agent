@@ -156,6 +156,48 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(fresh.historyIsOpen())
     }
 
+    func testStandaloneDeletionFencesPreparedAndIncomingRequestsBeforeJoiningWorker() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        let seed = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Deleting")
+        let file = try await oracle.chatData.saveChatSession(seed, for: workspace)
+        let admission = OracleHistoryAdmission.shared
+        let prepared = try admission.capture(workspaceID: workspace.id)
+        XCTAssertTrue(admission.isCurrent(prepared, sessionID: seed.id))
+
+        let registry = await OracleBackgroundInvocationRegistry.shared
+        let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspace.id, binding: .init(tabID: context.tabID, sessionID: UUID()))
+        let handle = OracleBackgroundInvocationRegistry.SingleHandle(chatID: seed.id, turnID: OracleBackgroundContract.makeStandaloneTurnID())
+        let cancelled = expectation(description: "Deletion cancelled the reserved worker")
+        let resume = OracleFoundationGate()
+        defer { resume.release() }
+        _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            await withTaskCancellationHandler {
+                await resume.wait()
+            } onCancel: {
+                cancelled.fulfill()
+            }
+        }
+        let deleting = Task { await oracle.deleteSession(seed) }
+        await fulfillment(of: [cancelled], timeout: 5)
+        let duringDeletion = try admission.capture(workspaceID: workspace.id)
+        XCTAssertFalse(admission.isCurrent(prepared, sessionID: seed.id))
+        XCTAssertFalse(admission.isCurrent(duringDeletion, sessionID: seed.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        resume.release()
+        await deleting.value
+
+        XCTAssertFalse(admission.isCurrent(duringDeletion, sessionID: seed.id))
+        let fresh = try admission.capture(workspaceID: workspace.id)
+        XCTAssertTrue(admission.isCurrent(fresh, sessionID: seed.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        let retained = await registry.singleSnapshot(handle, owner: owner)
+        XCTAssertNil(retained)
+        await registry.close(owner).value
+        try await AgentSessionActor.run { try registry.remove(owner) }
+    }
+
     func testSingleProgressAndFinishAreBoundToExactQuery() async throws {
         let (oracle, context, workspace) = try await conversationFixture()
         var stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
