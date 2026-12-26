@@ -26,6 +26,42 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         try await assertCancellationPreservesAuthority(.explicit, pauseReload: true, reloadWhileStreaming: true)
     }
 
+    func testRefusedEditRetainsOriginalMessagesAndRouting() async {
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -9415, sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
+        )
+        await composition.workspaceManager.awaitInitialized()
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let oracle = composition.oracleViewModel
+        let session = ChatSession(name: "Closing")
+        let question = AIChatMessage(content: "Original", isUser: true, isFinalized: true)
+        let answer = AIChatMessage(content: "Answer", isUser: false, isFinalized: true)
+        let followUp = AIChatMessage(content: "Follow-up", isUser: true, isFinalized: true)
+        oracle.sessions = [session]
+        oracle.currentSessionID = session.id
+        let admission = OracleHistoryAdmission.shared
+        let scope = OracleHistoryAdmission.Scope.session(nil, session.id)
+        XCTAssertTrue(admission.close(scope))
+        defer { admission.reopen(scope) }
+
+        let reply = AIChatMessage(content: "Reply", isUser: false, isFinalized: true)
+        for (target, history) in [
+            (question, [question, answer]), (followUp, [question, answer, followUp]),
+            (followUp, [question, answer, followUp, reply])
+        ] {
+            oracle.withSessionMessages(session.id) { $0 = history }
+            oracle.sessionIDByMessageId[target.id] = session.id
+            let edited = await oracle.editAndResendMessage(messageId: target.id, newContent: "Replacement", in: session.id)
+            XCTAssertFalse(edited)
+            XCTAssertEqual(oracle.messagesSnapshot(for: session.id).map(\.content), history.map(\.content))
+            XCTAssertEqual(oracle.sessionIDByMessageId[target.id], session.id)
+            XCTAssertEqual(oracle.sessions.map(\.id), [session.id])
+            XCTAssertEqual(oracle.currentSessionID, session.id)
+            XCTAssertNil(admission.activeTurn(for: session.id))
+        }
+    }
+
     func testImagePreparationPublicationOwnership() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9342, sharedMCPService: MCPService(),

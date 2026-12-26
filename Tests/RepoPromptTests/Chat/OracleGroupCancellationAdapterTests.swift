@@ -156,6 +156,42 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(fresh.historyIsOpen())
     }
 
+    func testSwitchDuringStagedEditLeavesNoForkOnReopen() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        let source = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Original")
+        let other = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Other")
+        oracle.sessions = [source, other]
+        oracle.skipAutosaveCurrentSessionOnce = false
+        oracle.currentSessionID = source.id
+        let edited = AIChatMessage(content: "Question", isUser: true, sequenceIndex: 1)
+        oracle.withSessionMessages(source.id) {
+            $0 = [AIChatMessage(content: "First", isUser: true), edited, AIChatMessage(content: "Reply", isUser: false)]
+        }
+        oracle.withSessionMessages(other.id) { $0 = [] }
+        let entered = expectation(description: "Fork staged before rename")
+        let resume = OracleFoundationGate()
+        oracle.forkBeforeCommitForTesting = {
+            entered.fulfill()
+            await resume.wait()
+        }
+        defer {
+            oracle.forkBeforeCommitForTesting = nil
+            resume.release()
+        }
+        let editing = Task { await oracle.editAndResendMessage(messageId: edited.id, newContent: "Edited", in: source.id) }
+        await fulfillment(of: [entered], timeout: 5)
+        await oracle.switchToSession(other.id)
+        resume.release()
+        let accepted = await editing.value
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(oracle.currentSessionID, other.id)
+        await oracle.drainTrackedAutosaves(for: workspace.id)
+        let files = try await oracle.chatData.listChatSessions(for: workspace)
+        let reopened = await oracle.chatData.loadChatSessionStubs(from: files, for: workspace, maxConcurrent: 1)
+        XCTAssertEqual(reopened.sessions.map(\.id), [source.id])
+        XCTAssertEqual(files.count, 1)
+    }
+
     func testStandaloneDeletionFencesPreparedAndIncomingRequestsBeforeJoiningWorker() async throws {
         let (oracle, context, workspace) = try await conversationFixture()
         let seed = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Deleting")

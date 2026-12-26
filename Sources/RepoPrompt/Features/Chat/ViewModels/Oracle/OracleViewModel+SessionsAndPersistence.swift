@@ -747,29 +747,21 @@ extension OracleViewModel {
 
     /// Forks the current chat session from the specified message ID.
     @MainActor
-    func forkChatSession(from messageId: UUID) async {
-        guard let originalSession = currentSession else {
-            print("Error: No current session to fork from.")
-            return
-        }
+    @discardableResult
+    func forkChatSession(from messageId: UUID, in sessionID: UUID, appending replacement: AIChatMessage? = nil) async -> UUID? {
+        let generation = sessionSwitchGeneration
+        let admission = OracleHistoryAdmission.shared
+        guard !Task.isCancelled, sessionSwitchInProgressID == nil,
+              let originalSession = currentSession, originalSession.id == sessionID,
+              let workspace = workspaceManager.activeWorkspace, originalSession.workspaceID == workspace.id,
+              let ticket = try? admission.capture(workspaceID: workspace.id), admission.isCurrent(ticket, sessionID: sessionID),
+              let liveMessages = messageStore[sessionID],
+              let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else { return nil }
 
-        // Find the index of the message to fork from
-        let liveMessages = messageStore[originalSession.id] ?? messages
-        guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find the message to fork from in the current session.")
-            return
-        }
-
-        // Ensure the original session is saved before forking
-        do {
-            try await autosaveSession(originalSession)
-        } catch {
-            print("Warning: Failed to save original session before forking: \(error)")
-            // Continue anyway, but log the warning
-        }
-
-        // Create the list of messages for the new session (up to and including the fork point)
-        let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
+        // The first durable copy must include the edit even if focus changes after commit.
+        var prefix = Array(liveMessages.prefix(through: forkMessageIndex))
+        if let replacement { prefix.append(replacement) }
+        let messagesToCopy = prefix.map { msg in
             StoredMessage(
                 id: msg.id,
                 isUser: msg.isUser,
@@ -819,7 +811,7 @@ extension OracleViewModel {
         let newName = nextForkCount == 1 ? "\(baseName) (Forked)" : "\(baseName) (Forked \(nextForkCount))"
 
         // Create the new forked session
-        let newSession = ChatSession(
+        var newSession = ChatSession(
             id: UUID(), // New unique ID
             workspaceID: originalSession.workspaceID,
             composeTabID: originalSession.composeTabID,
@@ -834,12 +826,41 @@ extension OracleViewModel {
             oracleExecutionAuthority: originalSession.oracleExecutionAuthority
         )
 
-        // Add the new session to the list and switch to it
-        sessions.append(newSession)
+        let forkID = newSession.id
+        setSessionSwitchInProgressID(forkID)
+        if let tabID = originalSession.composeTabID { beginTabChatWork(for: tabID) }
+        defer {
+            if let tabID = originalSession.composeTabID { endTabChatWork(for: tabID) }
+            if sessionSwitchInProgressID == forkID { setSessionSwitchInProgressID(nil) }
+        }
+        do {
+            newSession = try await chatData.saveOracleSession(newSession, for: workspace, requireCurrent: {
+                #if DEBUG
+                    await self.forkBeforeCommitForTesting?()
+                #endif
+            }, requireHistory: {
+                guard self.currentSessionID == sessionID, self.sessionSwitchGeneration == generation,
+                      self.sessionSwitchInProgressID == forkID, self.isActiveChatWorkspace(workspace)
+                else { throw CancellationError() }
+                try admission.require(ticket, sessionID: sessionID)
+            })
+        } catch is CancellationError {
+            return nil
+        } catch {
+            if currentSessionID == sessionID, sessionSwitchGeneration == generation, isActiveChatWorkspace(workspace) {
+                setSessionOperationError(error.asFriendlyString())
+            }
+            return nil
+        }
+        guard isActiveChatWorkspace(workspace), admission.isCurrent(ticket, sessionID: forkID) else { return nil }
+        if !sessions.contains(where: { $0.id == forkID }) { sessions.append(newSession) }
+        guard !Task.isCancelled, currentSessionID == sessionID, sessionSwitchGeneration == generation,
+              sessionSwitchInProgressID == forkID, admission.isCurrent(ticket, sessionID: sessionID) else { return nil }
+        setSessionOperationError(nil)
         await switchToSession(newSession.id)
-
-        // Trigger an autosave for the newly created session
-        autosaveChatHistory() // This will save the *new* current session
+        guard !Task.isCancelled, currentSessionID == newSession.id, sessionSwitchGeneration == generation + 1,
+              sessionSwitchInProgressID == nil, isActiveChatWorkspace(workspace) else { return nil }
+        return newSession.id
     }
 
     @MainActor
