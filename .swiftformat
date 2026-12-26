@@ -15,5 +15,7 @@
 --wraparguments before-first
 --wrapcollections before-first
 --maxwidth none
+# Without `async`, a test on `@AgentSessionActor` is called on the main thread instead of on that actor.
+--disable redundantAsync
 
 --exclude .build,.swiftpm,DerivedData,build,Vendor,Packages/RepoPromptAgentProviders/.build,Sources/CSwiftPCRE2,Sources/RepoPromptC,Sources/RepoPrompt/ThirdParty/SwiftPCRE2,Sources/RepoPromptShared/Workflows/WorkflowPromptSharedFragments.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Build.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+DeepPlan.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Investigate.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Optimize.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+OracleExport.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Orchestrate.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Refactor.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Reminder.swift,Sources/RepoPromptShared/Workflows/WorkflowPrompt+Review.swift
