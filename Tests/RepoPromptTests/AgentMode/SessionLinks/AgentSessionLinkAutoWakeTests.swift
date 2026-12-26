@@ -2595,8 +2595,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await activateVisibleLifetimeWorkspace(fifth, in: otherWindow, expectsHost: false)
         XCTAssertTrue(presenter.runtimeHost === outgoing)
         XCTAssertEqual(presenter.refusedWorkspaceActivationOwner?.workspaceID, fifth.id)
+        XCTAssertFalse(presenter.workspaceSwitchInFlight)
         XCTAssertNil(presenter.workspaceAdoptionState.installWaiters)
         XCTAssertEqual(outgoing.w25CachedDraftText(for: fifthTabID), "still here")
+        await AgentSessionActor.run {
+            XCTAssertEqual(outgoing.scope.drafts.text(for: tabID), "X more\nab")
+            XCTAssertEqual(outgoing.scope.drafts.text(for: fifthTabID), "still here")
+            XCTAssertTrue(AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { $0 === outgoing })
+        }
     }
 
     func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() async {
