@@ -859,6 +859,10 @@ import XCTest
 
             let providerCount = await recorder.count()
             XCTAssertEqual(providerCount, 0)
+            // The cancelled call returns before its worker has released the session.
+            try await waitUntil("release of the cancelled start's session") {
+                coordinator.snapshot().provisionalSessionCount == provisionalCountBefore
+            }
             XCTAssertEqual(coordinator.snapshot().provisionalSessionCount, provisionalCountBefore)
             let workspaceAfter = try XCTUnwrap(manager.workspace(withID: fixture.workspaceID))
             XCTAssertEqual(workspaceAfter.composeTabs.map(\.id), workspaceBefore.composeTabs.map(\.id))
