@@ -108,6 +108,29 @@ final class AgentComposerQueueTests: XCTestCase {
 
     private let unreadableTag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
 
+    func testCancelledAttachmentIntakeCannotLeaveQueueBlockedInEitherOrder() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let early = UUID()
+        await host.w25_endDraftAttachmentIntakeHold(token: early)
+        let acquisition = Task { @AgentSessionActor in
+            await host.w25_beginDraftAttachmentIntakeHold(tabID: session.tabID, token: early)
+        }
+        acquisition.cancel()
+        await acquisition.value
+        XCTAssertFalse(session.hasDraftIntake)
+
+        let late = UUID()
+        await host.w25_beginDraftAttachmentIntakeHold(tabID: session.tabID, token: late)
+        XCTAssertTrue(session.hasDraftIntake)
+        await host.w25_endDraftAttachmentIntakeHold(token: late)
+        try await AsyncTestWait.waitUntil("the cancelled import releases the composer") { !session.hasDraftIntake }
+        let result = await enqueue("ready", .afterTurn, in: fixture)
+        XCTAssertEqual(result, .queued)
+    }
+
     func testReturnWaitsAheadOfAfterTurnMessages() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }

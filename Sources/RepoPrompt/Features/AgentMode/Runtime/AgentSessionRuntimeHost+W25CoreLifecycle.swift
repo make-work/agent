@@ -268,7 +268,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_beginDraftAttachmentIntakeHold(tabID: UUID, token: UUID) async {
-        guard let hold = scope.sessions[tabID]?.beginDraftAttachmentIntake() else { return }
+        guard !Task.isCancelled, let hold = scope.sessions[tabID]?.beginDraftAttachmentIntake() else { return }
         w25Aux.draftAttachmentIntakeHolds[token] = hold
     }
 

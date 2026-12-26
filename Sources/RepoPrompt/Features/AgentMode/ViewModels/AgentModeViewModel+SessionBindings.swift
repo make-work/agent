@@ -533,10 +533,12 @@ extension AgentModeViewModel {
         guard w25_tabSessionSnapshotsByTabID[tabID] != nil || sessions[tabID] != nil else { return nil }
         let token = UUID()
         let host = runtimeHost
-        Task {
+        let acquisition = Task {
             await host.w25_beginDraftAttachmentIntakeHold(tabID: tabID, token: token)
         }
         return AnyCancellable {
+            // If release reaches the session actor first, the late acquisition must do nothing.
+            acquisition.cancel()
             Task {
                 await host.w25_endDraftAttachmentIntakeHold(token: token)
             }
