@@ -676,7 +676,9 @@ extension AgentModeViewModel {
            cached.bindingTransitionInProgress == mirror.bindingTransitionInProgress,
            cached.hasLoadedPersistedState == mirror.hasLoadedPersistedState,
            cached.transcriptFacts.qualifiedRestorationReadiness == mirror.restorationReadiness,
-           cached.sourceItemsRevision == mirror.sourceItemsRevision
+           cached.sourceItemsRevision == mirror.sourceItemsRevision,
+           // A copy from before the chat finished loading must not take a loaded chat back to loading.
+           cached.transcriptPresentation.bindingsHydrated || !isActiveTranscriptPresentationHydrated(for: tabID)
         {
             w25ApplyBindingsSnapshot(cached)
         }

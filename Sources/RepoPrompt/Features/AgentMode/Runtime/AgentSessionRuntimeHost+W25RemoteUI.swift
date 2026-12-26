@@ -91,11 +91,6 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25SetAutoEditEnabled(_ enabled: Bool, tabID: UUID) async {
-        guard let session = scope.sessions[tabID] else { return }
-        _ = scope.installedInteractions?.setAutoEditEnabled(enabled, for: session)
-    }
-
     @AgentSessionActor
     private final class W25PresentedAgentNotificationTarget: AgentNotificationActionTarget {
         private let host: AgentSessionRuntimeHost

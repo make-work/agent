@@ -143,7 +143,8 @@ extension AgentModeViewModel {
         guard let providerID = selectedAgent.acpProviderID,
               providerID == target.providerID,
               let tabID = currentTabID,
-              let session = sessions[tabID]
+              let session = sessions[tabID],
+              let owner = modelSelectionOwner(for: tabID)
         else { return }
 
         // OpenCode selections must carry a live demand-scoped observation: the click is valid
@@ -170,14 +171,13 @@ extension AgentModeViewModel {
             resolvedWorkspacePath = (try? effectiveWorkspacePath(for: session)) ?? workspacePathProvider()
         }
 
-        let host = runtimeHost
         let agent = selectedAgent
         let modelRaw = selectedModelRaw
         let controlled = isMCPControlled(tabID: tabID)
-        Task { @MainActor [weak self] in
+        enqueueSettingChange { [weak self] host in
             let applied = await host.w25_selectACPModelParameter(
                 target,
-                tabID: tabID,
+                owner: owner,
                 selectedAgent: agent,
                 selectedModelRaw: modelRaw,
                 isMCPControlled: controlled,
@@ -191,15 +191,14 @@ extension AgentModeViewModel {
     }
 
     func clearCursorModelParameter(_ identity: ACPModelParameterIdentity) {
-        guard let tabID = currentTabID else { return }
-        let host = runtimeHost
+        guard let owner = modelSelectionOwner(for: currentTabID) else { return }
         let agent = selectedAgent
         let modelRaw = selectedModelRaw
-        let controlled = isMCPControlled(tabID: tabID)
-        Task { @MainActor [weak self] in
+        let controlled = isMCPControlled(tabID: owner.tabID)
+        enqueueSettingChange { [weak self] host in
             guard let result = await host.w25_clearCursorModelParameter(
                 identity,
-                tabID: tabID,
+                owner: owner,
                 selectedAgent: agent,
                 selectedModelRaw: modelRaw,
                 isMCPControlled: controlled
@@ -207,9 +206,11 @@ extension AgentModeViewModel {
             if let clearedModel = result.clearedModel {
                 // Removing an override is not a new model selection. Preserve the same base model
                 // even if connectivity changed while this menu was open.
-                isRestoringState = true
-                selectedModelRaw = clearedModel
-                isRestoringState = false
+                if currentTabID == owner.tabID {
+                    isRestoringState = true
+                    selectedModelRaw = clearedModel
+                    isRestoringState = false
+                }
                 persistLastUsedModelIfNeeded(agent: .cursor, modelRaw: clearedModel)
             }
             syncComposerUIState()

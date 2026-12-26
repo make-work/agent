@@ -410,6 +410,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Keep picker changes in input order and never resolve a delayed selection against a new tab owner.
     private(set) var modelSelectionTask: Task<Void, Never>?
 
+    /// Runs one composer setting change after those clicked before it. Sending waits for all of them.
+    func enqueueSettingChange(_ change: @escaping @MainActor (AgentSessionRuntimeHost) async -> Void) {
+        let host = runtimeHost
+        let previous = modelSelectionTask
+        modelSelectionTask = Task {
+            await previous?.value
+            await change(host)
+        }
+    }
+
     private func enqueueModelSelection(owner: ModelSelectionOwner, changingProvider: Bool) {
         let tabID = owner.tabID
         let host = runtimeHost
@@ -417,13 +427,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               ObjectIdentifier(session) == owner.session else { return }
         let agent = selectedAgent
         let model = selectedModelRaw
-        let previous = modelSelectionTask
-        modelSelectionTask = Task { [weak self] in
-            await previous?.value
+        enqueueSettingChange { [weak self] host in
             guard let self, runtimeHost === host else { return }
             let result = await host.w25_applyModelSelection(
-                session: session, binding: owner.binding, generation: owner.generation,
-                agent: agent, model: model, changingProvider: changingProvider
+                owner: owner, agent: agent, model: model, changingProvider: changingProvider
             )
             guard runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
             w25_applyTabSessionSnapshot(snapshot)
@@ -482,16 +489,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ui.statusPills.update(makeStatusPillsSnapshot())
                 syncRunInteractionUIState()
             }
-            guard let tabID = currentTabID else { return }
+            guard let owner = modelSelectionOwner(for: currentTabID) else { return }
             let targetEffortRaw = selectedReasoningEffortRaw
-            Task { [weak self] in
-                guard let self else { return }
-                let result = await runtimeHost.w25_applySelectedReasoningEffortChange(
-                    tabID: tabID,
+            enqueueSettingChange { [weak self] host in
+                let result = await host.w25_applySelectedReasoningEffortChange(
+                    owner: owner,
                     selectedReasoningEffortRaw: targetEffortRaw
                 )
-                if let snapshot = result.snapshot {
+                guard let self else { return }
+                if modelSelectionOwner(for: owner.tabID) == owner, let snapshot = result?.snapshot {
                     w25_applyTabSessionSnapshot(snapshot)
+                } else if currentTabID == owner.tabID, let session = sessions[owner.tabID] {
+                    // The tab holds another chat now. Show the effort that chat really uses.
+                    updateBindingsFromSession(session)
                 }
             }
         }

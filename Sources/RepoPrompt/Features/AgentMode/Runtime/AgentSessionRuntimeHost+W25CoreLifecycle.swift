@@ -738,6 +738,7 @@ extension AgentSessionRuntimeHost {
         let payloads = session.ephemeralToolResultPayloadByItemID
         let providerSwitch = w25_makeProviderSwitchTabCache(session)
         let routeToolSupport = effectiveWorkflowRouteToolSupport
+        let pending = w25PendingUpdatesSync(for: session)
         w25SnapshotCache.withLock { cache in
             cache.tabSnapshots[tabID] = snapshot
             cache.sessionsByTabID[tabID] = session
@@ -745,7 +746,21 @@ extension AgentSessionRuntimeHost {
             cache.rawToolResultPayloads[tabID] = payloads
             cache.providerSwitchByTabID[tabID] = providerSwitch
             cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+            if let pending { cache.pendingUpdatesByEndpoint[pending.endpoint] = pending.updates }
         }
+    }
+
+    /// Whether "Wake now" would be accepted depends on the session, so its answer is refreshed with it.
+    /// Costs one lookup while nothing is pending.
+    private func w25PendingUpdatesSync(
+        for session: AgentTabSession
+    ) -> (endpoint: DomainAgentSessionLinkEndpointIdentity, updates: AgentMonitorPendingUpdates)? {
+        guard let links = scope.linkExecution, let sessionID = session.activeAgentSessionID,
+              let endpoint = links.agentSessionLinkPassiveNoticesBySessionID[sessionID]?.observerEndpoint,
+              endpoint.tabID == session.tabID
+        else { return nil }
+        let outbound = scope.presentation.monitorProps(for: endpoint)?.outbound ?? []
+        return (endpoint, links.agentSessionLinkPendingUpdatesProjection(for: endpoint, outbound: outbound))
     }
 
     func w25_refreshAllSnapshotCaches() -> [UUID: W25TabSessionSnapshot] {
@@ -1578,18 +1593,22 @@ extension AgentSessionRuntimeHost {
         scope.sessions[tabID]?.quietTranscriptDisplayCache = nil
     }
 
+    /// The chat a setting was clicked for, or `nil` once its tab holds another one.
+    func w25SettingTargetSync(_ owner: AgentModeViewModel.ModelSelectionOwner) -> AgentTabSession? {
+        guard let session = scope.sessions[owner.tabID], ObjectIdentifier(session) == owner.session,
+              session.persistentSessionBindingIdentity == owner.binding,
+              session.bindingTransitionGeneration == owner.generation, !session.bindingTransitionInProgress,
+              !scope.isRetiring else { return nil }
+        return session
+    }
+
     func w25_applyModelSelection(
-        session: AgentTabSession,
-        binding: AgentPersistentSessionBindingIdentity?,
-        generation: UInt64,
+        owner: AgentModeViewModel.ModelSelectionOwner,
         agent selectedAgent: AgentProviderKind,
         model: String,
         changingProvider: Bool
     ) -> W25SelectionChangeResult? {
-        guard scope.sessions[session.tabID] === session,
-              session.persistentSessionBindingIdentity == binding,
-              session.bindingTransitionGeneration == generation, !session.bindingTransitionInProgress,
-              !scope.isRetiring else { return nil }
+        guard let session = w25SettingTargetSync(owner) else { return nil }
         let allowed = (changingProvider ? session.permitsMCPProviderSelection(selectedAgent) : session.selectedAgent == selectedAgent)
             && (session.pendingHandoff.providerSwitchDelivery == nil || session.selectedModelRaw == model)
         if allowed {
@@ -1621,19 +1640,10 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_applySelectedReasoningEffortChange(
-        tabID: UUID,
+        owner: AgentModeViewModel.ModelSelectionOwner,
         selectedReasoningEffortRaw: String?
-    ) async -> W25SelectionChangeResult {
-        guard let session = scope.sessions[tabID] else {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: .codexExec,
-                selectedModelRaw: "",
-                selectedReasoningEffortRaw: selectedReasoningEffortRaw,
-                snapshot: nil
-            )
-        }
+    ) -> W25SelectionChangeResult? {
+        guard let session = w25SettingTargetSync(owner) else { return nil }
         session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
         if session.selectedAgent == .codexExec,

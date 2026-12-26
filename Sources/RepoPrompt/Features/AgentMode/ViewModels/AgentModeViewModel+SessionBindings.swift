@@ -795,7 +795,12 @@ extension AgentModeViewModel {
                 sessionID: result.binding?.sessionID ?? sessionID
             )
             if tabID == currentTabID {
-                publishLoadingTranscriptPresentation(tabID: tabID)
+                if result.creationHandle != nil, let session = sessions[tabID] {
+                    // A first save only gives the chat an ID. Its messages may already be on screen.
+                    applySessionToBindings(session)
+                } else {
+                    publishLoadingTranscriptPresentation(tabID: tabID)
+                }
             }
         }
         return result
