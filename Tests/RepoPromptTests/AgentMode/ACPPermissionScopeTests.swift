@@ -756,6 +756,50 @@ final class ACPPermissionIdentityTests: XCTestCase {
         }
     }
 
+    func testRaisedCursorLevelAnswersOnlyChatsThatFollowTheSetting() async throws {
+        let previous = CursorAgentToolPreferences.permissionLevel()
+        defer { CursorAgentToolPreferences.setPermissionLevel(previous) }
+        CursorAgentToolPreferences.setPermissionLevel(.managedDefault)
+        let chats = try await AgentComposerTestFixture()
+        addTeardownBlock { await chats.cleanUp() }
+        let following = chats.session
+        let separate = await chats.viewModel.session(for: UUID())
+
+        func ask(
+            in session: AgentTabSession, profile: AgentProviderPermissionProfile
+        ) async throws -> (fixture: Fixture, approval: AgentApprovalRequest, prompt: Task<Void, Error>) {
+            let fixture = try await makeFixture(scenario: "single", providerID: .cursor)
+            let controller = fixture.controller
+            addTeardownBlock { await controller.shutdown() }
+            var events = await controller.events.makeAsyncIterator()
+            let prompt = Task { try await controller.prompt(AgentMessage(userMessage: "Run"), request: fixture.request) }
+            let approval = try await nextApproval(&events)
+            await AgentSessionActor.run {
+                session.selectedAgent = .cursor
+                session.permissionProfile = profile
+                session.acpController = controller
+                session.enqueuePendingApproval(approval)
+                session.runState = .waitingForApproval
+            }
+            return (fixture, approval, prompt)
+        }
+        let separateQuestion = try await ask(in: separate, profile: .providerOverride(.cursor(.fullAccess)))
+        let followingQuestion = try await ask(in: following, profile: .userConfigured)
+        let watchdog = watchdog(for: followingQuestion.fixture)
+        defer { watchdog.cancel() }
+
+        AgentProviderPermissionsSettingsViewModel().setPermissionLevel(.cursor(.fullAccess))
+
+        try await followingQuestion.prompt.value
+        XCTAssertEqual(try followingQuestion.fixture.responses().map { outcome($0) }, ["selected"])
+        try await AsyncTestWait.waitUntil("the answered question is gone") {
+            await AgentSessionActor.run { following.pendingApprovals.isEmpty }
+        }
+        let stillWaiting = await AgentSessionActor.run { separate.pendingApprovals }
+        XCTAssertEqual(stillWaiting, [separateQuestion.approval])
+        XCTAssertTrue(try separateQuestion.fixture.responses().isEmpty)
+    }
+
     private func watchdog(for fixture: Fixture, gate: AuthorizationGate? = nil) -> Task<Void, Never> {
         Task {
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
@@ -790,7 +834,7 @@ final class ACPPermissionIdentityTests: XCTestCase {
         }
     }
 
-    private func makeFixture(scenario: String) async throws -> Fixture {
+    private func makeFixture(scenario: String, providerID: ACPProviderID = .openCode) async throws -> Fixture {
         let directory = try makeTestDirectory(name: "ACPPermissionIdentity")
         let executable = directory.appendingPathComponent("scripted-acp")
         let trigger = directory.appendingPathComponent("continue")
@@ -831,17 +875,17 @@ final class ACPPermissionIdentityTests: XCTestCase {
                 response_count += 1
                 if scenario == "reuse" and response_count == 1:
                     permission("7", "second")
-                elif response_count == 2:
+                elif response_count == 2 or scenario == "single":
                     send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
         """#
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let request = ACPRunRequest(
-            agentKind: .openCode, modelString: nil, workspacePath: directory.path,
+            agentKind: providerID == .cursor ? .cursor : .openCode, modelString: nil, workspacePath: directory.path,
             resumeSessionID: nil, attachments: [], taskLabelKind: nil
         )
         let controller = try ACPAgentSessionController(
-            provider: ScriptedScopeProvider(providerID: .openCode, executable: executable.path), runRequest: request,
+            provider: ScriptedScopeProvider(providerID: providerID, executable: executable.path), runRequest: request,
             allowsProviderProcessLaunchForTesting: true
         )
         do { _ = try await controller.bootstrap() } catch {

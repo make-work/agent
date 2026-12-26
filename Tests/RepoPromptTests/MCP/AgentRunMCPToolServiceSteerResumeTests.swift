@@ -1654,7 +1654,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
     func testApprovalOverrideReceiptRejectsLateApplyAndDoesNotOverwriteNewerChoices() async {
         let store = ApplyEditsApprovalStore()
         let address = ApplyEditsApprovalScope(windowID: 1, tabID: UUID())
-        await store.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+        await store.setAutoEditEnabled(false, for: address)
         let cancelled = await store.prepareAutoEditOverride(for: address)
         await store.releaseAutoEditOverride(cancelled)
         let cancelledApplied = await store.applyAutoEditOverride(cancelled)
@@ -1669,12 +1669,12 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         await store.releaseAutoEditOverride(first)
         let successorValue = await store.autoEditEnabled(for: address)
         XCTAssertTrue(successorValue, "An old restore cannot overwrite the successor's override")
-        await store.setAutoEditEnabled(true, for: address, updateGlobalDefault: false)
+        await store.setAutoEditEnabled(true, for: address)
         await store.releaseAutoEditOverride(successor)
         let manualValue = await store.autoEditEnabled(for: address)
         XCTAssertTrue(manualValue, "Even a same-value ordinary write supersedes the override")
 
-        await store.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+        await store.setAutoEditEnabled(false, for: address)
         let predecessor = await store.prepareAutoEditOverride(for: address)
         let predecessorApplied = await store.applyAutoEditOverride(predecessor)
         XCTAssertTrue(predecessorApplied)
@@ -1685,7 +1685,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
 
         let removed = await store.prepareAutoEditOverride(for: address)
         await store.cleanupScope(address)
-        await store.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+        await store.setAutoEditEnabled(false, for: address)
         let removedApplied = await store.applyAutoEditOverride(removed)
         XCTAssertFalse(removedApplied, "Reusing a cleaned-up address must not recreate the old resource revision")
         await store.releaseAutoEditOverride(removed)
@@ -1907,7 +1907,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         try await AsyncTestWait.waitUntil("approval subscription ready") {
             await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
         }
-        await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+        await approvals.setAutoEditEnabled(false, for: address)
         try await AsyncTestWait.waitUntil("initial approval disabled") {
             await AgentSessionActor.run { !session.autoEditEnabled }
         }
@@ -1997,7 +1997,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             try await AsyncTestWait.waitUntil("approval subscription ready") {
                 await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
-            await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+            await approvals.setAutoEditEnabled(false, for: address)
             try await AsyncTestWait.waitUntil("initial disabled value projected") {
                 await AgentSessionActor.run { !session.autoEditEnabled }
             }
@@ -2007,7 +2007,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 runtime.test_afterMCPControlSetupAwait = { _ in
                     setupCount += 1
                     if beforeApply, setupCount == 1 {
-                        await approvals.setAutoEditEnabled(true, for: address, updateGlobalDefault: false)
+                        await approvals.setAutoEditEnabled(true, for: address)
                     }
                 }
                 defer { runtime.test_afterMCPControlSetupAwait = nil }
@@ -2031,7 +2031,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             }
             if activated {
                 // A same-value ordinary write is still a newer choice, not owned by control.
-                await approvals.setAutoEditEnabled(true, for: address, updateGlobalDefault: false)
+                await approvals.setAutoEditEnabled(true, for: address)
                 await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
             }
             await AgentSessionActor.run {
@@ -2077,7 +2077,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             try await AsyncTestWait.waitUntil("approval-store subscription initialized") {
                 await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
-            await approvals.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+            await approvals.setAutoEditEnabled(false, for: approvalScope)
             try await AsyncTestWait.waitUntil("approval-store disabled state projected") {
                 await AgentSessionActor.run { !session.autoEditEnabled }
             }
@@ -2233,7 +2233,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let approvals = ApplyEditsApprovalStore()
             let address = viewModel.applyEditsScope(for: session.tabID)
             let perfRecorder = viewModel.perfRecorder
-            await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
+            await approvals.setAutoEditEnabled(false, for: address)
             try await onAgentSessionActor {
                 let scope = command.writer.scope
                 let runtime = scope.mcp
@@ -2428,7 +2428,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             }
             let approvalScope = viewModel.applyEditsScope(for: session.tabID)
             let approvalStore = viewModel.applyEditsApprovalStore
-            await approvalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+            await approvalStore.setAutoEditEnabled(false, for: approvalScope)
             try await AsyncTestWait.waitUntil("approval-store auto-edit override applied") {
                 await AgentSessionActor.run { !session.autoEditEnabled }
             }

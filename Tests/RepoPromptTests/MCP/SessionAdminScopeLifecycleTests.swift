@@ -10843,7 +10843,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let firstTurn = try XCTUnwrap(chosen.items.first { $0.kind == .user })
                 XCTAssertEqual(firstTurn.attachments.map(\.fileName), [attachment.lastPathComponent])
             }
-            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An explicit choice becomes the default")
             try await AsyncTestWait.waitUntil("chosen session native dispatch", timeout: 15) { await controller.sentCount == 2 }
             XCTAssertEqual(vm.currentTabID, tab)
             XCTAssertEqual(window.promptManager.activeComposeTabID, tab)

@@ -114,14 +114,6 @@ extension AgentSessionRuntimeHost {
             .setAutoEditEnabled(enabled, for: session) != nil
     }
 
-    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
-        await providerBindingService.applyCodexToolSettingMutation(mutation)
-    }
-
-    func w25_applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        providerBindingService.applyClaudeToolSettingMutation(mutation)
-    }
-
     func w25_setClaudeEffortLevel(
         _ level: ClaudeCodeEffortLevel, owner: AgentModeViewModel.ModelSelectionOwner?
     ) -> W25ClaudeEffortResult {

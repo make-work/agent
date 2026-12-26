@@ -96,9 +96,9 @@ actor ApplyEditsApprovalStore: Sendable {
     }
 
     @discardableResult
-    func setAutoEditEnabled(_ enabled: Bool, for scope: ApplyEditsApprovalScope, lease: UUID, updateGlobalDefault: Bool) -> Bool {
+    func setAutoEditEnabled(_ enabled: Bool, for scope: ApplyEditsApprovalScope, lease: UUID) -> Bool {
         guard syncLeases[scope] == lease else { return false }
-        setAutoEditEnabled(enabled, for: scope, updateGlobalDefault: updateGlobalDefault)
+        setAutoEditEnabled(enabled, for: scope)
         return true
     }
 
@@ -141,17 +141,10 @@ actor ApplyEditsApprovalStore: Sendable {
         autoEditOverridesByScope[scope]?.value ?? Self.globalDefaultAutoEditEnabled()
     }
 
-    func setAutoEditEnabled(
-        _ enabled: Bool,
-        for scope: ApplyEditsApprovalScope,
-        updateGlobalDefault: Bool
-    ) {
+    func setAutoEditEnabled(_ enabled: Bool, for scope: ApplyEditsApprovalScope) {
         // Every ordinary write supersedes an outstanding override, including a same-value
         // manual write. Old cleanup cannot restore over that choice.
         autoEditOverridesByScope[scope] = AutoEditEntry(value: enabled)
-        if updateGlobalDefault {
-            Self.setGlobalDefaultAutoEditEnabled(enabled)
-        }
         publishSnapshot(for: scope)
     }
 

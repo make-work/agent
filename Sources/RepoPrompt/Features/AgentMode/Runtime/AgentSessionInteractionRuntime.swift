@@ -268,7 +268,7 @@ final class AgentSessionInteractionRuntime {
     }
 
     /// Manual UI commands use the canonical writer; only genuine unbound drafts use
-    /// membership admission. The no-tab global preference remains a presentation concern.
+    /// membership admission. The default for new chats is stored by the click, not here.
     /// The task reports whether the store accepted the write; it can still be refused after it is queued.
     @discardableResult
     func setAutoEditEnabled(_ enabled: Bool, for session: AgentTabSession) -> Task<Bool, Never>? {
@@ -291,7 +291,7 @@ final class AgentSessionInteractionRuntime {
             guard let scope, let session, scope.holds(record.identity, for: session),
                   !session.subscriptionAccountBinding.blocksProviderOperations,
                   command?.isCurrent != false, let lease = record.lease else { return }
-            committed = await store.setAutoEditEnabled(enabled, for: address, lease: lease, updateGlobalDefault: true)
+            committed = await store.setAutoEditEnabled(enabled, for: address, lease: lease)
         }
         return Task {
             await write.value

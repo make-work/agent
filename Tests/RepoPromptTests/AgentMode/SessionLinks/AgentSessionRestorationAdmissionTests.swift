@@ -417,7 +417,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
     }
 
     func testRefusedFirstMessageKeepsItsNewTabWhileAFileIsBeingAttached() async throws {
-        for isAttaching in [false, true] {
+        // A dropped file counts from the drop, before it starts being copied.
+        for (isAttaching, isDropped) in [(false, false), (true, false), (false, true)] {
             let fixture = try await makeFixture()
             let vm = fixture.vm
             let sourceTabID = try XCTUnwrap(vm.currentTabID)
@@ -436,12 +437,14 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
             var newTabID: UUID?
             var intake: Task<Void, Never>?
+            var drop: AnyCancellable?
             let result = await vm.submitUserTurnCreatingSessionIfNeeded(text: "Refuse this", target: target, createAndActivateSessionTab: {
                 newTabID = await vm.createAndActivateSessionTab()
                 if isAttaching, let newTabID {
                     intake = vm.attachFiles(tabID: newTabID, urls: [file])
                     await copied.waitUntilEntered()
                 }
+                if isDropped, let newTabID { drop = vm.beginDraftAttachmentIntake(tabID: newTabID) }
                 // The source no longer matches what was sent, so the message is refused.
                 await AgentSessionActor.run { source.autoEditEnabled.toggle() }
                 return newTabID
@@ -449,7 +452,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
             guard case .blocked = result else { return XCTFail("The message must be refused") }
             let tabID = try XCTUnwrap(newTabID)
-            XCTAssertEqual(fixture.prompt.currentComposeTabs.contains { $0.id == tabID }, isAttaching)
+            XCTAssertEqual(fixture.prompt.currentComposeTabs.contains { $0.id == tabID }, isAttaching || isDropped)
+            XCTAssertEqual(drop != nil, isDropped)
+            drop?.cancel()
             guard isAttaching else { continue }
             copied.release()
             await intake?.value

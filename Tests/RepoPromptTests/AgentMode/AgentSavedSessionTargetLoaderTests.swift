@@ -1671,7 +1671,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         } catch DomainMutationPolicyError.principalUnverified {}
                         let interactions = try XCTUnwrap(host.scope.installedInteractions)
                         let scope = ApplyEditsApprovalScope(windowID: host.routeID, tabID: stash.tab.id)
-                        await interactions.approvalStore.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+                        await interactions.approvalStore.setAutoEditEnabled(false, for: scope)
                         let editing = Task { @AgentSessionActor in try await invoke("apply_edits", editArgs) }
                         defer { editing.cancel() }
                         try await AsyncTestWait.waitUntil("apply_edits awaits the originating writer's approval") { @AgentSessionActor in
@@ -2101,7 +2101,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             let assignment = try await invoke("read_file", ["path": .string(reviewExport)], asChild: (childMetadata, childReceipt.runID))
                             XCTAssertTrue(assignment.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
                             let childInteractions = try XCTUnwrap(launchedHost.scope.installedInteractions)
-                            await childInteractions.approvalStore.setAutoEditEnabled(true, for: .init(windowID: launchedHost.routeID, tabID: launchedWriter.session.tabID), updateGlobalDefault: false)
+                            await childInteractions.approvalStore.setAutoEditEnabled(true, for: .init(windowID: launchedHost.routeID, tabID: launchedWriter.session.tabID))
                             _ = try await invoke("apply_edits", [
                                 "path": .string(file.path), "search": .string("{ 43 }"), "replace": .string("{ 44 }")
                             ], asChild: (childMetadata, childReceipt.runID))

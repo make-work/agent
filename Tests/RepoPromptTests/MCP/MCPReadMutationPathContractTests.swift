@@ -29,7 +29,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             approvalStore: approvals, approvalScope: scope, selectCreated: { _ in nil }
         )
         let noWrite = DomainMutationCommitController(willCommit: { XCTFail("A no-write edit reached the commit fence") })
-        await approvals.setAutoEditEnabled(true, for: scope, updateGlobalDefault: false)
+        await approvals.setAutoEditEnabled(true, for: scope)
         do {
             _ = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(noWrite) {
                 try await MCPApplyEditsToolProvider.execute(args: [
@@ -47,7 +47,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         }
 
         let args: [String: Value] = ["path": .string(target.path), "rewrite": .string("updated token\n")]
-        await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+        await approvals.setAutoEditEnabled(false, for: scope)
         let subscription = await approvals.subscribe(scope: scope)
         let reviewHandled = expectation(description: "the write preview was rejected")
         let reject = Task {
@@ -82,7 +82,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         }
         XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "original token\n")
 
-        await approvals.setAutoEditEnabled(true, for: scope, updateGlobalDefault: false)
+        await approvals.setAutoEditEnabled(true, for: scope)
         let committed = expectation(description: "the real write reached the commit fence")
         let controller = DomainMutationCommitController(willCommit: { committed.fulfill() })
         let written = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
@@ -93,7 +93,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertEqual(written.objectValue?["mutation_state"], .string("applied"))
         XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "updated token\n")
 
-        await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+        await approvals.setAutoEditEnabled(false, for: scope)
         let accepting = await approvals.subscribe(scope: scope)
         let accept = Task {
             for await snapshot in accepting.stream {

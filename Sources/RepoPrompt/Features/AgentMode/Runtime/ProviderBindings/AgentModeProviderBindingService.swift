@@ -160,6 +160,8 @@ final class AgentModeProviderBindingService {
                 // The execution host observes live permission changes for these providers.
                 break
             case .openCode, .cursor:
+                // A chat with its own profile doesn't follow the setting, so its waiting questions stay open.
+                guard session.permissionProfile == .userConfigured else { continue }
                 applyLiveACPPermissionPreferences(
                     to: session, currentTabID: currentTabID, updateActiveBindings: updateActiveBindings
                 )
@@ -290,14 +292,6 @@ final class AgentModeProviderBindingService {
                 }
             }
         }
-    }
-
-    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
-        await preferences.applyCodexToolSettingMutation(mutation)
-    }
-
-    func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        preferences.applyClaudeToolSettingMutation(mutation)
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {

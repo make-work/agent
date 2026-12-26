@@ -4229,7 +4229,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let interactions = try XCTUnwrap(host.scope.installedInteractions)
         let command = try host.scope.admit(session: session)
         let approvalScope = ApplyEditsApprovalScope(windowID: host.routeID, tabID: session.tabID)
-        await interactions.approvalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+        await interactions.approvalStore.setAutoEditEnabled(false, for: approvalScope)
         let operationID = "visible-host-edit-witness"
         var earlyResult: Result<Value, Error>?
         let edit = Task<Value, Error> { @AgentSessionActor in
@@ -8470,6 +8470,57 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             await originalTask.value
             await replacementTask?.value
         }
+    }
+
+    func testCodexIdleShutdownSparesAMessageThatIsStarting() async throws {
+        let fixture = try await AgentComposerTestFixture(codexIdleShutdownDelayNanos: 1_000_000)
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.selectedAgent = .codexExec
+        let controller = WedgeFakeCodexController(runID: UUID(), responses: [])
+        session.codexController = controller
+        let host = fixture.viewModel.test_runtimeHost
+        let coordinator = host.codexCoordinator
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let origin = try XCTUnwrap(host.w25RuntimeCommandSync(sessionID: sessionID))
+        let harness = await AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            attachmentHooks: origin.writer.scope.attachments.makeRunHooks()
+        )
+        let gate = fixture.startGate
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { await gate.wait() }, codexCoordinator: coordinator, hooks: harness.hooks
+        )
+        let attachment = AgentFileAttachment(source: .localFile(path: "/nonexistent-idle-shutdown.png"))
+        let sending = Task {
+            await runner.startRun(
+                tabID: session.tabID, session: session, origin: origin,
+                initialMessageForRun: "use this file", attachments: [attachment], fallbackContext: nil
+            )
+        }
+        try await AsyncTestWait.waitUntil("the message has reserved its file") { session.activeRunOwnership != nil }
+        let reservation = session.attachmentTurnState
+        guard case .reserved = reservation else { return XCTFail("Expected a real reservation") }
+        XCTAssertFalse(session.runState.isActive)
+
+        // In the app this timer was set when the last turn ended.
+        coordinator.scheduleCodexIdleShutdownIfNeeded(for: session, reason: "test")
+        XCTAssertTrue(coordinator.codexIdleShutdownTasksByTabID.hasTask(for: session.tabID))
+        try await AsyncTestWait.waitUntil("the idle timer has fired") {
+            !coordinator.codexIdleShutdownTasksByTabID.hasTask(for: session.tabID)
+        }
+        XCTAssertTrue(session.codexController === controller)
+        XCTAssertEqual(session.attachmentTurnState, reservation)
+
+        // The gate refuses the start, so the file must return to the message field.
+        await gate.release()
+        let outcome = await sending.value
+        XCTAssertFalse(outcome.didSend)
+        XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
+        await coordinator.shutdownCodexSession(session)
     }
 
     func testNotificationWakeRetainsUnverifiedAttemptedAndOwnerlessCompactGates() async throws {
