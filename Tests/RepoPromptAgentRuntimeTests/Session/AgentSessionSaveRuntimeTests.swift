@@ -190,6 +190,166 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertNil(session.derivedTranscriptRefreshTask)
     }
 
+    func testFailedAdmissionPreservesOnlyAnIndependentSaveOfTheSameDraft() async throws {
+        enum Overlap: CaseIterable { case edit, replacement, none }
+        for overlap in Overlap.allCases {
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+            let scope = store.makeScope()
+            defer { withExtendedLifetime(scope) {} }
+            let persistence = scope.persistence
+            let workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Admission")
+            let tabID = UUID()
+            let session = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+            session.initializeUnboundConversation()
+            session.appendItem(.user("First"))
+            scope.replaceSessions([tabID: session])
+            let entered = expectation(description: "Admission held")
+            var release: CheckedContinuation<Void, Never>?
+            var admissions = 0
+            persistence.debounce = {}
+            persistence.composition = .withValues(
+                workspace: workspace, isPreparedSavedHost: false,
+                creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
+                admitBinding: { draft in
+                    admissions += 1
+                    if admissions == 1 {
+                        await withCheckedContinuation { release = $0
+                            entered.fulfill()
+                        }
+                        return nil
+                    }
+                    let claim = AgentSessionCreationClaim(workspaceID: workspace.id)
+                    _ = draft.beginPersistentBindingTransition()
+                    draft.installPersistentSessionBinding(.init(tabID: tabID, sessionID: claim.sessionID, workspaceID: workspace.id))
+                    return .init(sessionID: claim.sessionID, creation: draft.acceptFreshCreation(claim, workspaceID: workspace.id))
+                }
+            )
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            var writes = 0
+            persistence.saver = { payload, _, _ in
+                writes += 1
+                try JSONEncoder().encode(payload).write(to: file)
+                return file
+            }
+            persistence.scheduleSave(for: session)
+            let first = try XCTUnwrap(session.saveDebounceTask)
+            await fulfillment(of: [entered], timeout: 5)
+            if overlap != .none {
+                session.appendItem(.user("Second"))
+                persistence.scheduleSave(for: session)
+            }
+            if overlap == .replacement {
+                scope.replaceSessions([tabID: AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })])
+            }
+            release?.resume()
+            await first.value
+            await session.saveDebounceTask?.value
+            XCTAssertEqual(admissions, overlap == .edit ? 2 : 1)
+            XCTAssertEqual(writes, overlap == .edit ? 1 : 0)
+            if overlap == .edit {
+                let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file))
+                XCTAssertEqual(saved.effectiveItemCount, 2)
+                XCTAssertEqual(saved.id, session.activeAgentSessionID)
+                XCTAssertFalse(session.isDirty)
+            } else {
+                XCTAssertNil(scope.sessions[tabID]?.activeAgentSessionID)
+                XCTAssertNil(scope.sessions[tabID]?.saveDebounceTask)
+            }
+        }
+    }
+
+    func testRequiredFlushJoinsFirstSaveDuringBindingAdmission() async throws {
+        try await checkFirstSaveOverlap(required: true)
+    }
+
+    func testPeriodicSaveFollowsFirstSaveDuringBindingAdmission() async throws {
+        try await checkFirstSaveOverlap(required: false)
+    }
+
+    private func checkFirstSaveOverlap(required: Bool) async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        defer { withExtendedLifetime(scope) {} }
+        let persistence = scope.persistence
+        let workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "First save")
+        let tabID = UUID()
+        let session = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+        session.initializeUnboundConversation()
+        session.setItemsSilently([.user("First message", sequenceIndex: 0)], reason: .persistedSessionHydration)
+        session.nextSequenceIndex = 1
+        session.isDirty = true
+        scope.replaceSessions([tabID: session])
+        let entered = expectation(description: "First save suspended before binding")
+        var release: CheckedContinuation<Void, Never>?
+        var admissions = 0
+        var writes: [AgentSession] = []
+        let queued = AgentQueuedDraft(text: "Next message", tags: [], workflow: nil)
+        persistence.debounce = {}
+        persistence.composition = .withValues(
+            workspace: workspace, isPreparedSavedHost: false,
+            creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
+            admitBinding: { draft in
+                if let id = draft.activeAgentSessionID { return .init(sessionID: id, creation: nil) }
+                admissions += 1
+                guard admissions == 1 else { return nil }
+                await withCheckedContinuation { continuation in
+                    release = continuation
+                    entered.fulfill()
+                }
+                XCTAssertFalse(Task.isCancelled)
+                let claim = AgentSessionCreationClaim(workspaceID: workspace.id)
+                _ = draft.beginPersistentBindingTransition()
+                draft.installPersistentSessionBinding(.init(tabID: tabID, sessionID: claim.sessionID, workspaceID: workspace.id))
+                let creation = draft.acceptFreshCreation(claim, workspaceID: workspace.id)
+                return .init(sessionID: claim.sessionID, creation: creation)
+            }
+        )
+        persistence.saver = { payload, _, _ in
+            writes.append(payload)
+            return FileManager.default.temporaryDirectory.appendingPathComponent("\(payload.id).json")
+        }
+        persistence.presentation = .init(
+            currentTabID: { nil }, isActivelyPresenting: { _ in false },
+            didRefreshDerivedState: { _ in }, requestRefresh: { _ in },
+            didCommit: { current, receipt, _ in
+                // Only the overlapping request can save this edit, made after the first snapshot.
+                if receipt.acknowledgedCreation {
+                    current.composerState.recoveredQueue = [queued]
+                    current.isDirty = true
+                }
+            }
+        )
+        persistence.scheduleSave(for: session)
+        let first = try XCTUnwrap(session.saveDebounceTask)
+        await fulfillment(of: [entered], timeout: 5)
+        let secondStarted = expectation(description: "Overlapping request entered persistence")
+        let second = Task { @AgentSessionActor in
+            secondStarted.fulfill()
+            if required {
+                try await persistence.flushSaveRequired(for: tabID, workspaceID: workspace.id).get()
+            } else {
+                guard case .deferred = await persistence.saveSessionCore(for: tabID, kind: .periodic) else {
+                    return XCTFail("Periodic overlap must coalesce into a follow-up")
+                }
+            }
+        }
+        await fulfillment(of: [secondStarted], timeout: 5)
+        release?.resume()
+        await first.value
+        try await second.value
+        await session.saveDebounceTask?.value
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        XCTAssertEqual(admissions, 1)
+        XCTAssertEqual(session.bindingTransitionGeneration, 1)
+        XCTAssertEqual(writes.map(\.id), [id, id])
+        XCTAssertEqual(writes.first?.effectiveItemCount, 1)
+        XCTAssertEqual(writes.last?.pendingComposerQueueRecovery, [queued])
+        XCTAssertEqual(writes.last?.transcript, writes.first?.transcript)
+        XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertFalse(session.isDirty)
+    }
+
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()

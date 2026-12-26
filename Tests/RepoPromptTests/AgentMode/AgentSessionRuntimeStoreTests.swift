@@ -492,6 +492,28 @@ final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
     }
 
     @MainActor
+    func testCodexComputerUseIsVisibleBeforeSettingsPublishesEachToggle() async {
+        let settings = GlobalSettingsStore.shared
+        let original = settings.codexComputerUseEnabled()
+        defer { settings.setCodexComputerUseEnabled(original) }
+        var observed: [Bool] = []
+        let viewModel = AgentProviderPermissionsSettingsViewModel(onProviderPreferenceChanged: { id in
+            XCTAssertEqual(id, .codex)
+            observed.append(CodexAgentModeBooleanPreference.computerUse.isEnabled(defaults: .standard))
+        })
+        viewModel.applyCodexToolSettingMutation(.computerUse(enabled: !original))
+        viewModel.applyCodexToolSettingMutation(.computerUse(enabled: original))
+        XCTAssertEqual(observed, [!original, original])
+        XCTAssertEqual(settings.codexComputerUseEnabled(), original)
+
+        let store = AgentProviderPreferenceSnapshotStore()
+        await store.setCodexComputerUseEnabled(!original)
+        let revision = await store.revision(for: .codex)
+        XCTAssertEqual(revision, 1)
+        XCTAssertEqual(CodexAgentModeBooleanPreference.computerUse.isEnabled(defaults: .standard), !original)
+    }
+
+    @MainActor
     func testCodexBooleanPreferencesAndReasoningSummariesReadFromAnyThreadSnapshot() async {
         let originalSummaries = GlobalSettingsStore.shared.codexReasoningSummariesEnabled()
         let originalApps = GlobalSettingsStore.shared.codexAppsEnabled()

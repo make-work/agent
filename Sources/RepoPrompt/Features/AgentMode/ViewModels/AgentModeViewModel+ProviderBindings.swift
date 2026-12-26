@@ -41,6 +41,11 @@ extension AgentModeViewModel {
     }
 
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
+        if providerBindingService.preferences.defaults === UserDefaults.standard, let change = mutation.booleanPreference {
+            change.preference.setEnabledInGlobalSettingsStore(change.enabled)
+            providerPreferenceDidChange(.codex)
+            return
+        }
         Task { @MainActor [weak self] in
             await self?.applyCodexToolSettingMutationAsync(mutation)
         }

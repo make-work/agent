@@ -210,28 +210,12 @@ final class AgentProviderPreferenceSnapshotStore {
         }
     }
 
-    static func writeCodexToolSettingMutation(_ mutation: CodexToolSettingMutation, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
+    nonisolated static func writeLocalCodexToolSettingMutation(_ mutation: CodexToolSettingMutation, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
         switch mutation {
         case let .bashTool(enabled):
             CodexAgentToolPreferences.setBashToolEnabled(enabled, defaults: defaults, secureStore: securePermissions)
         case let .searchTool(enabled):
             CodexAgentToolPreferences.setSearchToolEnabled(enabled, defaults: defaults)
-        case let .goalSupport(enabled):
-            CodexAgentModeBooleanPreference.goalSupport.setEnabled(enabled, defaults: defaults)
-        case let .computerUse(enabled):
-            CodexAgentModeBooleanPreference.computerUse.setEnabled(enabled, defaults: defaults)
-        case let .reasoningSummaries(enabled):
-            CodexAgentModeBooleanPreference.reasoningSummaries.setEnabled(enabled, defaults: defaults)
-        case let .memories(enabled):
-            CodexAgentModeBooleanPreference.memories.setEnabled(enabled, defaults: defaults)
-        case let .apps(enabled):
-            CodexAgentModeBooleanPreference.apps.setEnabled(enabled, defaults: defaults)
-        case let .plugins(enabled):
-            CodexAgentModeBooleanPreference.plugins.setEnabled(enabled, defaults: defaults)
-        case let .mcpElicitation(enabled):
-            CodexAgentModeBooleanPreference.mcpElicitation.setEnabled(enabled, defaults: defaults)
-        case let .toolSuggestions(enabled):
-            CodexAgentModeBooleanPreference.toolSuggestions.setEnabled(enabled, defaults: defaults)
         case let .mcpServer(normalizedName, enabled):
             CodexAgentToolPreferences.setMCPServerEnabled(
                 normalizedName: normalizedName,
@@ -239,6 +223,10 @@ final class AgentProviderPreferenceSnapshotStore {
                 defaults: defaults,
                 secureStore: securePermissions
             )
+        default:
+            if let change = mutation.booleanPreference {
+                change.preference.setEnabled(change.enabled, injectedDefaults: defaults)
+            }
         }
     }
 
@@ -263,54 +251,58 @@ final class AgentProviderPreferenceSnapshotStore {
     }
 
     @discardableResult
-    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) -> AgentProviderBindingID {
-        Self.writeCodexToolSettingMutation(mutation, defaults: defaults, securePermissions: securePermissions)
+    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async -> AgentProviderBindingID {
+        if defaults === UserDefaults.standard, let change = mutation.booleanPreference {
+            await change.preference.setEnabledInGlobalSettingsStore(change.enabled)
+        } else {
+            Self.writeLocalCodexToolSettingMutation(mutation, defaults: defaults, securePermissions: securePermissions)
+        }
         bumpRevision(for: .codex)
         return .codex
     }
 
-    func setCodexBashToolEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.bashTool(enabled: enabled))
+    func setCodexBashToolEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.bashTool(enabled: enabled))
     }
 
-    func setCodexSearchToolEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.searchTool(enabled: enabled))
+    func setCodexSearchToolEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.searchTool(enabled: enabled))
     }
 
-    func setCodexGoalSupportEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.goalSupport(enabled: enabled))
+    func setCodexGoalSupportEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.goalSupport(enabled: enabled))
     }
 
-    func setCodexComputerUseEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.computerUse(enabled: enabled))
+    func setCodexComputerUseEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.computerUse(enabled: enabled))
     }
 
-    func setCodexReasoningSummariesEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.reasoningSummaries(enabled: enabled))
+    func setCodexReasoningSummariesEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.reasoningSummaries(enabled: enabled))
     }
 
-    func setCodexMemoriesEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.memories(enabled: enabled))
+    func setCodexMemoriesEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.memories(enabled: enabled))
     }
 
-    func setCodexAppsEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.apps(enabled: enabled))
+    func setCodexAppsEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.apps(enabled: enabled))
     }
 
-    func setCodexPluginsEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.plugins(enabled: enabled))
+    func setCodexPluginsEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.plugins(enabled: enabled))
     }
 
-    func setCodexMCPElicitationEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.mcpElicitation(enabled: enabled))
+    func setCodexMCPElicitationEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.mcpElicitation(enabled: enabled))
     }
 
-    func setCodexToolSuggestionsEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.toolSuggestions(enabled: enabled))
+    func setCodexToolSuggestionsEnabled(_ enabled: Bool) async {
+        await applyCodexToolSettingMutation(.toolSuggestions(enabled: enabled))
     }
 
-    func setCodexMCPServerEnabled(normalizedName: String, enabled: Bool) {
-        applyCodexToolSettingMutation(
+    func setCodexMCPServerEnabled(normalizedName: String, enabled: Bool) async {
+        await applyCodexToolSettingMutation(
             .mcpServer(normalizedName: normalizedName, enabled: enabled)
         )
     }

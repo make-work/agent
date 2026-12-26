@@ -336,10 +336,33 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_providerSwitchStopDeadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds
     #endif
 
+    struct ModelSelectionOwner: Equatable {
+        let host: ObjectIdentifier
+        let session: ObjectIdentifier
+        let tabID: UUID
+        let binding: AgentPersistentSessionBindingIdentity?
+        let generation: UInt64
+    }
+
+    func modelSelectionOwner(for tabID: UUID?) -> ModelSelectionOwner? {
+        guard let tabID, let session = sessions[tabID], let mirror = session.liveProjectionMirror(),
+              mirror.tabID == tabID else { return nil }
+        return ModelSelectionOwner(
+            host: ObjectIdentifier(runtimeHost), session: ObjectIdentifier(session), tabID: tabID,
+            binding: mirror.persistentBinding, generation: mirror.bindingTransitionGeneration
+        )
+    }
+
     /// Selected agent kind
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue, !isRestoringState else { return }
+            guard let owner = modelSelectionOwner(for: currentTabID) else {
+                isRestoringState = true
+                selectedAgent = oldValue
+                isRestoringState = false
+                return
+            }
             if let tabID = currentTabID,
                let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
                !w25_canSelectAgent(selectedAgent, snapshot: snapshot)
@@ -351,45 +374,65 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 isRestoringState = false
                 return
             }
-            if usesProductionAgentDefaultsAndModelPolling {
-                UserDefaults.standard.set(selectedAgent.rawValue, forKey: Self.lastUsedAgentKey)
-            }
-            if !isModelRawValid(selectedModelRaw, for: selectedAgent) {
-                selectedModelRaw = defaultModelRaw(for: selectedAgent)
-            }
-            let targetAgent = selectedAgent
-            let targetModelRaw = selectedModelRaw
-            if let tabID = currentTabID {
-                Task { [weak self] in
-                    guard let self else { return }
-                    let result = await runtimeHost.w25_applySelectedAgentChange(
-                        tabID: tabID,
-                        selectedAgent: targetAgent
-                    )
-                    if let snapshot = result.snapshot {
-                        w25_applyTabSessionSnapshot(snapshot)
-                    }
-                    guard currentTabID == tabID else { return }
-                    if !result.applied, result.snapshot != nil {
-                        isRestoringState = true
-                        selectedAgent = result.selectedAgent
-                        selectedModelRaw = result.selectedModelRaw
-                        selectedReasoningEffortRaw = result.selectedReasoningEffortRaw
-                        isRestoringState = false
-                        syncAllActiveUIState()
-                    } else if result.applied, targetModelRaw != result.selectedModelRaw {
-                        let modelResult = await runtimeHost.w25_applySelectedModelChange(
-                            tabID: tabID,
-                            selectedModelRaw: targetModelRaw
-                        )
-                        if let snapshot = modelResult.snapshot {
-                            w25_applyTabSessionSnapshot(snapshot)
-                        }
-                    }
-                }
-            }
-            persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            updateDynamicModelPolling()
+            commitAgentSelection(model: selectedModelRaw, owner: owner)
+        }
+    }
+
+    func selectAgentModel(_ agent: AgentProviderKind, rawModel: String) {
+        guard let owner = modelSelectionOwner(for: currentTabID) else { return }
+        guard agent != selectedAgent else {
+            selectModel(rawModel: rawModel)
+            return
+        }
+        guard !isRestoringState, canSelectAgentInCurrentChat(agent) else { return }
+        isRestoringState = true
+        selectedAgent = agent
+        isRestoringState = false
+        commitAgentSelection(model: rawModel, owner: owner)
+    }
+
+    private func commitAgentSelection(model: String, owner: ModelSelectionOwner) {
+        if usesProductionAgentDefaultsAndModelPolling {
+            UserDefaults.standard.set(selectedAgent.rawValue, forKey: Self.lastUsedAgentKey)
+        }
+        let modelRaw = isModelRawValid(model, for: selectedAgent) ? model : defaultModelRaw(for: selectedAgent)
+        if modelRaw != selectedModelRaw {
+            isRestoringState = true
+            selectedModelRaw = modelRaw
+            isRestoringState = false
+        }
+        enqueueModelSelection(owner: owner, changingProvider: true)
+        persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: modelRaw)
+        updateDynamicModelPolling()
+        syncAllActiveUIState()
+    }
+
+    /// Keep picker changes in input order and never resolve a delayed selection against a new tab owner.
+    private(set) var modelSelectionTask: Task<Void, Never>?
+
+    private func enqueueModelSelection(owner: ModelSelectionOwner, changingProvider: Bool) {
+        let tabID = owner.tabID
+        let host = runtimeHost
+        guard ObjectIdentifier(host) == owner.host, let session = sessions[tabID],
+              ObjectIdentifier(session) == owner.session else { return }
+        let agent = selectedAgent
+        let model = selectedModelRaw
+        let previous = modelSelectionTask
+        modelSelectionTask = Task { [weak self] in
+            await previous?.value
+            guard let self, runtimeHost === host else { return }
+            let result = await host.w25_applyModelSelection(
+                session: session, binding: owner.binding, generation: owner.generation,
+                agent: agent, model: model, changingProvider: changingProvider
+            )
+            guard runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
+            w25_applyTabSessionSnapshot(snapshot)
+            guard result?.applied == false, currentTabID == tabID, selectedAgent == agent, selectedModelRaw == model else { return }
+            isRestoringState = true
+            selectedAgent = snapshot.selectedAgent
+            selectedModelRaw = snapshot.selectedModelRaw
+            selectedReasoningEffortRaw = snapshot.selectedReasoningEffortRaw
+            isRestoringState = false
             syncAllActiveUIState()
         }
     }
@@ -398,6 +441,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
+            guard let owner = modelSelectionOwner(for: currentTabID) else {
+                isRestoringState = true
+                selectedModelRaw = oldValue
+                isRestoringState = false
+                return
+            }
             if let tabID = currentTabID,
                let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
                !w25_canSelectModel(selectedModelRaw, snapshot: snapshot)
@@ -417,28 +466,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             // Persist last-used model for this agent so it survives app reboot
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            let targetModelRaw = selectedModelRaw
-            if let tabID = currentTabID {
-                Task { [weak self] in
-                    guard let self else { return }
-                    let result = await runtimeHost.w25_applySelectedModelChange(
-                        tabID: tabID,
-                        selectedModelRaw: targetModelRaw
-                    )
-                    if let snapshot = result.snapshot {
-                        w25_applyTabSessionSnapshot(snapshot)
-                    }
-                    guard currentTabID == tabID else { return }
-                    if !result.applied, result.snapshot != nil {
-                        isRestoringState = true
-                        selectedModelRaw = result.selectedModelRaw
-                        isRestoringState = false
-                        syncComposerUIState()
-                        syncRuntimeMetricsUIState()
-                        syncRunInteractionUIState()
-                    }
-                }
-            }
+            enqueueModelSelection(owner: owner, changingProvider: false)
             syncComposerUIState()
             ui.statusPills.update(makeStatusPillsSnapshot())
             syncRuntimeMetricsUIState()

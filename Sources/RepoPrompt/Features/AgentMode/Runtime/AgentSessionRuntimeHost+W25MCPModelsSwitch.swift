@@ -125,8 +125,8 @@ extension AgentSessionRuntimeHost {
         return W25PermissionLevelUpdate(providerID: providerID, shouldNotifyChange: shouldNotify)
     }
 
-    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        providerBindingService.applyCodexToolSettingMutation(mutation)
+    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
+        await providerBindingService.applyCodexToolSettingMutation(mutation)
     }
 
     func w25_applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
@@ -1397,9 +1397,9 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_endProviderSwitchMutationIfPreparing() {
-        if let mutation = scope.handoff.providerSwitchMutation, mutation.phase == .preparing {
-            scope.handoff.endProviderSwitchMutation(mutation.id)
+    func w25_endProviderSwitchMutationIfPreparing(_ id: UUID) {
+        if let mutation = scope.handoff.providerSwitchMutation, mutation.id == id, mutation.phase == .preparing {
+            scope.handoff.endProviderSwitchMutation(id)
         }
     }
 

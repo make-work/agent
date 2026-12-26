@@ -1,5 +1,6 @@
 import RepoPromptAgentRuntime
 #if DEBUG
+    import Combine
     import Darwin
     import Foundation
     import RepoPromptACPProviders
@@ -15,6 +16,159 @@ import RepoPromptAgentRuntime
         private typealias Handover = AgentProviderHandover
         private let date = Date(timeIntervalSince1970: 1_700_000_000)
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+
+        @AgentSessionActor
+        func testPickerRequiresLiveOwnerButAcceptsUnboundDraft() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            let tabID = fixture.session.tabID
+            await MainActor.run {
+                let original = vm.selectedModelRaw
+                let picked = original == "sonnet" ? "opus" : "sonnet"
+                vm.test_setCurrentTabIDOverride(UUID())
+                XCTAssertNil(vm.modelSelectionOwner(for: vm.currentTabID))
+                vm.selectAgentModel(.claudeCode, rawModel: picked)
+                XCTAssertNil(vm.modelSelectionTask)
+                XCTAssertEqual(vm.selectedModelRaw, original)
+
+                vm.test_setCurrentTabIDOverride(tabID)
+                let draft = vm.modelSelectionOwner(for: tabID)
+                XCTAssertNotNil(draft)
+                XCTAssertNil(draft?.binding)
+                vm.selectAgentModel(.claudeCode, rawModel: picked)
+                XCTAssertNotNil(vm.modelSelectionTask)
+            }
+            await vm.modelSelectionTask?.value
+        }
+
+        @AgentSessionActor
+        func testRetainedModelMenuCannotSelectForAnotherChat() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            let first = fixture.session
+            let second = await vm.session(for: UUID())
+            for session in [first, second] {
+                session.selectedAgent = .claudeCode
+                session.selectedModelRaw = "sonnet"
+                vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+            }
+            await MainActor.run {
+                vm.test_setCurrentTabIDOverride(first.tabID)
+                vm.isRestoringState = true
+                vm.selectedAgent = .claudeCode
+                vm.selectedModelRaw = "sonnet"
+                vm.isRestoringState = false
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                let key = AgentModeViewModel.lastUsedModelsByAgentKey
+                let previous = UserDefaults.standard.object(forKey: key) as? [String: String]
+                vm.test_setCurrentTabIDOverride(second.tabID)
+                actions.selectAgentModel(.claudeCode, "opus")
+                XCTAssertEqual(vm.selectedModelRaw, "sonnet")
+                XCTAssertNil(vm.modelSelectionTask)
+                XCTAssertNil(vm.providerSwitchPreview)
+                XCTAssertEqual(UserDefaults.standard.object(forKey: key) as? [String: String], previous)
+            }
+            XCTAssertEqual(first.selectedModelRaw, "sonnet")
+            XCTAssertEqual(second.selectedModelRaw, "sonnet")
+            await MainActor.run {
+                vm.test_setCurrentTabIDOverride(first.tabID)
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                actions.selectAgentModel(.claudeCode, "opus")
+                vm.test_setCurrentTabIDOverride(second.tabID)
+            }
+            await vm.modelSelectionTask?.value
+            XCTAssertEqual(first.selectedModelRaw, "opus")
+            XCTAssertEqual(second.selectedModelRaw, "sonnet")
+        }
+
+        @AgentSessionActor
+        func testComposerPickerPersistsOneProviderAndModelSelection() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            try fixture.installPersistentWriter()
+            let session = fixture.session
+            let vm = fixture.viewModel
+            let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            session.selectedAgent = .codexExec
+            session.selectedModelRaw = "gpt-5.4"
+            session.isDirty = false
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+            let persistence = vm.test_persistence
+            persistence.composition = .withValues(
+                workspace: AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Picker"),
+                creationIsCurrent: { _ in false },
+                admitBinding: { current in current.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
+            )
+            let saved = expectation(description: "Selection saved")
+            var writes: [AgentSession] = []
+            let debounce = AgentComposerTestGate()
+            persistence.debounce = {
+                _ = await debounce.wait()
+                try Task.checkCancellation()
+            }
+            persistence.saver = { payload, _, _ in
+                writes.append(payload)
+                saved.fulfill()
+                return FileManager.default.temporaryDirectory.appendingPathComponent("\(payload.id).json")
+            }
+            let picked = try await MainActor.run {
+                vm.isRestoringState = true
+                vm.selectedAgent = .codexExec
+                vm.selectedModelRaw = "gpt-5.3-codex"
+                vm.isRestoringState = false
+                // Both clicks happen in this main-actor turn, so the older reply must arrive late.
+                vm.selectedModelRaw = "gpt-5.4"
+                XCTAssertNotNil(vm.modelSelectionTask)
+                let fallback = vm.defaultModelRaw(for: .claudeCode)
+                let model = try XCTUnwrap(["sonnet", "opus"].first { $0 != fallback && vm.isModelRawValid($0, for: .claudeCode) })
+                XCTAssertFalse(vm.isModelRawValid(vm.selectedModelRaw, for: .claudeCode))
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                var published: [String] = []
+                let observer = vm.$selectedModelRaw.dropFirst().sink { published.append($0) }
+                actions.selectAgentModel(.claudeCode, model)
+                observer.cancel()
+                XCTAssertEqual(published, [model], "An intermediate default must never enter the picker binding")
+                return model
+            }
+            await vm.modelSelectionTask?.value
+            await debounce.release()
+            await fulfillment(of: [saved], timeout: 5)
+            await session.saveDebounceTask?.value
+            XCTAssertEqual(session.selectedAgent, .claudeCode)
+            XCTAssertEqual(session.selectedModelRaw, picked)
+            XCTAssertEqual(writes.map(\.agentKind), [AgentProviderKind.claudeCode.rawValue])
+            XCTAssertEqual(writes.map(\.agentModel), [picked])
+
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let (catalog, recorder) = await MainActor.run { (vm.skillCatalog, vm.perfRecorder) }
+            let input = vm.test_runtimeHost.w25ProviderInputRuntime {
+                vm.test_runtimeScope.providerInput(skillCatalog: catalog, perfRecorder: recorder)
+            }
+            var environment = AgentSessionRunStartRuntime.Environment(
+                currentWorkspaceID: { workspaceID }, prepareSession: { _ in }, availabilityFailure: { _ in nil },
+                bindSession: { _ in .init(sessionID: sessionID, creation: nil) },
+                providerSwitchRefusal: { _ in "Unexpected provider switch" }, input: input,
+                workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+                composition: { preconditionFailure("Dispatch must stop at the test boundary") }
+            )
+            var dispatched = false
+            environment.test_startOverride = { outgoing, _, _ in
+                dispatched = true
+                XCTAssertTrue(outgoing === session)
+                XCTAssertEqual(outgoing.selectedAgent, .claudeCode)
+                XCTAssertEqual(outgoing.selectedModelRaw, picked)
+                return true
+            }
+            _ = await vm.test_runtimeScope.startup.start(
+                session: session, initialMessage: "Next turn", claudeCoordinator: vm.test_runtimeHost.claudeCoordinator,
+                links: vm.test_linkExecution, environment: environment
+            )
+            XCTAssertTrue(dispatched)
+        }
 
         @MainActor
         func testProviderSwitchGeometryClearsPillsAndComposerWithoutMovingPills() {

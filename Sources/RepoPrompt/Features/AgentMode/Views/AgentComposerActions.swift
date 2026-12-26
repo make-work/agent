@@ -20,6 +20,11 @@ extension AgentComposerActions {
         let currentTabID: UUID? = if case let .tab(id) = subject { id } else { agentModeVM.currentTabID }
         let active = subject.isCurrent
         let initialTargetTabID: UUID? = active ? agentModeVM.currentTabID : currentTabID
+        let modelOwner = agentModeVM.modelSelectionOwner(for: currentTabID)
+        func canUseModelMenu() -> Bool {
+            isCurrent() && (!active || agentModeVM.currentTabID == currentTabID)
+                && modelOwner != nil && agentModeVM.modelSelectionOwner(for: currentTabID) == modelOwner
+        }
         let initialHasExactSnapshot = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0) } != nil
         let initialSubmitTarget: AgentComposerSubmitTarget? = initialTargetTabID.flatMap { tabID in
             agentModeVM.composerSessionSnapshot(for: tabID) != nil
@@ -49,11 +54,12 @@ extension AgentComposerActions {
             composerUI.isConfiguring = true
             Task { @MainActor in
                 defer { composerUI.isConfiguring = false }
-                guard isCurrent() else { return }
+                guard canUseModelMenu() else { return }
                 guard let preflight = await agentModeVM.runtimeHost.w25PrepareComposerConfigure(
                     tabID: tabID,
                     parameters: parameters
                 ) else { return }
+                guard canUseModelMenu() else { return }
                 guard !preflight.isActive else {
                     reportFailure("Wait for this run to settle before changing its model settings.")
                     return
@@ -97,7 +103,7 @@ extension AgentComposerActions {
                               && $0.expectedPersistentBindingIdentity == liveTarget.expectedPersistentBindingIdentity
                       }) ?? true,
                       liveDraftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
-                          || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
+                      || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
                 else {
                     if delivery == .steerWhenReady,
                        agentModeVM.composerSessionSnapshot(for: tabID)?.runState.isActive != true
@@ -135,9 +141,11 @@ extension AgentComposerActions {
                 let cached = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID)
                 let text = !cached.snapshot.text.isEmpty
                     ? cached.snapshot.text
-                    : (agentModeVM.tabDraftText[tabID]?.text
-                        ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
-                        ?? "")
+                    : (
+                        agentModeVM.tabDraftText[tabID]?.text
+                            ?? agentModeVM.composerSessionSnapshot(for: tabID)?.draftText
+                            ?? ""
+                    )
                 let restorationSequence = cached.snapshot.restorationSequence
                 if restorationSequence > 0 {
                     agentModeVM.runtimeHost.w25EnqueueDraftOp { host in
@@ -226,7 +234,7 @@ extension AgentComposerActions {
                 return !agentModeVM.isProviderPickerLocked(tabID: currentTabID) || agent == selectedAgent
             },
             selectAgentModel: { agent, rawModel in
-                guard isCurrent() else { return }
+                guard canUseModelMenu() else { return }
                 if !active {
                     if agentModeVM.requestProviderSwitchSelection(agent: agent, model: rawModel, tabID: currentTabID) { return }
                     let selectedAgent = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0)?.selectedAgent }
@@ -241,11 +249,10 @@ extension AgentComposerActions {
                 guard !composerUI.props.areModelControlsDisabled,
                       agentModeVM.canSelectAgentInCurrentChat(agent) else { return }
                 AgentModelCatalog.updateLastUsedEffortIfEncoded(agentKind: agent, rawModel: rawModel)
-                agentModeVM.selectedAgent = agent
-                agentModeVM.selectModel(rawModel: rawModel)
+                agentModeVM.selectAgentModel(agent, rawModel: rawModel)
             },
             reviewAgentModel: { agent, model, intent in
-                guard isCurrent() else { return false }
+                guard canUseModelMenu() else { return false }
                 return agentModeVM.requestProviderSwitchSelection(agent: agent, model: model, tabID: currentTabID, cursorParameterIntent: intent)
             },
             reasoningEffortOptionsForCurrentSelection: {

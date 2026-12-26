@@ -217,6 +217,15 @@ package final class AgentSessionPersistenceRuntime {
 
     private weak var scope: AgentSessionRuntimeStore.Scope?
     package let queue = AgentSessionSaveQueue()
+
+    /// Until admission installs a persistent ID, only the draft object identifies this writer.
+    /// Keep its waiters through the first commit so they never see a half-created binding.
+    private struct FirstSave {
+        var waiters: [CheckedContinuation<AgentSessionRuntimeStore.Writer?, Never>] = []
+        var followUp = false
+    }
+
+    private var firstSaves: [ObjectIdentifier: FirstSave] = [:]
     package var composition: Composition?
     package var presentation: Presentation?
     package var observeRetainedVisibleDrainStorage: Any?
@@ -378,8 +387,12 @@ package final class AgentSessionPersistenceRuntime {
 
     package func scheduleSave(for tabID: UUID) {
         guard composition?.isSuppressed() == false else { return }
-        guard let session = sessions[tabID], session.creationState == nil,
-              detachedFinalSaveFailure(for: session) == nil else { return }
+        guard let session = sessions[tabID] else { return }
+        if firstSaves[ObjectIdentifier(session)] != nil {
+            firstSaves[ObjectIdentifier(session)]?.followUp = true
+            return
+        }
+        guard session.creationState == nil, detachedFinalSaveFailure(for: session) == nil else { return }
         session.saveRequestGeneration &+= 1
         guard !session.isInstallingHandoffWorktreeBindings else {
             // Handoff saves the destination explicitly once its inherited bindings are installed.
@@ -514,6 +527,26 @@ package final class AgentSessionPersistenceRuntime {
             #endif
             return .notRequired
         }
+        let draft = ObjectIdentifier(session)
+        if firstSaves[draft] != nil {
+            firstSaves[draft]?.followUp = true
+            return .deferred("A save for this session is already in flight.")
+        }
+        // Reserve before any authority check that can suspend, including the workspace hop.
+        let isFirstSave = session.activeAgentSessionID == nil
+        if isFirstSave { firstSaves[draft] = FirstSave() }
+        var preserveDraftRequest = false
+        var committedWriter: AgentSessionRuntimeStore.Writer?
+        defer {
+            if isFirstSave, let pending = firstSaves.removeValue(forKey: draft) {
+                for waiter in pending.waiters {
+                    waiter.resume(returning: committedWriter)
+                }
+                if pending.followUp, committedWriter?.isCurrent == true || preserveDraftRequest {
+                    scheduleSave(for: session)
+                }
+            }
+        }
         var effectiveCreationSave = creationSave
         func synchronousAdmissionFailure() -> AgentSessionSaveCoreResult? {
             guard sessions[tabID] === session, permits(expectation, tabID: tabID) else {
@@ -573,7 +606,14 @@ package final class AgentSessionPersistenceRuntime {
             return .notRequired
         }
         let originalToken = session.currentRestorationBindingToken
+        let draftOwner = isFirstSave ? scope?.membership(of: session) : nil
+        let draftWorkspace = isFirstSave ? composition?.workspaceID : nil
         guard let admission = await composition?.admitBinding(session) else {
+            // Preserve only an independent request made during the hop, never retry this failure.
+            preserveDraftRequest = draftOwner?.permitsBindingPreparation == true
+                && draftWorkspace != nil && self.composition?.workspaceID == draftWorkspace
+                && session.activeAgentSessionID == nil && session.isDirty
+                && !session.bindingTransitionInProgress && session.restorationAdmissionFailureMessage == nil
             return .failed(.init(operation: .save, tabID: tabID, message: "A required session binding could not be established."))
         }
         let sessionID = admission.sessionID
@@ -884,6 +924,7 @@ package final class AgentSessionPersistenceRuntime {
                     saveQueue.requestFollowUp(sessionID: sessionID)
                     return .deferred("The next save writes the newest output.")
                 }
+                committedWriter = writer
                 forwardPhase?(.durablySaved(durableBindingToken))
                 return .durablySaved(durableBindingToken)
             } catch {
@@ -915,7 +956,7 @@ package final class AgentSessionPersistenceRuntime {
 
     package func flushSave(for tabID: UUID) async {
         guard let session = sessions[tabID] else { return }
-        session.saveDebounceTask?.cancel()
+        if firstSaves[ObjectIdentifier(session)] == nil { session.saveDebounceTask?.cancel() }
         _ = await saveSession(for: tabID)
     }
 
@@ -994,6 +1035,16 @@ package final class AgentSessionPersistenceRuntime {
         if let operationIsCurrent {
             guard await operationIsCurrent(), admissionIsCurrent?() != false else {
                 return .failure(.init(operation: .save, tabID: tabID, message: "The target binding changed before required persistence."))
+            }
+        }
+        if let draft = sessions[tabID].map(ObjectIdentifier.init), firstSaves[draft] != nil {
+            // Deadline-scoped removal must not wait on an unbounded writer.
+            guard operationIsCurrent == nil else {
+                return .failure(.init(operation: .save, tabID: tabID, message: "A save for this session is already in flight."))
+            }
+            let writer = await withCheckedContinuation { firstSaves[draft]?.waiters.append($0) }
+            guard let writer, writer.isCurrent, writer.identity.workspaceID == workspaceID, admissionIsCurrent?() != false else {
+                return .failure(.init(operation: .save, tabID: tabID, message: "The first save did not establish the originating writer."))
             }
         }
         let entrySession = sessions[tabID]
