@@ -321,18 +321,7 @@ enum RemoteDetachedCanonicalHostResolver {
     }
 
     static func resolvedWriters(windows: [WindowState]? = nil) async -> [ResolvedWriter] {
-        let candidates = await AgentSessionRuntimeStore.shared.w25ResolveDetachedWriters()
-        guard !candidates.isEmpty else { return [] }
-        let openWindows = activeWindows(from: windows)
-        guard !openWindows.isEmpty else { return candidates }
-        let census = await AgentSessionCarrierResolver.capture(
-            windows: openWindows,
-            sessionIDs: Set(candidates.map(\.sessionID))
-        )
-        return candidates.filter { candidate in
-            !census.ambiguousSessionIDs.contains(candidate.sessionID)
-                && census.affectedWorkspaceIDs(for: candidate.sessionID).allSatisfy { $0 == candidate.workspaceID }
-        }
+        await AgentSessionRuntimeStore.shared.w25ResolveDetachedWriters(windows: activeWindows(from: windows))
     }
 
     static func resolveWriter(
@@ -340,27 +329,9 @@ enum RemoteDetachedCanonicalHostResolver {
         expectedWorkspaceID: UUID? = nil,
         windows: [WindowState]? = nil
     ) async -> LookupResult {
-        switch await AgentSessionRuntimeStore.shared.w25ResolveDetachedWriter(
-            sessionID: sessionID,
-            expectedWorkspaceID: expectedWorkspaceID
-        ) {
-        case .conflicting:
-            return .conflicting
-        case .absent:
-            return .absent
-        case let .found(resolved):
-            let openWindows = activeWindows(from: windows)
-            if !openWindows.isEmpty {
-                let census = await AgentSessionCarrierResolver.capture(
-                    windows: openWindows,
-                    sessionIDs: [sessionID]
-                )
-                guard !census.ambiguousSessionIDs.contains(sessionID),
-                      census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == resolved.workspaceID })
-                else { return .conflicting }
-            }
-            return .found(resolved)
-        }
+        await AgentSessionRuntimeStore.shared.w25ResolveDetachedWriter(
+            sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID, windows: activeWindows(from: windows)
+        )
     }
 
     static func hasDetachedHosts(windows: [WindowState]? = nil) async -> Bool {

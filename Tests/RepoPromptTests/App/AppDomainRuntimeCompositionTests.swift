@@ -3620,6 +3620,24 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertTrue(switchedB.didSwitch)
         XCTAssertEqual(windowB.workspaceManager.activeWorkspaceID, workspaceB.id)
 
+        // Both lookups must resolve and check the same writer without leaving the session actor.
+        let original = try XCTUnwrap(windowB.workspaceManager.activeWorkspace)
+        let conflict = ComposeTabState(name: "Conflicting chat", activeAgentSessionID: sessionID)
+        XCTAssertTrue(windowB.workspaceManager.replaceComposeTabCarriers(
+            workspaceID: workspaceB.id, composeTabs: original.composeTabs + [conflict], stashedTabs: original.stashedTabs
+        ))
+        await AgentSessionActor.run {
+            let store = AgentSessionRuntimeStore.shared
+            let visible = store.w25ResolveDetachedWriters(windows: [windowB])
+            XCTAssertFalse(visible.contains { $0.sessionID == sessionID })
+            guard case .conflicting = store.w25ResolveDetachedWriter(
+                sessionID: sessionID, expectedWorkspaceID: nil, windows: [windowB]
+            ) else { return XCTFail("A conflicting window must block the single lookup too") }
+        }
+        XCTAssertTrue(windowB.workspaceManager.replaceComposeTabCarriers(
+            workspaceID: workspaceB.id, composeTabs: original.composeTabs, stashedTabs: original.stashedTabs
+        ))
+
         let remoteService = WindowRemoteAgentControlService(windowStatesManager: WindowStatesManager.shared)
 
         // 1. Pending blocking approval returns a clean Remote rejection (never leaking MCP tool names).

@@ -9,6 +9,8 @@ import XCTest
 final class AgentSelfCompactNativeCompletionTests: XCTestCase {
     @AgentSessionActor private final class Fake {
         var state = AgentSelfCompactState()
+        var deadlineTask: Task<Void, Never>?
+        var noteTask: Task<Void, Never>?
         var dispatchCount = 0
         var providerBoundTexts: [String] = []
         var shouldStartNote = true
@@ -60,6 +62,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
                     return true
                 },
                 sleep: { duration in
+                    guard !Task.isCancelled else { return }
                     self.slept.append(duration)
                     await withCheckedContinuation { continuation in
                         self.pendingSleeps.append(continuation)
@@ -69,6 +72,14 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
                 verifyOverflow: { attempt in
                     self.overflowVerificationCount += 1
                     return attempt.claudePostCompactTokens == 12329
+                },
+                producerStarted: { _, task in
+                    if self.state.active?.phase == .awaitingNoteBoundary {
+                        XCTAssertNil(self.noteTask)
+                        self.noteTask = task
+                    } else if self.deadlineTask == nil {
+                        self.deadlineTask = task
+                    }
                 }
             )
         }
@@ -96,17 +107,17 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             )
         }
 
+        func finishNoteTask() async {
+            guard let noteTask else { return XCTFail("Expected a note or overflow task") }
+            await noteTask.value
+            self.noteTask = nil
+        }
+
         func advanceDeadline() {
             instant = instant.advanced(by: .seconds(300))
             let sleepers = pendingSleeps
             pendingSleeps.removeAll()
             sleepers.forEach { $0.resume() }
-        }
-    }
-
-    private func drain() async {
-        for _ in 0 ..< 30 {
-            await Task.yield()
         }
     }
 
@@ -150,7 +161,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        await fake.finishNoteTask()
         XCTAssertEqual(fake.dispatchCount, 1)
         XCTAssertEqual(fake.providerBoundTexts, [AgentSelfCompactNoteEnvelope.frame("alpha\nβeta")])
         XCTAssertTrue(fake.providerBoundTexts[0].hasSuffix("<note>\nalpha\nβeta\n</note>"))
@@ -160,11 +171,11 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 1)
     }
 
-    func testOverflowWaitsForExactSuccessfulDrainedTerminalAndNeverSendsNote() async {
+    func testOverflowWaitsForExactSuccessfulDrainedTerminalAndNeverSendsNote() async throws {
         let fake = Fake()
         let id = fake.arm()
         fake.state.active?.claudeOverflowHoldID = UUID()
@@ -179,13 +190,13 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         var drained = false
         let revision = fake.completeRevision(status: .completed)
         coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { drained })
-        await drain()
+        try await AsyncTestWait.waitUntil("overflow waiting for teardown") { fake.slept.contains(.milliseconds(100)) }
         XCTAssertEqual(fake.overflowVerificationCount, 0)
         drained = true
         let sleepers = fake.pendingSleeps
         fake.pendingSleeps.removeAll()
         sleepers.forEach { $0.resume() }
-        await drain()
+        await fake.finishNoteTask()
         coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true })
         XCTAssertEqual(fake.overflowVerificationCount, 1)
         XCTAssertEqual(fake.dispatchCount, 0)
@@ -225,7 +236,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.latest?.outcome, .failed)
     }
@@ -243,7 +254,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        await fake.finishNoteTask()
         XCTAssertEqual(fake.dispatchCount, 1)
         XCTAssertEqual(fake.state.latest?.outcome, .noteAccepted)
     }
@@ -260,14 +271,14 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed, runAttemptID: UUID()),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertNotNil(fake.state.active)
         coordinator.compactTurnSettled(
             revision: fake.completeRevision(status: .completed),
             publication: .stale, teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.latest?.outcome, .completionUnverified)
     }
@@ -285,7 +296,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        await fake.finishNoteTask()
         XCTAssertEqual(fake.dispatchCount, 1)
         XCTAssertEqual(fake.state.active?.phase, .parked)
         XCTAssertEqual(fake.state.parkedNote?.frame, AgentSelfCompactNoteEnvelope.frame("alpha\nβeta"))
@@ -353,7 +364,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
                 revision: fake.completeRevision(status: status),
                 publication: .accepted(successorEpoch: nil), teardownSettled: { true }
             )
-            await drain()
+            XCTAssertNil(fake.noteTask)
             XCTAssertEqual(fake.dispatchCount, 0)
             XCTAssertEqual(fake.state.latest?.outcome, .failed)
         }
@@ -378,7 +389,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             coordinator.compactTurnSettled(
                 revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true }
             )
-            await drain()
+            await fake.finishNoteTask()
             XCTAssertEqual(fake.dispatchCount, 1, "support \(support)")
             XCTAssertEqual(fake.providerBoundTexts, [AgentSelfCompactNoteEnvelope.frame("alpha\nβeta")])
             XCTAssertNil(fake.state.active)
@@ -399,7 +410,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        await fake.finishNoteTask()
         XCTAssertEqual(fake.dispatchCount, 1)
         XCTAssertEqual(fake.state.active?.phase, .parked)
         XCTAssertNil(fake.state.active?.acpCompletionUnverified)
@@ -408,7 +419,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 1, "a duplicate terminal cannot retry a rejected note start")
         let noteID = AgentSelfCompactionDispatchID(requestID: id, stage: .note)
         XCTAssertTrue(fake.state.noteWillAttempt(noteID))
@@ -428,7 +439,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.active?.phase, .parked)
         let noteID = AgentSelfCompactionDispatchID(requestID: id, stage: .note)
@@ -443,7 +454,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.latest?.outcome, .completionUnverified)
         XCTAssertEqual(fake.state.latest?.noteDelivery, .prepended)
@@ -469,7 +480,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .rejected(reason: "test rejection"), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.active?.phase, .parked)
         fake.ownerIsCurrent = false // The app's endpoint fence covers unlink, close, and rebinding.
@@ -477,7 +488,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.latest?.outcome, .cancelled)
         XCTAssertEqual(fake.state.latest?.noteDelivery, .notSent)
@@ -498,7 +509,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.active?.note, "new request")
         XCTAssertEqual(fake.state.active?.phase, .parked)
@@ -520,7 +531,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
                 publication: .accepted(successorEpoch: nil), teardownSettled: { true }
             )
         }
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.active?.phase, .parked)
         session.selfCompactNativeCompletion = nil
@@ -588,7 +599,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
                 revision: fake.completeRevision(status: .completed),
                 publication: .accepted(successorEpoch: nil), teardownSettled: { true }, vouchedTokenCount: 40
             )
-            await drain()
+            await fake.finishNoteTask()
             XCTAssertEqual(fake.dispatchCount, 1)
             XCTAssertEqual(fake.state.latest?.outcome, .noteAccepted)
             XCTAssertEqual(fake.state.latest?.completionVerified, true)
@@ -611,7 +622,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             XCTAssertNil(fake.state.parkedNote)
             XCTAssertEqual(fake.state.latest?.outcome, .cancelled)
             XCTAssertEqual(fake.state.latest?.noteDelivery, .notSent)
-            await drain()
+            XCTAssertNil(fake.noteTask)
             XCTAssertEqual(fake.dispatchCount, 0)
             coordinator.cancelRuntimeWork()
         }
@@ -626,7 +637,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
                 .init(requestID: id, stage: .compact),
                 runID: fake.compactRunID, runAttemptID: fake.compactAttemptID
             ))
-            await drain()
+            await waitUntilDeadlineSleeps(fake)
             coordinator.compactTurnSettled(
                 revision: fake.completeRevision(status: .completed),
                 publication: publication, teardownSettled: { true }
@@ -683,7 +694,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }, vouchedTokenCount: 40
         )
         coordinator.noteVouchedContextCount(40)
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
         guard let carry = fake.state.parkedNote else { return XCTFail("Non-verifying signals must retain the carry") }
         XCTAssertEqual(carry.frame, AgentSelfCompactNoteEnvelope.frame("alpha\nβeta"))
@@ -699,7 +710,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }, vouchedTokenCount: 40
         )
         coordinator.noteVouchedContextCount(40)
-        await drain()
+        XCTAssertNil(fake.noteTask)
         XCTAssertEqual(fake.dispatchCount, 0)
     }
 
@@ -757,7 +768,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertEqual(fake.slept, [.seconds(300)])
         coordinator.cancelRuntimeWork()
         fake.advanceDeadline()
-        await drain()
+        await fake.deadlineTask?.value
         XCTAssertEqual(fake.state.active?.phase, .dispatchingCompact)
         XCTAssertNil(fake.state.latest)
         XCTAssertEqual(fake.dispatchCount, 0)

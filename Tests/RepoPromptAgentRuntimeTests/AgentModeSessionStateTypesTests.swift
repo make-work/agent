@@ -57,10 +57,6 @@ final class AgentModeSessionStateTypesTests: XCTestCase {
         )
         XCTAssertEqual(cleanup.affectedTabIDs.count, 2)
 
-        let authority = AgentModeMCPSessionTargetDiscardAuthority(authorityID: idA, workspaceID: idB)
-        XCTAssertEqual(authority.authorityID, idA)
-        XCTAssertEqual(authority.workspaceID, idB)
-
         let snapshot = AgentModeHandoffSourceWorktreeSnapshot(sourceSessionID: idA, bindings: [])
         XCTAssertEqual(snapshot.sourceSessionID, idA)
         XCTAssertTrue(snapshot.bindings.isEmpty)

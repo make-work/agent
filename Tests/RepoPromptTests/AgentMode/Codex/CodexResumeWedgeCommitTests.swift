@@ -1128,8 +1128,52 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await assertCodexSwitchStartup(.rejected)
     }
 
-    func testCodexSwitchStartupTimeoutKeepsDeliveryUnconfirmed() async throws {
-        try await assertCodexSwitchStartup(.timeout)
+    func testCodexSwitchStartupTimeoutReturnsUnsentMessage() async throws {
+        try await assertCodexSwitchStartup(.timeout, reload: true)
+    }
+
+    func testFreshThreadTimeoutKeepsFirstMessageInComposer() async throws {
+        try await checkUnsentThreadStart(missingRollout: false)
+    }
+
+    func testFreshThreadTimeoutAfterMissingRolloutKeepsDraftAndOriginalConversation() async throws {
+        try await checkUnsentThreadStart(missingRollout: true)
+    }
+
+    private func checkUnsentThreadStart(missingRollout: Bool) async throws {
+        let fixture = try await makeCanonicalSwitchSubmissionFixture(
+            plans: missingRollout ? [[.missingRollout, .startTimeout]] : [[.startTimeout]],
+            authRecovery: MonitorStubCodexAuthRecovery()
+        )
+        let vm = fixture.viewModel
+        let session = fixture.session
+        await MainActor.run { fixture.workspaceManager.promptViewModel.apiSettingsViewModel?.isCodexConnected = true }
+        session.selectedAgent = .codexExec
+        session.selectedModelRaw = AgentModel.gpt61SolMedium.rawValue
+        if missingRollout {
+            session.codexConversationID = Self.oldThreadID
+            session.codexRolloutPath = Self.oldRolloutPath
+            session.codexNeedsReconnect = true
+            session.appendItem(.assistant("Earlier reply", sequenceIndex: session.nextSequenceIndex))
+        }
+        let text = "Keep this unsent"
+        vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in })
+        let claim = try await claimLocalComposerTurn(text, session: session, viewModel: vm, presented: true)
+        let result = await vm.executePresentedComposerSubmitAttempt(text: text, claim: claim)
+        XCTAssertEqual(result, .submitted)
+        try await AsyncTestWait.waitUntil("fresh start times out before the first turn") {
+            session.agentTask == nil && session.items.contains { $0.kind == .error && $0.text.contains("timed out") }
+        }
+        XCTAssertEqual(fixture.factory.controllers.map(\.startedTurnCount), [0])
+        XCTAssertEqual(session.draftText, text)
+        XCTAssertFalse(session.items.contains { $0.kind == .user })
+        if missingRollout {
+            XCTAssertEqual(fixture.factory.controllers.first?.receivedExistingIDs, [Self.oldThreadID, nil])
+            XCTAssertEqual(session.codexConversationID, Self.oldThreadID)
+            XCTAssertTrue(session.items.contains { $0.text.contains("no user turn was sent") })
+        } else {
+            XCTAssertTrue(session.items.contains { $0.text.contains("No message was sent") })
+        }
     }
 
     func testCodexSwitchRejectionCannotCrossStop() async throws {
@@ -1403,7 +1447,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(session.draftText, text)
             return
         }
-        guard losesRoute || [.rejected, .rejectedReplacement, .guidance, .routeUnavailable].contains(scenario) else {
+        guard losesRoute || [.rejected, .timeout, .rejectedReplacement, .guidance, .routeUnavailable].contains(scenario) else {
             XCTAssertNil(saveRecorder.readySave)
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
             XCTAssertTrue(session.items.contains { $0.id == rejectedID })
@@ -2792,6 +2836,27 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let admittedAfterOff = await fixture.coordinator.test_computerUseForNextTurn(session: session)
         XCTAssertFalse(admittedAfterOff)
         XCTAssertFalse(session.isCodexComputerUseArmed)
+    }
+
+    func testWaitingTurnCannotReuseAnActivationAfterOffAndOnBeforeRevocationRuns() async {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture([])
+        let session = fixture.session
+        session.runState = .idle
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        XCTAssertNil(session.codexController)
+        let initiallyAdmitted = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertTrue(initiallyAdmitted)
+
+        // The setting reads as on again before the revocation notification is handled.
+        CodexComputerUseActivation.recordSwitchOff()
+        let admitted = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertFalse(admitted)
+        XCTAssertFalse(session.isCodexComputerUseArmed)
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let rearmed = await fixture.coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertTrue(rearmed)
     }
 
     func testComputerUseProviderSwitchRevokesApprovalBeforeAsyncRetirement() async {

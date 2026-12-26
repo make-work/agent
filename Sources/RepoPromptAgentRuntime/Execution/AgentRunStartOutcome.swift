@@ -434,7 +434,7 @@ package final class AgentRunStartOutcomeRecorder {
     /// marking the row as composer input to the composer, which can only remove an unchanged row.
     package var returnsUnsentMessage = false
     package var recoverUnwrittenProviderSwitch: (@AgentSessionActor (AgentSessionLinkPromptDispatchID) async -> Void)?
-    package var recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String) async -> Void)?
+    package var recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String, _ beforeTurn: Bool) async -> Void)?
 
     package let allowsStartup: () -> Bool
     /// Checked inside async runner tasks after the run enters `.running` and releases its pre-start

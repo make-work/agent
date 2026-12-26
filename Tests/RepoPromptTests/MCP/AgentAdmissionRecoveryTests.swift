@@ -3034,6 +3034,36 @@ import XCTest
             XCTAssertNil(finalSnapshot?.revisions.dirtyRevision)
         }
 
+        func testCancelledReservationReleasesAfterWorkspaceManagerDetaches() async throws {
+            let fixture = try await makeFixture()
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+            let model = makeAgentModeViewModel(for: fixture)
+            let identity = fixture.identity
+            _ = await model.session(for: identity.tabID)
+            _ = upsertIndexEntry(identity.sessionID, tabID: identity.tabID, in: model)
+            let coordinator = fixture.manager.workspaceAgentAdmissionCoordinator
+            let workspaceID = fixture.workspaceA.id
+            model.test_setAfterMCPSessionTargetDiscardRetired { [weak model] sessionID in
+                XCTAssertEqual(sessionID, identity.sessionID)
+                XCTAssertTrue(coordinator.hasActiveProvisionalSession(workspaceID: workspaceID, sessionID: sessionID))
+                model?.workspaceManager = nil
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            let request = Task { @MainActor in
+                _ = try await model.mcpResolveOrCreateSessionTarget(
+                    tabID: identity.tabID, sessionID: nil, createIfNeeded: true,
+                    sessionName: nil, expectedWorkspaceID: workspaceID
+                )
+            }
+            do {
+                try await request.value
+                XCTFail("Expected cancellation after reservation")
+            } catch is CancellationError {}
+            XCTAssertNil(model.workspaceManager)
+            XCTAssertFalse(coordinator.hasActiveProvisionalSession(workspaceID: workspaceID, sessionID: identity.sessionID))
+        }
+
         func testFrozenBoundAndExactSelectorsRejectBindingDriftWithoutRebinding() async throws {
             let beforeHydration = try await makeFixture()
             beforeHydration.manager.activeWorkspace = beforeHydration.workspaceA

@@ -1407,18 +1407,18 @@ extension AgentModeViewModel {
                 "The previous Agent session target is still provisional. Retry after it settles."
             )
         }
-        guard workspaceManager?.reserveProvisionalAgentSession(
-            workspaceID: workspaceID,
-            sessionID: sessionID,
-            ownerID: discardAuthorityID
-        ) == true else {
+        // The reservation can outlive the window's weak manager reference.
+        guard let coordinator = workspaceManager?.workspaceAgentAdmissionCoordinator,
+              coordinator.reserveProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: discardAuthorityID)
+        else {
             throw MCPError.internalError(
                 "The Agent session target is still provisional in another window. Retry after it settles."
             )
         }
         mcpSessionTargetDiscardAuthorityBySessionID[sessionID] = MCPSessionTargetDiscardAuthority(
             authorityID: discardAuthorityID,
-            workspaceID: workspaceID
+            workspaceID: workspaceID,
+            coordinator: coordinator
         )
         #if DEBUG
             await test_afterMCPSessionTargetDiscardRetired?(sessionID)
@@ -1508,7 +1508,7 @@ extension AgentModeViewModel {
               let authority = mcpSessionTargetDiscardAuthorityBySessionID.removeValue(forKey: sessionID)
         else { return }
         if let workspaceID = authority.workspaceID {
-            workspaceManager?.releaseProvisionalAgentSession(
+            authority.coordinator.releaseProvisionalSession(
                 workspaceID: workspaceID,
                 sessionID: sessionID,
                 ownerID: discardAuthorityID

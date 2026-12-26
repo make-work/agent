@@ -1087,30 +1087,6 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    func reserveProvisionalAgentSession(
-        workspaceID: UUID,
-        sessionID: UUID,
-        ownerID: UUID
-    ) -> Bool {
-        workspaceAgentAdmissionCoordinator.reserveProvisionalSession(
-            workspaceID: workspaceID,
-            sessionID: sessionID,
-            ownerID: ownerID
-        )
-    }
-
-    func releaseProvisionalAgentSession(
-        workspaceID: UUID,
-        sessionID: UUID,
-        ownerID: UUID
-    ) {
-        workspaceAgentAdmissionCoordinator.releaseProvisionalSession(
-            workspaceID: workspaceID,
-            sessionID: sessionID,
-            ownerID: ownerID
-        )
-    }
-
     func hasActiveProvisionalAgentSession(
         workspaceID: UUID,
         sessionID: UUID

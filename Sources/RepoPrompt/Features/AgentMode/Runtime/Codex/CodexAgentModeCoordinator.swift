@@ -819,6 +819,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
         guard featurePreferences().computerUseEnabled else { return CodexComputerUseWorkflow.disabledMessage }
+        guard session.pendingCodexComputerUseActivation?.stayedOn != false else { return CodexComputerUseWorkflow.ineligibleMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
               presentationRuntime.admissionAttachment(for: session) != nil,
               session.codexComputerUseOwnershipTransitionHolds.isEmpty,
@@ -841,10 +842,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     ) async throws {
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
+        let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
         let runtimeMessage = await computerUseRuntimeRequirementMessage()
         let admissionMessage = runtimeMessage ?? computerUseAdmissionMessage(session: session)
         let stillCurrent = await requestIsCurrent()
-        guard admissionMessage == nil,
+        guard admissionMessage == nil, activation.stayedOn,
               stillCurrent, !Task.isCancelled,
               session.codexComputerUseArmingRequestID == requestID,
               session.persistentSessionBindingIdentity == binding,
@@ -853,17 +855,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         else {
             throw CodexAppServerClient.ClientError.executableUnavailable(admissionMessage ?? CodexComputerUseWorkflow.ineligibleMessage)
         }
-        _ = stageCodexComputerUseActivationIfNeeded(session: session)
+        if session.pendingCodexComputerUseActivation == nil {
+            session.pendingCodexComputerUseActivation = activation
+        }
         cancelCodexIdleShutdown(for: session.tabID)
         presentationRuntime.requestUIRefresh(for: session, urgent: true)
-    }
-
-    @discardableResult
-    private func stageCodexComputerUseActivationIfNeeded(session: AgentTabSession) -> UUID? {
-        guard session.pendingCodexComputerUseActivation == nil else { return nil }
-        let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
-        session.pendingCodexComputerUseActivation = activation
-        return activation.id
     }
 
     #if DEBUG
