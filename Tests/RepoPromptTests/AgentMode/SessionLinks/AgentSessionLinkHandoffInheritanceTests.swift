@@ -2553,11 +2553,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 // The existing wait owner publishes its prompt row before wake admission.
                                 rows = await AgentSessionActor.run { session.items.map(\.id) }
                                 do {
-                                    try await publishSwitchWake(fixture, endpoint: endpoint)
-                                    let attempt = try await AgentSessionActor.run {
-                                        let attempt = try XCTUnwrap(session.oversight.pendingAutoWake)
+                                    let attempt = try await publishSwitchWake(fixture, endpoint: endpoint) {
                                         tracker.sawAttempt = true
-                                        return attempt
                                     }
                                     await attempt.task?.value
                                     await AgentSessionActor.run {
@@ -2639,8 +2636,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         outgoing.runState = .running
                         await MainActor.run { started = true } // No physical acceptance: exercise the real terminal owner below.
                     }
-                    try await publishSwitchWake(fixture, endpoint: endpoint)
-                    let wake = try await AgentSessionActor.run { try XCTUnwrap(session.oversight.pendingAutoWake) }
+                    let wake = try await publishSwitchWake(fixture, endpoint: endpoint)
                     try await AsyncTestWait.waitUntil("actual idle wake reaches its sending save") {
                         let hasWake = await AgentSessionActor.run { session.oversight.pendingAutoWake != nil }
                         return saving || !hasWake
@@ -8458,9 +8454,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        private func publishSwitchWake(_ fixture: Fixture, endpoint: DomainAgentSessionLinkEndpointIdentity) async throws {
+        private func publishSwitchWake(
+            _ fixture: Fixture, endpoint: DomainAgentSessionLinkEndpointIdentity,
+            onScheduled: @AgentSessionActor () -> Void = {}
+        ) async throws -> AgentSessionLinkAutoWakeAttempt {
             let session = fixture.sourceSession
-            try await AgentSessionActor.run {
+            return try await AgentSessionActor.run {
                 let runID = try XCTUnwrap(session.runID)
                 fixture.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(.init(
                     runID: runID, routeToken: .init(runID: runID, observerEndpoint: endpoint, connectionID: UUID(), routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1),
@@ -8480,6 +8479,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     unacknowledgedOverflowCount: 0, overflowProduced: 0,
                     autoWakeLanes: [.init(reference: reference, targetEndpoint: target, targetSessionID: target.sessionID, isEffectivelySelected: true)]
                 ), to: endpoint)
+                // A refused wake can settle as soon as this actor yields.
+                let attempt = try XCTUnwrap(session.oversight.pendingAutoWake)
+                onScheduled()
+                return attempt
             }
         }
 
