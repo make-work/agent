@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -175,10 +176,10 @@ struct AgentSessionAdminItemResult {
 }
 
 enum AgentSessionAdminRendering {
-    private static let timestampFormatter = ISO8601DateFormatter()
+    private static let timestampFormatter = OSAllocatedUnfairLock(uncheckedState: ISO8601DateFormatter())
 
     static func iso(_ date: Date) -> String {
-        timestampFormatter.string(from: date)
+        timestampFormatter.withLock { $0.string(from: date) }
     }
 
     /// Set (to `true`) when a call committed durable side effects that per-item `changed` statuses

@@ -872,11 +872,12 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
 
     private static let timestampFormatter = OSAllocatedUnfairLock(uncheckedState: {
         let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }())
 
-    fileprivate static func timestamp(_ date: Date) -> String {
+    package static func timestamp(_ date: Date) -> String {
         timestampFormatter.withLock { $0.string(from: date) }
     }
 }

@@ -884,7 +884,7 @@ enum AgentsMapDirectSendRouting {
                   let workspaceID = activation.key.owner.workspaceID
             else { continue }
 
-            let boundSessions = host.scope.sessions.values.filter { $0.activeAgentSessionID != nil }
+            let boundSessions = host.scope.sessions.values.lazy.filter { $0.activeAgentSessionID != nil }
             let metadata = activation.workspaceLease?.snapshot.document.metadata
             if !openWorkspaceIDs.contains(workspaceID),
                !boundSessions.isEmpty,

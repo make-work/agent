@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 
 // MARK: - Shared MCP Tool Helpers
 
@@ -114,7 +115,7 @@ enum AgentMCPToolHelpers {
 
     // MARK: - Timestamps
 
-    /// Shared ISO 8601 formatter with fractional seconds, used across all agent MCP surfaces.
+    /// Reads the timestamps that `timestamp(_:)` writes.
     static let timestampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -123,7 +124,7 @@ enum AgentMCPToolHelpers {
 
     /// Formats a date as an ISO 8601 string.
     static func timestamp(_ date: Date) -> String {
-        timestampFormatter.string(from: date)
+        DomainAgentRunSnapshot.timestamp(date)
     }
 
     // MARK: - Value helpers

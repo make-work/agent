@@ -151,7 +151,10 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             (1_766_650_000.123, "2025-12-25T08:06:40.123Z")
         ]
         for (seconds, expected) in cases {
-            XCTAssertEqual(AgentsMapLiveStateProjection.formatISO8601UTC(Date(timeIntervalSince1970: seconds)), expected)
+            let date = Date(timeIntervalSince1970: seconds)
+            XCTAssertEqual(AgentsMapLiveStateProjection.formatISO8601UTC(date), expected)
+            XCTAssertEqual(AgentMCPToolHelpers.timestamp(date), expected)
+            XCTAssertEqual(AgentSessionAdminRendering.iso(date), String(expected.prefix(19)) + "Z")
         }
     }
 
@@ -197,6 +200,62 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(content.sessions.mapValues(\.name), expected)
         XCTAssertEqual(tabReads.withLock { $0 }, 300)
         XCTAssertEqual(savedReads.withLock { $0 }, 150)
+    }
+
+    /// The same names through a real window: an open tab's name comes before the saved one.
+    func testWindowCaptureNamesOnlyLoadedChatsAndPrefersTheirTabs() async throws {
+        let dir = try makeTempDirectory()
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: dir.appendingPathComponent("windowSessions.json"))
+        let window = WindowState(windowStatesManager: manager)
+        manager.registerWindowState(window)
+        await window.workspaceManager.awaitInitialized()
+        let entries = (0 ..< 20).map { index in
+            AgentSessionIndexEntry(
+                id: UUID(), tabID: UUID(), name: "Saved \(index)", savedAt: Date(timeIntervalSince1970: 0), itemCount: 1,
+                autoEditEnabled: false, hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+        }
+        // The first chat has no tab. The selected tab has no chat, so nothing is restored.
+        let selected = ComposeTabState(name: "Selected")
+        let tabs = [selected] + entries.dropFirst().map {
+            ComposeTabState(id: $0.tabID, name: "Tab \($0.name)", activeAgentSessionID: $0.id)
+        }
+        let workspace = WorkspaceModel(
+            name: "Live state", repoPaths: [], ephemeralFlag: true, composeTabs: tabs, activeComposeTabID: selected.id
+        )
+        window.workspaceManager.workspaces.append(workspace)
+        await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "liveStateNameTest")
+        let viewModel = window.agentModeViewModel
+        let adopted = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+        XCTAssertTrue(adopted)
+        let workspaceID = workspace.id
+        let loaded = entries.prefix(5).map { (tabID: $0.tabID, sessionID: $0.id) }
+        await AgentSessionActor.run {
+            let scope = viewModel.test_runtimeScope
+            var sessions = scope.sessions
+            for chat in loaded {
+                let session = scope.makeSession(tabID: chat.tabID)
+                session.installPersistentSessionBinding(.init(tabID: chat.tabID, sessionID: chat.sessionID, workspaceID: workspaceID))
+                sessions[chat.tabID] = session
+            }
+            scope.replaceSessions(sessions)
+        }
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspaceID, activationEpoch: 1)
+        viewModel.test_installSessionIndexSnapshot(
+            Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }), owner: owner, latestOwner: owner, activeWorkspace: workspace
+        )
+
+        let content = await manager.captureAgentsMapLiveStateContent()
+        for (index, entry) in entries.enumerated() {
+            let expected = index >= loaded.count ? nil : index == 0 ? entry.name : "Tab \(entry.name)"
+            XCTAssertEqual(content?.sessions[entry.id.uuidString]?.name, expected)
+        }
+
+        manager.setTerminatingForTesting(true)
+        window.beginClose()
+        manager.unregisterWindowState(window)
+        await window.tearDown()
     }
 
     func testAtomicSchemaEncodingAndExplicitNulls() async throws {
