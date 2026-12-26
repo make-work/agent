@@ -88,6 +88,8 @@ struct AgentProviderLaunchInput {
 
     func validate(for session: AgentTabSession) async -> Bool {
         guard isCurrent(for: session) else { return false }
+        if let revalidate = dispatchFence?.revalidate, await !revalidate() { return false }
+        guard isCurrent(for: session) else { return false }
         if let validateResources, await !validateResources() { return false }
         guard isCurrent(for: session) else { return false }
         for source in inputSources {
@@ -103,6 +105,10 @@ struct AgentProviderLaunchInput {
         guard stopFence.permitsStart(of: session) else { return nil }
         if Task.isCancelled { return .taskCancelled }
         guard allowsStartup, dispatchFence?.isCurrent() != false else { return .sendWithdrawn }
+        if let revalidate = dispatchFence?.revalidate, await !revalidate() {
+            guard stopFence.permitsStart(of: session) else { return nil }
+            return .sendWithdrawn
+        }
         guard resourcesAreCurrent() else { return .hostResourcesChanged }
         if let validateResources {
             let isValid = await validateResources()

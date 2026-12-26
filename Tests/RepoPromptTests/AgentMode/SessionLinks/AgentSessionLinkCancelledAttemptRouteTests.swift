@@ -1489,6 +1489,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertEqual(reloadResult, .switched)
             let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+            await window.agentModeViewModel.handleWorkspaceSwitch(activeWorkspace)
         }
 
         private func makeWindow() -> WindowState {

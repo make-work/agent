@@ -462,7 +462,7 @@ extension AgentModeViewModel {
         if hasDetachedClosingPresentation { return "presentation_closed" }
         let liveHasLinkedSession = hasLinkedAgentSession(for: target.tabID)
         let liveSourceAgentSessionID = composerSourceAgentSessionID(tabID: target.tabID, session: session)
-        let snapshot = runtimeHost.w25_cachedTabSnapshot(for: session?.tabID ?? target.tabID)
+        let snapshot = w25_liveTabSnapshot(for: session?.tabID ?? target.tabID, session: session)
         let liveRunState = snapshot?.runState ?? .idle
         let liveRunID = snapshot?.activeRunID
         let liveRunAttemptID = snapshot?.activeRunAttemptID

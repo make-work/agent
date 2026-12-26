@@ -662,6 +662,14 @@ extension AgentSessionRuntimeHost {
             }(),
             isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
             composerSubmissionToken: session.composerSubmissionToken,
+            writerIdentity: {
+                guard let sessionID = session.activeAgentSessionID,
+                      case let .unique(writer) = scope.store.resolveWriter(sessionID: sessionID),
+                      writer.scope === scope,
+                      writer.session === session
+                else { return nil }
+                return writer.identity
+            }(),
             admittedRestoredWriterIdentity: {
                 guard let sessionID = session.activeAgentSessionID,
                       case let .unique(writer) = scope.store.resolveWriter(sessionID: sessionID),
@@ -1561,7 +1569,7 @@ extension AgentSessionRuntimeHost {
             sessionTitle: { [weak aux] session in
                 AgentSessionRestoreSupport.normalizedSessionTitle(aux?.workspaceInputs.tabNamesByID[session.tabID])
             },
-            prepareLaunch: { nil },
+            prepareLaunch: { [weak self] in self?.w25_makeLegacyFollowUpLaunch() },
             perfRecorder: perfRecorder
         )
         #if DEBUG

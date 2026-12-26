@@ -26,10 +26,14 @@ fileprivate struct AgentSessionLaneBindingLocation: Hashable {
 /// `@MainActor` `WindowStatesManager` and `@AgentSessionActor` `AgentSessionLinksHostCoordinator`.
 struct AgentSessionLaneBindingCensus {
     #if DEBUG
-        private static let observerLock = OSAllocatedUnfairLock<((Set<UUID>, Int) -> Void)?>(uncheckedState: nil)
+        private struct ObserverBox: @unchecked Sendable {
+            var handler: ((Set<UUID>, Int) -> Void)?
+        }
+
+        private static let observerLock = OSAllocatedUnfairLock(initialState: ObserverBox())
 
         static func setObserver(_ observer: ((Set<UUID>, Int) -> Void)?) {
-            observerLock.withLockUnchecked { $0 = observer }
+            observerLock.withLock { $0.handler = observer }
         }
     #endif
 
@@ -89,7 +93,7 @@ struct AgentSessionLaneBindingCensus {
             }
         }
         #if DEBUG
-            let observer = observerLock.withLockUnchecked { $0 }
+            let observer = observerLock.withLock { $0.handler }
             observer?(sessionIDs, tabVisits)
         #endif
         return (bindings.mapValues(\.count), tabVisits)

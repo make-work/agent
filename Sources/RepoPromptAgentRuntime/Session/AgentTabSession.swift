@@ -62,6 +62,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// history lives in `transcript` and should not be rehydrated back into this array.
     package var items: [AgentChatItem] = [] {
         didSet {
+            if oldValue.isEmpty != items.isEmpty {
+                syncLiveProjectionMirror()
+            }
             guard !isReconcilingQuietCertificates else { return }
             if suppressSourceItemsChanged {
                 itemsDidChangeSignal.send(())
@@ -223,6 +226,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if !stampedPeerAssistantPositions.isEmpty { reconcileStampedPeerAssistantPositions() }
             localInputCanonicalCommitPending = true
             remoteTranscriptMutationRevision &+= 1
+            if oldValue.turns.isEmpty != transcript.turns.isEmpty {
+                syncLiveProjectionMirror()
+            }
         }
     }
 
@@ -259,6 +265,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let hasDraft: Bool
         package let hasLinkedWakeDraft: Bool
         package let hasComposerStartCancellation: Bool
+        package let isComposerSubmissionInFlight: Bool
+        package let composerSubmissionToken: UUID
+        package let hasSentFirstMessage: Bool
+        package let hasEmptyIdleExecutionLocation: Bool
         package let isPreparingInitialWorktree: Bool
         package let isChangingExecutionLocation: Bool
         package let worktreeBindings: [AgentSessionWorktreeBinding]
@@ -330,6 +340,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hasDraft: composerState.hasDraft,
             hasLinkedWakeDraft: hasLinkedWakeDraft,
             hasComposerStartCancellation: composerStartCancellation != nil,
+            isComposerSubmissionInFlight: isComposerSubmissionInFlight,
+            composerSubmissionToken: composerState.composerSubmissionToken,
+            hasSentFirstMessage: hasSentFirstMessage,
+            hasEmptyIdleExecutionLocation: hasEmptyIdleExecutionLocation,
             isPreparingInitialWorktree: isPreparingInitialWorktree,
             isChangingExecutionLocation: isChangingExecutionLocation,
             worktreeBindings: worktreeBindings,
@@ -672,7 +686,13 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Tracks whether this session already contains a real user turn.
     /// Provider selection may still remain temporarily editable for a handoff destination
     /// until its first destination-side send succeeds.
-    package var hasSentFirstMessage: Bool = false
+    package var hasSentFirstMessage: Bool = false {
+        didSet {
+            if oldValue != hasSentFirstMessage {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
 
     package var deservesProviderVisibleBranchSwitchNote: Bool {
         runState.isActive || providerSessionID != nil || !items.isEmpty || hasSentFirstMessage
@@ -685,6 +705,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
                 noteDraftOccupancyChanged()
             }
             notifyRestorationRecoveryNoticeIfChanged()
+            syncLiveProjectionMirror()
         }
     }
 
@@ -695,6 +716,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if (oldValue == nil) != (activeComposerSubmitAttempt == nil) {
                 if activeComposerSubmitAttempt != nil || composerStartCancellation == nil { noteDraftOccupancyChanged() }
                 noteMonitorObservationInputsChanged()
+                syncLiveProjectionMirror()
             }
         }
     }
@@ -1823,6 +1845,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if providerSessionID != oldValue, selectedAgent == .claudeCode {
                 invalidateClaudeWakeUsage(includingWindow: true)
             }
+            if (oldValue == nil) != (providerSessionID == nil) {
+                syncLiveProjectionMirror()
+            }
         }
     }
 
@@ -1888,7 +1913,13 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     // Codex native session identifiers and metadata
-    package var codexConversationID: String?
+    package var codexConversationID: String? {
+        didSet {
+            if (oldValue == nil) != (codexConversationID == nil) {
+                syncLiveProjectionMirror()
+            }
+        }
+    }
     package var codexRolloutPath: String?
     package var codexModel: String?
     package var codexReasoningEffort: String?

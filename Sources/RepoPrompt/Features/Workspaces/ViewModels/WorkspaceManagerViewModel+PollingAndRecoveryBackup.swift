@@ -1060,9 +1060,13 @@ extension WorkspaceManagerViewModel {
     nonisolated static let savedMarkerLimit = 256
     private nonisolated static let savedMarkerReads = SavedMarkerReads()
     #if DEBUG
+        struct SavedMarkerReadHookBox: Sendable {
+            var handler: (@Sendable (String) -> Void)?
+        }
+
         nonisolated static let savedMarkerReadsForTesting = OSAllocatedUnfairLock(initialState: [String: Int]())
         nonisolated static let beforeSavedMarkerReadForTesting =
-            OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+            OSAllocatedUnfairLock(initialState: SavedMarkerReadHookBox())
         nonisolated static var savedMarkerCountForTesting: Int {
             savedMarkers.withLock { $0.count }
         }
@@ -1183,7 +1187,7 @@ extension WorkspaceManagerViewModel {
     private nonisolated static func readSavedMarker(_ version: SavedFileVersion) -> SavedMarkerDocument? {
         #if DEBUG
             savedMarkerReadsForTesting.withLock { $0[version.path, default: 0] += 1 }
-            let beforeRead = beforeSavedMarkerReadForTesting.withLock { $0 }
+            let beforeRead = beforeSavedMarkerReadForTesting.withLock { $0.handler }
             beforeRead?(version.path)
         #endif
         // A failed read may be temporary, so it is not remembered.

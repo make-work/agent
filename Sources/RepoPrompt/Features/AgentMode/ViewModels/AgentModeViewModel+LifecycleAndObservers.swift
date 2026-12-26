@@ -159,7 +159,7 @@ extension AgentModeViewModel {
                         windowState.withLock { $0.tabDisplayNamesByID[session.tabID] }
                     )
                 },
-                prepareLaunch: { nil },
+                prepareLaunch: { [weak host] in host?.w25_makeLegacyFollowUpLaunch() },
                 perfRecorder: perf
             )
         }

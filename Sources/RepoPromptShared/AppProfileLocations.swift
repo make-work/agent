@@ -7,11 +7,20 @@ import Foundation
 package enum XCTestProcessEnvironment {
     package static var isUnitTestProcess: Bool {
         let process = ProcessInfo.processInfo
-        return process.processName == "xctest"
+        if process.processName == "xctest"
             || process.arguments.first?.split(separator: "/").contains(where: { $0.hasSuffix(".xctest") }) == true
-            || process.environment["XCTestConfigurationFilePath"] != nil
-            || process.environment["XCInjectBundleInto"] != nil
             || NSClassFromString("XCTestCase") != nil
+        {
+            return true
+        }
+        // In Release, only process-intrinsic checks count; inherited Xcode environment variables
+        // must never redirect production storage into an ephemeral XCTest directory.
+        #if DEBUG
+            return process.environment["XCTestConfigurationFilePath"] != nil
+                || process.environment["XCInjectBundleInto"] != nil
+        #else
+            return false
+        #endif
     }
 }
 

@@ -109,6 +109,7 @@ struct W25TabSessionSnapshot: Equatable {
     var reconnectCandidateEnabled: Bool?
     var isComposerSubmissionInFlight: Bool = false
     var composerSubmissionToken: UUID = UUID()
+    var writerIdentity: AgentSessionRuntimeStore.WriterIdentity?
     var admittedRestoredWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     var composerSessionSnapshot: AgentComposerSessionSnapshot?
     var runCancelTarget: AgentRunCancelTarget?
@@ -660,15 +661,40 @@ extension AgentSessionRuntimeHost {
             periodicIdleWakeIntervalSeconds: mirror.periodicIdleWakeIntervalSeconds,
             overseerBootstrapState: bootstrapOverlay
         )
+        updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
+        updated.isComposerSubmissionInFlight = mirror.isComposerSubmissionInFlight
+        updated.composerSubmissionToken = mirror.composerSubmissionToken
+        updated.writerIdentity = base?.writerIdentity
+        if mirror.permitsBoundOperationAndSave,
+           mirror.operationAdmissionFailureMessage == nil,
+           let binding = mirror.persistentBinding,
+           let writerIdentity = base?.writerIdentity,
+           writerIdentity.workspaceID == binding.workspaceID,
+           writerIdentity.restoration.bindingIdentity == binding,
+           writerIdentity.restoration.bindingTransitionGeneration == mirror.bindingTransitionGeneration
+        {
+            updated.admittedRestoredWriterIdentity = writerIdentity
+        } else if mirror.permitsBoundOperationAndSave,
+                  mirror.operationAdmissionFailureMessage == nil,
+                  let admitted = base?.admittedRestoredWriterIdentity,
+                  admitted.restoration.bindingIdentity == mirror.persistentBinding,
+                  admitted.restoration.bindingTransitionGeneration == mirror.bindingTransitionGeneration
+        {
+            updated.admittedRestoredWriterIdentity = admitted
+        } else {
+            updated.admittedRestoredWriterIdentity = nil
+        }
+        updated.currentRestorationBindingToken = mirror.persistentBinding.map {
+            AgentSessionRestorationBindingToken(
+                bindingIdentity: $0,
+                bindingTransitionGeneration: mirror.bindingTransitionGeneration
+            )
+        }
         if let base {
-            updated.codexComputerUseEnabled = mirror.codexComputerUseEnabled
             updated.activeRunID = base.activeRunID
             updated.activeRunAttemptID = base.activeRunAttemptID
             updated.latestUserSequenceIndex = base.latestUserSequenceIndex
             updated.reconnectCandidateEnabled = base.reconnectCandidateEnabled
-            updated.isComposerSubmissionInFlight = base.isComposerSubmissionInFlight
-            updated.composerSubmissionToken = base.composerSubmissionToken
-            updated.admittedRestoredWriterIdentity = base.admittedRestoredWriterIdentity
             updated.composerSessionSnapshot = composerOverlay
             updated.runCancelTarget = base.runCancelTarget
             updated.activeAgentRunStartedAt = base.activeAgentRunStartedAt
@@ -679,12 +705,6 @@ extension AgentSessionRuntimeHost {
             updated.oracleBackgroundOwner = base.oracleBackgroundOwner
             updated.lastTerminalCommitID = base.lastTerminalCommitID
             updated.acpModelParameterSelections = base.acpModelParameterSelections
-            updated.currentRestorationBindingToken = mirror.persistentBinding.map {
-                AgentSessionRestorationBindingToken(
-                    bindingIdentity: $0,
-                    bindingTransitionGeneration: mirror.bindingTransitionGeneration
-                )
-            }
             updated.activeComposerSubmitAttemptID = base.activeComposerSubmitAttemptID
             updated.blocksProviderOperations = base.blocksProviderOperations
             updated.hasDraftIntake = base.hasDraftIntake

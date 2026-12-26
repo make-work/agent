@@ -691,9 +691,18 @@ extension AgentSessionLinksHostCoordinator {
         guard let runtime = agentSessionLinkCommandRuntime(for: candidate) else {
             return .blocked(.endpointHost)
         }
+        let availability: @AgentSessionActor () -> AgentModelCatalog.AvailabilityContext? =
+            if independentLinkRuntime(for: candidate.domainEndpoint) != nil {
+                runtime.commands.modelAvailability
+            } else {
+                { [weak self] in
+                    self?.agentSessionLinkModelAvailability(windowID: candidate.windowID)
+                        ?? runtime.commands.modelAvailability()
+                }
+            }
         return await runtime.agentSessionLinkPerformSetModel(
             to: candidate, modelID: modelID, liveness: liveness,
-            availability: runtime.commands.modelAvailability, reauthorize: reauthorize
+            availability: availability, reauthorize: reauthorize
         )
     }
 

@@ -126,10 +126,10 @@ extension ACPIntegratedAgentModeRunner {
                 return .cancelled
             }
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
-            let targetIsCurrent = if announcing { await providerLaunchInput?.dispatchFence?.revalidate?() ?? true } else { true }
             #if DEBUG
                 testAtStartupBoundary?(.providerInputProved)
             #endif
+            let targetIsCurrent = await providerLaunchInput?.dispatchFence?.revalidate?() ?? true
             let disposition = receipt.disposition(for: session)
             guard disposition != .claimLost else { return .superseded }
             guard !Task.isCancelled, session.runID == runID,

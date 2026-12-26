@@ -63,6 +63,99 @@ extension AgentSessionRuntimeHost {
         return .canonical(outcome)
     }
 
+    /// Shared `@AgentSessionActor` startup environment for non-canonical / legacy window runs
+    /// and queued follow-up continuations (including ACP steering rollover and Claude follow-ups).
+    func w25_makeLegacyStartEnvironment(
+        providerInput: AgentSessionProviderInputRuntime
+    ) -> AgentSessionRunStartRuntime.Environment? {
+        guard let execution = scope.execution else { return nil }
+        let aux = w25Aux
+        return AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { [weak aux] in aux?.workspaceInputs.activeWorkspaceID },
+            prepareSession: { _ in },
+            availabilityFailure: { [weak aux] agent in
+                guard let availability = aux?.workspaceInputs.agentAvailability else { return nil }
+                return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
+                    ? nil : "\(agent.displayName) is unavailable."
+            },
+            bindSession: { session in
+                session.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) }
+            },
+            providerSwitchRefusal: { AgentSessionLinkExecutionRuntime.providerSwitchStartRefusal($0).message },
+            input: providerInput,
+            workspacePaths: { [weak aux] in aux?.workspaceInputs.workspacePaths ?? [] },
+            inputWorkspace: { [weak self, weak aux] session in
+                guard let self, let store = aux?.workspaceInputs.workspaceFileContextStore else { return nil }
+                return .init(store: store, lookupSource: self.w25_workspaceLookupContextSource(for: session))
+            },
+            initialThreadInput: { [weak self] session in
+                await self?.w25_captureLegacyInitialThreadInput(for: session)
+            },
+            composition: { [weak self, weak aux] in
+                let fallback = aux?.workspaceInputs.fallbackWorkspacePath
+                let resources = self?.providerResources ?? .init(
+                    headless: { agent, modelString in
+                        AgentRunProviderComposition.makeHeadlessProvider(agent: agent, modelString: modelString)
+                    },
+                    acp: { agent, modelString in
+                        try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: modelString)
+                    },
+                    controller: { provider, runRequest in
+                        try ACPAgentSessionController(provider: provider, runRequest: runRequest)
+                    }
+                )
+                return AgentModeRunComposition(
+                    execution: execution,
+                    resources: resources,
+                    workspace: .init(fallbackWorkspacePath: fallback)
+                )
+            },
+            captureVisualProviderLaunchInput: { [weak self, weak aux] command in
+                guard let self else {
+                    throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+                }
+                let onCapture = aux?.presentationCallbacks?.onCaptureVisualWorkspace
+                return try await self.w25_captureVisualProviderLaunchInput(
+                    for: command,
+                    captureWorkspace: { workspaceID in
+                        guard let onCapture else { return nil }
+                        return await onCapture(workspaceID)
+                    }
+                )
+            }
+        )
+    }
+
+    /// Follow-up continuation launcher for non-canonical windows (when `workspaceActivation == nil`).
+    func w25_makeLegacyFollowUpLaunch() -> AgentSessionRunContinuationRuntime.Launch? {
+        guard let links = scope.linkExecution,
+              let environment = w25_makeLegacyStartEnvironment(providerInput: links.commands.input)
+        else { return nil }
+        return .init { [weak self] session, instruction, outcome in
+            guard let self,
+                  scope.sessions[session.tabID] === session,
+                  let links = scope.linkExecution
+            else { return }
+            if let sessionID = session.activeAgentSessionID,
+               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
+            {
+                return
+            }
+            _ = await scope.startup.start(
+                session: session,
+                initialMessage: instruction.providerText,
+                attachments: instruction.followUpAttachments,
+                taggedFileAttachments: instruction.followUpTags,
+                directStartOptions: instruction.followUpOptions,
+                startOutcome: outcome,
+                claudeCoordinator: claudeCoordinator,
+                links: links,
+                environment: environment
+            )
+        }
+    }
+
     #if DEBUG
         func w25_startDebugAgentRun(
             tabID: UUID,
@@ -110,62 +203,7 @@ extension AgentSessionRuntimeHost {
             preparation: AgentProviderSwitchSendPreparation?,
             providerInput: AgentSessionProviderInputRuntime
         ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
-            guard let execution = scope.execution else { return nil }
-            let aux = w25Aux
-            let environment = AgentSessionRunStartRuntime.Environment(
-                currentWorkspaceID: { [weak aux] in aux?.workspaceInputs.activeWorkspaceID },
-                prepareSession: { _ in },
-                availabilityFailure: { [weak aux] agent in
-                    guard let availability = aux?.workspaceInputs.agentAvailability else { return nil }
-                    return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
-                        ? nil : "\(agent.displayName) is unavailable."
-                },
-                bindSession: { session in
-                    session.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) }
-                },
-                providerSwitchRefusal: { AgentSessionLinkExecutionRuntime.providerSwitchStartRefusal($0).message },
-                input: providerInput,
-                workspacePaths: { [weak aux] in aux?.workspaceInputs.workspacePaths ?? [] },
-                inputWorkspace: { [weak self, weak aux] session in
-                    guard let self, let store = aux?.workspaceInputs.workspaceFileContextStore else { return nil }
-                    return .init(store: store, lookupSource: self.w25_workspaceLookupContextSource(for: session))
-                },
-                initialThreadInput: { [weak self] session in
-                    await self?.w25_captureLegacyInitialThreadInput(for: session)
-                },
-                composition: { [weak self, weak aux] in
-                    let fallback = aux?.workspaceInputs.fallbackWorkspacePath
-                    let resources = self?.providerResources ?? .init(
-                        headless: { agent, modelString in
-                            AgentRunProviderComposition.makeHeadlessProvider(agent: agent, modelString: modelString)
-                        },
-                        acp: { agent, modelString in
-                            try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: modelString)
-                        },
-                        controller: { provider, runRequest in
-                            try ACPAgentSessionController(provider: provider, runRequest: runRequest)
-                        }
-                    )
-                    return AgentModeRunComposition(
-                        execution: execution,
-                        resources: resources,
-                        workspace: .init(fallbackWorkspacePath: fallback)
-                    )
-                },
-                captureVisualProviderLaunchInput: { [weak self, weak aux] command in
-                    guard let self else {
-                        throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-                    }
-                    let onCapture = aux?.presentationCallbacks?.onCaptureVisualWorkspace
-                    return try await self.w25_captureVisualProviderLaunchInput(
-                        for: command,
-                        captureWorkspace: { workspaceID in
-                            guard let onCapture else { return nil }
-                            return await onCapture(workspaceID)
-                        }
-                    )
-                }
-            )
+            guard let environment = w25_makeLegacyStartEnvironment(providerInput: providerInput) else { return nil }
             return await w25_startDebugAgentRun(
                 tabID: tabID,
                 initialMessage: text,

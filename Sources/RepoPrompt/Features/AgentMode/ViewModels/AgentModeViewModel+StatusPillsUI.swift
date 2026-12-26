@@ -29,12 +29,12 @@ extension AgentModeViewModel {
             executionLocationFailure: base.executionLocationFailure,
             defersProviderLockUntilSend: base.defersProviderLockUntilSend,
             hasPendingHandoffPayload: base.hasPendingHandoffPayload,
-            hasSentFirstMessage: base.hasSentFirstMessage,
+            hasSentFirstMessage: mirror.hasSentFirstMessage,
             hasWorktreeBindings: !mirror.worktreeBindings.isEmpty || base.hasWorktreeBindings,
             isChangingExecutionLocation: mirror.isChangingExecutionLocation,
             isMCPControlledOrOriginated: mirror.isMCPOriginated || mirror.isMCPControlled,
             parentSessionID: mirror.parentSessionID,
-            hasEmptyIdleExecutionLocation: base.hasEmptyIdleExecutionLocation
+            hasEmptyIdleExecutionLocation: mirror.hasEmptyIdleExecutionLocation
         )
     }
 

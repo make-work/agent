@@ -1071,6 +1071,9 @@ extension AgentSessionRuntimeHost {
         guard let session = scope.sessions[tabID], session.activeAgentSessionID == endpoint.sessionID else {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
         }
+        guard !session.isAwaitingWorkspaceAdoption else {
+            throw MCPError.invalidParams(AgentModeViewModel.mcpResidentBusyError)
+        }
         if let revalidateTarget, await !revalidateTarget() {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
         }

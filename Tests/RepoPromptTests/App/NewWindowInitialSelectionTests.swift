@@ -6620,14 +6620,14 @@ import XCTest
                 let entered = XCTestExpectation(description: "the stalled read started")
                 let release = DispatchSemaphore(value: 0)
                 WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock {
-                    $0 = { path in
+                    $0.handler = { path in
                         guard path == stalledPath else { return }
                         entered.fulfill()
                         release.wait()
                     }
                 }
                 defer {
-                    WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock { $0 = nil }
+                    WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock { $0.handler = nil }
                     release.signal()
                 }
                 let everything = f.catalog(dirty, sequence: dirty.publicationSequence + 1, catalogRevision: dirty.catalogRevision)

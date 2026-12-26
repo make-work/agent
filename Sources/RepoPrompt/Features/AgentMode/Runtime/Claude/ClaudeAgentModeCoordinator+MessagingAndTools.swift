@@ -715,7 +715,11 @@ extension ClaudeAgentModeCoordinator {
                 }
                 let inputProof = await hostCapabilities.proveLocalInput(session, monitoring.claim)
                 let announcement = announcing ? providerLaunchInput?.dispatchObservation?.announcement : nil
-                if announcing, await providerLaunchInput?.dispatchFence?.revalidate?() == false || announcement == nil { return .superseded }
+                if await providerLaunchInput?.dispatchFence?.revalidate?() == false {
+                    hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
+                    return .superseded
+                }
+                if announcing, announcement == nil { return .superseded }
                 guard inputResourcesAreCurrent() else {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                     return .failed(message: "The input resource generation changed before Claude dispatch.")
