@@ -37,6 +37,28 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         return items
     }
 
+    #if DEBUG
+        func testSavingTranscriptSkipsDisplayProjectionAndPreservesStoredBytes() throws {
+            let input = AgentTranscriptIO.importLegacyItems(makeMultiTurnItems(turnCount: 8), terminalState: .completed)
+            let truncated = AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(AgentTranscriptCompactor.compact(input))
+            let sanitized = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistence(truncated)
+            let expected = AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(in: sanitized)
+            let thread = Thread.current
+            var builds = 0
+            AgentTranscriptDebugInstrumentation.configure(.init(projectionBuildHandler: { _ in
+                if Thread.current === thread { builds += 1 }
+            }))
+            defer { AgentTranscriptDebugInstrumentation.reset() }
+            let saved = AgentTranscriptIO.persistedTranscript(input)
+            XCTAssertEqual(builds, 0)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            XCTAssertEqual(try encoder.encode(saved), try encoder.encode(expected))
+            _ = AgentTranscriptProjectionBuilder.build(from: saved)
+            XCTAssertEqual(builds, 1, "Explicit presentation must still build the projection")
+        }
+    #endif
+
     func testCompactConclusionTrimsAtUnicodeScalarBoundaries() {
         for text in [" \u{0301}answer", "answer\u{0600} ", " \u{0301}" + String(repeating: "a", count: 221)] {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
