@@ -87,13 +87,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         w25_carrierSnapshotLock.withLock { $0 = snapshot }
     }
 
-    private(set) var workspacePublicationRevision: UInt64 = 0
     @Published var workspaces: [WorkspaceModel] = [] {
         willSet {
             beginWorkspacePublication(newValue)
         }
         didSet {
-            workspacePublicationRevision &+= 1
             DelegationDisplayNames.recordWorkspaceNames(workspaces)
             onRoutingFactsChange?()
             finishWorkspacePublication(previous: oldValue)

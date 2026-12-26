@@ -1198,6 +1198,22 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertEqual(ended.sessions.first { $0.sessionID == fixture.entry.id }?.runState, .completed)
     }
 
+    func testProviderLockAloneInvalidatesThePhoneProjectionOnce() async throws {
+        let fixture = try await makeActiveRunFixture(windowCount: 1, chatCount: 1)
+        let gateway = fixture.gateway
+        let session = fixture.session
+        await AgentSessionActor.run {
+            session.runState = .idle
+            session.hasSentFirstMessage = false
+        }
+        await gateway.test_publishLiveStateChanges()
+        await AgentSessionActor.run { session.hasSentFirstMessage = true }
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+    }
+
     func testConnectedPollSkipsUnchangedChatsAndNoticesTranscriptAndIndexChanges() async throws {
         let fixture = try await makeActiveRunFixture(windowCount: 2, chatCount: 30)
         let gateway = fixture.gateway

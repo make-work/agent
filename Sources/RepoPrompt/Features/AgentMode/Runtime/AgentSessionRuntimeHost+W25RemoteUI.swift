@@ -1432,6 +1432,7 @@ extension AgentSessionRuntimeStore {
         let state: RemoteLiveSessionSnapshot
         let blocked: Bool
         let switching: Bool
+        let providerLocked: Bool
         let binding: AgentPersistentSessionBindingIdentity?
         let detachedName: String?
         let detachedWorkspace: String?
@@ -1457,6 +1458,7 @@ extension AgentSessionRuntimeStore {
                 ),
                 blocked: AgentSessionRuntimeHost.w25HasBlockingInteraction(session),
                 switching: session.pendingHandoff.providerSwitchDelivery != nil,
+                providerLocked: session.isProviderSelectionLocked,
                 binding: session.persistentSessionBindingIdentity,
                 detachedName: writer?.resolvedDisplayName,
                 detachedWorkspace: writer?.oversightWorkspaceName ?? writer?.workspaceMetadataName,

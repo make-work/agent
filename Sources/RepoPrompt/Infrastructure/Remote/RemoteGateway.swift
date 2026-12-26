@@ -773,7 +773,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             return WindowInput(
                 window: ObjectIdentifier(window), scope: agent.runtimeSessionStore.id,
                 activeWorkspace: window.workspaceManager.activeWorkspaceID, owner: agent.sessionIndexOwner,
-                workspaceRevision: window.workspaceManager.workspacePublicationRevision,
+                workspaceRevision: window.workspaceManager.workspacePublicationSerial,
                 indexRevision: agent.sessionIndexStore.sessionIndexRevision,
                 availability: agent.agentAvailabilityContext, agents: agent.availableAgents,
                 codexModels: agent.codexDynamicModels, acpRevision: agent.acpDynamicModelRevision
