@@ -21,9 +21,13 @@ extension AgentComposerActions {
         let active = subject.isCurrent
         let initialTargetTabID: UUID? = active ? agentModeVM.currentTabID : currentTabID
         let modelOwner = agentModeVM.modelSelectionOwner(for: currentTabID)
-        func canUseModelMenu() -> Bool {
+        /// A menu acts only on the chat it was opened for.
+        func canUseSettingsMenu() -> Bool {
             isCurrent() && (!active || agentModeVM.currentTabID == currentTabID)
-                && modelOwner != nil && agentModeVM.modelSelectionOwner(for: currentTabID) == modelOwner
+                && agentModeVM.modelSelectionOwner(for: currentTabID) == modelOwner
+        }
+        func canUseModelMenu() -> Bool {
+            modelOwner != nil && canUseSettingsMenu()
         }
         let initialHasExactSnapshot = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0) } != nil
         let initialSubmitTarget: AgentComposerSubmitTarget? = initialTargetTabID.flatMap { tabID in
@@ -275,17 +279,21 @@ extension AgentComposerActions {
                 return option?.supportedReasoningEfforts ?? []
             },
             selectReasoningEffort: { effort in
-                guard isCurrent() else { return }
+                guard canUseModelMenu() else { return }
                 if active { agentModeVM.selectReasoningEffort(effort) } else { configure(effort: effort?.rawValue) }
             },
             selectACPModelParameter: { target, openCodeDiscoveryKey in
+                guard canUseModelMenu() else { return }
                 if active {
                     agentModeVM.selectACPModelParameter(target, openCodeDiscoveryKey: openCodeDiscoveryKey)
-                } else if isCurrent() {
+                } else {
                     configure(parameters: [target])
                 }
             },
-            clearCursorModelParameter: { if active { agentModeVM.clearCursorModelParameter($0) } else { openInWorkspace() } },
+            clearCursorModelParameter: { identity in
+                guard canUseModelMenu() else { return }
+                if active { agentModeVM.clearCursorModelParameter(identity) } else { openInWorkspace() }
+            },
             canMutateCursorModel: { tabID in
                 guard isCurrent(),
                       let tabID,
@@ -298,15 +306,11 @@ extension AgentComposerActions {
                 return agentModeVM.canSelectAgentInCurrentChat(.cursor)
             },
             setAutoEditEnabled: { enabled in
-                guard isCurrent() else { return }
-                if active {
-                    agentModeVM.setAutoEditEnabled(enabled)
-                } else if let tabID = currentTabID {
-                    Task { await agentModeVM.runtimeHost.w25SetAutoEditEnabled(enabled, tabID: tabID) }
-                }
+                guard canUseSettingsMenu() else { return }
+                agentModeVM.setAutoEditEnabled(enabled, tabID: currentTabID)
             },
             setProviderPermissionLevel: { id in
-                guard isCurrent() else { return }
+                guard canUseSettingsMenu() else { return }
                 agentModeVM.setProviderPermissionLevel(id)
             },
             applyCodexToolSettingMutation: { mutation in
@@ -318,7 +322,7 @@ extension AgentComposerActions {
                 agentModeVM.applyClaudeToolSettingMutation(mutation)
             },
             setClaudeEffortLevel: { level in
-                guard isCurrent() else { return }
+                guard canUseSettingsMenu() else { return }
                 if active { agentModeVM.setClaudeEffortLevel(level) } else { configure(effort: level.rawValue) }
             },
             openCLIProvidersSettings: {

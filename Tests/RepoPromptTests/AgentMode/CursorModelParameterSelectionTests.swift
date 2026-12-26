@@ -1447,7 +1447,7 @@ final class CursorModelParameterSelectionTests: XCTestCase {
         _ session: AgentModeViewModel.TabSession,
         on viewModel: AgentModeViewModel
     ) async {
-        await Task.yield()
+        await viewModel.modelSelectionTask?.value
         await syncSessionSnapshot(session, on: viewModel)
         await Task.yield()
     }

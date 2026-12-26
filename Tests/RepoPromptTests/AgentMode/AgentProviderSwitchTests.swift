@@ -84,6 +84,50 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
+        func testRetainedSettingsMenuCannotChangePermissionsForAnotherChat() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+            defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+            let vm = fixture.viewModel
+            let first = fixture.session
+            let second = await vm.session(for: UUID())
+            let preferences = vm.test_runtimeHost.providerBindingService.preferences
+            // Writing the stored level again counts as a change without altering the shared setting.
+            let level = AgentProviderPermissionLevelID.claude(ClaudeAgentToolPreferences.permissionLevel())
+            let revision = preferences.revision(for: .claude)
+            let secondAutoEdit = second.autoEditEnabled
+            let picked = !first.autoEditEnabled
+
+            // The menu was opened in the first chat, but the second one is showing when the click arrives.
+            await MainActor.run {
+                vm.test_setCurrentTabIDOverride(first.tabID)
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                vm.test_setCurrentTabIDOverride(second.tabID)
+                actions.setProviderPermissionLevel(level)
+                actions.setAutoEditEnabled(picked)
+                XCTAssertNil(vm.modelSelectionTask)
+            }
+            await MainActor.run {} // Work started by the click would have reached the session queue by now.
+            XCTAssertEqual(preferences.revision(for: .claude), revision)
+
+            // The click arrives first and the chat switch follows before the work runs.
+            await MainActor.run {
+                vm.test_setCurrentTabIDOverride(first.tabID)
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                actions.setProviderPermissionLevel(level)
+                actions.setAutoEditEnabled(picked)
+                vm.test_setCurrentTabIDOverride(second.tabID)
+            }
+            await vm.modelSelectionTask?.value
+            XCTAssertEqual(preferences.revision(for: .claude), revision + 1)
+            try await AsyncTestWait.waitUntil("auto-edit reached the first chat") {
+                await AgentSessionActor.run { first.autoEditEnabled == picked }
+            }
+            XCTAssertEqual(second.autoEditEnabled, secondAutoEdit)
+        }
+
+        @AgentSessionActor
         func testComposerPickerPersistsOneProviderAndModelSelection() async throws {
             let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }

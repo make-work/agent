@@ -9,20 +9,28 @@ extension AgentModeViewModel {
         setAutoEditEnabled(!autoEditEnabled)
     }
 
-    func setAutoEditEnabled(_ enabled: Bool) {
-        guard let tabID = currentTabID else {
+    func setAutoEditEnabled(_ enabled: Bool, tabID: UUID? = nil) {
+        guard let tabID = tabID ?? currentTabID else {
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
             autoEditEnabled = enabled
             syncAllActiveUIState()
             return
         }
         // Saved sessions must finish restoration before accepting a manual mutation.
-        let host = runtimeHost
+        let clickedOwner = modelSelectionOwner(for: tabID)
+        let mayCreateSession = tabID == currentTabID
         let approvalStore = applyEditsApprovalStore
-        Task { @MainActor [weak self] in
+        enqueueSettingChange { [weak self] host in
             guard let self, runtimeHost === host else { return }
-            _ = await session(for: tabID)
-            let applied = await host.w25_setAutoEditEnabled(enabled, tabID: tabID, approvalStore: approvalStore)
+            var owner = clickedOwner
+            if owner == nil, mayCreateSession {
+                _ = await session(for: tabID)
+                owner = modelSelectionOwner(for: tabID)
+            }
+            var applied = false
+            if let owner {
+                applied = await host.w25_setAutoEditEnabled(enabled, owner: owner, approvalStore: approvalStore)
+            }
             guard runtimeHost === host else { return }
             if !applied {
                 syncAllActiveUIState()
@@ -30,13 +38,13 @@ extension AgentModeViewModel {
         }
     }
 
+    /// The level belongs to the provider, so it applies to every chat that uses that provider.
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
-        let host = runtimeHost
-        Task { @MainActor [weak self] in
+        enqueueSettingChange { [weak self] host in
             let update = await host.w25_setProviderPermissionLevel(id)
             // Secure Antigravity writes refresh every window through the store notification.
             guard let self, runtimeHost === host, update.shouldNotifyChange else { return }
-            providerPreferenceDidChange(update.providerID, bumpProviderBindingRevision: false)
+            await providerPreferenceDidChangeAsync(update.providerID, bumpProviderBindingRevision: false)
         }
     }
 
@@ -68,10 +76,9 @@ extension AgentModeViewModel {
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
-        let host = runtimeHost
-        let tabID = currentTabID
-        Task { @MainActor [weak self] in
-            let result = await host.w25_setClaudeEffortLevel(level, tabID: tabID)
+        let owner = modelSelectionOwner(for: currentTabID)
+        enqueueSettingChange { [weak self] host in
+            let result = await host.w25_setClaudeEffortLevel(level, owner: owner)
             guard let self, runtimeHost === host else { return }
             switch result {
             case let .applied(appliedTabID):
