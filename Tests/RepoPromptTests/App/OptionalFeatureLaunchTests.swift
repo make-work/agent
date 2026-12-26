@@ -665,9 +665,10 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             let window = WindowState(windowStatesManager: manager)
             manager.registerWindowState(window)
             await window.workspaceManager.awaitInitialized()
-            let workspace = window.workspaceManager.createWorkspace(
-                name: "Project \(index)", repoPaths: [project.path], ephemeral: true
-            )
+            // Creating it through the manager makes the other windows reload their list from disk. Without the
+            // app's workspace runtime, that drops the unsaved workspaces they already show.
+            let workspace = WorkspaceModel(name: "Project \(index)", repoPaths: [project.path], ephemeralFlag: true)
+            window.workspaceManager.workspaces.append(workspace)
             await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "liveStateLoadTest")
             let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
             XCTAssertTrue(adopted)
