@@ -249,6 +249,10 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
             let vm = fixture.viewModel
             let host = vm.runtimeHost
             let tabID = fixture.tabID
+            // The pane only presents archived blocks for the installed session-index owner.
+            let workspace = try XCTUnwrap(fixture.workspace.activeWorkspace)
+            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+            vm.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: workspace)
             let original = try XCTUnwrap(vm.sessions[tabID])
             let captured = await host.w25_tabSessionSnapshot(forTabID: tabID)
             let late = try XCTUnwrap(captured)
@@ -278,10 +282,11 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
                 host.w25_refreshSnapshotCache(for: current)
                 return host.w25BuildBindingsSnapshot(for: current, revision: 1, restorationStore: nil)
             }
+            let archive = bindings.transcriptFacts.archivedTranscriptSnapshot.blocks
+            XCTAssertFalse(archive.isEmpty)
             // Transcript delivery can win the race with the metadata for the new binding.
             vm.w25ApplyBindingsSnapshot(bindings)
-            let archive = fixture.ui.transcript.snapshot.archivedBlocks
-            XCTAssertFalse(archive.isEmpty)
+            XCTAssertEqual(fixture.ui.transcript.snapshot.archivedBlocks, archive)
             vm.w25_applySessionSnapshotChange(tabID: tabID)
             vm.w25_applyTabSessionSnapshot(late)
             vm.syncTranscriptUIState()
