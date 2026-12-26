@@ -1962,6 +1962,8 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 let workspaceID = try XCTUnwrap(fixture.workspaceID)
                 let restoreID = try XCTUnwrap(fixture.targetTab.activeAgentSessionID)
                 let changedID = UUID()
+                let timestampOnlyID = UUID()
+                let timestampOnly = StashedTab(tab: ComposeTabState(name: "Timestamp only", activeAgentSessionID: timestampOnlyID, promptText: "Keep this draft"))
                 let restore = StashedTab(tab: fixture.targetTab)
                 let changed = StashedTab(tab: ComposeTabState(name: "Before", activeAgentSessionID: changedID))
                 let closed = ComposeTabState(name: "Close during authorization")
@@ -1969,20 +1971,22 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 let other = StashedTab(tab: closed)
                 let caller = fixture.callerTab
                 XCTAssertTrue(manager.replaceComposeTabCarriers(
-                    workspaceID: workspaceID, composeTabs: [caller, closed], stashedTabs: [restore, changed]
+                    workspaceID: workspaceID, composeTabs: [caller, closed], stashedTabs: [restore, changed, timestampOnly]
                 ))
                 try window.promptManager.loadComposeTabsFromWorkspace(fixture.workspace())
                 let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { [window] }) }
-                let result = await organizer.unarchive([restoreID, changedID]) { id in
+                let result = await organizer.unarchive([restoreID, changedID, timestampOnlyID]) { id in
                     // Authorization runs after resolution. Queue the edit ahead of the main-actor
                     // replacement so this exercises the gap without a timer or a test-only hook.
                     if id == restoreID {
                         DispatchQueue.main.async {
-                            XCTAssertEqual(manager.activeWorkspace?.stashedTabs, [restore, changed])
+                            XCTAssertEqual(manager.activeWorkspace?.stashedTabs, [restore, changed, timestampOnly])
+                            var touched = timestampOnly
+                            touched.tab.lastModified = timestampOnly.tab.lastModified.addingTimeInterval(60)
                             var edited = changed
                             edited.tab.name = "Edited while archived"
                             XCTAssertTrue(manager.replaceComposeTabCarriers(
-                                workspaceID: workspaceID, composeTabs: [caller, opened], stashedTabs: [other, edited, restore]
+                                workspaceID: workspaceID, composeTabs: [caller, opened], stashedTabs: [other, touched, edited, restore]
                             ))
                         }
                     }
@@ -1990,13 +1994,15 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 }
                 let durable = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
                 for after in try [fixture.workspace(), XCTUnwrap(durable)] {
-                    XCTAssertEqual(after.composeTabs.map(\.id), [caller.id, opened.id, restore.tab.id])
+                    XCTAssertEqual(after.composeTabs.map(\.id), [caller.id, opened.id, restore.tab.id, timestampOnly.tab.id])
+                    XCTAssertEqual(after.composeTabs.last?.promptText, "Keep this draft")
                     XCTAssertEqual(after.composeTabs.first { $0.id == opened.id }?.promptText, "Keep this edit")
                     XCTAssertEqual(after.stashedTabs.map(\.id), [other.id, changed.id])
                     XCTAssertEqual(after.stashedTabs.first?.tab.id, closed.id)
                     XCTAssertEqual(after.stashedTabs.last?.tab.name, "Edited while archived")
                 }
-                XCTAssertEqual(result.restored, [restoreID])
+                XCTAssertEqual(result.restored, [restoreID, timestampOnlyID])
+                XCTAssertNil(result.failures[timestampOnlyID])
                 XCTAssertEqual(result.failures[changedID]?.reason, "target_changed")
                 XCTAssertEqual(result.failures[changedID]?.localChanges, false)
                 await fixture.cleanup()
