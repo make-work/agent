@@ -867,6 +867,35 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(after.sessionNamesBySessionID, before.sessionNamesBySessionID)
     }
 
+    func testHiddenSidebarVisitsOnlyChangedWritersUntilShown() async throws {
+        let fixture = try await makeFixture()
+        let model = fixture.viewModel
+        var active = try XCTUnwrap(fixture.workspace.activeWorkspace)
+        let tabs = (0 ..< 300).map { ComposeTabState(id: UUID(), name: "Chat \($0)", activeAgentSessionID: UUID()) }
+        active.composeTabs = tabs
+        fixture.workspace.workspaces = [active]
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: active.id, activationEpoch: 1)
+        model.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: active)
+        let updates = fixture.ui.screenUpdates
+        let window = makeWindow()
+        updates.attach(to: window)
+        defer { updates.attach(to: nil) }
+        updates.setVisible(false)
+        model.syncSidebarUIState(refresh: true, reason: .sessionList)
+        let baseline = model.test_sidebarWriterLookups
+        for _ in 0 ..< 100 {
+            model.syncSidebarUIState(refresh: true, reason: .sessionIndex)
+            model.syncSidebarUIState(refresh: true, reason: .sortDates)
+        }
+        XCTAssertEqual(model.test_sidebarWriterLookups, baseline)
+        model.syncSidebarUIState(refresh: true, reason: .sessionList, changedTabIDs: [tabs[42].id])
+        XCTAssertEqual(model.test_sidebarWriterLookups, baseline + 1)
+        updates.setVisible(true)
+        updates.run()
+        XCTAssertEqual(model.test_sidebarWriterLookups, baseline + 1 + tabs.count)
+        XCTAssertEqual(model.lastSidebarContentFingerprint?.tabMetadataSignatures.map(\.tabID), tabs.map(\.id))
+    }
+
     func testSidebarRowsAreComparedOnceAndReadersStillGetCurrentRows() async throws {
         let fixture = try await makeFixture()
         let viewModel = fixture.viewModel
