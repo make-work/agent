@@ -156,8 +156,47 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(fresh.historyIsOpen())
     }
 
+    func testEditReservationCannotUseAnotherTabsPrompt() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        oracle.disableActiveComposeTabChangedListenerForTesting()
+        let prompt = oracle.promptViewModel
+        prompt.setActiveComposeTabID(context.tabID)
+        let source = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Original")
+        oracle.sessions = [source]
+        oracle.currentSessionID = source.id
+        let original = AIChatMessage(content: "Original", isUser: true)
+        oracle.withSessionMessages(source.id) { $0 = [original] }
+        let entered = expectation(description: "Edit waiting for reservation check")
+        let resume = OracleFoundationGate()
+        oracle.editBeforeReservationForTesting = {
+            entered.fulfill()
+            await resume.wait()
+        }
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            XCTFail("An edit must not send with the next tab's prompt")
+            throw CancellationError()
+        }
+        defer {
+            resume.release()
+            oracle.editBeforeReservationForTesting = nil
+            oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+        }
+        let editing = Task { await oracle.editAndResendMessage(messageId: original.id, newContent: "Edited", in: source.id) }
+        await fulfillment(of: [entered], timeout: 5)
+        // The prompt changes before the chat listener switches the displayed transcript.
+        prompt.setActiveComposeTabID(UUID())
+        XCTAssertEqual(oracle.currentSessionID, source.id)
+        resume.release()
+        let accepted = await editing.value
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(oracle.messagesSnapshot(for: source.id).map(\.content), ["Original"])
+        XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: source.id))
+    }
+
     func testSwitchDuringStagedEditLeavesNoForkOnReopen() async throws {
         let (oracle, context, workspace) = try await conversationFixture()
+        oracle.disableActiveComposeTabChangedListenerForTesting()
+        oracle.promptViewModel.setActiveComposeTabID(context.tabID)
         let source = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Original")
         let other = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, name: "Other")
         oracle.sessions = [source, other]

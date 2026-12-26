@@ -750,6 +750,7 @@ extension OracleViewModel {
     @discardableResult
     func forkChatSession(from messageId: UUID, in sessionID: UUID, appending replacement: AIChatMessage? = nil) async -> UUID? {
         let generation = sessionSwitchGeneration
+        let sourceTabID = promptViewModel.activeComposeTabID
         let admission = OracleHistoryAdmission.shared
         guard !Task.isCancelled, sessionSwitchInProgressID == nil,
               let originalSession = currentSession, originalSession.id == sessionID,
@@ -840,7 +841,8 @@ extension OracleViewModel {
                 #endif
             }, requireHistory: {
                 guard self.currentSessionID == sessionID, self.sessionSwitchGeneration == generation,
-                      self.sessionSwitchInProgressID == forkID, self.isActiveChatWorkspace(workspace)
+                      self.sessionSwitchInProgressID == forkID, self.promptViewModel.activeComposeTabID == sourceTabID,
+                      self.isActiveChatWorkspace(workspace)
                 else { throw CancellationError() }
                 try admission.require(ticket, sessionID: sessionID)
             })
@@ -855,7 +857,8 @@ extension OracleViewModel {
         guard isActiveChatWorkspace(workspace), admission.isCurrent(ticket, sessionID: forkID) else { return nil }
         if !sessions.contains(where: { $0.id == forkID }) { sessions.append(newSession) }
         guard !Task.isCancelled, currentSessionID == sessionID, sessionSwitchGeneration == generation,
-              sessionSwitchInProgressID == forkID, admission.isCurrent(ticket, sessionID: sessionID) else { return nil }
+              sessionSwitchInProgressID == forkID, promptViewModel.activeComposeTabID == sourceTabID,
+              admission.isCurrent(ticket, sessionID: sessionID) else { return nil }
         setSessionOperationError(nil)
         await switchToSession(newSession.id)
         guard !Task.isCancelled, currentSessionID == newSession.id, sessionSwitchGeneration == generation + 1,

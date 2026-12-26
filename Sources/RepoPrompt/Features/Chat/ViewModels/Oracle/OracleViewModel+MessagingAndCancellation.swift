@@ -57,12 +57,27 @@ extension OracleViewModel {
         autosaveChatHistory(for: sessionID)
     }
 
+    struct EditTarget {
+        let sessionID: UUID
+        let tabID: UUID?
+        let generation: Int
+        let messageID: UUID
+    }
+
+    private func ownsEditTarget(_ target: EditTarget) -> Bool {
+        currentSession?.id == target.sessionID && sessionSwitchGeneration == target.generation &&
+            sessionSwitchInProgressID == nil && promptViewModel.activeComposeTabID == target.tabID &&
+            (currentSession?.composeTabID == nil || currentSession?.composeTabID == target.tabID)
+    }
+
     /// Edits a user message and resends the conversation from that point.
     /// If the message being edited is not the last user message, forks the chat.
     @MainActor
     func editAndResendMessage(messageId: UUID, newContent: String, in sessionID: UUID) async -> Bool {
-        guard !newContent.isEmpty, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
-              !Task.isCancelled, currentSession?.id == sessionID, sessionSwitchInProgressID == nil, !isSessionStreaming(sessionID),
+        let target = EditTarget(sessionID: sessionID, tabID: promptViewModel.activeComposeTabID, generation: sessionSwitchGeneration, messageID: messageId)
+        guard !newContent.isEmpty, ownsEditTarget(target),
+              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+              !Task.isCancelled, ownsEditTarget(target), !isSessionStreaming(sessionID),
               let history = messageStore[sessionID],
               let index = history.firstIndex(where: { $0.id == messageId }), history[index].isUser else { return false }
 
@@ -70,11 +85,12 @@ extension OracleViewModel {
             // Editing in the middle forks the prefix. Never fall back to the focused session.
             let replacement = AIChatMessage(content: newContent, isUser: true, sequenceIndex: history[index].sequenceIndex)
             guard let forkID = await forkChatSession(from: history[index - 1].id, in: sessionID, appending: replacement) else { return false }
-            return await sendMessage(newContent, sessionID: forkID, replacingUserMessageID: replacement.id) != nil
+            let fork = EditTarget(sessionID: forkID, tabID: target.tabID, generation: target.generation + 1, messageID: replacement.id)
+            return await sendMessage(newContent, sessionID: forkID, edit: fork) != nil
         }
 
         guard OracleHistoryAdmission.shared.activeTurn(for: sessionID) == nil else { return false }
-        return await sendMessage(newContent, sessionID: sessionID, replacingUserMessageID: messageId) != nil
+        return await sendMessage(newContent, sessionID: sessionID, edit: target) != nil
     }
 
     func validatedOverrideAIMessage(
@@ -160,7 +176,7 @@ extension OracleViewModel {
         backgroundJob: OracleBackgroundInvocationRegistry.Job? = nil,
         backgroundLaneIndex: Int = 0,
         reservedTurn: OracleHistoryAdmission.Turn? = nil,
-        replacingUserMessageID: UUID? = nil
+        edit: EditTarget? = nil
     ) async -> UUID? {
         guard !newUserMessage.isEmpty, contextBuilderScope?.isLive != false else { return nil }
         _ = true
@@ -176,10 +192,14 @@ extension OracleViewModel {
             targetSessionID = currentSessionID
         }
 
+        #if DEBUG
+            if edit != nil { await editBeforeReservationForTesting?() }
+        #endif
         if backgroundJob == nil, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
+        if let edit, edit.sessionID != targetSessionID || !ownsEditTarget(edit) { return nil }
         let admission = OracleHistoryAdmission.shared
         if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
-            guard replacingUserMessageID == nil, incumbent.origin == .physical(ObjectIdentifier(self)),
+            guard edit == nil, incumbent.origin == .physical(ObjectIdentifier(self)),
                   physicalOracleWork[incumbent.queryID] != nil else { return nil }
             if finalizingAIResponses.contains(incumbent.queryID) || activeQueryId(for: targetSessionID) != incumbent.queryID {
                 try? await waitForOracleTurnFinalization(incumbent.queryID)
@@ -244,10 +264,10 @@ extension OracleViewModel {
         // Do not truncate an edit until this turn is admitted. Replacing the first
         // user message restarts the conversation, while the last replaces one row.
         var replaceFrom: Int?
-        if let replacingUserMessageID {
-            guard contextBuilderScope == nil, currentSessionID == targetSessionID, sessionSwitchInProgressID == nil,
+        if let edit {
+            guard contextBuilderScope == nil, ownsEditTarget(edit),
                   let history = messageStore[targetSessionID],
-                  let index = history.firstIndex(where: { $0.id == replacingUserMessageID }),
+                  let index = history.firstIndex(where: { $0.id == edit.messageID }),
                   history[index].isUser, index == 0 || index == history.count - 1 else { return nil }
             replaceFrom = index
         }
@@ -394,6 +414,7 @@ extension OracleViewModel {
                     throw CancellationError()
                 }
 
+                if let edit, !self.ownsEditTarget(edit) { throw CancellationError() }
                 var aiMessage: AIMessage
                 if let overrideAIMessage = overrideAIMessage.flatMap({
                     self.validatedOverrideAIMessage(
@@ -437,6 +458,7 @@ extension OracleViewModel {
                 guard await shouldContinueStreaming() else {
                     throw CancellationError()
                 }
+                if let edit, !self.ownsEditTarget(edit) { throw CancellationError() }
                 #if DEBUG
                     OracleReviewPackagingDiagnostics.recordSubmission(aiMessage)
                     let (streamID, stream) = if let transportOverride =
