@@ -677,7 +677,7 @@ struct AgentSessionLinkMCPToolService {
             message: message,
             idempotencyKey: idempotencyKey
         )
-        guard case var .object(payload) = try Self.sendOutcomeValue(outcome, targetSessionID: targetSessionID) else {
+        guard case var .object(payload) = try Self.sendOutcomeValue(outcome, targetSessionID: targetSessionID, isSteer: true) else {
             throw MCPError.internalError("agent_session_link steer produced an unexpected result.")
         }
         // Re-read after the steer settled, so a delegation withdrawn mid-call (`management_revoked`)

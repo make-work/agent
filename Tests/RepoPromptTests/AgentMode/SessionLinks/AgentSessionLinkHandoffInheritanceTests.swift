@@ -5813,6 +5813,17 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let detail = try XCTUnwrap(response?["detail"]?.stringValue)
                 XCTAssertTrue(detail.contains(retryable ? "same idempotency_key" : "idempotency_key is spent"))
             }
+            let sends: [(AgentSessionLinkSendFailure, String, String)] = [
+                (.targetBusy, "target_busy", "The session could not start. The message was not delivered. You can send it again with the same idempotency_key."),
+                (.persistenceIndeterminate, "persistence_indeterminate", "It is not clear whether the message was delivered. Check the session before trying again. This idempotency_key is spent.")
+            ]
+            for (failure, result, detail) in sends {
+                let queued = AgentSessionLinkResponseRenderer.pendingSendResultValue(
+                    .init(revision: UUID(), idempotencyKey: "key", outcome: .failed(failure), settledAt: Date()), targetSessionID: UUID()
+                ).objectValue
+                XCTAssertEqual(queued?["result"], .string(result))
+                XCTAssertEqual(queued?["detail"], .string(detail))
+            }
         }
 
         func testForceSwitchForeignHandoffStaysHardWhileSourceIsBusy() async throws {
