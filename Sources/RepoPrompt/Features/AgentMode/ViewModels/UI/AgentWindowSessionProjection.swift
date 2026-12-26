@@ -341,30 +341,37 @@ final class AgentWindowSessionProjection: Identifiable {
         }
     }
 
+    private let askUserWrites = AgentAskUserDraftWrites()
+
     func latestAnswer(interactionID: UUID, questionID: String) -> AgentAskUserDraft? {
         guard isCurrent(),
               case let .askUser(pending) = transcript.snapshot?.pendingInteraction,
               pending.interaction.id == interactionID,
               pending.interaction.questions.contains(where: { $0.id == questionID })
         else { return nil }
-        return pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
+        return askUserWrites.draft(interactionID, questionID) ?? pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
-        guard canInvokeInteraction(checksRouting: false) else { return }
+        guard canInvokeInteraction(checksRouting: false),
+              case var .askUser(pending) = transcript.snapshot?.pendingInteraction,
+              pending.interaction.id == interactionID,
+              pending.interaction.questions.contains(where: { $0.id == questionID }) else { return }
         let identity = self.identity
         let tabID = self.tabID
-        Task { [weak self] in
+        askUserWrites.write(interactionID, questionID, draft) { [weak self] in
             if let updated = await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
                 questionID: questionID,
                 draft: draft
-            ) {
+            ), self?.askUserWrites.draft(interactionID, questionID) == draft {
                 self?.transcript.publishAnswers(updated)
             }
         }
+        pending.draftsByQuestionID[questionID] = draft
+        transcript.publishAnswers(pending)
     }
 
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
@@ -387,7 +394,7 @@ final class AgentWindowSessionProjection: Identifiable {
         guard canInvokeInteraction() else { return }
         let identity = self.identity
         let tabID = self.tabID
-        Task {
+        askUserWrites.resolve(interactionID) {
             await AgentSessionRuntimeStore.w25ResolveAskUserResponse(
                 identity: identity,
                 tabID: tabID,

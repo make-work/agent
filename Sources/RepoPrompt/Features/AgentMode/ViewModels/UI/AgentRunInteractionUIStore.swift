@@ -128,6 +128,7 @@ enum AgentPendingInteractionFocusHandoff: Equatable {
 
 @MainActor
 final class AgentRunInteractionUIStore: ObservableObject {
+    let askUserWrites = AgentAskUserDraftWrites()
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     var screenUpdates = AgentWindowScreenUpdates()
     /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.

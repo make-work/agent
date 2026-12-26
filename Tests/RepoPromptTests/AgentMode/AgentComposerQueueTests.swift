@@ -108,6 +108,29 @@ final class AgentComposerQueueTests: XCTestCase {
 
     private let unreadableTag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
 
+    func testCancelledAttachmentIntakeCannotLeaveQueueBlockedInEitherOrder() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let early = UUID()
+        await host.w25_endDraftAttachmentIntakeHold(token: early)
+        let acquisition = Task { @AgentSessionActor in
+            await host.w25_beginDraftAttachmentIntakeHold(tabID: session.tabID, token: early)
+        }
+        acquisition.cancel()
+        await acquisition.value
+        XCTAssertFalse(session.hasDraftIntake)
+
+        let late = UUID()
+        await host.w25_beginDraftAttachmentIntakeHold(tabID: session.tabID, token: late)
+        XCTAssertTrue(session.hasDraftIntake)
+        await host.w25_endDraftAttachmentIntakeHold(token: late)
+        try await AsyncTestWait.waitUntil("the cancelled import releases the composer") { !session.hasDraftIntake }
+        let result = await enqueue("ready", .afterTurn, in: fixture)
+        XCTAssertEqual(result, .queued)
+    }
+
     func testReturnWaitsAheadOfAfterTurnMessages() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
@@ -470,6 +493,16 @@ final class AgentComposerQueueTests: XCTestCase {
 
     @MainActor
     func testQueueClearsFocusedComposerTextStorage() async throws {
+        try await exerciseFocusedQueue()
+    }
+
+    @MainActor
+    func testRepeatedQueueBeforeYieldConsumesOneSnapshotAndPreservesNewTyping() async throws {
+        try await exerciseFocusedQueue(repeatAndEdit: true)
+    }
+
+    @MainActor
+    private func exerciseFocusedQueue(repeatAndEdit: Bool = false) async throws {
         let fixture = try await AgentComposerTestFixture()
         addTeardownBlock { await AgentSessionActor.run { fixture.cleanUp() } }
         let (vm, session, tab) = try await AgentSessionActor.run {
@@ -508,6 +541,21 @@ final class AgentComposerQueueTests: XCTestCase {
         editor.setSelectedRange(NSRange(location: draft.utf16.count, length: 0))
         let queueReturn = try XCTUnwrap(editor.queueReturnHandler)
         XCTAssertTrue(queueReturn())
+        if repeatAndEdit {
+            // Stay on the same main-actor turn until both clicks and the edit have happened.
+            XCTAssertFalse(queueReturn())
+            editor.insertText("next", replacementRange: editor.selectedRange())
+            try await AsyncTestWait.waitUntil("the original draft queues and the new draft is stored") {
+                host.layoutSubtreeIfNeeded()
+                guard editor.string == "next" else { return false }
+                return await AgentSessionActor.run { !session.pendingInstructions.isEmpty && session.draftText == "next" }
+            }
+            host.layoutSubtreeIfNeeded()
+            let queued = await AgentSessionActor.run { session.pendingInstructions.map(\.localDraftText) }
+            XCTAssertEqual(queued, [draft])
+            XCTAssertEqual(editor.string, "next")
+            return
+        }
         try await AsyncTestWait.waitUntil("focused composer clears queued draft") {
             host.layoutSubtreeIfNeeded()
             let hasInstruction = await AgentSessionActor.run { !session.pendingInstructions.isEmpty }

@@ -158,7 +158,8 @@ extension AgentSessionRuntimeHost {
         _ request: AgentNotificationActionRequest,
         preferences: NotificationPreferences,
         approvalStore: ApplyEditsApprovalStore,
-        submitInstruction: @escaping @MainActor @Sendable (UUID, String) async -> Void
+        isTerminating: @escaping @Sendable () async -> Bool,
+        replyWasNotConfirmed: @escaping @Sendable () async -> Void
     ) async -> AgentNotificationActionOutcome {
         if let session = scope.sessions[request.tabID] {
             scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
@@ -166,9 +167,14 @@ extension AgentSessionRuntimeHost {
         let target = W25PresentedAgentNotificationTarget(
             host: self,
             approvalStore: approvalStore,
-            submitInstruction: { tabID, text in
-                Task { @MainActor in await submitInstruction(tabID, text) }
-                return true
+            submitInstruction: { [self] tabID, text in
+                guard let sessionID = request.sessionID,
+                      let command = w25_admittedCommand(sessionID: sessionID),
+                      command.writer.session === scope.sessions[tabID] else { return false }
+                return W25DetachedAgentNotificationTarget.submitInstruction(
+                    command: command, host: self, text: text,
+                    isTerminating: isTerminating, replyWasNotConfirmed: replyWasNotConfirmed
+                )
             }
         )
         return AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
@@ -940,48 +946,52 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
         return nil
     }
 
-    private static func turnMarker(for session: AgentTabSession) -> String {
-        let lastUserItemID = session.items.last(where: { $0.kind == .user })?.id.uuidString ?? "-"
-        return "\(session.transcript.turns.count):\(lastUserItemID)"
+    func notificationSubmitInstruction(tabID _: UUID, text: String) -> Bool {
+        Self.submitInstruction(
+            command: command, host: host, text: text,
+            isTerminating: isTerminating, replyWasNotConfirmed: replyWasNotConfirmed
+        )
     }
 
-    func notificationSubmitInstruction(tabID _: UUID, text: String) -> Bool {
-        let instructionID = Self.pendingInteractionID(for: session)
-        let turnMarker = Self.turnMarker(for: session)
+    /// Both window and background replies retain the writer admitted by the synchronous resolver.
+    static func submitInstruction(
+        command: AgentSessionRuntimeStore.Command, host: AgentSessionRuntimeHost, text: String,
+        isTerminating: @escaping @Sendable () async -> Bool,
+        replyWasNotConfirmed: @escaping @Sendable () async -> Void
+    ) -> Bool {
+        let writer = command.writer
+        let session = writer.session
+        let instructionID = pendingInteractionID(for: session)
+        let turnMarker = AgentNotificationTurnMarker.make(from: session)
         let stopFence = AgentRunStartStopFence(session: session)
-        let capturedWriter = writer
-        let capturedHost = host
-        let capturedCommand = command
-        let capturedIsTerminating = isTerminating
-        let capturedReplyWasNotConfirmed = replyWasNotConfirmed
         func isCurrent() -> Bool {
-            capturedCommand.isCurrent
-                && stopFence.permitsStart(of: capturedWriter.session)
-                && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(capturedWriter, host: capturedHost)
+            command.isCurrent && stopFence.permitsStart(of: session)
+                && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
         func revalidate() async throws {
-            guard !(await capturedIsTerminating()), isCurrent() else { throw CancellationError() }
+            guard await !isTerminating(), isCurrent() else { throw CancellationError() }
         }
         Task {
             do {
                 if let instructionID {
                     _ = try await AgentMCPCanonicalSessionResolver.submitDetachedActiveInput(
-                        writer: capturedWriter, host: capturedHost, command: capturedCommand, text: text, workflow: nil,
+                        writer: writer, host: host, command: command, text: text, workflow: nil,
                         expectedInstructionID: instructionID,
                         isTargetCurrent: isCurrent, revalidateTarget: revalidate
                     )
                 } else {
-                    guard Self.turnMarker(for: capturedWriter.session) == turnMarker else {
-                        throw CancellationError()
-                    }
                     _ = try await AgentMCPCanonicalSessionResolver.submitDetachedIdleInput(
-                        writer: capturedWriter, host: capturedHost, command: capturedCommand, text: text, workflow: nil,
+                        writer: writer, host: host, command: command, text: text, workflow: nil,
                         resident: true, ownsPendingStart: false,
+                        prePersistIsCurrent: {
+                            isCurrent() && !session.runState.isActive && pendingInteractionID(for: session) == nil
+                                && AgentNotificationTurnMarker.make(from: session) == turnMarker
+                        },
                         isTargetCurrent: isCurrent, revalidateTarget: revalidate
                     )
                 }
             } catch {
-                await capturedReplyWasNotConfirmed()
+                await replyWasNotConfirmed()
             }
         }
         return true

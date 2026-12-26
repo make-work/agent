@@ -205,16 +205,20 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
                 && window.agentModeViewModel.sessions[route.tabID] != nil
         }
         let window = candidates.first { $0.windowID == route.windowID } ?? candidates.first
-        // A reply is refused when a newer turn exists, so compare against the current transcript.
+        let replyWasNotConfirmed: @Sendable () async -> Void = { [self] in
+            await postUnconfirmedReplyFeedback(route: route)
+        }
         if let window {
             let model = window.agentModeViewModel
             return await model.runtimeHost.w25DispatchPresentedNotificationAction(
                 request,
                 preferences: preferences,
                 approvalStore: model.applyEditsApprovalStore,
-                submitInstruction: { [weak model] tabID, text in
-                    _ = await model?.submitUserTurn(text: text, tabID: tabID, remoteAttachments: [])
-                }
+                isTerminating: { [weak window] in
+                    guard let window else { return true }
+                    return await Self.isClosing(window)
+                },
+                replyWasNotConfirmed: replyWasNotConfirmed
             )
         }
         guard let sessionID = route.sessionID,
@@ -228,10 +232,12 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
             resolved: resolved,
             preferences: preferences,
             isTerminating: { await Self.isAppTerminating() },
-            replyWasNotConfirmed: { [weak self] in
-                await self?.postUnconfirmedReplyFeedback(route: route)
-            }
+            replyWasNotConfirmed: replyWasNotConfirmed
         )
+    }
+
+    private static func isClosing(_ window: WindowState) -> Bool {
+        isAppTerminating() || window.isClosing
     }
 
     private static func isAppTerminating() -> Bool {

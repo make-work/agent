@@ -86,7 +86,9 @@ extension AgentComposerActions {
                 let tabID = target.tabID
                 await agentModeVM.w25_drainPendingDraftWrites()
                 _ = await agentModeVM.runtimeHost.w25RefreshTabSnapshot(for: tabID)
-                let liveDraftText = agentModeVM.runtimeHost.w25CachedDraftText(for: tabID)
+                // Later keystrokes belong to the next draft. Only a replacement invalidates the reserved input.
+                let cached = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID)
+                let replacement = max(cached.replacementSequence, agentModeVM.draftRestorationLedger.tabs[tabID]?.replacementSequence ?? 0)
                 guard isCurrent(),
                       let liveSnapshot = agentModeVM.composerSessionSnapshot(for: tabID),
                       !composerUI.hasPendingSubmission(tabID: tabID),
@@ -96,8 +98,11 @@ extension AgentComposerActions {
                           $0.expectedSourceTabSessionIdentity == liveTarget.expectedSourceTabSessionIdentity
                               && $0.expectedPersistentBindingIdentity == liveTarget.expectedPersistentBindingIdentity
                       }) ?? true,
-                      liveDraftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
-                          || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
+                      composerUI.pendingQueueRestorationSequence[tabID].map({ $0 >= replacement })
+                      ?? (
+                          cached.snapshot.text.utf8.elementsEqual(rawDraftSnapshot.utf8)
+                              || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
+                      )
                 else {
                     if delivery == .steerWhenReady,
                        agentModeVM.composerSessionSnapshot(for: tabID)?.runState.isActive != true
