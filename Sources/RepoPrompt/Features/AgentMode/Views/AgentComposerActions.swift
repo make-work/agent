@@ -21,13 +21,17 @@ extension AgentComposerActions {
         let active = subject.isCurrent
         let initialTargetTabID: UUID? = active ? agentModeVM.currentTabID : currentTabID
         let modelOwner = agentModeVM.modelSelectionOwner(for: currentTabID)
+        let defaultsHost = active && modelOwner == nil && agentModeVM.canPickNewChatDefaults
+            ? ObjectIdentifier(agentModeVM.runtimeHost) : nil
         /// A menu acts only on the chat it was opened for.
         func canUseSettingsMenu() -> Bool {
             isCurrent() && (!active || agentModeVM.currentTabID == currentTabID)
                 && agentModeVM.modelSelectionOwner(for: currentTabID) == modelOwner
         }
         func canUseModelMenu() -> Bool {
-            modelOwner != nil && canUseSettingsMenu()
+            canUseSettingsMenu() && (modelOwner != nil || (
+                defaultsHost == ObjectIdentifier(agentModeVM.runtimeHost) && agentModeVM.canPickNewChatDefaults
+            ))
         }
         let initialHasExactSnapshot = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0) } != nil
         let initialSubmitTarget: AgentComposerSubmitTarget? = initialTargetTabID.flatMap { tabID in

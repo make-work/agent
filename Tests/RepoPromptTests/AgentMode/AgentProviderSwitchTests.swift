@@ -41,6 +41,29 @@ import RepoPromptAgentRuntime
         }
 
         @AgentSessionActor
+        func testEmptyComposerKeepsPickForTheFirstChatWithoutChangingAnotherSession() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            fixture.session.selectedModelRaw = "sonnet"
+            await MainActor.run {
+                vm.test_setCurrentTabIDOverride(nil)
+                XCTAssertNil(vm.currentTabID)
+                vm.isRestoringState = true
+                vm.selectedAgent = .claudeCode
+                vm.selectedModelRaw = "sonnet"
+                vm.isRestoringState = false
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                actions.selectAgentModel(.claudeCode, "opus")
+                XCTAssertEqual(vm.selectedModelRaw, "opus")
+                XCTAssertNil(vm.modelSelectionTask)
+            }
+            let created = await vm.makeSession(for: UUID())
+            XCTAssertEqual(created.selectedModelRaw, "opus")
+            XCTAssertEqual(fixture.session.selectedModelRaw, "sonnet")
+        }
+
+        @AgentSessionActor
         func testPickerRequiresLiveOwnerButAcceptsUnboundDraft() async throws {
             let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }

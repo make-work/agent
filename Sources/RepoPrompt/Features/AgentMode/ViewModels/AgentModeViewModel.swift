@@ -355,11 +355,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
+    /// An empty composer can choose defaults. A missing or restoring chat cannot.
+    var canPickNewChatDefaults: Bool {
+        guard !isAwaitingWorkspaceAdoption else { return false }
+        guard let tabID = currentTabID else { return true }
+        return sessions[tabID] == nil && w25_tabSessionSnapshotsByTabID[tabID] == nil
+            && promptManager?.currentComposeTabs.contains(where: { $0.id == tabID && $0.activeAgentSessionID == nil }) == true
+            && explicitActiveSessionID(for: tabID) == nil
+    }
+
     /// Selected agent kind
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue, !isRestoringState else { return }
-            guard let owner = modelSelectionOwner(for: currentTabID) else {
+            let owner = modelSelectionOwner(for: currentTabID)
+            guard owner != nil || canPickNewChatDefaults else {
                 isRestoringState = true
                 selectedAgent = oldValue
                 isRestoringState = false
@@ -381,7 +391,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func selectAgentModel(_ agent: AgentProviderKind, rawModel: String) {
-        guard let owner = modelSelectionOwner(for: currentTabID) else { return }
+        let owner = modelSelectionOwner(for: currentTabID)
+        guard owner != nil || canPickNewChatDefaults else { return }
         guard agent != selectedAgent else {
             selectModel(rawModel: rawModel)
             return
@@ -393,7 +404,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         commitAgentSelection(model: rawModel, owner: owner)
     }
 
-    private func commitAgentSelection(model: String, owner: ModelSelectionOwner) {
+    private func commitAgentSelection(model: String, owner: ModelSelectionOwner?) {
         if usesProductionAgentDefaultsAndModelPolling {
             UserDefaults.standard.set(selectedAgent.rawValue, forKey: Self.lastUsedAgentKey)
         }
@@ -403,7 +414,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             selectedModelRaw = modelRaw
             isRestoringState = false
         }
-        enqueueModelSelection(owner: owner, changingProvider: true)
+        if let owner { enqueueModelSelection(owner: owner, changingProvider: true) }
         persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: modelRaw)
         updateDynamicModelPolling()
         syncAllActiveUIState()
@@ -449,7 +460,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
-            guard let owner = modelSelectionOwner(for: currentTabID) else {
+            let owner = modelSelectionOwner(for: currentTabID)
+            guard owner != nil || canPickNewChatDefaults else {
                 isRestoringState = true
                 selectedModelRaw = oldValue
                 isRestoringState = false
@@ -474,7 +486,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             // Persist last-used model for this agent so it survives app reboot
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            enqueueModelSelection(owner: owner, changingProvider: false)
+            if let owner { enqueueModelSelection(owner: owner, changingProvider: false) }
             syncComposerUIState()
             ui.statusPills.update(makeStatusPillsSnapshot())
             syncRuntimeMetricsUIState()
