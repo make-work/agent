@@ -17,12 +17,19 @@ final class AgentModelDefaultsTests: XCTestCase {
         )
         defer { settings.prepareForWindowClose() }
 
+        let published = settings.agentAvailability
+        let direct = settings.directConnectedCLIProviders
         settings.isOpenCodeConnected = false
         XCTAssertFalse(settings.agentAvailabilitySnapshot.openCodeAvailable)
         settings.isOpenCodeConnected = true
         XCTAssertTrue(settings.agentAvailabilitySnapshot.openCodeAvailable)
+        settings.isCursorConnected.toggle()
+        XCTAssertEqual(settings.agentAvailability, published)
+        XCTAssertEqual(settings.directConnectedCLIProviders, direct)
         settings.isOpenCodeConnected = false
         XCTAssertFalse(settings.agentAvailabilitySnapshot.openCodeAvailable)
+        XCTAssertEqual(settings.agentAvailability, published)
+        XCTAssertEqual(settings.directConnectedCLIProviders, direct)
     }
 
     func testInstalledAntigravityIsAvailableBeforeConnectionVerification() async {

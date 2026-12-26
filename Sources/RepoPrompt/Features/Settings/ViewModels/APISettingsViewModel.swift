@@ -432,13 +432,21 @@ public class APISettingsViewModel: ObservableObject {
 
     // A start can read the snapshot before the next main queue turn.
     private func connectionFlagChanged() {
-        refreshAgentAvailability()
-        refreshDirectConnectedCLIProviders()
+        let next = agentModeAvailabilityContext
+        agentAvailabilityLock.withLock { $0 = next }
     }
 
-    // Other settings publish in willSet, so read them on the next main queue turn.
+    /// Safety net behind the explicit `refreshAgentAvailability()` calls: recompute
+    /// whenever any published input of the availability context changes, so mutation
+    /// paths without an explicit refresh still converge. The main-queue hop defers the
+    /// recompute past `@Published`'s willSet emission, when the new value is readable.
     func installAgentAvailabilityObservers() {
         agentAvailabilityCancellable = Publishers.MergeMany([
+            $isClaudeCodeConnected.map { _ in () }.eraseToAnyPublisher(),
+            $isCodexConnected.map { _ in () }.eraseToAnyPublisher(),
+            $isOpenCodeConnected.map { _ in () }.eraseToAnyPublisher(),
+            $isCursorConnected.map { _ in () }.eraseToAnyPublisher(),
+            $isGrokBuildConnected.map { _ in () }.eraseToAnyPublisher(),
             $isAntigravityRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
             $isAntigravityConnected.map { _ in () }.eraseToAnyPublisher(),
             $isDevinRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
