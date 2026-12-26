@@ -123,42 +123,6 @@ struct AgentProviderControlsProjection {
         }
     }
 
-    static func writeCodexToolSettingMutation(
-        _ mutation: CodexToolSettingMutation,
-        defaults: UserDefaults,
-        securePermissions: AgentPermissionSecureStore?
-    ) {
-        switch mutation {
-        case let .bashTool(enabled):
-            CodexAgentToolPreferences.setBashToolEnabled(enabled, defaults: defaults, secureStore: securePermissions)
-        case let .searchTool(enabled):
-            CodexAgentToolPreferences.setSearchToolEnabled(enabled, defaults: defaults)
-        case let .goalSupport(enabled):
-            CodexAgentModeBooleanPreference.goalSupport.setEnabled(enabled, defaults: defaults)
-        case let .computerUse(enabled):
-            CodexAgentModeBooleanPreference.computerUse.setEnabled(enabled, defaults: defaults)
-        case let .reasoningSummaries(enabled):
-            CodexAgentModeBooleanPreference.reasoningSummaries.setEnabled(enabled, defaults: defaults)
-        case let .memories(enabled):
-            CodexAgentModeBooleanPreference.memories.setEnabled(enabled, defaults: defaults)
-        case let .apps(enabled):
-            CodexAgentModeBooleanPreference.apps.setEnabled(enabled, defaults: defaults)
-        case let .plugins(enabled):
-            CodexAgentModeBooleanPreference.plugins.setEnabled(enabled, defaults: defaults)
-        case let .mcpElicitation(enabled):
-            CodexAgentModeBooleanPreference.mcpElicitation.setEnabled(enabled, defaults: defaults)
-        case let .toolSuggestions(enabled):
-            CodexAgentModeBooleanPreference.toolSuggestions.setEnabled(enabled, defaults: defaults)
-        case let .mcpServer(normalizedName, enabled):
-            CodexAgentToolPreferences.setMCPServerEnabled(
-                normalizedName: normalizedName,
-                isEnabled: enabled,
-                defaults: defaults,
-                secureStore: securePermissions
-            )
-        }
-    }
-
     static func writeClaudeToolSettingMutation(
         _ mutation: ClaudeToolSettingMutation,
         defaults: UserDefaults,
@@ -724,11 +688,13 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     }
 
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        AgentProviderControlsProjection.writeCodexToolSettingMutation(
-            mutation,
-            defaults: defaults,
-            securePermissions: securePermissions
-        )
+        if defaults === UserDefaults.standard, let change = mutation.booleanPreference {
+            change.preference.setEnabledInGlobalSettingsStore(change.enabled)
+        } else {
+            AgentProviderPreferenceSnapshotStore.writeLocalCodexToolSettingMutation(
+                mutation, defaults: defaults, securePermissions: securePermissions
+            )
+        }
         if let bindingService {
             Task { await bindingService.w25BumpRevision(for: .codex) }
         }
