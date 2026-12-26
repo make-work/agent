@@ -125,8 +125,8 @@ extension AgentSessionRuntimeHost {
         return W25PermissionLevelUpdate(providerID: providerID, shouldNotifyChange: shouldNotify)
     }
 
-    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        providerBindingService.applyCodexToolSettingMutation(mutation)
+    func w25_applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async {
+        await providerBindingService.applyCodexToolSettingMutation(mutation)
     }
 
     func w25_applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {

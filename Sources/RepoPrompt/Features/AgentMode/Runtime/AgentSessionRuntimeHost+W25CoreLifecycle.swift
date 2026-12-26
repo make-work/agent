@@ -1576,90 +1576,40 @@ extension AgentSessionRuntimeHost {
         scope.sessions[tabID]?.quietTranscriptDisplayCache = nil
     }
 
-    func w25_applySelectedAgentChange(
-        tabID: UUID,
-        selectedAgent: AgentProviderKind
-    ) async -> W25SelectionChangeResult {
-        guard let session = scope.sessions[tabID] else {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: selectedAgent,
-                selectedModelRaw: "",
-                selectedReasoningEffortRaw: nil,
-                snapshot: nil
-            )
-        }
-        if !session.permitsMCPProviderSelection(selectedAgent) {
-            let message: String = if session.selectedAgent.usesClaudeNativeRuntime {
-                "Fork (⑂) or start a new chat to switch away from Claude."
-            } else {
-                "Fork (⑂) or start a new chat to switch from \(session.selectedAgent.displayName)."
+    func w25_applyModelSelection(
+        session: AgentTabSession,
+        binding: AgentPersistentSessionBindingIdentity?,
+        generation: UInt64,
+        agent selectedAgent: AgentProviderKind,
+        model: String,
+        changingProvider: Bool
+    ) -> W25SelectionChangeResult? {
+        guard scope.sessions[session.tabID] === session,
+              session.persistentSessionBindingIdentity == binding,
+              session.bindingTransitionGeneration == generation, !session.bindingTransitionInProgress,
+              !scope.isRetiring else { return nil }
+        let allowed = (changingProvider ? session.permitsMCPProviderSelection(selectedAgent) : session.selectedAgent == selectedAgent)
+            && (session.pendingHandoff.providerSwitchDelivery == nil || session.selectedModelRaw == model)
+        if allowed {
+            let previousAgent = session.selectedAgent
+            if previousAgent != selectedAgent {
+                codexCoordinator.handleProviderSwitch(from: previousAgent, to: selectedAgent, session: session)
+                claudeCoordinator.handleProviderIdentityTransitionSync(
+                    session: session,
+                    from: previousAgent,
+                    to: selectedAgent
+                )
+                session.selectedAgent = selectedAgent
             }
-            return .init(
-                applied: false,
-                revertLockedMessage: message,
-                selectedAgent: session.selectedAgent,
-                selectedModelRaw: session.selectedModelRaw,
-                selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-                snapshot: w25_makeTabSessionSnapshot(session)
-            )
+            session.selectedModelRaw = model
+            codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
+            session.isDirty = true
+            scope.persistence.scheduleSave(for: session)
+            claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "modelPicker")
         }
-        let previousAgent = session.selectedAgent
-        if previousAgent != selectedAgent {
-            codexCoordinator.handleProviderSwitch(from: previousAgent, to: selectedAgent, session: session)
-            claudeCoordinator.handleProviderIdentityTransitionSync(
-                session: session,
-                from: previousAgent,
-                to: selectedAgent
-            )
-        }
-        session.selectedAgent = selectedAgent
-        codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-        scope.persistence.scheduleSave(for: session.tabID)
+        w25_refreshSnapshotCache(for: session)
         return .init(
-            applied: true,
-            revertLockedMessage: nil,
-            selectedAgent: session.selectedAgent,
-            selectedModelRaw: session.selectedModelRaw,
-            selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-            snapshot: w25_makeTabSessionSnapshot(session)
-        )
-    }
-
-    func w25_applySelectedModelChange(
-        tabID: UUID,
-        selectedModelRaw: String
-    ) async -> W25SelectionChangeResult {
-        guard let session = scope.sessions[tabID] else {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: .codexExec,
-                selectedModelRaw: selectedModelRaw,
-                selectedReasoningEffortRaw: nil,
-                snapshot: nil
-            )
-        }
-        if session.pendingHandoff.providerSwitchDelivery != nil, selectedModelRaw != session.selectedModelRaw {
-            return .init(
-                applied: false,
-                revertLockedMessage: nil,
-                selectedAgent: session.selectedAgent,
-                selectedModelRaw: session.selectedModelRaw,
-                selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-                snapshot: w25_makeTabSessionSnapshot(session)
-            )
-        }
-        session.selectedModelRaw = selectedModelRaw
-        codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-        scope.persistence.scheduleSave(for: session.tabID)
-        claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
-            for: session,
-            reason: "modelPicker"
-        )
-        return .init(
-            applied: true,
+            applied: allowed,
             revertLockedMessage: nil,
             selectedAgent: session.selectedAgent,
             selectedModelRaw: session.selectedModelRaw,
