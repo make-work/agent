@@ -67,7 +67,8 @@ package enum AgentSessionSaveRuntime {
 
     package static func prepare(
         payload: AgentSession, session: AgentTabSession,
-        creation: AgentSessionCreationSave?, leavesNewerOutput: Bool = false
+        creation: AgentSessionCreationSave?, leavesNewerOutput: Bool = false,
+        superseding previous: PreparedWrite? = nil
     ) throws -> PreparedWrite {
         guard let binding = session.currentRestorationBindingToken,
               payload.id == binding.bindingIdentity.sessionID,
@@ -79,7 +80,21 @@ package enum AgentSessionSaveRuntime {
         switch creation {
         case let .configured(handle):
             let candidate = try AgentSessionPayloadBuilder.creationConfigurationStamp(for: payload)
-            guard session.markCreationReady(handle, configurationStamp: candidate) else {
+            // Only the owner of this in-flight save may refresh its content. With the old
+            // transcript and queue substituted, every other field must still match exactly.
+            var replacing: Data?
+            if let previous, previous.binding == binding, previous.creation?.handle.ownerID == handle.ownerID {
+                var original = payload
+                original.transcript = previous.payload.transcript
+                original.transcriptProjectionCounts = previous.payload.transcriptProjectionCounts
+                original.itemCount = previous.payload.itemCount
+                original.lastUserMessageAt = previous.payload.lastUserMessageAt
+                original.pendingComposerQueueRecovery = previous.payload.pendingComposerQueueRecovery
+                if try AgentSessionPayloadBuilder.creationConfigurationStamp(for: original) == previous.configurationStamp {
+                    replacing = previous.configurationStamp
+                }
+            }
+            guard session.markCreationReady(handle, configurationStamp: candidate, replacing: replacing) else {
                 throw PreparationFailure(message: "Initial session configuration changed after it was prepared. Create a new session instead of retrying this save.")
             }
             stamp = candidate

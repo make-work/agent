@@ -206,20 +206,21 @@ package extension AgentTabSession {
     }
 
     @discardableResult
-    func markCreationReady(_ handle: AgentSessionCreationHandle, configurationStamp: Data) -> Bool {
+    func markCreationReady(_ handle: AgentSessionCreationHandle, configurationStamp: Data, replacing previous: Data? = nil) -> Bool {
         guard creationHandleIsCurrent(handle), let state = creationState else { return false }
         switch state.phase {
-        case .preparing:
-            restorationReadiness = .creating(handle.bindingToken, .init(
-                workspaceID: state.workspaceID, ownerID: state.ownerID,
-                phase: .readyToPersist(configurationStamp: configurationStamp)
-            ))
-            return true
+        case .preparing: break
         case let .readyToPersist(existing):
-            return existing == configurationStamp
+            if existing == configurationStamp { return true }
+            guard handle.expectedConfigurationStamp == nil, previous == existing else { return false }
         case .failedBeforeConfiguration:
             return false
         }
+        restorationReadiness = .creating(handle.bindingToken, .init(
+            workspaceID: state.workspaceID, ownerID: state.ownerID,
+            phase: .readyToPersist(configurationStamp: configurationStamp)
+        ))
+        return true
     }
 
     /// The saver supplies the stamp of its actual payload after its exact commit fence succeeds.
