@@ -2395,6 +2395,28 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 returned.w25CurrentUnsentTextStore.hasRecordedInput(for: movedTabID, in: second.id), "The text must not be saved twice"
             )
         }
+
+        // Quit retires the retained destination after validation, just before the move.
+        let outgoing = agent.runtimeHost
+        let thirdTabID = try XCTUnwrap(third.activeComposeTabID)
+        agent.test_beforeMovingDrafts = {
+            agent.test_beforeMovingDrafts = nil
+            agent.storeDraftText(for: tabID, "still here")
+            await AgentSessionActor.run {
+                outgoing.w25DrainPendingDraftOps()
+                _ = host.beginFinalShutdown()
+            }
+        }
+        try await activateVisibleLifetimeWorkspace(first, in: window, expectsHost: false)
+        XCTAssertTrue(agent.runtimeHost === outgoing)
+        XCTAssertEqual(agent.refusedWorkspaceActivationOwner?.workspaceID, first.id)
+        XCTAssertFalse(agent.workspaceSwitchInFlight)
+        XCTAssertEqual(outgoing.w25CachedDraftText(for: tabID), "still here")
+        await AgentSessionActor.run {
+            XCTAssertEqual(outgoing.scope.drafts.text(for: thirdTabID), "ab")
+            XCTAssertEqual(outgoing.scope.drafts.text(for: tabID), "still here")
+            XCTAssertTrue(AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { $0 === outgoing })
+        }
     }
 
     func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() async {
