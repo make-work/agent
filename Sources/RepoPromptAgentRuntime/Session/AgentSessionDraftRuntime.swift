@@ -522,7 +522,7 @@ package final class AgentSessionDraftRuntime {
         let draft = draft.isEmpty ? nil : draft
         pendingTabDrafts[tabID] = draft
         let isIncoming = incoming?.tabIDs.contains(tabID) == true
-        guard let workspaceID = isIncoming ? incoming?.workspaceID : self.workspaceID else { return }
+        guard let workspaceID = isIncoming ? incoming?.workspaceID : workspaceID else { return }
         if previous == nil { releaseUnsentText(tabID, in: workspaceID) }
         unsentTextStore.record(draft, for: tabID, in: workspaceID, by: self)
     }
