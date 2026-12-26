@@ -151,6 +151,29 @@ import RepoPromptAgentRuntime
             await vm.modelSelectionTask?.value
         }
 
+        /// The settings screen tells only the workspace its window shows. Here that is none.
+        @AgentSessionActor
+        func testLevelsFromTheSettingsScreenReachChatsInOtherWorkspaces() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let session = fixture.session
+            session.selectedAgent = .codexExec
+            session.codexNeedsReconnect = false
+            let preferences = fixture.viewModel.test_runtimeHost.providerBindingService.preferences
+            let providers: [AgentProviderBindingID] = [.codex, .openCode, .cursor]
+            let before = providers.map { preferences.revision(for: $0) }
+            await MainActor.run {
+                let settings = AgentProviderPermissionsSettingsViewModel()
+                // Storing the same level again counts as a change without altering the shared setting.
+                settings.setPermissionLevel(.codex(CodexAgentToolPreferences.permissionLevel()))
+                settings.setPermissionLevel(.openCode(OpenCodeAgentToolPreferences.permissionLevel()))
+                settings.setPermissionLevel(.cursor(CursorAgentToolPreferences.permissionLevel()))
+            }
+            // No wait: a message sent after the click must already find the chat told.
+            XCTAssertTrue(session.codexNeedsReconnect)
+            XCTAssertEqual(providers.map { preferences.revision(for: $0) }, before.map { $0 + 1 })
+        }
+
         @AgentSessionActor
         func testToolSwitchesAreStoredInTheClick() async throws {
             let fixture = try await AgentComposerTestFixture()

@@ -1506,7 +1506,7 @@ extension CodexAgentModeCoordinator {
 
     func handleToolPreferencesChanged(for session: AgentTabSession) {
         guard session.selectedAgent == .codexExec else { return }
-        cancelCodexIdleShutdown(for: session.tabID)
+        // An idle shutdown already under way stays: nobody may be looking at this chat.
         session.codexToolPreferencesGeneration += 1
         session.codexNeedsReconnect = true
         guard !session.runState.isActive else {

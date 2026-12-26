@@ -820,13 +820,15 @@ extension AgentSessionRuntimeHost {
                 switch domain.flatMap(AgentPermissionSecureDomain.init(rawValue:)) {
                 case .claude: return .claude
                 case .antigravity: return .antigravity
+                case .codex: return .codex
+                case .openCode: return .openCode
+                case .cursor: return .cursor
                 default: return nil
                 }
             }
             .sink { @Sendable [weak self] providerID in
-                Task { [weak self] in
-                    await self?.handleSecureProviderPermissionChange(providerID)
-                }
+                // Queued before the setter returns, like the revocation above.
+                Task { @AgentSessionActor [weak self] in self?.handleSecureProviderPermissionChange(providerID) }
             }
     }
 
@@ -848,8 +850,14 @@ extension AgentSessionRuntimeHost {
     }
 
     private func handleSecureProviderPermissionChange(_ providerID: AgentProviderBindingID) {
-        providerBindingService.bumpRevision(for: providerID)
-        applyProviderPermissionPreferenceChange(providerID)
+        switch providerID {
+        case .codex, .openCode, .cursor:
+            // A window tells only the workspace it shows. Chats in the others hear about the change here.
+            _ = w25_providerPreferenceDidChange(providerID, bumpProviderBindingRevision: true, currentTabID: nil)
+        default:
+            providerBindingService.bumpRevision(for: providerID)
+            applyProviderPermissionPreferenceChange(providerID)
+        }
     }
 
     func applyProviderPermissionPreferenceChange(_ providerID: AgentProviderBindingID) {
