@@ -392,12 +392,21 @@ extension AgentModeViewModel {
                 inputs: w25_captureWorkspaceInputs(),
                 callbacks: w25_makeHostPresentationCallbacks(for: destination)
             )
+            let typedDrafts = movedDrafts == nil ? [:] : draftTextsToMove()
+            workspaceHostBinding.host = destination
+            w25_applyBootstrapSnapshot(adoptedSnapshot)
             if let movedDrafts {
-                let typed = draftTextsToMove()
-                let late = typed.filter { movedDrafts[$0.key] != $0.value }
-                if !late.isEmpty { destination.w25EnqueueDraftOp { $0.w25MoveDrafts(late) } }
+                let tabIDs = Set(movedDrafts.keys).union(typedDrafts.keys)
+                for tabID in tabIDs {
+                    let moved = movedDrafts[tabID] ?? "", typed = typedDrafts[tabID] ?? ""
+                    guard typed != moved else { continue }
+                    let draft = destination.w25CachedDraftState(for: tabID)
+                    storeDraftText(
+                        for: tabID, AgentSessionRuntimeHost.w25ReplacingMovedText(moved, with: typed, in: draft.snapshot.text),
+                        acknowledgingThrough: draft.replacementSequence
+                    )
+                }
                 // A copy left behind would come back as a new draft on the next switch.
-                let tabIDs = Set(movedDrafts.keys).union(typed.keys)
                 if !tabIDs.isEmpty {
                     outgoing.w25EnqueueDraftOp { host in
                         for tabID in tabIDs where host.scope.sessions[tabID] == nil {
@@ -406,8 +415,6 @@ extension AgentModeViewModel {
                     }
                 }
             }
-            workspaceHostBinding.host = destination
-            w25_applyBootstrapSnapshot(adoptedSnapshot)
             if destination !== outgoing {
                 providerSwitchPreview = nil
                 providerSwitchBackgroundOutcome = nil
@@ -416,6 +423,11 @@ extension AgentModeViewModel {
             finishDestructiveWorkspaceAdoption(owner)
             synchronizeRunPresentationAttachments(previous: [:], showsReturnedText: true)
             completeWorkspaceAdoption(owner)
+            if !isActiveUISyncSuppressed {
+                // Until the editor has loaded again, what is typed into it is refused.
+                syncComposerUIState()
+                ui.composer.screenUpdates.redrawNow(ui.composer.objectWillChange)
+            }
             agentSessionLinkProjectionDidChange()
             guard sessionIndexStore.isOwnerCurrent(owner), runtimeHost === destination,
                   !hasDetachedClosingPresentation, !hasPreparedForWindowClose

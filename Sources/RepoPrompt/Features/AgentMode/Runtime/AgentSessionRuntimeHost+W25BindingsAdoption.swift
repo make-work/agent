@@ -923,8 +923,19 @@ extension AgentSessionRuntimeHost {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
             let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
             if text != saved { scope.drafts.write(tabID: tabID, text: text) }
-            if text != typed { scope.drafts.ledger.retireRecovery(tabID: tabID) }
+            // What came back unseen is in the text already.
+            if text != typed || scope.drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == false {
+                scope.drafts.ledger.retireRecovery(tabID: tabID)
+            }
         }
+    }
+
+    /// The move put `moved` at the end of `text`. What the user made of it meanwhile takes its place.
+    nonisolated static func w25ReplacingMovedText(_ moved: String, with typed: String, in text: String) -> String {
+        guard !moved.isEmpty, text.hasSuffix(moved) else {
+            return AgentComposerDraftRestorationReducer.compose(restoredText: text, above: typed)
+        }
+        return String(text.dropLast(moved.count)) + typed
     }
 
     /// The editor adds only the parts it has not seen, so this can repeat an event that did arrive.

@@ -2279,8 +2279,19 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let early = editor().loadDraft(tabID)
             XCTAssertEqual(early.text, "")
             if !typed.isEmpty { editor().storeDraft(tabID, typed, early.restorationSequence) }
+            let numberBefore = host.w25CachedDraftState(for: tabID).replacementSequence
+            // The tab is activated at the end of the step that installs the host. What is typed after that step is refused
+            // until the editor has the new number.
+            var wasPublishedInTheSameStep: Bool?
+            let publications = agent.ui.composer.$props.sink { props in
+                guard wasPublishedInTheSameStep == nil, agent.runtimeHost === host, props.currentTabID == tabID,
+                      props.draftReplacementSequence > numberBefore else { return }
+                wasPublishedInTheSameStep = agent.workspaceSwitchInFlight
+            }
+            defer { publications.cancel() }
 
             try await activateVisibleLifetimeWorkspace(first, in: window)
+            XCTAssertEqual(wasPublishedInTheSameStep, true)
             XCTAssertTrue(agent.runtimeHost === host, "The chat kept its host")
             XCTAssertGreaterThan(
                 agent.makeComposerProps(tabID: tabID).draftReplacementSequence, early.restorationSequence, "The editor must load again"
@@ -2313,6 +2324,26 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             agent.draftRestorationEvent?.operation?.fragments.map(\.text) == ["returned"]
         }
         XCTAssertEqual(agent.draftRestorationEvent?.text, "returned\nsaved\ntyped")
+
+        // The user typed on from text that came back unseen. The editor must not get that text once more.
+        let (moved, unseen) = await AgentSessionActor.run {
+            host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
+            host.scope.drafts.restore(tabID: tabID, text: "X", message: "", strategy: .prependAlways)
+            host.w25MoveDrafts([tabID: "X more"])
+            return (host.scope.drafts.text(for: tabID), host.w25UnseenReturn(tabID: tabID))
+        }
+        XCTAssertEqual(moved, "X more")
+        XCTAssertNil(unseen)
+    }
+
+    func testTextEditedDuringTheMoveReplacesOnlyTheMovedPart() {
+        for (saved, moved, typed, expected) in [
+            ("hello", "ab", "abc", "hello\nabc"), ("hello", "ab", "a", "hello\na"), ("hello", "", "c", "hello\nc"),
+            ("", "ab", "a", "a"), ("", "", "c", "c")
+        ] {
+            let text = AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: moved)
+            XCTAssertEqual(AgentSessionRuntimeHost.w25ReplacingMovedText(moved, with: typed, in: text), expected)
+        }
     }
 
     @MainActor
