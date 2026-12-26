@@ -521,6 +521,11 @@ enum DelegationDisplayNames {
         }
     }
 
+    nonisolated static func recordSessionTitle(_ entry: AgentSessionIndexEntry) {
+        guard !entry.name.isEmpty else { return }
+        cacheLock.withLock { $0.sessionTitles[entry.id] = entry.name }
+    }
+
     nonisolated static func recordWorkspaceNames(_ workspaces: [WorkspaceModel]) {
         cacheLock.withLock { state in
             for workspace in workspaces where !workspace.name.isEmpty {

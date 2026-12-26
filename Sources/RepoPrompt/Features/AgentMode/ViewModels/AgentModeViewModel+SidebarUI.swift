@@ -817,7 +817,7 @@ extension AgentModeViewModel {
             mcpControlledTabIDs: mcpControlledTabIDs,
             tabMetadataSignatures: tabMetadataSignatures,
             sessionSignatures: signatures,
-            sessionIndex: ownerValidatedSessionIndex,
+            sessionIndexRevision: sessionIndexStore.ownerValidatedSessionIndexRevision,
             sessionListSortDates: ownerValidatedSessionListSortDates,
             sidebarRestorePresentation: sidebarRestorePresentationKey
         )
@@ -868,7 +868,7 @@ extension AgentModeViewModel {
 
             let tabChanges = debugTabMetadataChanges(from: previous, categories: &categories)
             let sessionChanges = debugSessionSignatureChanges(from: previous, categories: &categories)
-            let sessionIndexChanged = previous.sessionIndex != sessionIndex
+            let sessionIndexChanged = previous.sessionIndexRevision != sessionIndexRevision
             let sortDatesChanged = previous.sessionListSortDates != sessionListSortDates
             if sessionIndexChanged { categories.insert("sessionIndex") }
             if sortDatesChanged { categories.insert("sessionListSortDates") }

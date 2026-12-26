@@ -87,6 +87,94 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         XCTAssertEqual(Set(fixture.store.ownerValidatedSessionIndex.keys), [retained.id])
     }
 
+    // MARK: - Single-chat updates
+
+    func testSingleChatUpdateVisitsOnlyThatChatAndKeepsReadersConsistent() {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture) {} }
+        let store = fixture.store
+        let entries = (0 ..< 300).map { _ in entry(UUID(), tabID: UUID()) }
+        store.test_metadataRowsVisited = 0
+        store.setSessionIndexAndRebuildSortDates(Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }))
+        XCTAssertEqual(store.test_metadataRowsVisited, 300, "A full replacement walks every chat")
+        XCTAssertEqual(DelegationDisplayNames.sessionTitle(entries[1].id), "Entry")
+
+        // Only a walk over the other chats could put this title back to "Entry".
+        var marker = entries[1]
+        marker.name = "Untouched"
+        DelegationDisplayNames.recordSessionTitles([marker.id: marker])
+        let before = store.w25_snapshot()
+        let revision = store.ownerValidatedSessionIndexRevision
+        fixture.delegate.notifications.removeAll()
+        store.test_metadataRowsVisited = 0
+
+        var changed = entries[0]
+        changed.name = "Renamed"
+        changed.savedAt = day.addingTimeInterval(60)
+        store.applyLocalUpsert(changed)
+
+        XCTAssertEqual(store.test_metadataRowsVisited, 1, "Only the changed chat's own tab is read")
+        XCTAssertEqual(DelegationDisplayNames.sessionTitle(changed.id), "Renamed")
+        XCTAssertEqual(DelegationDisplayNames.sessionTitle(marker.id), "Untouched")
+        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.sessionMetadata])
+        XCTAssertNotEqual(store.ownerValidatedSessionIndexRevision, revision)
+        XCTAssertEqual(before.ownerValidatedSessionIndex[changed.id], entries[0], "A reader keeps the snapshot it took")
+        assertReadersMatch(store)
+
+        // Moving to another tab, then removal, leaves nothing behind under the old tab.
+        let moved = entry(changed.id, tabID: entries[2].tabID)
+        store.applyLocalUpsert(moved)
+        assertReadersMatch(store)
+        XCTAssertNil(store.w25_snapshot().entriesByTabID[changed.tabID])
+        XCTAssertEqual(store.w25_snapshot().entriesByTabID[moved.tabID]?.count, 2)
+        store.applyLocalRemoval(sessionID: moved.id)
+        assertReadersMatch(store)
+        XCTAssertNil(store.w25_snapshot().ownerValidatedSessionIndex[moved.id])
+        XCTAssertEqual(DelegationDisplayNames.sessionTitle(marker.id), "Untouched")
+    }
+
+    func testSnapshotObserversLearnWhichChatsChangedAndLoseNoneWhileBehind() async throws {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture) {} }
+        let store = fixture.store
+        let first = entry(UUID(), tabID: UUID())
+        let second = entry(UUID(), tabID: UUID())
+        store.setSessionIndexAndRebuildSortDates([first.id: first, second.id: second])
+        var changes = store.observeSnapshotChanges().makeAsyncIterator()
+        func next() async throws -> Set<UUID>? {
+            let change = await changes.next()
+            return try XCTUnwrap(change)
+        }
+        func renamed(_ entry: AgentSessionIndexEntry, _ name: String) -> AgentSessionIndexEntry {
+            var entry = entry
+            entry.name = name
+            return entry
+        }
+        var change = try await next()
+        XCTAssertNil(change, "A new observer reads everything once")
+
+        store.applyLocalUpsert(renamed(first, "One"))
+        store.applyLocalUpsert(renamed(second, "Two"))
+        change = try await next()
+        XCTAssertEqual(change, [first.id, second.id])
+
+        store.applyLocalUpsert(renamed(first, "Three"))
+        store.applyLocalRemoval(sessionID: second.id)
+        change = try await next()
+        XCTAssertNil(change, "A removal anywhere in the unread changes needs a full read")
+    }
+
+    private func assertReadersMatch(_ store: AgentWorkspaceSessionIndexStore, line: UInt = #line) {
+        let snapshot = store.w25_snapshot()
+        XCTAssertTrue(snapshot.isOwnerCurrent, line: line)
+        XCTAssertEqual(snapshot.ownerValidatedSessionIndex, store.sessionIndex, line: line)
+        XCTAssertEqual(
+            snapshot.entriesByTabID.mapValues { Set($0.map(\.id)) },
+            Dictionary(grouping: store.sessionIndex.values, by: \.tabID).mapValues { Set($0.map(\.id)) },
+            line: line
+        )
+    }
+
     // MARK: - Restoration baseline join (§5.2/§5.5/§5.6)
 
     func testInstallCapturesMetadataOnlyBaselineAndPendingJoinWithOneNotification() {
