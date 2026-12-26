@@ -1397,9 +1397,9 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_endProviderSwitchMutationIfPreparing() {
-        if let mutation = scope.handoff.providerSwitchMutation, mutation.phase == .preparing {
-            scope.handoff.endProviderSwitchMutation(mutation.id)
+    func w25_endProviderSwitchMutationIfPreparing(_ id: UUID) {
+        if let mutation = scope.handoff.providerSwitchMutation, mutation.id == id, mutation.phase == .preparing {
+            scope.handoff.endProviderSwitchMutation(id)
         }
     }
 
