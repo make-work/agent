@@ -1,0 +1,307 @@
+name: Repeat the independent session link test on Build 83
+
+on:
+  push:
+    branches: ['ci/build17-b83-r8-repeat']
+
+concurrency:
+  group: build17-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  build:
+    name: Build (${{ matrix.variant }})
+    runs-on: macos-26
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: minibrain
+            flags: -Xswiftc -DMINIBRAIN_AGENT
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Resolve packages
+        run: python3 Scripts/ci_resolve_packages.py
+      - name: Build test bundles
+        env:
+          FLAGS: ${{ matrix.flags }}
+        run: |
+          set -o pipefail
+          # Nothing here reads debug information, and it dominates the size of the transferred build.
+          swift build --build-tests -Xswiftc -gnone $FLAGS 2>&1 | tee build.log
+      - name: List compile errors
+        if: failure()
+        run: grep -E 'error:' build.log | sort -u | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare wrong-thread warnings with the known list
+        if: ${{ !cancelled() && hashFiles('build.log') != '' }}
+        continue-on-error: true
+        run: |
+          mkdir isolation
+          cp build.log isolation/
+          code=0
+          python3 Scripts/modularization_ci_build.py build.log > isolation/result.txt 2>&1 || code=$?
+          echo "exit status $code" >> isolation/result.txt
+          cat isolation/result.txt
+          exit $code
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: ${{ !cancelled() && hashFiles('isolation/**') != '' }}
+        with:
+          name: isolation-check
+          path: isolation
+          retention-days: 7
+      - name: Pack test bundles
+        run: |
+          set -euo pipefail
+          swift test list --skip-build > tests.txt
+          python3 - <<'PY' > products.txt
+          import sys
+          sys.path.insert(0, 'Scripts')
+          from modularization_ci_artifact import ROOT, product_directory
+          for path in sorted(product_directory(ROOT).iterdir()):
+              if path.suffix in ('.xctest', '.bundle', '.framework', '.dylib'):
+                  print(path.relative_to(ROOT))
+          PY
+          wc -l tests.txt products.txt
+          tar --options gzip:compression-level=1 -czf products.tgz -T products.txt
+          ls -lh products.tgz
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: build-${{ matrix.variant }}
+          path: |
+            products.tgz
+            tests.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: list-${{ matrix.variant }}
+          path: tests.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  repeat:
+    name: Repeat blocks on one machine
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-minibrain
+          github-token: ${{ github.token }}
+      - name: Run class and test blocks idle and loaded
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          mkdir -p .build/modularization
+          mv tests.txt .build/modularization/ci-test-list.txt
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, sys, tempfile, time, traceback
+          from pathlib import Path
+
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import ROOT, product_directory
+
+          class_name = 'RepoPromptTests.NewWindowInitialSelectionTests'
+          method_test = class_name + '/testTablessSessionReachesAnIndependentHostAndRaisesTheWindow'
+          out = Path('repeat')
+          out.mkdir()
+          listing = {
+              line.strip()
+              for line in Path('.build/modularization/ci-test-list.txt').read_text().splitlines()
+              if line.strip()
+          }
+          class_tests = sorted(test for test in listing if test.startswith(class_name + '/'))
+          method_present = method_test in listing
+          blocks = [
+              dict(name='class-idle', suite=class_name, expected=class_tests, passes=10, load='idle'),
+              dict(name='test-idle', suite=method_test, expected=[method_test] if method_present else [], passes=40, load='idle'),
+              dict(name='test-loaded', suite=method_test, expected=[method_test] if method_present else [], passes=40, load='loaded'),
+          ]
+          case_pattern = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          error_pattern = re.compile(r":\d+: error:")
+          cores = os.cpu_count() or 1
+          pass_timeout = 900
+          dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
+
+          def attempt(block, number):
+              suite = block['suite']
+              expected = block['expected']
+              mode = block['load']
+              log = out / f"{block['name']}-{number:02}.log"
+              domain = f"com.repoprompt.ce.test-sandbox.repeat.b83.{block['name']}.{number}"
+              workers = []
+              home = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
+              try:
+                  env = runner.isolated_suite_environment(
+                      home, suite, userdefaults_dylib=dylib, userdefaults_suite=domain)
+                  env['SWIFT_TESTING_ENABLED'] = '0'
+                  if mode == 'loaded':
+                      for _ in range(2 * cores):
+                          workers.append(subprocess.Popen(['/bin/sh', '-c', 'while :; do :; done']))
+                  start = time.monotonic()
+                  with log.open('wb') as output:
+                      try:
+                          code = subprocess.run(
+                              block['command'], env=env, stdout=output,
+                              stderr=subprocess.STDOUT, timeout=pass_timeout).returncode
+                      except subprocess.TimeoutExpired:
+                          code = 124
+                          output.write(f'\nPass exceeded {pass_timeout} seconds\n'.encode())
+                  elapsed = round(time.monotonic() - start, 3)
+              finally:
+                  for worker in workers:
+                      worker.terminate()
+                  for worker in workers:
+                      worker.wait()
+                  runner.cleanup_userdefaults_suite(domain)
+                  shutil.rmtree(home, ignore_errors=True)
+              text = log.read_text(errors='replace')
+              cases = {
+                  f'{cls}/{name}': (status, float(seconds))
+                  for cls, name, status, seconds in case_pattern.findall(text)
+              }
+              missing = sorted(set(expected) - cases.keys())
+              unexpected = sorted(set(cases) - set(expected))
+              not_passed = sorted(name for name, (status, _) in cases.items() if status != 'passed')
+              errors = [line.strip() for line in text.splitlines() if error_pattern.search(line)]
+              passed = (
+                  code == 0
+                  and bool(expected)
+                  and not missing
+                  and not unexpected
+                  and not not_passed
+              )
+              print(f'{log.name}: exit {code}, {len(cases)}/{len(expected)} results, {elapsed}s', flush=True)
+              return dict(
+                  run=number, log=log.name, code=code, seconds=elapsed, passed=passed,
+                  cases=cases, missing=missing, unexpected=unexpected, not_passed=not_passed,
+                  first_error=errors[0] if errors else None,
+              )
+
+          summary = [
+              'Repeat the independent session link test on Build 83',
+              f'Class: {class_name} ({len(class_tests)} tests in build listing)',
+              f'Test: {method_test} ({"present" if method_present else "absent"} in build listing)',
+              f'Cores: {cores}',
+          ]
+          overall_passed = 0
+          overall_total = 0
+          failed_blocks = 0
+
+          for block in blocks:
+              name = block['name']
+              expected = block['expected']
+              results = []
+              block_error = None
+              try:
+                  if not expected:
+                      block_error = f"No tests found in build listing for {block['suite']}"
+                  else:
+                      bundles = runner.resolve_bundle_selection(
+                          swift_binary='swift', cwd=None, suites=[block['suite']],
+                          prebuilt_bin_path=product_directory(ROOT))
+                      block['command'] = runner.command_for_suite(
+                          block['suite'], swift_binary='swift', bundle_selection=bundles)
+                      print(f'== {name}: command {block["command"]}', flush=True)
+                      for number in range(1, block['passes'] + 1):
+                          try:
+                              results.append(attempt(block, number))
+                          except Exception:
+                              block_error = traceback.format_exc().strip().splitlines()[-1]
+                              print(f'== {name}: pass {number} raised: {block_error}', flush=True)
+              except Exception:
+                  block_error = traceback.format_exc().strip().splitlines()[-1]
+                  print(f'== {name}: block error: {block_error}', flush=True)
+              passed_passes = sum(1 for result in results if result['passed'])
+              failed_passes = len(results) - passed_passes
+              overall_total += len(results)
+              overall_passed += passed_passes
+              if block_error or failed_passes or len(results) != block['passes'] or not expected:
+                  failed_blocks += 1
+              lines = [
+                  '',
+                  f"== Block {name}: {block['suite']}, {block['passes']} passes requested, load {block['load']}",
+                  f'Tests expected: {len(expected)}',
+                  f'Passes: {len(results)} total, {passed_passes} passed, {failed_passes} failed',
+              ]
+              if block_error:
+                  lines.append(f'Block error: {block_error}')
+              if not expected:
+                  lines.append(f"Absent from build listing: {block['suite']}")
+              for test in expected:
+                  statuses = [result['cases'].get(test, ('missing', 0))[0] for result in results]
+                  test_passed = statuses.count('passed')
+                  test_failed = statuses.count('failed')
+                  test_skipped = statuses.count('skipped')
+                  test_missing = statuses.count('missing')
+                  if results and test_passed == len(results):
+                      continue
+                  first_error = next(
+                      (result['first_error'] for result in results
+                       if not result['passed'] and result['first_error']),
+                      None,
+                  )
+                  lines.append(
+                      f'  {test}: passed {test_passed}/{len(results)} passes, failed {test_failed}, '
+                      f'skipped {test_skipped}, missing {test_missing}; first error: {first_error or "none recorded"}'
+                  )
+              for result in results:
+                  if result['passed']:
+                      continue
+                  notes = []
+                  if result['missing']:
+                      notes.append(f"missing {len(result['missing'])}")
+                  if result['unexpected']:
+                      notes.append(f"unexpected {len(result['unexpected'])}")
+                  if result['not_passed']:
+                      notes.append(f"not passed {len(result['not_passed'])}")
+                  note = ', ' + ', '.join(notes) if notes else ''
+                  lines.append(
+                      f"  {result['log']}: exit {result['code']}, "
+                      f"{len(result['cases'])}/{len(expected)} results, {result['seconds']}s{note}"
+                  )
+              summary.extend(lines)
+              print('\n'.join(lines), flush=True)
+              (out / f'summary-{name}.txt').write_text('\n'.join(lines) + '\n')
+
+          summary.extend([
+              '',
+              f'Overall: {overall_total} passes total, {overall_passed} passed, '
+              f'{overall_total - overall_passed} failed; blocks with failures: {failed_blocks}/{len(blocks)}',
+          ])
+          (out / 'summary.txt').write_text('\n'.join(summary) + '\n')
+          print('\n'.join(summary), flush=True)
+          try:
+              step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
+              if step_summary:
+                  with open(step_summary, 'a', encoding='utf-8') as stream:
+                      stream.write('\n'.join(summary) + '\n')
+          except OSError:
+              pass
+          sys.exit(0 if failed_blocks == 0 else 1)
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: repeat-b83-r8
+          path: repeat
+          retention-days: 7
