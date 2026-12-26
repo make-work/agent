@@ -820,7 +820,10 @@ extension AgentSessionRuntimeHost {
         if preservesDrafts {
             for tabID in currentWorkspaceTabIDs {
                 if let session = scope.sessions[tabID] {
-                    retryDrafts[tabID] = AgentQueuedDraft(text: session.draftText, tags: [], workflow: nil)
+                    retryDrafts[tabID] = AgentQueuedDraft(
+                        text: session.draftText, attachments: session.pendingFileAttachments,
+                        tags: session.pendingTaggedFileAttachments, workflow: nil
+                    )
                 } else if let pending = scope.drafts.pendingTabDrafts[tabID] {
                     retryDrafts[tabID] = pending
                 }
@@ -931,6 +934,7 @@ extension AgentSessionRuntimeHost {
     func w25MoveDrafts(_ typedTexts: [UUID: String], of tabIDs: Set<UUID>, from outgoing: AgentSessionRuntimeHost) {
         for tabID in tabIDs {
             scope.drafts.ledger.continueCount(tabID: tabID, after: outgoing.scope.drafts.ledger)
+            outgoing.scope.drafts.movePendingAttachments(for: tabID, to: scope.drafts)
         }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
