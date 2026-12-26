@@ -281,12 +281,17 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
             if isDetached != detached { isDetached = detached }
             if clearsSnapshot, snapshot != nil { snapshot = nil }
             if isLoading != loading { isLoading = loading }
-            if let nextSnapshot {
+            if var nextSnapshot {
+                if case let .askUser(pending)? = nextSnapshot.pendingInteraction {
+                    nextSnapshot.pendingInteraction = .askUser(answerEdits.applied(to: pending))
+                }
                 if snapshot != nextSnapshot { snapshot = nextSnapshot }
                 if notifyUpdated { onSnapshotUpdated?(nextSnapshot) }
             }
         }
     }
+
+    private(set) lazy var answerEdits = AgentAskUserEdits { [weak self] in self?.publishAnswers($0) }
 
     /// Keep input feedback independent of the throttled transcript rows.
     func publishAnswers(_ pending: AgentAskUserPendingState?) {

@@ -566,6 +566,53 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(shownRows(), ["Start", "Mine"])
     }
 
+    func testAnswersStayOnTheCardUntilTheSessionHasTakenThem() async throws {
+        let store = AgentRunInteractionUIStore()
+        let question = AgentAskUserInteraction(questions: [
+            AgentAskUserQuestion(
+                id: "q", question: "Which?", options: [.init(label: "Test"), .init(label: "Review")], allowsMultiple: true
+            )
+        ])
+        func answers(_ labels: [String]) -> AgentAskUserPendingState {
+            AgentAskUserPendingState(
+                interaction: question, draftsByQuestionID: ["q": AgentAskUserDraft(selectedOptionLabels: labels)]
+            )
+        }
+        func shown() -> [String]? {
+            store.pendingAskUser(id: question.id)?.draftsByQuestionID["q"]?.selectedOptionLabels
+        }
+        func showSessionState(_ labels: [String]) {
+            var snapshot = AgentRunInteractionUISnapshot.empty
+            snapshot.pendingAskUser = answers(labels)
+            store.update(snapshot)
+        }
+        showSessionState([])
+
+        // Nothing suspends between the edits, so the session has taken neither.
+        var received: [[String]] = []
+        for label in ["Test", "Review"] {
+            let labels = try XCTUnwrap(shown()) + [label]
+            store.answerEdits.edit(answers(labels)) {
+                received.append(labels)
+                return answers(labels)
+            }
+        }
+        XCTAssertEqual(shown(), ["Test", "Review"])
+        showSessionState(["Test"])
+        XCTAssertEqual(shown(), ["Test", "Review"], "Older session state doesn't undo a newer answer")
+
+        await withCheckedContinuation { (submitted: CheckedContinuation<Void, Never>) in
+            store.answerEdits.submit { submitted.resume() }
+        }
+        XCTAssertEqual(received, [["Test"], ["Test", "Review"]], "The submission comes after every edit")
+
+        store.answerEdits.edit(answers([])) { answers(["Test", "Review"]) }
+        XCTAssertEqual(shown(), [])
+        try await AsyncTestWait.waitUntil("a refused edit gives way to the session's answers") {
+            shown() == ["Test", "Review"]
+        }
+    }
+
     func testTwoAnswerEditsBeforeARedrawKeepBothAndRedrawOnce() async throws {
         let fixture = try await makeFixture()
         let viewModel = fixture.viewModel

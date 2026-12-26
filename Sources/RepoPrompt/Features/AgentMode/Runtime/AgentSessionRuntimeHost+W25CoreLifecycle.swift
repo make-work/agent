@@ -929,24 +929,26 @@ extension AgentSessionRuntimeHost {
 
     func w25_updateAskUserDraft(
         sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, questionID: String, draft: AgentAskUserDraft
-    ) async {
-        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+    ) async -> AgentAskUserPendingState? {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return nil }
         if w25_interactions(approvalStore: approvalStore).updateAskUserDraft(
             command: command, interactionID: interactionID, questionID: questionID, draft: draft
         ) {
             w25_refreshSnapshotCache(for: command.writer.session)
         }
+        return command.writer.session.uiPendingAskUser
     }
 
     func w25_updateAskUserQuestionIndex(
         sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, index: Int
-    ) async {
-        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+    ) async -> AgentAskUserPendingState? {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return nil }
         if w25_interactions(approvalStore: approvalStore).updateAskUserQuestionIndex(
             command: command, interactionID: interactionID, index: index
         ) {
             w25_refreshSnapshotCache(for: command.writer.session)
         }
+        return command.writer.session.uiPendingAskUser
     }
 
     func w25_resolveAskUserResponse(

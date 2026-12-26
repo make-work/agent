@@ -1016,12 +1016,14 @@ extension AgentTranscriptPaneView {
         } else if let pendingAskUser = runInteractionSnapshot.pendingAskUser {
             let host = agentModeVM.runtimeHost
             let approvalStore = agentModeVM.applyEditsApprovalStore
-            let capturedTabID = currentTabID
+            let interactionUI = runInteractionUI
             AgentAskUserWizardCard(
                 pending: pendingAskUser,
                 onDraftChange: { questionID, draft in
-                    guard let activeSessionID else { return }
-                    Task {
+                    guard let activeSessionID,
+                          var edited = interactionUI.pendingAskUser(id: pendingAskUser.id) else { return }
+                    edited.draftsByQuestionID[questionID] = draft
+                    interactionUI.answerEdits.edit(edited) {
                         await host.w25_updateAskUserDraft(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1032,8 +1034,10 @@ extension AgentTranscriptPaneView {
                     }
                 },
                 onQuestionIndexChange: { index in
-                    guard let activeSessionID else { return }
-                    Task {
+                    guard let activeSessionID,
+                          var edited = interactionUI.pendingAskUser(id: pendingAskUser.id) else { return }
+                    edited.currentQuestionIndex = index
+                    interactionUI.answerEdits.edit(edited) {
                         await host.w25_updateAskUserQuestionIndex(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1044,7 +1048,7 @@ extension AgentTranscriptPaneView {
                 },
                 onSubmit: {
                     guard let activeSessionID else { return }
-                    Task {
+                    interactionUI.answerEdits.submit {
                         await host.w25_resolveAskUserResponse(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1055,7 +1059,7 @@ extension AgentTranscriptPaneView {
                 },
                 onSkipAll: {
                     guard let activeSessionID else { return }
-                    Task {
+                    interactionUI.answerEdits.submit {
                         await host.w25_resolveAskUserResponse(
                             sessionID: activeSessionID,
                             approvalStore: approvalStore,
@@ -1075,10 +1079,7 @@ extension AgentTranscriptPaneView {
                     }
                 },
                 latestDraft: { questionID in
-                    guard let capturedTabID,
-                          let latest = host.w25_cachedTabInteraction(for: capturedTabID)?.pendingAskUser,
-                          latest.interaction.id == pendingAskUser.interaction.id else { return nil }
-                    return latest.draftsByQuestionID[questionID]
+                    interactionUI.pendingAskUser(id: pendingAskUser.id)?.draftsByQuestionID[questionID]
                 },
                 pendingFocusStore: runInteractionUI,
                 pendingFocusTabID: currentTabID

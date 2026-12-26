@@ -343,45 +343,47 @@ final class AgentWindowSessionProjection: Identifiable {
         }
     }
 
+    private func shownQuestion(_ interactionID: UUID) -> AgentAskUserPendingState? {
+        guard case let .askUser(pending)? = transcript.snapshot?.pendingInteraction,
+              pending.id == interactionID else { return nil }
+        return pending
+    }
+
     func latestAnswer(interactionID: UUID, questionID: String) -> AgentAskUserDraft? {
-        guard isCurrent(),
-              case let .askUser(pending) = transcript.snapshot?.pendingInteraction,
-              pending.interaction.id == interactionID,
+        guard isCurrent(), let pending = shownQuestion(interactionID),
               pending.interaction.questions.contains(where: { $0.id == questionID })
         else { return nil }
         return pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
-        guard canInvokeInteraction(checksRouting: false) else { return }
+        guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        pending.draftsByQuestionID[questionID] = draft
         let identity = self.identity
         let tabID = self.tabID
-        Task { [weak self] in
-            if let updated = await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
+        transcript.answerEdits.edit(pending) {
+            await AgentSessionRuntimeStore.w25UpdateAskUserDraft(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
                 questionID: questionID,
                 draft: draft
-            ) {
-                self?.transcript.publishAnswers(updated)
-            }
+            )
         }
     }
 
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
-        guard canInvokeInteraction(checksRouting: false) else { return }
+        guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        pending.currentQuestionIndex = index
         let identity = self.identity
         let tabID = self.tabID
-        Task { [weak self] in
-            if let updated = await AgentSessionRuntimeStore.w25UpdateAskUserQuestionIndex(
+        transcript.answerEdits.edit(pending) {
+            await AgentSessionRuntimeStore.w25UpdateAskUserQuestionIndex(
                 identity: identity,
                 tabID: tabID,
                 interactionID: interactionID,
                 index: index
-            ) {
-                self?.transcript.publishAnswers(updated)
-            }
+            )
         }
     }
 
@@ -389,7 +391,7 @@ final class AgentWindowSessionProjection: Identifiable {
         guard canInvokeInteraction() else { return }
         let identity = self.identity
         let tabID = self.tabID
-        Task {
+        transcript.answerEdits.submit {
             await AgentSessionRuntimeStore.w25ResolveAskUserResponse(
                 identity: identity,
                 tabID: tabID,
