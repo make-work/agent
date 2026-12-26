@@ -21,6 +21,15 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         }
     }
 
+    func testAgentsMapFollowsOperatorPresenceAndIsSearchable() throws {
+        let pages = SettingsView.tabs(in: .agentMode)
+        let presence = try XCTUnwrap(pages.firstIndex(of: .operatorPresence))
+        XCTAssertEqual(pages.dropFirst(presence + 1).first, .agentsMap)
+        XCTAssertEqual(SettingsTab.agentsMap.title, "Agents Map")
+        XCTAssertEqual(SettingsView.searchResults(for: "agents map"), [.agentsMap])
+        XCTAssertTrue(SettingsView.searchResults(for: "connection").contains(.agentsMap))
+    }
+
     func testAutomaticWakesIsItsOwnAgentModePage() {
         XCTAssertEqual(SettingsTab.automaticWakes.title, "Automatic Wakes")
         XCTAssertEqual(SettingsTab.automaticWakes.section, .agentMode)

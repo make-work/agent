@@ -52,7 +52,7 @@ struct SettingsView: View {
     /// `searchText` is empty this is empty — sectioned rendering is used in
     /// that case. Matches the existing `title` + `searchTags` semantics and
     /// sorts by title so search results mirror Xcode / System Settings.
-    private var searchResults: [SettingsTab] {
+    static func searchResults(for searchText: String) -> [SettingsTab] {
         guard !searchText.isEmpty else { return [] }
         let searchLower = searchText.lowercased()
         return SettingsTab.allCases
@@ -139,6 +139,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var sidebarList: some View {
+        let searchResults = Self.searchResults(for: searchText)
         if searchText.isEmpty {
             List(selection: sidebarSelection) {
                 ForEach(Self.sidebarSectionOrder, id: \.self) { section in
@@ -245,7 +246,10 @@ struct SettingsView: View {
             // Overview (formerly "Behavior") is the top-level entry point that
             // deep-links into each of the other Agent Mode settings surfaces, so
             // it sits first in the sidebar.
-            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .contextBuilder, .automaticWakes, .operatorPresence]
+            [
+                .agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows,
+                .contextBuilder, .automaticWakes, .operatorPresence, .agentsMap
+            ]
         case .mcp:
             [.mcp, .mcpTools, .permissions, .modelPresets]
         case .api:
@@ -408,6 +412,9 @@ struct SettingsView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .operatorPresence:
             OperatorPresenceSettingsView()
+                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .agentsMap:
+            AgentsMapSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .agentMode:
             AgentModeGeneralSettingsView(
@@ -599,6 +606,7 @@ enum SettingsTab: String, CaseIterable {
     case contextBuilder // Context builder settings
     case automaticWakes
     case operatorPresence
+    case agentsMap
     case agentMode // Agent Mode "Overview" tab (formerly labeled "Agent Mode Behavior")
     case agentModels // NEW: Unified model config shell (Phase 1 IA scaffolding)
     case agentPermissions // NEW: Unified permissions shell (Phase 1 IA scaffolding)
@@ -631,6 +639,7 @@ enum SettingsTab: String, CaseIterable {
         case .contextBuilder: "Context Builder"
         case .automaticWakes: "Automatic Wakes"
         case .operatorPresence: "Operator Presence"
+        case .agentsMap: "Agents Map"
         case .agentMode: "Overview"
         case .agentModels: "Agent Models"
         case .agentPermissions: "Agent Permissions"
@@ -665,6 +674,7 @@ enum SettingsTab: String, CaseIterable {
         case .contextBuilder: "sparkles"
         case .automaticWakes: "alarm"
         case .operatorPresence: "person.wave.2"
+        case .agentsMap: "map"
         case .agentMode: "brain.head.profile"
         case .agentModels: "brain"
         case .agentPermissions: "lock.shield"
@@ -682,6 +692,7 @@ enum SettingsTab: String, CaseIterable {
              .contextBuilder,
              .automaticWakes,
              .operatorPresence,
+             .agentsMap,
              .agentMode:
             .agentMode
 
@@ -1170,6 +1181,8 @@ enum SettingsTab: String, CaseIterable {
                 "i'm back",
                 "i'm away"
             ]
+        case .agentsMap:
+            ["agents map", "connection", "connect agents map", "replace connection", "disconnect"]
         case .agentMode:
             [
                 "agent mode",
