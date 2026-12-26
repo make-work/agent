@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 
 package enum DomainAgentRunEpochTransitionKind: String, Codable, Equatable, Hashable, Sendable {
     case initial
@@ -869,10 +870,15 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         ]
     }
 
-    fileprivate static func timestamp(_ date: Date) -> String {
+    private static let timestampFormatter = OSAllocatedUnfairLock(uncheckedState: {
         let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        return formatter
+    }())
+
+    package static func timestamp(_ date: Date) -> String {
+        timestampFormatter.withLock { $0.string(from: date) }
     }
 }
 

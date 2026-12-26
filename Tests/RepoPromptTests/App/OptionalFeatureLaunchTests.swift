@@ -132,6 +132,71 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         return dir
     }
 
+    func testLiveStateTimestampsKeepUTCMilliseconds() {
+        let cases: [(TimeInterval, String)] = [
+            (-0.125, "1969-12-31T23:59:59.875Z"),
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400.5, "2000-02-29T00:00:00.500Z"),
+            (1_766_650_000.123, "2025-12-25T08:06:40.123Z")
+        ]
+        for (seconds, expected) in cases {
+            let date = Date(timeIntervalSince1970: seconds)
+            XCTAssertEqual(AgentsMapLiveStateProjection.formatISO8601UTC(date), expected)
+            XCTAssertEqual(AgentMCPToolHelpers.timestamp(date), expected)
+            XCTAssertEqual(AgentSessionAdminRendering.iso(date), String(expected.prefix(19)) + "Z")
+        }
+    }
+
+    #if DEBUG
+        func testCaptureLooksUpNamesOnlyForLoadedChats() async {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let window = WindowState(windowStatesManager: manager)
+            manager.registerWindowState(window)
+            let workspaces = window.workspaceManager
+            await workspaces.awaitInitialized()
+            let entries = (0 ..< 4000).map { index in
+                AgentSessionIndexEntry(
+                    id: UUID(), tabID: UUID(), name: "Saved \(index)", savedAt: Date(timeIntervalSince1970: 0), itemCount: 1,
+                    autoEditEnabled: false, hasUnknownConversationContent: false, isMCPOriginated: false,
+                    worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+                )
+            }
+            // The first loaded chat has only its saved title. Open tabs take precedence for the rest.
+            let tabs = entries.dropFirst().map { ComposeTabState(id: $0.tabID, name: "Tab \($0.name)", activeAgentSessionID: $0.id) }
+            let workspace = WorkspaceModel(
+                name: "Live state", repoPaths: [], ephemeralFlag: true, composeTabs: tabs, activeComposeTabID: tabs[0].id
+            )
+            workspaces.workspaces = [workspace]
+            workspaces.activeWorkspace = workspace
+            let vm = window.agentModeViewModel
+            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+            vm.test_installSessionIndexSnapshot(
+                Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }), owner: owner, latestOwner: owner, activeWorkspace: workspace
+            )
+            let scope = vm.runtimeHost.scope
+            var loaded: [UUID: AgentTabSession] = [:]
+            for entry in entries.prefix(300) {
+                let session = scope.makeSession(tabID: entry.tabID)
+                session.installPersistentSessionBinding(.init(tabID: entry.tabID, sessionID: entry.id, workspaceID: workspace.id))
+                loaded[entry.tabID] = session
+            }
+            scope.replaceSessions(loaded)
+            workspaces.test_sessionCarrierRowsVisited = 0
+            let content = manager.captureAgentsMapLiveStateContent()
+            XCTAssertEqual(workspaces.test_sessionCarrierRowsVisited, 299)
+            for (index, entry) in entries.prefix(300).enumerated() {
+                XCTAssertEqual(content?.sessions[entry.id.uuidString]?.name, index == 0 ? entry.name : "Tab \(entry.name)")
+            }
+            XCTAssertNil(content?.sessions[entries[300].id.uuidString])
+            manager.setTerminatingForTesting(true)
+            window.beginClose()
+            manager.unregisterWindowState(window)
+            await window.tearDown()
+        }
+    #endif
+
     func testAtomicSchemaEncodingAndExplicitNulls() async throws {
         let dir = try makeTempDirectory()
         let fileURL = dir.appendingPathComponent("AgentsMap/live-state.json")

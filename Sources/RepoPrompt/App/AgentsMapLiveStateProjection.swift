@@ -381,10 +381,7 @@ actor AgentsMapLiveStateProjection {
     }
 
     static func formatISO8601UTC(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        DomainAgentRunSnapshot.timestamp(date)
     }
 }
 
@@ -426,10 +423,6 @@ extension WindowStatesManager {
             guard let workspace = window.workspaceManager.activeWorkspace else { continue }
             openWorkspaceIDs.insert(workspace.id)
 
-            let tabNamesByID = Dictionary(
-                workspace.composeTabs.map { ($0.id, $0.name) },
-                uniquingKeysWith: { first, _ in first }
-            )
             let activeTabID = window.promptManager.activeComposeTabID
             let activeSessionID: UUID? = activeTabID.flatMap { tabID in
                 window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID
@@ -446,6 +439,7 @@ extension WindowStatesManager {
             ))
 
             let vm = window.agentModeViewModel
+            let savedSessions = vm.ownerValidatedSessionIndex
             for session in vm.sessions.values {
                 guard let sessionID = session.activeAgentSessionID else { continue }
                 let key = sessionID.uuidString
@@ -455,8 +449,8 @@ extension WindowStatesManager {
                 {
                     continue
                 }
-                let name = tabNamesByID[session.tabID]
-                    ?? vm.ownerValidatedSessionIndex[sessionID]?.name
+                let name = window.workspaceManager.firstTabCarrier(tabID: session.tabID, workspaceID: workspace.id)?.tab.name
+                    ?? savedSessions[sessionID]?.name
                     ?? "Untitled"
                 sessions[key] = Self.makeAgentsMapLiveStateSessionEntry(
                     session: session,
@@ -475,7 +469,7 @@ extension WindowStatesManager {
                   let workspaceID = activation.key.owner.workspaceID
             else { continue }
 
-            let boundSessions = host.scope.sessions.values.filter { $0.activeAgentSessionID != nil }
+            let boundSessions = host.scope.sessions.values.lazy.filter { $0.activeAgentSessionID != nil }
             let metadata = activation.workspaceLease?.snapshot.document.metadata
             if !openWorkspaceIDs.contains(workspaceID),
                !boundSessions.isEmpty,
