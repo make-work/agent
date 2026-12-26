@@ -26,13 +26,17 @@ struct AgentComposerActions {
         case rejected(AgentSessionComposerSubmitClaimRejection)
     }
 
-    var queueMessage: (AgentComposerSubmitTarget, String, AgentQueuedComposerTurn.Delivery) async -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
+    /// Takes the text at once. Nil leaves it in the editor, which shows a chat that this tab no longer has.
+    var queueMessage: (
+        _ target: AgentComposerSubmitTarget, _ text: String, _ acknowledgedSequence: UInt64
+    ) -> AsyncStream<AgentModeViewModel.QueueComposerMessageResult>? = { _, _, _ in nil }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) async -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) async -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
     let storeDraft: (_ tabID: UUID, _ text: String, _ acknowledgedSequence: UInt64) -> Void
     let loadDraft: (_ tabID: UUID) -> AgentComposerDraftSnapshot
-    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String) -> Submission
+    /// `waitingSequence` is the editor's acknowledged sequence when Return has to wait for the agent.
+    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String, _ waitingSequence: UInt64?) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }

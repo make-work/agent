@@ -10691,7 +10691,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             actions.storeDraft(tabID, "rejected text", 0)
             let blockedTarget = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tabID, session: session))
             let attempt = AgentComposerSubmitAttempt(id: UUID(), target: blockedTarget, inputRevision: 1, noticeRevision: 0, rawDraftSnapshot: "rejected text")
-            guard case let .accepted(submission) = actions.send(attempt, "rejected text") else {
+            guard case let .accepted(submission) = actions.send(attempt, "rejected text", nil) else {
                 return XCTFail("Exact inactive send refused")
             }
             XCTAssertTrue(composerStore.hasPendingSubmission(tabID: tabID))

@@ -1016,6 +1016,48 @@ extension AgentSessionRuntimeHost {
         scope.presentation.requestUIRefresh(for: session, urgent: true)
     }
 
+    /// Queues the input that `moveComposerInputToQueue` took out of the editor. Anything but success returns the
+    /// text once, except for a Return that has nothing left to wait for: the ordinary send takes that.
+    func w25QueueComposerInput(
+        tabID: UUID, sessionID: UUID?, text: String, acknowledgingThrough sequence: UInt64,
+        delivery: AgentQueuedComposerTurn.Delivery, admission: W25QueueAdmission
+    ) -> W25QueueResult {
+        if let session = scope.sessions[tabID],
+           (session.activeAgentSessionID ?? sessionID) != sessionID
+           || (scope.drafts.ledger.tabs[tabID]?.replacementSequence ?? 0) > sequence
+        {
+            // The tab has another chat now. Its composer only gets the reason.
+            scope.drafts.restore(tabID: tabID, text: "", message: admission.staleMessage, strategy: .prependAlways, isReturned: false)
+            return .refused(message: admission.staleMessage)
+        }
+        let result = w25EnqueueComposerMessage(tabID: tabID, rawDraftSnapshot: text, delivery: delivery, admission: admission)
+        let message: String
+        switch result {
+        case .queued:
+            return result
+        case .notEligible:
+            guard delivery == .afterTurn, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return result }
+            message = "The message couldn’t be queued. Check the draft before sending again."
+        case let .refused(reason):
+            message = reason
+        }
+        scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: sequence)
+        w25ReturnComposerText(text, tabID: tabID, message: message)
+        return result
+    }
+
+    /// Puts the text above whatever the composer has now. A closing chat saves it instead.
+    private func w25ReturnComposerText(_ text: String, tabID: UUID, message: String) {
+        if let session = scope.sessions[tabID] {
+            let draft = AgentQueuedDraft(
+                text: text, attachments: session.pendingFileAttachments, tags: session.pendingTaggedFileAttachments,
+                workflow: session.selectedWorkflow, queuedID: UUID()
+            )
+            guard !scope.drafts.park(draft, for: session) else { return }
+        }
+        scope.drafts.restore(tabID: tabID, text: text, message: message, strategy: .prependAlways)
+    }
+
     /// Enqueues the composer's current input onto the session's existing turn-boundary queue
     /// without materializing a `.user` transcript row until dispatch.
     @discardableResult

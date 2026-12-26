@@ -39,7 +39,9 @@ final class AgentComposerQueueTests: XCTestCase {
         let firstQueued = await Task { @MainActor in
             let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
             actions.storeDraft(tab, "first", 0)
-            return await actions.queueMessage(target, "first", .steerWhenReady)
+            return await Self.outcome(of: vm.moveComposerInputToQueue(
+                target, text: "first", acknowledgingThrough: 0, delivery: .steerWhenReady
+            ))
         }.value
         XCTAssertEqual(firstQueued, .queued)
         let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromote: { vm.test_runtimeHost.w25CanPromoteQueuedComposerMessage($0, for: session) }).first)
@@ -56,7 +58,7 @@ final class AgentComposerQueueTests: XCTestCase {
             let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
             let restored = actions.loadDraft(tab)
             actions.storeDraft(tab, restored.text, restored.restorationSequence)
-            let queued = await actions.queueMessage(target, restored.text, .afterTurn)
+            let queued = await Self.outcome(of: actions.queueMessage(target, restored.text, restored.restorationSequence))
             return (restored.text, queued)
         }.value
         XCTAssertEqual(restoredText, "first")
@@ -107,6 +109,76 @@ final class AgentComposerQueueTests: XCTestCase {
     }
 
     private let unreadableTag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
+
+    @MainActor
+    private static func outcome(
+        of results: AsyncStream<AgentModeViewModel.QueueComposerMessageResult>?
+    ) async -> AgentModeViewModel.QueueComposerMessageResult? {
+        guard let results else { return nil }
+        for await result in results {
+            return result
+        }
+        return nil
+    }
+
+    /// The next draft starts with the same words, so comparing texts could not tell the two apart.
+    func testQueueTakesOnlyWhatWasThereWhenPressed() async throws {
+        for delivery in [AgentQueuedComposerTurn.Delivery.afterTurn, .steerWhenReady] {
+            let fixture = try await makeBusyFixture()
+            defer { fixture.cleanUp() }
+            let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+            let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+            let result = await Task { @MainActor in
+                vm.addPendingTaggedFile(tabID: tab, relativePath: "Before.swift")
+                let results = vm.moveComposerInputToQueue(target, text: "run", acknowledgingThrough: 0, delivery: delivery)
+                vm.addPendingTaggedFile(tabID: tab, relativePath: "After.swift")
+                vm.storeDraftText(for: tab, "run tests")
+                return await Self.outcome(of: results)
+            }.value
+            XCTAssertEqual(result, .queued)
+            let queued = session.pendingInstructions.compactMap(\.queuedTurn)
+            XCTAssertEqual(queued.map(\.displayText), ["run"])
+            XCTAssertEqual(queued.first?.tags.map(\.relativePath), ["Before.swift"])
+            XCTAssertEqual(session.draftText, "run tests")
+            XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), ["After.swift"])
+        }
+    }
+
+    func testRefusedQueueAndWaitingReturnGiveTheTextBackOnceAboveNewerTyping() async throws {
+        for waits in [false, true] {
+            let fixture = try await makeBusyFixture()
+            defer { fixture.cleanUp() }
+            let session = fixture.session, vm = fixture.viewModel, tab = session.tabID
+            let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+            session.pendingTaggedFileAttachments = [tag]
+            let intake = session.beginDraftAttachmentIntake()
+            defer { intake.cancel() }
+            let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+            let wasRefused = await Task { @MainActor in
+                if waits {
+                    let attempt = AgentComposerSubmitAttempt(
+                        id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "run"
+                    )
+                    guard case let .accepted(submission) = vm.enqueuePresentedComposerInput(
+                        attempt, text: "run", active: false, presentationStore: vm.ui.composer, waitingSequence: 0
+                    ) else { return false }
+                    vm.storeDraftText(for: tab, "run tests")
+                    let result = await submission.value
+                    return result == .blocked(message: "") && !vm.ui.composer.hasPendingSubmission(tabID: tab)
+                }
+                let results = vm.moveComposerInputToQueue(target, text: "run", acknowledgingThrough: 0, delivery: .afterTurn)
+                vm.storeDraftText(for: tab, "run tests")
+                guard case .refused = await Self.outcome(of: results) else { return false }
+                return true
+            }.value
+            XCTAssertTrue(wasRefused)
+            await vm.w25_drainPendingDraftWrites()
+            XCTAssertEqual(session.draftText, "run\nrun tests")
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertNil(session.activeComposerSubmitAttempt)
+        }
+    }
 
     func testCancelledAttachmentIntakeCannotLeaveQueueBlockedInEitherOrder() async throws {
         let fixture = try await makeBusyFixture()
@@ -617,6 +689,73 @@ final class AgentComposerQueueTests: XCTestCase {
         try await AsyncTestWait.waitUntil("the typed text returns") { (try? editor().string) == "unsent words" }
         let otherDraft = await AgentSessionActor.run { vm.test_drafts.text(for: other) }
         XCTAssertEqual(otherDraft, "other draft")
+    }
+
+    /// Queue, then look at another chat whose draft starts with the same words, then come back.
+    @MainActor
+    func testQueueNeverTouchesTheDraftOfAnotherChat() async throws {
+        for isRefused in [false, true] {
+            let fixture = try await AgentComposerTestFixture()
+            addTeardownBlock { await AgentSessionActor.run { fixture.cleanUp() } }
+            let (vm, session, tab) = try await AgentSessionActor.run {
+                try fixture.installPersistentWriter()
+                let session = fixture.session
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.installRunID(UUID())
+                session.runState = .running
+                return (fixture.viewModel, session, session.tabID)
+            }
+            let other = await vm.session(for: UUID()).tabID
+            vm.storeDraftText(for: tab, "run")
+            vm.storeDraftText(for: other, "run tests")
+            let resetBox = ResetTriggerBox()
+            func composer(_ tab: UUID) -> some View {
+                QueueComposerHost(
+                    vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)), resetBox: resetBox
+                )
+                .frame(width: 640, height: 300)
+            }
+            let host = NSHostingView(rootView: composer(tab))
+            let window = NSWindow(
+                contentRect: .init(x: 0, y: 0, width: 640, height: 300), styleMask: .borderless, backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            func editor() throws -> AttachmentAwareTextView {
+                func descendants(_ view: NSView) -> [NSView] {
+                    [view] + view.subviews.flatMap { descendants($0) }
+                }
+                host.layoutSubtreeIfNeeded()
+                return try XCTUnwrap(descendants(host).compactMap { $0 as? AttachmentAwareTextView }.first)
+            }
+            try await AsyncTestWait.waitUntil("the first chat shows its draft") { (try? editor().string) == "run" }
+            if isRefused {
+                await vm.test_runtimeHost.w25_beginDraftAttachmentIntakeHold(tabID: tab, token: UUID())
+            }
+
+            let queueReturn = try XCTUnwrap(editor().queueReturnHandler)
+            XCTAssertTrue(queueReturn())
+            XCTAssertEqual(try editor().string, "")
+            host.rootView = composer(other)
+            try await AsyncTestWait.waitUntil("the other chat shows its own draft") { (try? editor().string) == "run tests" }
+            let expected = isRefused ? "run" : ""
+            await vm.w25_drainPendingDraftWrites()
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), isRefused ? [] : ["run"])
+                XCTAssertEqual(session.draftText, expected)
+            }
+            XCTAssertEqual(try editor().string, "run tests")
+            let otherDraft = await AgentSessionActor.run { vm.test_drafts.text(for: other) }
+            XCTAssertEqual(otherDraft, "run tests")
+
+            host.rootView = composer(tab)
+            try await AsyncTestWait.waitUntil("the first chat shows what is left of its draft") { (try? editor().string) == expected }
+        }
     }
 
     func testComposerQueueCreatesRowOnlyAtLaunchAndRollsBackRefusal() async throws {

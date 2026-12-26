@@ -838,18 +838,6 @@ extension AgentComposerView {
         }
         setLocalInputText(rawDraftSnapshot)
         actions.storeDraft(submitTarget.tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
-        if manual, submitTarget.route == .existingAgentSession, props.returnMustWait {
-            queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, delivery: .steerWhenReady) {
-                dispatchValidatedSubmission(
-                    submitTarget: submitTarget,
-                    rawDraftSnapshot: rawDraftSnapshot,
-                    trimmed: trimmed,
-                    manual: manual,
-                    restoreFocus: restoreFocus
-                )
-            }
-            return
-        }
         dispatchValidatedSubmission(
             submitTarget: submitTarget,
             rawDraftSnapshot: rawDraftSnapshot,
@@ -875,13 +863,14 @@ extension AgentComposerView {
         }
 
         let generation = manual ? displayedPresence(for: submitTarget.tabID)?.generation : nil
-        switch actions.send(attempt, trimmed) {
+        let mustWait = manual && submitTarget.route == .existingAgentSession && props.returnMustWait
+        let waitingSequence = mustWait ? acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0 : nil
+        switch actions.send(attempt, trimmed, waitingSequence) {
         case let .accepted(submission):
             // The claim exists now; its main-actor executor hasn't run yet. Admission can still fail.
             if let generation { pendingSubmissionStore.pendingSubmissions[attempt.id]?.manualPresenceGeneration = generation }
             // The editor only observes this submission after handing off its input.
-            setLocalInputText("", isExternalUpdate: true)
-            resetTextFieldTrigger.toggle()
+            clearTakenInput(tabID: submitTarget.tabID)
             if restoreFocus { composerFocusRestoreRequest = UUID() }
             Task { @MainActor in
                 let submissionResult = await submission.value

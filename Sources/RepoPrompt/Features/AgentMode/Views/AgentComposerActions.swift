@@ -82,35 +82,9 @@ extension AgentComposerActions {
                 && tabID == (active ? agentModeVM.currentTabID : currentTabID)
         }
         return AgentComposerActions(
-            queueMessage: { target, rawDraftSnapshot, delivery in
-                let tabID = target.tabID
-                await agentModeVM.w25_drainPendingDraftWrites()
-                _ = await agentModeVM.runtimeHost.w25RefreshTabSnapshot(for: tabID)
-                // Later keystrokes belong to the next draft. Only a replacement invalidates the reserved input.
-                let cached = agentModeVM.runtimeHost.w25CachedDraftState(for: tabID)
-                guard isCurrent(),
-                      let liveSnapshot = agentModeVM.composerSessionSnapshot(for: tabID),
-                      !composerUI.hasPendingSubmission(tabID: tabID),
-                      let liveTarget = await agentModeVM.makeComposerSubmitTargetAsync(tabID: tabID, session: nil),
-                      liveTarget == target,
-                      initialSubmitTarget.map({
-                          $0.expectedSourceTabSessionIdentity == liveTarget.expectedSourceTabSessionIdentity
-                              && $0.expectedPersistentBindingIdentity == liveTarget.expectedPersistentBindingIdentity
-                      }) ?? true,
-                      composerUI.pendingQueueRestorationSequence[tabID].map({ $0 >= cached.replacementSequence })
-                      ?? (
-                          cached.snapshot.text.utf8.elementsEqual(rawDraftSnapshot.utf8)
-                              || (liveSnapshot.draftText ?? "").utf8.elementsEqual(rawDraftSnapshot.utf8)
-                      )
-                else {
-                    if delivery == .steerWhenReady,
-                       agentModeVM.composerSessionSnapshot(for: tabID)?.runState.isActive != true
-                    {
-                        return .notEligible
-                    }
-                    return .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
-                }
-                return await agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, delivery: delivery)
+            queueMessage: { target, text, sequence in
+                guard isCurrent() else { return nil }
+                return agentModeVM.moveComposerInputToQueue(target, text: text, acknowledgingThrough: sequence, delivery: .afterTurn)
             },
             cancelQueuedMessage: { tabID, id in
                 guard isCurrent() else { return false }
@@ -149,9 +123,11 @@ extension AgentComposerActions {
                 }
                 return AgentComposerDraftSnapshot(text: snapshot.text, restorationSequence: restorationSequence)
             },
-            send: { attempt, text in
+            send: { attempt, text, waitingSequence in
                 guard isCurrent() else { return .rejected(.missingSession) }
-                return agentModeVM.enqueuePresentedComposerInput(attempt, text: text, active: active, presentationStore: composerUI)
+                return agentModeVM.enqueuePresentedComposerInput(
+                    attempt, text: text, active: active, presentationStore: composerUI, waitingSequence: waitingSequence
+                )
             },
             cancelRun: { target in
                 guard isCurrent() else { return }

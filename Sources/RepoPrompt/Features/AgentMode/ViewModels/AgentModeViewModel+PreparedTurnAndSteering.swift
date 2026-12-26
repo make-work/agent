@@ -179,7 +179,7 @@ extension AgentModeViewModel {
             },
             recordResult: { [weak self] result, claim in
                 Task { @MainActor [weak self] in
-                    self?.recordManualComposerResult(result, claim: claim)
+                    self?.recordManualComposerResult(result, attemptID: claim?.attempt.id)
                 }
             },
             providerInput: {

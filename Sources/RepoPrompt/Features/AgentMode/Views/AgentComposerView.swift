@@ -243,7 +243,6 @@ struct AgentComposerView: View, Equatable {
     }
 
     var isSubmissionPending: Bool {
-        if let currentTabID, pendingSubmissionStore.pendingQueueRestorationSequence[currentTabID] != nil { return true }
         if let viewModel, let tabID = currentTabID {
             // Cancel releases admission immediately, even if the old backend call is settling.
             return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
@@ -795,48 +794,20 @@ struct AgentComposerView: View, Equatable {
         guard !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || hasPendingAttachments || props.hasSelectedWorkflow
         else { return false }
-        setLocalInputText(liveText)
-        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        queueComposerSnapshot(target, text: liveText, delivery: .afterTurn)
+        guard actions.queueMessage(target, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) != nil else {
+            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
+            return true
+        }
+        clearTakenInput(tabID: tabID)
         return true
     }
 
-    func queueComposerSnapshot(
-        _ target: AgentComposerSubmitTarget, text: String, delivery: AgentQueuedComposerTurn.Delivery,
-        onNotEligible: @escaping @MainActor () -> Void = {}
-    ) {
-        let tabID = target.tabID
-        let revision = submissionLatch.inputRevision
-        let sequence = acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0
-        pendingSubmissionStore.pendingQueueRestorationSequence[tabID] = sequence
-        Task { @MainActor in
-            let result = await actions.queueMessage(target, text, delivery)
-            pendingSubmissionStore.pendingQueueRestorationSequence[tabID] = nil
-            let unchanged = currentTabID == tabID && submissionLatch.inputRevision == revision
-            switch result {
-            case .queued:
-                if delivery == .steerWhenReady { displayedPresence(for: tabID)?.setHere(true) }
-                if unchanged {
-                    setLocalInputText("", isExternalUpdate: true)
-                    resetTextFieldTrigger = true
-                } else if currentTabID == tabID, (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) == sequence,
-                          !text.isEmpty, localInputText != text, localInputText.hasPrefix(text)
-                {
-                    // The editor was still showing the queued prefix when the user typed ahead.
-                    let suffix = String(localInputText.dropFirst(text.count))
-                    setLocalInputText(suffix, isExternalUpdate: true)
-                    actions.storeDraft(tabID, suffix, sequence)
-                }
-            case let .refused(message):
-                if unchanged { loadDraftFromSession(for: tabID) }
-                showSteeringUnsupportedNotice(message)
-            case .notEligible:
-                if unchanged, renderedSubmitTarget == target {
-                    onNotEligible()
-                } else if currentTabID == tabID {
-                    showSteeringUnsupportedNotice("The message couldn’t be queued. Check the draft before sending again.")
-                }
-            }
+    /// The message has the input now. The next key starts a new draft, even before the next redraw.
+    func clearTakenInput(tabID: UUID) {
+        let isCleared = nativeComposerEditor.clear(matching: AnyHashable(tabID))
+        setLocalInputText("", isExternalUpdate: !isCleared)
+        if !isCleared {
+            resetTextFieldTrigger.toggle()
         }
     }
 

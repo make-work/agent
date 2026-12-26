@@ -3,7 +3,8 @@ import RepoPromptAgentRuntime
 
 extension AgentModeViewModel {
     func enqueuePresentedComposerInput(
-        _ attempt: AgentComposerSubmitAttempt, text: String, active: Bool, presentationStore: AgentComposerUIStore
+        _ attempt: AgentComposerSubmitAttempt, text: String, active: Bool, presentationStore: AgentComposerUIStore,
+        waitingSequence: UInt64? = nil
     ) -> AgentComposerActions.Submission {
         let target = attempt.target
         if active, currentTabID != target.tabID {
@@ -11,6 +12,14 @@ extension AgentModeViewModel {
             logRejectedSubmitTarget(target, session: sessions[target.tabID], reason: rejection.diagnosticReason, attempt: attempt)
             resyncAfterRejectedSubmitTarget(target)
             return .rejected(rejection)
+        }
+        // This Return can't be delivered now, so it goes to the queue first. If nothing has to wait anymore, it is sent.
+        var queueing: AsyncStream<QueueComposerMessageResult>?
+        if let waitingSequence {
+            queueing = moveComposerInputToQueue(
+                target, text: attempt.rawDraftSnapshot, acknowledgingThrough: waitingSequence, delivery: .steerWhenReady
+            )
+            guard queueing != nil else { return .rejected(.targetRejected(reason: "replaced_composer_draft")) }
         }
         let pending = AgentComposerPendingSubmission(
             id: attempt.id,
@@ -21,10 +30,25 @@ extension AgentModeViewModel {
         ui.composer.pendingSubmissions[attempt.id] = pending
         if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = pending }
         let host = runtimeHost
-        let task = Task<UserTurnSubmissionResult, Never> { @MainActor [weak self] in
+        let task = Task<UserTurnSubmissionResult, Never> { @MainActor [weak self, queueing] in
             guard let self else {
                 presentationStore.pendingSubmissions[attempt.id] = nil
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
+            }
+            if let queueing {
+                var outcome = QueueComposerMessageResult.notEligible
+                for await result in queueing {
+                    outcome = result
+                }
+                if outcome != .notEligible {
+                    if outcome == .queued {
+                        recordManualComposerResult(.submitted, attemptID: attempt.id)
+                    }
+                    ui.composer.pendingSubmissions[attempt.id] = nil
+                    if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = nil }
+                    // A refusal has already returned the text, with its reason.
+                    return outcome == .queued ? .submitted : .blocked(message: "")
+                }
             }
             switch await claimComposerSubmitAttempt(
                 attempt,
@@ -83,8 +107,8 @@ extension AgentModeViewModel {
     }
 
     /// Run synchronously at writer admission, before a queued provider can release its input.
-    func recordManualComposerResult(_ result: UserTurnSubmissionResult, claim: AgentComposerSubmitClaim?) {
-        guard let claim, let pending = ui.composer.pendingSubmissions[claim.attempt.id],
+    func recordManualComposerResult(_ result: UserTurnSubmissionResult, attemptID: UUID?) {
+        guard let attemptID, let pending = ui.composer.pendingSubmissions[attemptID],
               let generation = pending.manualPresenceGeneration, pending.destinationTabID == pending.sourceTabID,
               let presence = WindowOperatorPresence.lookup(windowID: windowID), presence.viewModel === self,
               presence.target?.tabID == pending.sourceTabID else { return }
