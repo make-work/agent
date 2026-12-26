@@ -116,20 +116,26 @@ extension AgentSessionLinkExecutionRuntime {
         if let workspaceID = session.persistentSessionBindingIdentity?.workspaceID {
             guard command != nil, environment.workspaceID == workspaceID else { return .refused }
         }
-        if owner.handoff.canReuseRecovery(for: session) { return .unchanged }
-        owner.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
-        let cutoff = session.items.last(where: { $0.kind != .thinking })?.id
-        let transcript: AgentTranscript = if !session.transcript.turns.isEmpty { session.transcript }
-        else {
-            AgentTranscriptIO.buildTranscript(
-                from: session.items, nextSequenceIndex: (session.items.map(\.sequenceIndex).max() ?? -1) + 1,
-                policy: .canonical, compact: false
-            )
+        let relocating = session.pendingSelfWorktreeRelocation?.phase == .applying
+        if owner.handoff.canReuseRecovery(for: session) {
+            // An older payload cannot vouch for the turn that requested the move.
+            return relocating ? .refused : .unchanged
         }
-        let valid = cutoff.map { AgentTranscriptIO.isValidHandoffExportCutoffRowID($0, in: transcript) } ?? true
+        // Recovery takes the whole current snapshot. Its last raw item may be hidden from
+        // handoff export and is not a user-selected fork boundary.
+        guard let transcript = owner.handoff.resolvedHandoffSourceTranscript(for: session, upToItemID: nil) else { return .refused }
+        let transcriptXML: String
+        if relocating {
+            guard let xml = AgentTranscriptIO.buildRelocationTranscriptXML(
+                from: transcript, latestUser: session.items.last(where: { $0.kind == .user })
+            ) else { return .refused }
+            transcriptXML = xml
+        } else {
+            transcriptXML = AgentTranscriptIO.buildForkTranscriptXML(from: transcript)
+        }
         guard let preparation = owner.handoff.prepareRecovery(
             for: session, sourceTabName: AgentSessionRestoreSupport.normalizedSessionTitle(sourceTitle),
-            transcriptXML: AgentTranscriptIO.buildForkTranscriptXML(from: valid ? transcript : .empty, upToRowID: valid ? cutoff : nil)
+            transcriptXML: transcriptXML
         ) else { return .refused }
         let recoveryIsCurrent: @AgentSessionActor () -> Bool = {
             self.commands.isAvailable() && !Task.isCancelled && (command?.isCurrent ?? membership.permitsBindingPreparation)

@@ -1114,6 +1114,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             let fixture = try await durableFixture()
             defer { fixture.git.cleanup() }
             let turn = try await liveSelfTurn(fixture)
+            fixture.session.appendItem(.user("Switch worktrees"))
             let next = try makeNextBinding(fixture)
             _ = try await fixture.scheduleSelfWorktreeRelocation(
                 [next],
@@ -1313,10 +1314,46 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         }
     }
 
-    func testSelfRelocationAppliesAtCompletedTerminalAndContinuesInNewLocation() async throws {
+    func testSelfRelocationWithoutRecoverableInstructionStopsBeforeRetirement() async throws {
+        try await assertRelocationStopped(priorPayload: nil)
+        try await assertRelocationStopped(priorPayload: "Previous handoff")
+    }
+
+    private func assertRelocationStopped(priorPayload: String?) async throws {
         let fixture = try await durableFixture()
         defer { fixture.git.cleanup() }
         let turn = try await liveSelfTurn(fixture)
+        if let priorPayload {
+            fixture.session.appendItem(.user("New request"))
+            fixture.session.pendingHandoff = .init(payload: priorPayload, createdAt: Date())
+        }
+        let original = fixture.session.worktreeBindings
+        _ = try await fixture.scheduleSelfWorktreeRelocation(
+            [makeNextBinding(fixture)], originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
+        )
+        let worktrees = fixture.viewModel.test_runtimeScope.worktrees
+        worktrees.terminalContinuationLauncher = { _, _, _, _ in XCTFail("Cannot continue without a task") }
+        await endTurn(fixture, turn, state: .completed)
+        worktrees.selfWorktreeRelocationTerminalSettled(
+            session: fixture.session, revision: revision(turn, state: .completed),
+            publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+        )
+        await worktrees.waitForTransitions()
+        XCTAssertEqual(fixture.session.worktreeBindings, original)
+        XCTAssertTrue(fixture.session.claudeController === turn.native)
+        XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
+        XCTAssertNil(fixture.session.pendingSelfWorktreeRelocation)
+        XCTAssertEqual(fixture.session.pendingHandoff.payload, priorPayload)
+        XCTAssertTrue(fixture.session.items.contains { $0.kind == .system && $0.text.contains("conversation could not be recovered") })
+    }
+
+    func testSelfRelocationAppliesAtCompletedTerminalAndContinuesInNewLocation() async throws {
+        let fixture = try await durableFixture()
+        defer { fixture.git.cleanup() }
+        fixture.session.appendItem(.user("Earlier request"))
+        fixture.session.appendItem(.assistant("Earlier answer"))
+        let turn = try await liveSelfTurn(fixture)
+        fixture.session.appendItem(.user("Last instruction & constraints"))
         let next = try makeNextBinding(fixture)
         _ = try await fixture.scheduleSelfWorktreeRelocation(
             [next],
@@ -1325,7 +1362,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         await setAgentSessionSaver(on: fixture.viewModel) { _, _, _ in fixture.git.sandbox.appendingPathComponent("session.json") }
         let continued = expectation(description: "automatic continuation")
         var releaseLauncher: CheckedContinuation<Void, Never>?
-        var continuation: (bindings: [AgentSessionWorktreeBinding], handoffStaged: Bool, reserved: Bool, message: String)?
+        var continuation: (bindings: [AgentSessionWorktreeBinding], reserved: Bool, message: String)?
         let worktrees = try XCTUnwrap(fixture.viewModel.test_linkExecution.scope).worktrees
         let continuationWriter = try XCTUnwrap(try runtimeCommand(on: fixture.viewModel, sessionID: fixture.sessionID)).identity
         worktrees.terminalContinuationLauncher = { command, message, options, outcome in
@@ -1335,13 +1372,19 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             XCTAssertTrue(options.stopFence?.permitsStart(of: session) == true)
             outcome.recordAccepted()
             continuation = (
-                session.worktreeBindings, session.pendingHandoff.payload != nil,
-                session.mcpFollowUpRunPending, message
+                session.worktreeBindings, session.mcpFollowUpRunPending,
+                command.writer.scope.handoff.prependPendingHandoffIfNeeded(message, session: session)
             )
             continued.fulfill()
             await withCheckedContinuation { releaseLauncher = $0 }
         }
+        // A reasoning-only assistant row remains in the source but has no exportable body.
+        let hidden = AgentChatItem.assistant("", reasoning: "private reasoning")
+        fixture.session.appendItem(hidden)
         await endTurn(fixture, turn, state: .completed)
+        let snapshot = try XCTUnwrap(fixture.viewModel.test_handoff.resolvedHandoffSourceTranscript(for: fixture.session, upToItemID: nil))
+        XCTAssertEqual(fixture.session.items.last?.id, hidden.id)
+        XCTAssertFalse(AgentTranscriptIO.isValidHandoffExportCutoffRowID(hidden.id, in: snapshot))
         worktrees.selfWorktreeRelocationTerminalSettled(
             session: fixture.session, revision: revision(turn, state: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
@@ -1363,7 +1406,10 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertEqual(worktrees.pendingTransitions, 0)
         let started = try XCTUnwrap(continuation)
         XCTAssertEqual(started.bindings, [next], "The continuation starts only after the binding is published")
-        XCTAssertTrue(started.handoffStaged, "The fresh provider in the new cwd receives the conversation handoff")
+        XCTAssertTrue(started.message.contains("<user>Earlier request</user>"))
+        XCTAssertTrue(started.message.contains("<assistant>Earlier answer</assistant>"))
+        XCTAssertTrue(started.message.contains("<user>Last instruction &amp; constraints</user>"))
+        XCTAssertFalse(started.message.contains("private reasoning"))
         XCTAssertTrue(started.reserved, "The next turn stays reserved from binding publication until the continuation starts")
 
         XCTAssertTrue(started.message.contains(next.worktreeRootPath))
