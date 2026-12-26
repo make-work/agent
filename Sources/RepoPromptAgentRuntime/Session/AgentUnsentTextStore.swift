@@ -231,12 +231,11 @@ package actor AgentUnsentTextStore {
     }
 
     /// Keeps text of a chat that no composer can take now. A tab can change chats, so the chat's ID is the key.
-    package nonisolated func keep(_ text: String, id: UUID, ofChat sessionID: UUID, in workspaceID: UUID) {
+    package nonisolated func keep(_ text: String, ofChat sessionID: UUID, in workspaceID: UUID) {
         guard text.contains(where: { !$0.isWhitespace }) else { return }
         workspaces.withLockUnchecked { workspaces in
             var workspace = workspaces[workspaceID] ?? Workspace(locate: { nil })
-            guard workspace.tabs[sessionID]?.contains(where: { $0.draft.queuedID == id }) != true else { return }
-            workspace.tabs[sessionID, default: []].append(Entry(draft: .init(text: text, tags: [], workflow: nil, queuedID: id)))
+            workspace.tabs[sessionID, default: []].append(Entry(draft: .init(text: text, tags: [], workflow: nil, queuedID: UUID())))
             workspace.isChanged = true
             workspaces[workspaceID] = workspace
         }

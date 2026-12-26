@@ -192,11 +192,11 @@ extension AgentSessionRuntimeHost {
         return .replyReturned
     }
 
-    /// False if the text is blank or the chat is no longer the one the reply was for.
-    fileprivate func w25ReturnReply(_ text: String, to session: AgentTabSession, sessionID: UUID) -> Bool {
+    /// False if the text is blank or the tab has no chat anymore.
+    func w25ReturnReply(_ text: String, to session: AgentTabSession, sessionID: UUID) -> Bool {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              scope.sessions[session.tabID] === session, session.activeAgentSessionID == sessionID else { return false }
-        w25ReturnComposerText(text, tabID: session.tabID, message: "", ownsFiles: false)
+              scope.sessions[session.tabID] === session, session.activeAgentSessionID != nil else { return false }
+        w25ReturnComposerText(text, tabID: session.tabID, chatID: sessionID, message: "", ownsFiles: false)
         return true
     }
 

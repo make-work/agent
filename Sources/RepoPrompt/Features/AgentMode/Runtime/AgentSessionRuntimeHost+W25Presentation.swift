@@ -1150,6 +1150,7 @@ extension AgentSessionRuntimeHost {
     ) async {
         guard scope.sessions[session.tabID] === session else { return }
         session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
+        scope.drafts.takeUnsentText(for: session)
         if scope.sessions[session.tabID] === session,
            session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
            let links = scope.linkExecution,

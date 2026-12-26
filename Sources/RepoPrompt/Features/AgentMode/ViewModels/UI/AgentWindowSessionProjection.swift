@@ -173,7 +173,7 @@ final class AgentWindowSessionProjection: Identifiable {
             store.drainPeerInputEdits()
         } else {
             let unsentTextStore = store?.unsentTextStore ?? AgentUnsentTextStore.shared
-            unsentTextStore.keep(text, id: UUID(), ofChat: sessionID, in: workspaceID)
+            unsentTextStore.keep(text, ofChat: sessionID, in: workspaceID)
         }
     }
 
@@ -587,7 +587,7 @@ final class AgentWindowSessionStore: ObservableObject {
         peerEditQueue.withLock { $0.isClosed = true }
         drainPeerInputEdits()
         for (key, draft) in drafts {
-            unsentTextStore.keep(draft.text, id: UUID(), ofChat: key.sessionID, in: key.workspaceID)
+            unsentTextStore.keep(draft.text, ofChat: key.sessionID, in: key.workspaceID)
         }
         drafts = [:]
     }

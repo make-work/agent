@@ -330,7 +330,8 @@ package final class AgentSessionDraftRuntime {
         // The chat's own file already returned these. Taking text drops their IDs, so the copies must be known by then.
         let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
         guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
-        if let chatID = session.activeAgentSessionID {
+        // During a switch the tab still has the old chat's ID, but its composer goes to the next one.
+        if let chatID = session.activeAgentSessionID, !session.bindingTransitionInProgress {
             unsentTextStore.moveKept(ofChat: chatID, to: session.tabID, in: workspaceID)
         }
         unsentTextStore.drop(session.tabID, in: workspaceID) {
@@ -386,9 +387,9 @@ package final class AgentSessionDraftRuntime {
     }
 
     /// Its tab shows another chat now, so the text waits for its own chat.
-    package func keep(_ text: String, id: UUID, forChat sessionID: UUID) {
+    package func keep(_ text: String, forChat sessionID: UUID) {
         guard let workspaceID else { return }
-        unsentTextStore.keep(text, id: id, ofChat: sessionID, in: workspaceID)
+        unsentTextStore.keep(text, ofChat: sessionID, in: workspaceID)
         if let session = scope?.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }) {
             takeUnsentText(for: session)
         }

@@ -1020,41 +1020,30 @@ extension AgentSessionRuntimeHost {
     /// Takes the composer's input in one step: checks the chat, empties its draft and hands the input to `take`, with
     /// nothing in between. If `take` returns a reason, the text goes back once, with that reason.
     private func w25TakeComposerInput(
-        _ text: String, id: UUID, for target: AgentComposerSubmitTarget, acknowledgingThrough sequence: UInt64,
-        staleMessage: String, take: () -> String?
+        _ text: String, for target: AgentComposerSubmitTarget, acknowledgingThrough sequence: UInt64, take: () -> String?
     ) {
-        let tabID = target.tabID
+        let tabID = target.tabID, chatID = target.expectedSourceAgentSessionID
         defer {
             w25ClearOptimisticDraft(ifMatching: .init(text: "", restorationSequence: sequence), for: tabID)
             if let session = scope.sessions[tabID] {
                 w25_refreshSnapshotCache(for: session)
             }
         }
-        let current = scope.sessions[tabID]
-        guard let session = current, ObjectIdentifier(session) == target.expectedSourceTabSessionIdentity,
-              session.activeAgentSessionID == target.expectedSourceAgentSessionID,
-              session.persistentSessionBindingIdentity == target.expectedPersistentBindingIdentity,
-              (scope.drafts.ledger.tabs[tabID]?.replacementSequence ?? 0) <= sequence
-        else {
-            guard let chatID = target.expectedSourceAgentSessionID, let currentID = current?.activeAgentSessionID,
-                  currentID != chatID
-            else {
-                w25ReturnComposerText(text, tabID: tabID, message: staleMessage)
-                return
-            }
-            // The tab has another chat now. Its composer only gets the reason.
-            scope.drafts.keep(text, id: id, forChat: chatID)
-            scope.drafts.restore(
-                tabID: tabID, text: "", message: "Your message wasn’t sent. It’s back in the chat you typed it in.",
-                strategy: .prependAlways, isReturned: false
-            )
-            return
+        var refusal: String? = AgentModeViewModel.staleComposerSubmitTargetMessage
+        if let session = scope.sessions[tabID], ObjectIdentifier(session) == target.expectedSourceTabSessionIdentity,
+           session.activeAgentSessionID == chatID, !session.bindingTransitionInProgress,
+           session.persistentSessionBindingIdentity == target.expectedPersistentBindingIdentity,
+           (scope.drafts.ledger.tabs[tabID]?.replacementSequence ?? 0) <= sequence
+        {
+            scope.drafts.store(tabID: tabID, text: text, acknowledgingThrough: sequence)
+            refusal = take()
+            scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: sequence)
+        } else if scope.drafts.text(for: tabID) == text {
+            // What was typed until the key press is still here. It would come back twice, or move to the tab's next chat.
+            scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: sequence)
         }
-        scope.drafts.store(tabID: tabID, text: text, acknowledgingThrough: sequence)
-        let refusal = take()
-        scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: sequence)
         if let refusal {
-            w25ReturnComposerText(text, tabID: tabID, message: refusal)
+            w25ReturnComposerText(text, tabID: tabID, chatID: chatID, message: refusal)
         }
     }
 
@@ -1063,9 +1052,7 @@ extension AgentSessionRuntimeHost {
         delivery: AgentQueuedComposerTurn.Delivery, admission: W25QueueAdmission
     ) -> W25QueueResult {
         var result = W25QueueResult.refused(message: admission.staleMessage)
-        w25TakeComposerInput(
-            text, id: UUID(), for: target, acknowledgingThrough: sequence, staleMessage: admission.staleMessage
-        ) {
+        w25TakeComposerInput(text, for: target, acknowledgingThrough: sequence) {
             result = w25EnqueueComposerMessage(
                 tabID: target.tabID, rawDraftSnapshot: text, delivery: delivery, admission: admission
             )
@@ -1095,10 +1082,7 @@ extension AgentSessionRuntimeHost {
         execute: @escaping @Sendable (AgentSessionComposerSubmitClaim) async -> W25TurnSubmissionResult
     ) -> W25ComposerSend {
         var outcome = W25ComposerSend.refused(nil)
-        w25TakeComposerInput(
-            attempt.rawDraftSnapshot, id: attempt.id, for: attempt.target, acknowledgingThrough: sequence,
-            staleMessage: admission.staleMessage
-        ) {
+        w25TakeComposerInput(attempt.rawDraftSnapshot, for: attempt.target, acknowledgingThrough: sequence) {
             if scope.sessions[attempt.sourceTabID]?.hasDraftIntake == true {
                 return "Wait for the attachment to finish importing before sending this message."
             }
@@ -1134,10 +1118,22 @@ extension AgentSessionRuntimeHost {
         return outcome
     }
 
-    /// Puts the text above whatever the composer has now. A closing chat saves it instead, with the composer's
-    /// files if they belong to this text.
-    func w25ReturnComposerText(_ text: String, tabID: UUID, message: String, ownsFiles: Bool = true) {
+    /// Puts the text above whatever the composer has now. While the tab switches chats or has another one, the text
+    /// waits for its own chat and the composer only gets the reason. A closing chat saves it instead, with the
+    /// composer's files if they belong to this text.
+    func w25ReturnComposerText(_ text: String, tabID: UUID, chatID: UUID?, message: String, ownsFiles: Bool = true) {
         if let session = scope.sessions[tabID] {
+            if let chatID, let currentID = session.activeAgentSessionID,
+               currentID != chatID || session.bindingTransitionInProgress
+            {
+                scope.drafts.keep(text, forChat: chatID)
+                guard !message.isEmpty else { return }
+                scope.drafts.restore(
+                    tabID: tabID, text: "", message: "Your message wasn’t sent. It’s back in the chat you typed it in.",
+                    strategy: .prependAlways, isReturned: false
+                )
+                return
+            }
             let draft = AgentQueuedDraft(
                 text: text, attachments: ownsFiles ? session.pendingFileAttachments : [],
                 tags: ownsFiles ? session.pendingTaggedFileAttachments : [],

@@ -307,6 +307,55 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
+    /// While the tab loads another chat it still has the old chat's ID. Refused text belongs to that old chat only.
+    func testTextRefusedDuringAChatSwitchWaitsForItsOwnChat() async throws {
+        for isReply in [false, true] {
+            for isSwitchRefused in [false, true] {
+                let label = "reply: \(isReply), switch refused: \(isSwitchRefused)"
+                let fixture = try await makeBusyFixture()
+                defer { fixture.cleanUp() }
+                let session = fixture.session, vm = fixture.viewModel, tab = session.tabID, host = vm.test_runtimeHost
+                vm.test_drafts.unsentTextStore = AgentUnsentTextStore()
+                await vm.test_drafts.openUnsentText(in: UUID(), workflow: { _ in nil }, locate: { nil })?.value
+                let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
+                let ownBinding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+                let readiness = session.qualifiedRestorationReadiness
+                if !isReply { storeDraft(vm, tabID: tab, "mine") }
+
+                let generation = session.beginPersistentBindingTransition()
+                let transition = session.persistentBindingTransitionToken()
+                if isReply {
+                    XCTAssertTrue(host.w25ReturnReply("mine", to: session, sessionID: ownBinding.sessionID), label)
+                } else {
+                    let result = await Task { @MainActor in
+                        await Self.outcome(of: vm.moveComposerInputToQueue(
+                            target, text: "mine", acknowledgingThrough: 0, delivery: .afterTurn
+                        ))
+                    }.value
+                    guard case .refused = result else { return XCTFail("\(label): \(String(describing: result))") }
+                }
+                XCTAssertEqual(session.draftText, "", label)
+                XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+
+                if isSwitchRefused {
+                    session.finishPersistentBindingTransition(generation: generation)
+                    await host.w25RestoreReadinessAfterRefusedTransition(
+                        readiness, session: session, expectedTransition: transition
+                    )
+                } else {
+                    session.installPersistentSessionBinding(.init(tabID: tab, sessionID: UUID(), workspaceID: ownBinding.workspaceID))
+                    vm.test_drafts.takeUnsentText(for: session)
+                    XCTAssertEqual(session.draftText, "", label)
+                    session.installPersistentSessionBinding(ownBinding)
+                    vm.test_drafts.takeUnsentText(for: session)
+                }
+                XCTAssertEqual(session.draftText, "mine", label)
+                vm.test_drafts.takeUnsentText(for: session)
+                XCTAssertEqual(session.draftText, "mine", label)
+            }
+        }
+    }
+
     func testCancelledAttachmentImportDoesNotBlockTheQueue() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }
