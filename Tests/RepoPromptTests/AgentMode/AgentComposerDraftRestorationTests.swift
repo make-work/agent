@@ -602,7 +602,9 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
     }
 
     private func drainPresentation(of viewModel: AgentModeViewModel) async {
-        let dispatcher = viewModel.test_runtimeHost.w25PresentationDispatcher
+        let dispatcher = await AgentSessionActor.run {
+            viewModel.test_runtimeHost.w25PresentationDispatcher
+        }
         await withCheckedContinuation { continuation in
             dispatcher.enqueue {
                 continuation.resume()

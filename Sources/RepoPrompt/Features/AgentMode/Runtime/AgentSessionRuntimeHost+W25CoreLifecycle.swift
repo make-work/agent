@@ -23,54 +23,6 @@ import RepoPromptWorkspaceCore
 extension AgentSessionRuntimeHost {
     // MARK: - Runtime-Actor State Storage Box
 
-    /// Runtime-actor delegate for `AgentModeWorkspaceSwitchCleanupProvider`, keeping discarded-session
-    /// MCP teardown off the main actor.
-    final class W25WorkspaceSwitchCleanupDelegate: WorkspaceSwitchSessionProviderDelegate {
-        private weak var host: AgentSessionRuntimeHost?
-        private let approvalStore: ApplyEditsApprovalStore
-
-        init(host: AgentSessionRuntimeHost, approvalStore: ApplyEditsApprovalStore) {
-            self.host = host
-            self.approvalStore = approvalStore
-        }
-
-        func teardownMCPControlForDiscardedSession(
-            _ session: AgentTabSession,
-            cleanupSessionStore: Bool,
-            publishChanges _: Bool,
-            deactivateLiveControlContext: Bool
-        ) async {
-            guard let host else { return }
-            host.codexCoordinator.handleMCPControlReset(
-                for: session,
-                reason: "Codex queued follow-up was cancelled because MCP control was torn down."
-            )
-            let context = AgentSessionComposerSubmitRuntime.detachMCPControlState(for: session) {}
-            if let context {
-                if deactivateLiveControlContext {
-                    await host.scope.mcp.deactivateControlContext(
-                        session: session,
-                        expectedContext: context,
-                        approvalStore: approvalStore,
-                        cleanupRegistration: cleanupSessionStore,
-                        publishChanges: true
-                    )
-                } else if cleanupSessionStore {
-                    await AgentRunSessionStore.cleanup(registration: context.registration)
-                }
-            }
-        }
-
-        func cleanupMCPRunRoutingForDiscardedSession(
-            boundSessionID _: UUID?,
-            liveSession _: AgentTabSession,
-            explicitRunID _: UUID?,
-            reason _: String
-        ) async {
-            // All routes are independent; originating controllers and bootstrap rollback own cleanup receipts.
-        }
-    }
-
     /// Lock-backed FIFO main-actor presentation dispatcher with zero immortal background task
     /// and synchronous main-actor drain support for refresh flushes.
     final class W25MainPresentationDispatcher: Sendable {

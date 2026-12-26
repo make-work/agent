@@ -276,8 +276,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let worktreeBindings: [AgentSessionWorktreeBinding]
         package let isLaneQuiescent: Bool
         package let blocksProviderOperations: Bool
-        package let hasEmptyIdleExecutionLocation: Bool
-        package let hasSentFirstMessage: Bool
         package let hasPendingHandoffPayload: Bool
         package let defersProviderLockUntilSend: Bool
         package let executionLocationFailure: String?
@@ -360,8 +358,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             worktreeBindings: worktreeBindings,
             isLaneQuiescent: isLaneQuiescentForRetirement,
             blocksProviderOperations: subscriptionAccountBinding.blocksProviderOperations,
-            hasEmptyIdleExecutionLocation: hasEmptyIdleExecutionLocation,
-            hasSentFirstMessage: hasSentFirstMessage,
             hasPendingHandoffPayload: pendingHandoff.payload != nil,
             defersProviderLockUntilSend: pendingHandoff.defersProviderLockUntilSend,
             executionLocationFailure: pendingHandoff.executionLocationFailure,
