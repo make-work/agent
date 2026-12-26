@@ -117,6 +117,15 @@ struct WindowSessionCaptureCandidate {
     let windowID: Int
     let entry: WindowSessionEntry?
     var awaitingTabPlacement = false
+    var preservesRestore = false
+
+    /// Retained restore and outgoing switch identities yield to a live presentation,
+    /// even when the retained entry has a later focus timestamp.
+    static func surviving(_ candidates: [Self], excluding closed: Set<Int>) -> [Self] {
+        let open = candidates.filter { !closed.contains($0.windowID) }
+        let liveIDs = Set(open.compactMap { $0.preservesRestore ? nil : $0.entry?.workspaceID })
+        return open.filter { !$0.preservesRestore || $0.entry?.workspaceID.map(liveIDs.contains) != true }
+    }
 }
 
 enum WindowSessionSnapshotBuilder {
@@ -159,13 +168,9 @@ enum WindowSessionSnapshotBuilder {
         excludedWindowIDs: Set<Int>,
         unclaimedRestoreEntries: [WindowSessionEntry] = []
     ) -> WindowSessionSnapshot {
-        var entries: [WindowSessionEntry] = []
-        for candidate in candidates {
-            guard !excludedWindowIDs.contains(candidate.windowID) else { continue }
-            guard let entry = candidate.entry else { continue }
-            entries.append(entry)
-        }
-        entries.append(contentsOf: unclaimedRestoreEntries)
-        return WindowSessionSnapshot(version: version, windows: entries)
+        var entries = WindowSessionCaptureCandidate.surviving(candidates, excluding: excludedWindowIDs).compactMap(\.entry)
+        let liveIDs = Set(entries.compactMap(\.workspaceID))
+        entries.append(contentsOf: unclaimedRestoreEntries.filter { $0.workspaceID.map(liveIDs.contains) != true })
+        return WindowSessionSnapshot(version: version, windows: WindowRestoreCoordinator.uniqueRestoreEntries(entries))
     }
 }

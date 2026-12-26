@@ -509,6 +509,58 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.unclaimedEntries, [row])
     }
 
+    func testNativeDuplicateRetiresBeforeOrAfterSettlementAndOnlyWinnerIsSaved() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        let id = UUID(), oldKey = UUID(), newKey = UUID()
+        var old = makeEntry(id: id, name: "Old", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 1), tabGroup: 3)
+        old.sceneID = oldKey
+        var other = makeEntry(name: "Other", tabGroup: 3)
+        other.sceneID = UUID()
+        var latest = makeEntry(id: id, name: "Latest", lastFocusedAt: Date(timeIntervalSince1970: 2))
+        latest.isMiniaturized = true
+        latest.sceneID = newKey
+        var applied: [WindowSessionCaptureCandidate] = []
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            applied.append(.init(windowID: windowID, entry: entry))
+            completion()
+        }
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.finishLoading(entries: [old, other, latest])
+        XCTAssertEqual(coordinator.slots.map(\.entry.workspaceName), ["Other", "Latest"])
+        XCTAssertNil(coordinator.slots.first?.entry.tabGroup)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 3, key: oldKey, decoded: false), .retire)
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: other.sceneID))
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .nativeRestored, sceneID: newKey))
+        coordinator.nativeRestorationFinished()
+        try await waitUntil("native winners settled") { coordinator.phase == .settled(.complete) }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 4, key: oldKey, decoded: true), .retire)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 5, key: oldKey, decoded: true, issued: .empty), .ordinary)
+        XCTAssertTrue(coordinator.shouldPersistNow(reason: "native"))
+        let saved = WindowSessionSnapshotBuilder.build(candidates: applied, excludedWindowIDs: [], unclaimedRestoreEntries: coordinator.unclaimedEntries)
+        XCTAssertEqual(saved.windows.map(\.sceneID), [other.sceneID, newKey])
+    }
+
+    func testLiveOwnerReplacesAnUnopenedDuplicateEvenWithOlderFocusTime() {
+        let id = UUID()
+        let saved = makeEntry(id: id, name: "Failed", lastFocusedAt: .distantFuture)
+        let active = makeEntry(id: id, name: "Live")
+        let candidates = [WindowSessionCaptureCandidate(windowID: 10, entry: active)]
+        let snapshot = WindowSessionSnapshotBuilder.build(candidates: candidates, excludedWindowIDs: [], unclaimedRestoreEntries: [saved])
+        XCTAssertEqual(snapshot.windows, [active])
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        defer { coordinator.cancelForTermination() }
+        coordinator.beginLoading()
+        coordinator.finishLoading(entries: [saved])
+        XCTAssertEqual(coordinator.interruptedSnapshot(candidates: candidates, excluding: [], tabHosts: [:]).windows, [active])
+
+        let chooser = WindowSessionCaptureCandidate(windowID: 20, entry: saved, preservesRestore: true)
+        let both = [chooser] + candidates
+        XCTAssertEqual(WindowSessionSnapshotBuilder.build(candidates: both, excludedWindowIDs: []).windows, [active])
+        XCTAssertEqual(coordinator.interruptedSnapshot(candidates: both, excluding: [], tabHosts: [:]).windows, [active])
+        XCTAssertEqual(WindowSessionSnapshotBuilder.build(candidates: both, excludedWindowIDs: [10]).windows, [saved])
+    }
+
     func testDuplicateAndClosedKeysRequireProvenStartupRetirement() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
         defer { coordinator.cancelForTermination() }
@@ -2616,6 +2668,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         let wsB = UUID()
         let wsC = UUID()
         let saved = WindowSessionSnapshot(version: 5, windows: [
+            makeEntry(id: wsC, name: "Old Gamma", lastFocusedAt: Date(timeIntervalSince1970: 50)),
             makeEntry(id: wsA, name: "Alpha", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 100)),
             makeEntry(id: wsB, name: "Beta", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 200)),
             makeEntry(id: wsC, name: "Gamma", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 300))
@@ -2671,8 +2724,11 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(migrated.version, 6)
         XCTAssertEqual(Set(migrated.windows.compactMap(\.sceneID)), Set(createdWindows.prefix(3).map(\.sceneID)))
         // Flush the snapshot and prevent asynchronous close writes racing directory removal.
-        manager.setTerminatingForTesting(true)
         await manager.persistWindowSessionImmediately(reason: "testMigration")
+        manager.setTerminatingForTesting(true)
+        let disk = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+        XCTAssertEqual(disk.windows.count, 3)
+        XCTAssertEqual(disk.windows.filter { $0.workspaceID == wsC }.map(\.workspaceName), ["Gamma"])
         for window in createdWindows {
             window.beginClose()
             await window.tearDown()
@@ -3412,29 +3468,17 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         relaunch.restoreCoordinator.cancelForTermination()
     }
 
-    func testProtectedLaunchReleasesOneSavedWindowPerWindowShowingItsWorkspace() async throws {
+    func testProtectedLaunchKeepsOnlyLatestDuplicateUntilItOpens() async throws {
         let shared = WorkspaceModel(name: "Shared", repoPaths: [])
-        let other = WorkspaceModel(name: "Other", repoPaths: [])
-        let url = try save([2, 1].map { makeEntry(id: shared.id, name: shared.name, instanceNumber: $0) })
+        let url = try save([2, 1].map {
+            makeEntry(id: shared.id, name: shared.name, lastFocused: $0 == 1, instanceNumber: $0)
+        })
         let manager = try await protectedLaunch(savedAt: url)
-        XCTAssertEqual(manager.restoreCoordinator.heldEntries.count, 2)
-
+        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [1])
         let first = await openWindow(on: shared, in: manager)
-        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
-        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
-
-        for workspace in [shared, other, shared] {
-            await show(workspace, in: first)
-        }
-        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
-        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
-
-        let second = await openWindow(on: shared, in: manager)
         XCTAssertTrue(manager.restoreCoordinator.heldEntries.isEmpty)
-        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: second.windowID), 2)
-
         let rows = try await quit(manager, savedAt: url)
-        XCTAssertEqual(rows.map(\.sceneID), [first.sceneID, second.sceneID])
+        XCTAssertEqual(rows.map(\.sceneID), [first.sceneID])
     }
 
     func testProtectedLaunchKeepsManyUnopenedWindowsInTheirOwnTabGroups() async throws {
@@ -4049,17 +4093,21 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             try await assertRestoredInstanceNumbers(policy: .lastActiveWindow, saved: [1, 2], expected: [2])
         }
 
-        func testForegroundFirstRestoreReservesBothNumbersBeforeEitherActivation() async throws {
+        func testForegroundFirstRestoreReservesOnlyTheWinningNumber() async throws {
             try await assertRestoredInstanceNumbers(
                 policy: .allSavedWindows,
                 saved: [1, 2],
-                expected: [2, 1],
+                expected: [2],
                 expectedUnrelated: 3
             )
         }
 
+        func testDiscardedInstanceCannotBeReissuedToANewWindow() async throws {
+            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [2, 1], expected: [1], expectedUnrelated: 3)
+        }
+
         func testDuplicateSavedNumbersAreAssignedOnlyOnce() async throws {
-            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [1, 1], expected: [1, 2])
+            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [1, 1], expected: [1])
         }
 
         private func assertRestoredInstanceNumbers(

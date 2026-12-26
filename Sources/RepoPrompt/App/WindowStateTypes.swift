@@ -139,7 +139,7 @@ struct AppCommand {
     /// NEW: prompt that should be saved to `PromptViewModel`
     let newPrompt: (title: String, content: String)?
 
-    /// When true, attempt to focus an existing window for the given workspace/folder if already open.
+    /// When true, reveal the destination. An explicit false also keeps a reused window in the background.
     let focus: Bool?
 
     /// When true, do not persist this workspace to disk/index (only keep in memory).

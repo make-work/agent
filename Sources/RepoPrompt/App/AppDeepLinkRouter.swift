@@ -777,7 +777,7 @@ final class AppDeepLinkRouter {
         if let existing = matchingWindow() {
             window = existing
         } else {
-            guard case .absent = claim, !windowStatesManager.allWindows.contains(where: showing) else { return }
+            guard case .absent = claim, windowStatesManager.findWindowState(showing: id) == nil else { return }
             // A catalog match is not permission to replace the workspace in an existing scene.
             trace.mark(.openStart)
             guard let opened = try? await windowStatesManager.openNewMainWindow(matchingRestoreWorkspaceID: id) else { return }
@@ -1016,8 +1016,7 @@ final class AppDeepLinkRouter {
             }
         }
         func isShowing(_ window: WindowState) -> Bool {
-            !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
-                && window.workspaceManager.activeWorkspaceSwitch == nil && window.workspaceManager.activeWorkspaceID == id
+            window.isSettledShowingWorkspace(id)
         }
         func matchingWindow() async -> WindowState? {
             guard let window = await matchingWorkspaceWindow(), presence == nil || displaysRoute(window) else { return nil }
@@ -1085,7 +1084,7 @@ final class AppDeepLinkRouter {
         // A window opened only for this presence reveal, until it has shown the chat.
         var unshown: WindowState?
         await Self.routeWorkspaceTarget(resolve: { workspace }, matchingWindow: matchingWindow, open: { (workspace: WorkspaceModel) -> WindowState? in
-            guard case .absent = claim, !isTaken() else { return nil }
+            guard case .absent = claim, windowStatesManager.findWindowState(showing: id) == nil else { return nil }
             trace.mark(.openStart)
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
                 matchingRestoreWorkspaceID: id, admitDispatch: isCurrent
