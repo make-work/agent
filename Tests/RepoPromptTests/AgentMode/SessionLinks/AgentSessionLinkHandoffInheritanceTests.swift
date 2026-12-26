@@ -4149,6 +4149,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
+                        // Discard checks ownership against sidebar readiness. The refresh can finish
+                        // before the selected chat releases the assembled index to window readers.
+                        await vm.test_waitForSessionListCacheRefresh()
+                        try await AsyncTestWait.waitUntil("the source window publishes its session list") {
+                            vm.test_ownerValidatedSessionListCacheReady
+                        }
                         try await installSwitch(fixture)
                         let (originalHandoff, originalRows, sessionID) = await AgentSessionActor.run {
                             session.providerSessionID = "discard-must-not-retire-native-context"
