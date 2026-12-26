@@ -859,6 +859,7 @@ extension AgentModeViewModel {
         )
         w25_activeUISyncSuppressionDepth -= 1
         syncTranscriptUIState()
+        syncComposerUIState()
         if let handle = result.creationHandle {
             onCreated?(handle)
         }
