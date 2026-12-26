@@ -260,14 +260,18 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     }
 
     func testRequiredFlushJoinsFirstSaveDuringBindingAdmission() async throws {
-        try await checkFirstSaveOverlap(required: true)
+        try await checkFirstSaveOverlap(.required)
     }
 
     func testPeriodicSaveFollowsFirstSaveDuringBindingAdmission() async throws {
-        try await checkFirstSaveOverlap(required: false)
+        try await checkFirstSaveOverlap(.periodic)
     }
 
-    private func checkFirstSaveOverlap(required: Bool) async throws {
+    func testQuitJoinsFirstSaveAndWritesOnlyTheLaterEdit() async throws {
+        try await checkFirstSaveOverlap(.quitting)
+    }
+
+    private func checkFirstSaveOverlap(_ kind: AgentSessionSaveKind) async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         defer { withExtendedLifetime(scope) {} }
@@ -326,9 +330,14 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let secondStarted = expectation(description: "Overlapping request entered persistence")
         let second = Task { @AgentSessionActor in
             secondStarted.fulfill()
-            if required {
+            switch kind {
+            case .quitting:
+                await persistence.finishSavesForQuit()
+                XCTAssertFalse(session.isDirty)
+                XCTAssertEqual(writes.count, 2)
+            case .required:
                 try await persistence.flushSaveRequired(for: tabID, workspaceID: workspace.id).get()
-            } else {
+            case .periodic:
                 guard case .deferred = await persistence.saveSessionCore(for: tabID, kind: .periodic) else {
                     return XCTFail("Periodic overlap must coalesce into a follow-up")
                 }
