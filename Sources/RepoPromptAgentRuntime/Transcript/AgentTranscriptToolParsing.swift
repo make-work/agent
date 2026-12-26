@@ -1005,7 +1005,8 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var jsonObjectByRaw: [String: JSONCacheValue] = [:]
+    // Distinct byte spellings of a JSON string must survive a save, even when Swift considers them equal.
+    private var jsonObjectByRaw: [Data: JSONCacheValue] = [:]
     private var toolExecutionByItemID: [UUID: AgentTranscriptToolExecution] = [:]
     private var missingToolExecutionItemIDs: Set<UUID> = []
     private struct ToolNameFacts {
@@ -1033,13 +1034,15 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
         else {
             return nil
         }
-        let byteCount = normalizedRaw.utf8.count
+        let data = Data(normalizedRaw.utf8)
+        let byteCount = data.count
+        let shouldCache = byteCount <= Self.maxCachedJSONBytes
         lock.lock()
         #if DEBUG || EDIT_FLOW_PERF
             metrics.jsonParseAttemptCount += 1
             metrics.jsonParseByteCount += byteCount
         #endif
-        if let cached = jsonObjectByRaw[normalizedRaw] {
+        if shouldCache, let cached = jsonObjectByRaw[data] {
             #if DEBUG || EDIT_FLOW_PERF
                 metrics.jsonParseCacheHitCount += 1
             #endif
@@ -1054,30 +1057,24 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
         #if DEBUG || EDIT_FLOW_PERF
             metrics.jsonParseCacheMissCount += 1
         #endif
-        let shouldCache = byteCount <= Self.maxCachedJSONBytes
-            && jsonObjectByRaw.count < Self.maxCachedJSONEntryCount
         lock.unlock()
 
-        guard let data = normalizedRaw.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            lock.lock()
-            #if DEBUG || EDIT_FLOW_PERF
-                metrics.jsonParseFailureCount += 1
-            #endif
-            if shouldCache {
-                jsonObjectByRaw[normalizedRaw] = .missing
-            }
-            lock.unlock()
-            return nil
-        }
-
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         lock.lock()
         #if DEBUG || EDIT_FLOW_PERF
-            metrics.jsonParseSuccessCount += 1
+            if json == nil {
+                metrics.jsonParseFailureCount += 1
+            } else {
+                metrics.jsonParseSuccessCount += 1
+            }
         #endif
         if shouldCache {
-            jsonObjectByRaw[normalizedRaw] = .parsed(json)
+            // Several policies read the same payload in succession. Keep admitting later rows
+            // instead of spending the entire pass's budget on the first 128 unique inputs.
+            if jsonObjectByRaw.count >= Self.maxCachedJSONEntryCount {
+                jsonObjectByRaw.removeAll(keepingCapacity: true)
+            }
+            jsonObjectByRaw[data] = json.map(JSONCacheValue.parsed) ?? .missing
         }
         lock.unlock()
         return json

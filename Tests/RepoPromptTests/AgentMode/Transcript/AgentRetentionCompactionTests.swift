@@ -546,7 +546,7 @@ import RepoPromptAgentRuntime
                     isExpanded: false
                 )
             }
-            var persisted: AgentTranscriptPolicyPipeline.Result!
+            var persisted: AgentSanitizedTranscriptMetrics!
             let persistSeconds = Self.measure {
                 persisted = AgentTranscriptPolicyPipeline.persistedTranscript(from: compacted)
             }
