@@ -63,8 +63,6 @@ package extension AgentTabSession {
         unpublishedCarrier = nil
         restorationReadiness = .unbound
         bindingRestoration.bindingTransitionGeneration &+= 1
-        // Clearing the last returned message is an edit too, even though the queue is then empty.
-        bindingRestoration.beganWithRecoveredInput = !composerState.recoveredQueue.isEmpty
         bindingTransitionInProgress = true
         // Terminal commit revisions are scoped to the binding captured by
         // their run ownership. A rebind must not carry that runtime-only

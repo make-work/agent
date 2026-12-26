@@ -1496,14 +1496,10 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25BeginRouteBindingTransition(session: AgentTabSession, tabID: UUID, workspaceID: UUID) async -> AgentW25RouteTransitionBeginResult {
-        let hadRecovery = !session.composerState.recoveredQueue.isEmpty
-        w25DrainPendingDraftOps()
-        if session.isDirty, hadRecovery || !session.composerState.recoveredQueue.isEmpty {
+        if session.isDirty, !session.composerState.recoveredQueue.isEmpty {
             guard case .success = await scope.persistence.flushSaveRequired(for: tabID, workspaceID: workspaceID),
                   scope.sessions[tabID] === session
             else { return .init(status: .flushSaveFailed) }
-            w25DrainPendingDraftOps()
-            guard !session.isDirty else { return .init(status: .flushSaveFailed) }
         }
         let previousReadiness = session.permitsBoundOperationAndSave ? session.qualifiedRestorationReadiness : nil
         let membership = scope.membership(of: session)?.identity
@@ -1532,11 +1528,6 @@ extension AgentSessionRuntimeHost {
            session.restorationReadiness == .unbound, workspaceMatches, carrierSessionID == transitionToken.binding?.sessionID
         {
             await w25RestoreReadinessAfterRefusedTransition(previousReadiness, session: session, expectedTransition: transitionToken)
-            if session.isDirty, session.permitsBoundOperationAndSave,
-               session.bindingRestoration.beganWithRecoveredInput || !session.composerState.recoveredQueue.isEmpty,
-               let workspaceID = transitionToken.binding?.workspaceID {
-                _ = await scope.persistence.flushSaveRequired(for: session.tabID, workspaceID: workspaceID)
-            }
         }
         if scope.sessions[session.tabID] === session {
             w25_refreshSnapshotCache(for: session)

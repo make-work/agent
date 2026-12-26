@@ -10,7 +10,6 @@ package struct AgentTabSessionRestorationState: Equatable {
     package var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
     package var bindingTransitionGeneration: UInt64 = 0
     package var bindingTransitionInProgress = false
-    package var beganWithRecoveredInput = false
     package var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
     package var authoritativeHydratedBindingTransitionGeneration: UInt64?
     package var restorationReadiness: AgentSessionRestorationReadiness = .unbound

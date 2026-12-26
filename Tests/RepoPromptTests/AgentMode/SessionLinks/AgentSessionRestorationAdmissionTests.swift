@@ -974,52 +974,6 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
-    func testEditToSavedRecoveryDuringRebindStaysWithOriginalChat() async throws {
-        let fixture = try await makeFixture()
-        let vm = fixture.vm
-        let created = await vm.createAndActivateSessionTab()
-        let tab = try XCTUnwrap(created)
-        let session = try XCTUnwrap(vm.sessions[tab])
-        let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
-        let first = try XCTUnwrap(fixture.manager.activeAgentSessionID(forTabID: tab))
-        let second = UUID()
-        _ = try await fixture.writer.saveAgentSession(.init(
-            id: second, workspaceID: workspace.id, composeTabID: tab, name: "Second", itemCount: 0
-        ), for: workspace)
-        await AgentSessionActor.run {
-            session.draftText = "returned"
-            AgentSessionDraftRuntime.preserveQueuedEditor(session)
-        }
-        guard case .success = await flushSaveRequired(on: vm, tabID: tab, workspaceID: workspace.id) else {
-            return XCTFail("Could not save the original recovery")
-        }
-        vm.test_afterRebindWorktreeRelease = {
-            vm.test_afterRebindWorktreeRelease = nil
-            vm.storeDraftText(for: tab, "edited")
-        }
-        let refused = await vm.activateRoutedAgentSession(tabID: tab, sessionID: second, workspace: workspace)
-        XCTAssertNotEqual(refused, .ready)
-        XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: tab), first)
-        guard case .success = await flushSaveRequired(on: vm, tabID: tab, workspaceID: workspace.id) else {
-            return XCTFail("The refused switch must leave the original chat saveable")
-        }
-        let reopened = try await reopen(fixture)
-        let restored = await reopened.vm.ensureSessionReady(tabID: tab)
-        await AgentSessionActor.run {
-            XCTAssertEqual(restored.activeAgentSessionID, first)
-            XCTAssertEqual(restored.draftText, "edited")
-        }
-        let result = try await reopened.vm.activateRoutedAgentSession(
-            tabID: tab, sessionID: second, workspace: XCTUnwrap(reopened.manager.activeWorkspace)
-        )
-        XCTAssertEqual(result, .ready)
-        await AgentSessionActor.run {
-            XCTAssertEqual(restored.activeAgentSessionID, second)
-            XCTAssertTrue(restored.draftText.isEmpty)
-        }
-        XCTAssertEqual(try readPayload(reopened, sessionID: first).pendingComposerQueueRecovery?.map(\.text), ["edited"])
-    }
-
     func testFailedRouteRearmsKeepAliveForRestoredOriginalBinding() async throws {
         let fixture = try await makeFixture()
         let createdTabID = await fixture.vm.createAndActivateSessionTab()
