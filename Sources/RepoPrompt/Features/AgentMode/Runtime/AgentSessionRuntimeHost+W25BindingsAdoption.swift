@@ -23,6 +23,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_makeSession(
         tabID: UUID,
+        inheritSelectionFrom owner: AgentModeViewModel.ModelSelectionOwner? = nil,
         selectedAgent: AgentProviderKind,
         selectedModelRaw: String,
         selectedReasoningEffortRaw: String?,
@@ -38,9 +39,15 @@ extension AgentSessionRuntimeHost {
             }
         #endif
         let newSession = scope.makeSession(tabID: tabID, perfRecorder: perfRecorder)
-        newSession.selectedAgent = selectedAgent
-        newSession.selectedModelRaw = selectedModelRaw
-        newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        if let owner, owner.host == ObjectIdentifier(self), let source = w25SettingTargetSync(owner) {
+            newSession.selectedAgent = source.selectedAgent
+            newSession.selectedModelRaw = source.selectedModelRaw
+            newSession.selectedReasoningEffortRaw = source.selectedReasoningEffortRaw
+        } else {
+            newSession.selectedAgent = selectedAgent
+            newSession.selectedModelRaw = selectedModelRaw
+            newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        }
         newSession.autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
         if let indexEntry {
             w25_seedUnhydratedSession(newSession, from: indexEntry)
@@ -810,7 +817,10 @@ extension AgentSessionRuntimeHost {
         if preservesDrafts {
             for tabID in currentWorkspaceTabIDs {
                 if let session = scope.sessions[tabID] {
-                    retryDrafts[tabID] = AgentQueuedDraft(text: session.draftText, tags: [], workflow: nil)
+                    retryDrafts[tabID] = AgentQueuedDraft(
+                        text: session.draftText, attachments: session.pendingFileAttachments,
+                        tags: session.pendingTaggedFileAttachments, workflow: nil
+                    )
                 } else if let pending = scope.drafts.pendingTabDrafts[tabID] {
                     retryDrafts[tabID] = pending
                 }
@@ -921,10 +931,14 @@ extension AgentSessionRuntimeHost {
     func w25MoveDrafts(_ typedTexts: [UUID: String], of tabIDs: Set<UUID>, from outgoing: AgentSessionRuntimeHost) {
         for tabID in tabIDs {
             scope.drafts.ledger.continueCount(tabID: tabID, after: outgoing.scope.drafts.ledger)
+            outgoing.scope.drafts.movePendingAttachments(for: tabID, to: scope.drafts)
         }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
-            let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
+            // A different editor can type the same prefix without ever loading this draft.
+            // Keep its input as a separate suffix so replacing it cannot erase the saved text.
+            let continued = saved.isEmpty || (outgoing.scope.drafts === scope.drafts && typed.hasPrefix(saved))
+            let text = continued ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
             if text != saved { scope.drafts.write(tabID: tabID, text: text) }
             // What came back unseen is in the text already.
             if text != typed || scope.drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == false {
@@ -977,7 +991,9 @@ extension AgentSessionRuntimeHost {
         sessionIndexStore: AgentWorkspaceSessionIndexStore,
         inputs: W25HostWorkspaceInputs,
         callbacks: W25HostPresentationCallbacks
-    ) async -> W25HostBootstrapSnapshot {
+    ) async -> W25HostBootstrapSnapshot? {
+        // Shutdown can win while the presenter drains the outgoing editor.
+        guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return nil }
         w25Aux.hasExplicitWorkspaceInputsUpdate = true
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks

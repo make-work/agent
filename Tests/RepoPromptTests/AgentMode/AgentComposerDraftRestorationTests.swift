@@ -204,6 +204,45 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(actions.loadDraft(tab).text, "Returned\nTyping")
     }
 
+    func testWorkspaceMoveTakesAttachmentOnlyDraftOnceWithoutTouchingOtherTabs() async throws {
+        let oldWindow = await makeViewModel(), newWindow = await makeViewModel()
+        defer { withExtendedLifetime((oldWindow, newWindow)) {} }
+        let old = oldWindow.runtimeHost, new = newWindow.runtimeHost
+        let tab = UUID(), other = UUID()
+        let image = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        let file = AgentTaggedFileAttachment(relativePath: "note.txt", displayName: "note.txt")
+        await AgentSessionActor.run {
+            old.scope.drafts.attach([image], tags: [file], tabID: tab)
+            old.scope.drafts.attach([image], tabID: other)
+            new.w25MoveDrafts([:], of: [tab], from: old)
+            new.w25MoveDrafts([:], of: [tab], from: old)
+            XCTAssertNil(old.scope.drafts.pendingTabDrafts[tab])
+            XCTAssertEqual(old.scope.drafts.pendingTabDrafts[other]?.attachments, [image])
+            XCTAssertEqual(new.scope.drafts.pendingTabDrafts[tab]?.attachments, [image])
+            XCTAssertEqual(new.scope.drafts.pendingTabDrafts[tab]?.tags, [file])
+            XCTAssertEqual(new.scope.drafts.text(for: tab), "")
+        }
+    }
+
+    func testReplacingMovedInputWithASharedPrefixPreservesTheUnseenDraft() async throws {
+        let oldWindow = await makeViewModel(), newWindow = await makeViewModel()
+        defer { withExtendedLifetime((oldWindow, newWindow)) {} }
+        let old = oldWindow.runtimeHost, new = newWindow.runtimeHost
+        let tab = UUID()
+        await AgentSessionActor.run {
+            new.scope.drafts.store(tabID: tab, text: "abc")
+            old.scope.drafts.store(tabID: tab, text: "abcd")
+            new.w25MoveDrafts([tab: "abcd"], of: [tab], from: old)
+        }
+        new.w25ReplaceMovedText("abcd", with: "z", tabID: tab)
+        XCTAssertEqual(new.w25CachedDraftText(for: tab), "abc\nz")
+        await AgentSessionActor.run {
+            new.w25DrainPendingDraftOps()
+            XCTAssertEqual(new.scope.drafts.text(for: tab), "abc\nz")
+        }
+        XCTAssertGreaterThan(new.w25CachedDraftState(for: tab).replacementSequence, 0)
+    }
+
     func testNewHostContinuesTheCountTheEditorHasSeen() async throws {
         let tab = UUID()
         // A new window's first host drops its drafts before they are moved.

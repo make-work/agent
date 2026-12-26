@@ -378,6 +378,7 @@ final class AgentWindowSessionProjection: Identifiable {
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
         guard canInvokeInteraction(checksRouting: false), var pending = shownQuestion(interactionID) else { return }
+        let base = pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
         pending.draftsByQuestionID[questionID] = draft
         let identity = identity
         let tabID = tabID
@@ -387,7 +388,7 @@ final class AgentWindowSessionProjection: Identifiable {
                 tabID: tabID,
                 interactionID: interactionID,
                 questionID: questionID,
-                draft: draft
+                draft: draft, editing: base
             )
         }
     }
@@ -707,15 +708,7 @@ final class AgentWindowSessionStore: ObservableObject {
         in owner: AgentModeViewModel
     ) async {
         guard let manager = owner.workspaceManager else { return }
-        let text = draft.text
-        let eligibility = await owner.runtimeHost.w25CheckDraftRestoreEligibility(
-            tabID: tabID,
-            expectedSessionID: sessionID,
-            expectedWorkspaceID: workspaceID,
-            draftText: text
-        )
-        guard eligibility.eligible, let resolvedID = eligibility.sessionID, resolvedID == sessionID,
-              owner.currentTabID == tabID, owner.isAgentModeActive,
+        guard current == nil, owner.currentTabID == tabID, owner.isAgentModeActive,
               !owner.hasPreparedForWindowClose, !owner.hasDetachedClosingPresentation,
               !owner.isAwaitingWorkspaceAdoption,
               AgentWindowSessionProjection.hasExactCarrier(
@@ -725,24 +718,30 @@ final class AgentWindowSessionStore: ObservableObject {
                   sessionID: sessionID
               )
         else { return }
-        if eligibility.needsRestore {
-            await owner.restoreComposerDraftAsync(
-                tabID: tabID,
-                text: text,
-                message: "Your window’s draft was restored.",
-                strategy: .prependAlways,
-                onlyIn: (sessionID, workspaceID)
-            )
-        }
-        guard draft.text == text else { return }
-        let confirmed = await owner.runtimeHost.w25ConfirmRestoredDraftHasPrefix(
-            tabID: tabID,
-            expectedSessionID: sessionID,
-            expectedWorkspaceID: workspaceID,
-            prefix: text
-        )
-        if confirmed, draft.text == text {
-            draft.text = ""
+        let host = owner.runtimeHost
+        transferDraft(draft, to: host, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+        await host.w25DrainPendingDraftOps()
+        drainPeerInputEdits()
+    }
+
+    /// Move ownership in one main-actor turn. Close and quit drain the host's draft queue,
+    /// so the window can only save edits made after this transfer.
+    func transferDraft(_ draft: AgentWindowSessionDraft, to host: AgentSessionRuntimeHost, workspaceID: UUID, tabID: UUID, sessionID: UUID) {
+        let text = draft.text
+        guard !isClosedSnapshot, !text.isEmpty else { return }
+        let store = unsentTextStore
+        draft.text = ""
+        host.w25EnqueueDraftOp { [self] host in
+            guard host.w25TabHolds(sessionID, in: workspaceID, tabID: tabID),
+                  let session = host.scope.sessions[tabID], !session.bindingTransitionInProgress,
+                  session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative else {
+                if !enqueuePeerInputRestore(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID, text: text) {
+                    store.keep(text, ofChat: sessionID, in: workspaceID)
+                }
+                return
+            }
+            guard host.scope.drafts.text(for: tabID) != text else { return }
+            host.scope.drafts.restore(tabID: tabID, text: text, message: "Your window’s draft was restored.", strategy: .prependAlways)
         }
     }
 

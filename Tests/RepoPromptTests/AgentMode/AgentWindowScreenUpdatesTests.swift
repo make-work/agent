@@ -686,6 +686,35 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(response.answersByQuestionID["when"]?.answers, ["Now"])
     }
 
+    func testTwoCardsEditingTheSameSnapshotPreserveIndependentSelections() async throws {
+        let fixture = try await makeFixture()
+        let model = fixture.viewModel
+        let sessionID = fixture.endpoint.sessionID
+        let rawCommand = try await model.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(rawCommand)
+        let rawRuntime = await AgentSessionActor.run { model.test_interactions }
+        let runtime = try XCTUnwrap(rawRuntime)
+        let question = AgentAskUserInteraction(questions: [
+            AgentAskUserQuestion(id: "q", question: "Which?", options: [.init(label: "A"), .init(label: "B")], allowsMultiple: true)
+        ])
+        let asking = Task { try await runtime.askUser(command: command, interaction: question) }
+        defer { asking.cancel() }
+        try await AsyncTestWait.waitUntil("the question is shown") { fixture.ui.runInteraction.pendingAskUser(id: question.id) != nil }
+        func edit(_ labels: [String], from base: [String]) async -> [String]? {
+            let updated = await model.runtimeHost.w25_updateAskUserDraft(
+                sessionID: sessionID, approvalStore: model.applyEditsApprovalStore, interactionID: question.id, questionID: "q",
+                draft: .init(selectedOptionLabels: labels), editing: .init(selectedOptionLabels: base)
+            )
+            return updated?.draftsByQuestionID["q"]?.selectedOptionLabels
+        }
+        let first = await edit(["B"], from: [])
+        let both = await edit(["A"], from: [])
+        let remaining = await edit([], from: ["B"])
+        XCTAssertEqual(first, ["B"])
+        XCTAssertEqual(both, ["A", "B"])
+        XCTAssertEqual(remaining, ["A"])
+    }
+
     func testTwoAnswerEditsBeforeARedrawKeepBothAndRedrawOnce() async throws {
         let fixture = try await makeFixture()
         let viewModel = fixture.viewModel

@@ -8,6 +8,15 @@ import RepoPromptWorkspaceContext
 
 @MainActor
 extension AgentComposerActions {
+    /// SwiftUI can deliver the previous editor's last change or departure after a workspace switch.
+    func storeLoadedDraft(
+        _ tabID: UUID, _ text: String, _ sequence: UInt64,
+        loaded: (tabID: UUID, workspaceID: UUID?)?, in viewModel: AgentModeViewModel?
+    ) {
+        guard let loaded, loaded.tabID == tabID, loaded.workspaceID == viewModel?.workspaceManager?.activeWorkspaceID else { return }
+        storeDraft(tabID, text, sequence)
+    }
+
     static func make(
         vm agentModeVM: AgentModeViewModel,
         subject: AgentComposerSubject,
@@ -21,13 +30,17 @@ extension AgentComposerActions {
         let active = subject.isCurrent
         let initialTargetTabID: UUID? = active ? agentModeVM.currentTabID : currentTabID
         let modelOwner = agentModeVM.modelSelectionOwner(for: currentTabID)
+        let defaultsHost = active && modelOwner == nil && agentModeVM.canPickNewChatDefaults
+            ? ObjectIdentifier(agentModeVM.runtimeHost) : nil
         /// A menu acts only on the chat it was opened for.
         func canUseSettingsMenu() -> Bool {
             isCurrent() && (!active || agentModeVM.currentTabID == currentTabID)
                 && agentModeVM.modelSelectionOwner(for: currentTabID) == modelOwner
         }
         func canUseModelMenu() -> Bool {
-            modelOwner != nil && canUseSettingsMenu()
+            canUseSettingsMenu() && (modelOwner != nil || (
+                defaultsHost == ObjectIdentifier(agentModeVM.runtimeHost) && agentModeVM.canPickNewChatDefaults
+            ))
         }
         let initialHasExactSnapshot = currentTabID.flatMap { agentModeVM.composerSessionSnapshot(for: $0) } != nil
         let initialSubmitTarget: AgentComposerSubmitTarget? = initialTargetTabID.flatMap { tabID in

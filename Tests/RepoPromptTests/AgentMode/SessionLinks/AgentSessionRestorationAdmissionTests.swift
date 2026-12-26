@@ -659,6 +659,37 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testWindowCloseDuringDraftTransferKeepsOneCopyEvenIfTheChatChanges() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.vm, workspaceID = fixture.workspaceID
+        let created = await vm.createAndActivateSessionTab()
+        let tabID = try XCTUnwrap(created)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        let host = vm.runtimeHost
+        let bound = await AgentSessionActor.run { session.activeAgentSessionID }
+        let sessionID = try XCTUnwrap(bound)
+        for changesChat in [false, true] {
+            let window = AgentWindowSessionStore()
+            window.unsentTextStore = AgentUnsentTextStore()
+            let draft = window.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "transfer"
+            await AgentSessionActor.run {
+                host.w25DrainPendingDraftOps()
+                host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
+                if changesChat {
+                    session.draftText = ""
+                    session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: workspaceID))
+                }
+            }
+            window.transferDraft(draft, to: host, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            window.saveDrafts()
+            await host.w25DrainPendingDraftOps()
+            let restored = await AgentSessionActor.run { session.draftText }
+            XCTAssertEqual(restored, changesChat ? "" : "transfer")
+            XCTAssertEqual(window.unsentTextStore.takeKept(ofChat: sessionID, in: workspaceID), changesChat ? ["transfer"] : [])
+        }
+    }
+
     /// The tab gets another chat while the restore waits for earlier draft operations.
     func testWindowDraftIsRestoredOnlyIntoItsOwnChat() async throws {
         for changesChat in [false, true] {

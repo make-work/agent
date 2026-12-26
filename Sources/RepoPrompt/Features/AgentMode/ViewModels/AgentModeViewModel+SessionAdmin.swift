@@ -894,18 +894,35 @@ extension AgentModeViewModel {
     func openNewAgentComposer() async {
         guard let promptManager, let workspaceManager else { return }
         let host = runtimeHost
-        guard await host.w25HasWorkspaceActivation(), workspaceManager.activeWorkspace?.isEphemeral == false else {
+        let workspaceID = workspaceManager.activeWorkspaceID
+        func isCurrent() -> Bool {
+            runtimeHost === host && workspaceManager.activeWorkspaceID == workspaceID && !isAwaitingWorkspaceAdoption
+        }
+        let activated = await host.w25HasWorkspaceActivation()
+        guard isCurrent() else { return }
+        guard activated, workspaceManager.activeWorkspace?.isEphemeral == false else {
             _ = await createAndActivateSessionTab()
             return
         }
-        guard !isAwaitingWorkspaceAdoption else { return }
         // Saved text can return after a force-quit only to a tab that is on disk.
         guard case let .created(tab) = await promptManager.createBlankComposeTab(
             onAgentDraftCreated: { [self] tab in
-                guard runtimeHost === host, sidebarLiveSessionSnapshot(for: tab.id) == nil else { return false }
+                guard isCurrent(), sidebarLiveSessionSnapshot(for: tab.id) == nil else { return false }
+                #if DEBUG
+                    test_beforeNewComposerDraft?(tab.id)
+                #endif
                 let draft = await makeSession(for: tab.id)
+                defer {
+                    if sessions[tab.id] !== draft { w25_tabIDBySessionObjectID[ObjectIdentifier(draft)] = nil }
+                }
+                guard isCurrent() else { return false }
                 await host.w25InitializeUnboundForegroundDraftSync(draft)
-                await installRuntimeSessionAsync(draft)
+                await installRuntimeSessionAsync(draft, ifCurrent: { isCurrent() })
+                guard isCurrent(), sessions[tab.id] === draft else {
+                    if runtimeHost === host, sessions[tab.id] === draft { removeRuntimeSession(tabID: tab.id) }
+                    else { await host.w25_removeSession(tabID: tab.id, matching: draft) }
+                    return false
+                }
                 return true
             }
         ), currentTabID == tab.id else { return }

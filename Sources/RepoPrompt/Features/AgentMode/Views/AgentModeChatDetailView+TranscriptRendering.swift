@@ -1022,6 +1022,7 @@ extension AgentTranscriptPaneView {
                 onDraftChange: { questionID, draft in
                     guard let activeSessionID,
                           var edited = interactionUI.pendingAskUser(id: pendingAskUser.id) else { return }
+                    let base = edited.draftsByQuestionID[questionID] ?? .init()
                     edited.draftsByQuestionID[questionID] = draft
                     interactionUI.answerEdits.edit(edited) {
                         await host.w25_updateAskUserDraft(
@@ -1029,7 +1030,7 @@ extension AgentTranscriptPaneView {
                             approvalStore: approvalStore,
                             interactionID: pendingAskUser.interaction.id,
                             questionID: questionID,
-                            draft: draft
+                            draft: draft, editing: base
                         )
                     }
                 },

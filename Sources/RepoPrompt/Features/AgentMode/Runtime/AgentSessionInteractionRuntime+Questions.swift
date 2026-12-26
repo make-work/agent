@@ -109,14 +109,31 @@ extension AgentSessionInteractionRuntime {
     }
 
     @discardableResult
-    func updateAskUserDraft(command: AgentSessionRuntimeStore.Command, interactionID: UUID, questionID: String, draft: AgentAskUserDraft) -> Bool {
+    func updateAskUserDraft(
+        command: AgentSessionRuntimeStore.Command, interactionID: UUID, questionID: String,
+        draft: AgentAskUserDraft, editing base: AgentAskUserDraft? = nil
+    ) -> Bool {
         let session = command.writer.session
         guard ownsQuestion(command: command, interactionID: interactionID),
               var pending = session.pendingAskUser,
               pending.interaction.id == interactionID,
-              pending.interaction.questions.contains(where: { $0.id == questionID }),
-              pending.draftsByQuestionID[questionID] != draft else { return false }
-        pending.draftsByQuestionID[questionID] = draft
+              let question = pending.interaction.questions.first(where: { $0.id == questionID }) else { return false }
+        let current = pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
+        var updated = draft
+        if let base, base != current {
+            // Another card edited this answer. Apply only the choices changed on this card.
+            // Conflicting text, skip and single-choice edits need the user to see the answer again.
+            guard question.allowsMultiple, !base.skipped, !current.skipped, !draft.skipped,
+                  draft.customResponse == base.customResponse || current.customResponse == base.customResponse else { return false }
+            if draft.customResponse == base.customResponse { updated.customResponse = current.customResponse }
+            let before = Set(base.selectedOptionLabels), after = Set(draft.selectedOptionLabels)
+            var selected = Set(current.selectedOptionLabels)
+            selected.subtract(before.subtracting(after))
+            selected.formUnion(after.subtracting(before))
+            updated.selectedOptionLabels = question.optionLabels.filter(selected.contains)
+        }
+        guard pending.draftsByQuestionID[questionID] != updated else { return false }
+        pending.draftsByQuestionID[questionID] = updated
         session.pendingAskUser = pending
         scope?.presentation.bindingChanged(session)
         return true

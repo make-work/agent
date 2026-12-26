@@ -489,10 +489,18 @@ extension AgentModeViewModel {
             }
             return
         }
+        let workspaceID = workspaceManager?.activeWorkspaceID
         Task { [weak self] in
-            guard let self, runtimeHost === host else { return }
+            guard let self, workspaceManager?.activeWorkspaceID == workspaceID else { return }
+            // Resolving a new tab can wait for its workspace to install a different host.
             let liveSession = await session(for: tabID)
-            await edit(host, liveSession)
+            guard workspaceManager?.activeWorkspaceID == workspaceID,
+                  workspaceID == nil || workspaceManager?.composeTab(with: tabID) != nil else { return }
+            runtimeHost.w25EnqueueDraftOp { host in
+                let current = host.scope.sessions[tabID]
+                guard current === liveSession || (current == nil && liveSession.isAwaitingWorkspaceAdoption) else { return }
+                edit(host, liveSession)
+            }
         }
     }
 

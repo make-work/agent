@@ -920,6 +920,32 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
+    /// Text is reconciled again after the switch. Move chips once, even if there is no text.
+    package func movePendingAttachments(for tabID: UUID, to destination: AgentSessionDraftRuntime) {
+        guard destination !== self, scope?.sessions[tabID] == nil, let draft = pendingTabDrafts[tabID],
+              !draft.attachments.isEmpty || !draft.tags.isEmpty else { return }
+        let current = destination.cachedDraftState(for: tabID)
+        var ids = Set(current.pendingAttachments.map(\.id))
+        var paths = Set(current.pendingTaggedFiles.map(\.relativePath))
+        let files = draft.attachments.filter { ids.insert($0.id).inserted }
+        let tags = draft.tags.filter { paths.insert($0.relativePath).inserted }
+        if !files.isEmpty || !tags.isEmpty { destination.attach(files, tags: tags, tabID: tabID) }
+
+        let remaining = AgentQueuedDraft(text: draft.text, tags: [], workflow: nil)
+        if !draft.text.isEmpty {
+            pendingTabDrafts[tabID] = remaining
+        } else if destination.workspaceID == nil,
+                  let savedIn = incoming?.tabIDs.contains(tabID) == true ? incoming?.workspaceID : workspaceID {
+            // Keep the saved copy until the arriving host opens its unsent text.
+            _ = unsentTextStore.claim(tabID, in: savedIn, for: destination) {
+                $0.owner === self && $0.draft == draft
+            }
+            pendingTabDrafts[tabID] = nil
+        } else {
+            setPendingDraft(remaining, tabID: tabID)
+        }
+    }
+
     package func text(for tabID: UUID) -> String {
         pendingTabDrafts[tabID]?.text ?? draftOwner(tabID)?.draftText ?? ""
     }

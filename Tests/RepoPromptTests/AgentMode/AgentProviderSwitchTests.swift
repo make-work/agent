@@ -18,6 +18,52 @@ import RepoPromptAgentRuntime
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
         @AgentSessionActor
+        func testNewChatInheritsQueuedPickEvenIfBindingsRefreshBeforeItLands() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            fixture.session.selectedModelRaw = "sonnet"
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: fixture.session)
+            let created = await Task { @MainActor in
+                vm.isRestoringState = true
+                vm.selectedAgent = .claudeCode
+                vm.selectedModelRaw = "sonnet"
+                vm.isRestoringState = false
+                vm.selectAgentModel(.claudeCode, rawModel: "opus")
+                // An outstanding projection of the source chat still says sonnet.
+                vm.isRestoringState = true
+                vm.selectedModelRaw = "sonnet"
+                vm.isRestoringState = false
+                return await vm.makeSession(for: UUID())
+            }.value
+            XCTAssertEqual(created.selectedModelRaw, "opus")
+            XCTAssertEqual(fixture.session.selectedModelRaw, "opus")
+        }
+
+        @AgentSessionActor
+        func testEmptyComposerKeepsPickForTheFirstChatWithoutChangingAnotherSession() async throws {
+            let fixture = try await AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            let vm = fixture.viewModel
+            fixture.session.selectedModelRaw = "sonnet"
+            await MainActor.run {
+                vm.test_setCurrentTabIDOverride(nil)
+                XCTAssertNil(vm.currentTabID)
+                vm.isRestoringState = true
+                vm.selectedAgent = .claudeCode
+                vm.selectedModelRaw = "sonnet"
+                vm.isRestoringState = false
+                let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 0)
+                actions.selectAgentModel(.claudeCode, "opus")
+                XCTAssertEqual(vm.selectedModelRaw, "opus")
+                XCTAssertNil(vm.modelSelectionTask)
+            }
+            let created = await vm.makeSession(for: UUID())
+            XCTAssertEqual(created.selectedModelRaw, "opus")
+            XCTAssertEqual(fixture.session.selectedModelRaw, "sonnet")
+        }
+
+        @AgentSessionActor
         func testPickerRequiresLiveOwnerButAcceptsUnboundDraft() async throws {
             let fixture = try await AgentComposerTestFixture()
             defer { fixture.cleanUp() }

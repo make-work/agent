@@ -80,8 +80,9 @@ extension AgentModeViewModel {
         }
     }
 
-    func installRuntimeSessionAsync(_ session: TabSession) async {
+    func installRuntimeSessionAsync(_ session: TabSession, ifCurrent: () -> Bool = { true }) async {
         await w25_sessionMutationTailTask?.value
+        guard ifCurrent() else { return }
         let host = runtimeHost
         let previous = w25_cachedSessionsByTabID
         let snapshot = await host.w25_installSessionSync(session)

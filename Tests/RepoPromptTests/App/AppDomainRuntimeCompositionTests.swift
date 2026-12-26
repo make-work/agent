@@ -3335,6 +3335,30 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 XCTAssertEqual(session.draftText, "too late")
             }
             _ = await cancelled.result
+
+            // Reject only after the provisional row exists. A timeout at that point cannot
+            // distinguish this withdrawal from a successful reply.
+            let pending = try await beginWait()
+            defer { pending.cancel() }
+            let request = try await notificationRequest(.reply, for: session, text: "withdrawn")
+            let log = NotificationReplyLog()
+            let admitted = await host.w25DispatchPresentedNotificationAction(
+                request, preferences: .defaults, approvalStore: ApplyEditsApprovalStore(),
+                isTerminating: {
+                    await AgentSessionActor.run {
+                        guard session.items.contains(where: { $0.kind == .user && $0.text == "withdrawn" }) else { return false }
+                        AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+                        return true
+                    }
+                }, reportFailedReply: { await log.recordFailure($0) }
+            )
+            XCTAssertEqual(admitted, .applied)
+            try await AsyncTestWait.waitUntil("withdrawal after append") { !log.failures.isEmpty }
+            XCTAssertEqual(log.failures, [DetachedAgentNotificationTarget.returnedReplyMessage])
+            await AgentSessionActor.run {
+                XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "withdrawn" })
+                XCTAssertEqual(session.draftText.split(separator: "\n"), ["withdrawn", "too late"])
+            }
         } catch {
             await AgentSessionActor.run {
                 _ = session.endRunAttempt(ifCurrent: attemptBox.value, source: "detached notification reply")
