@@ -2900,6 +2900,7 @@ import XCTest
                     let attempt = try await AgentSessionActor.run {
                         try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: id)
                     }
+                    XCTAssertFalse(AgentWindowSessionProjection.canPresent(vm, tabID: child.id, expectedSessionID: id))
                     vm.onTabChanged(child.id)
                     XCTAssertEqual(vm.ui.sharedSession.unavailableTabID, child.id)
                     XCTAssertNil(vm.ui.sharedSession.current)
