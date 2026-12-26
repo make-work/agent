@@ -114,6 +114,7 @@ struct AgentSessionLinksHostWindowSnapshot {
     var restoreTopologyState: AgentSessionOversightRestoreTopologyState = .pending
     var discoveryStates: [AgentSessionLinkDiscoveryState] = []
     var modelAvailabilityByWindowID: [Int: AgentModelCatalog.AvailabilityContext] = [:]
+    var modelAvailabilityProvidersByWindowID: [Int: @Sendable () -> AgentModelCatalog.AvailabilityContext] = [:]
     var localCreatorLabelsByWindowID: [Int: [UUID: String]] = [:]
     var sheetWindowsByWindowID: [Int: WeakSheetWindow] = [:]
     var hasBeenPushed = false

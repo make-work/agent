@@ -938,11 +938,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Latest server-observed MCP catalog projection for each exact observer incarnation.
-    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:] {
-        didSet {
-            let next = agentSessionLinkRunCatalogProjectionByEndpoint
+    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] {
+        get {
+            runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint }
+        }
+        set {
+            runtimeHost.w25SnapshotCache.withLock { $0.linkRunCatalogProjectionByEndpoint = newValue }
             Task { [runtimeHost] in
-                await runtimeHost.w25_setLinkRunCatalogProjection(next)
+                await runtimeHost.w25_setLinkRunCatalogProjection(newValue)
             }
         }
     }
@@ -955,11 +958,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_claudeAttachmentRestartFinished: W25MainAction?
         var test_afterProviderInputAugmentation: (@MainActor () async -> Void)? {
             didSet {
-                let hook = test_afterProviderInputAugmentation
+                let bridged: (@Sendable () async -> Void)? = test_afterProviderInputAugmentation.map { fn in
+                    { await fn() }
+                }
+                runtimeHost.w25_testSetAfterProviderInputAugmentationSync(bridged)
                 Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetAfterProviderInputAugmentation(
-                        hook.map { fn in { await fn() } }
-                    )
+                    await runtimeHost.w25_testSetAfterProviderInputAugmentation(bridged)
                 }
             }
         }
@@ -1247,10 +1251,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
+    var w25_customPersistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     #if DEBUG
         private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false {
             didSet {
                 if bypassesAgentSessionPersistenceSuppressionForTesting != oldValue {
+                    runtimeHost.w25_setBypassesPersistenceSuppressionOverrideSync(bypassesAgentSessionPersistenceSuppressionForTesting)
                     w25_pushWorkspaceInputs()
                 }
             }
@@ -1268,10 +1274,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     } {
         didSet {
             let saver = agentSessionSaver
+            let bridged: @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL = { session, workspace, count in
+                try await saver(session, workspace, count)
+            }
+            w25_customPersistenceSaverOverride = bridged
+            runtimeHost.w25_setPersistenceSaverOverrideSync(bridged)
             Task { [runtimeHost] in
-                await runtimeHost.w25_setPersistenceSaver { session, workspace, count in
-                    try await saver(session, workspace, count)
-                }
+                await runtimeHost.w25_installLockBackedPersistenceSaverIfNeeded()
             }
         }
     }
@@ -1466,11 +1475,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_restorationHydrationTaskDidFinish: W25MainAction?
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)? {
             didSet {
-                let hook = test_afterMCPControlRegistration
+                let bridged: (@Sendable (UUID) async -> Void)? = test_afterMCPControlRegistration.map { fn in
+                    { id in await fn(id) }
+                }
+                runtimeHost.w25_testSetAfterMCPControlRegistrationSync(bridged)
                 Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetAfterMCPControlRegistration(
-                        hook.map { fn in { id in await fn(id) } }
-                    )
+                    await runtimeHost.w25_testSetAfterMCPControlRegistration(bridged)
                 }
             }
         }
@@ -1485,11 +1495,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterFreshForegroundSessionCreation: (@MainActor (AgentSessionCreationHandle) async -> Void)?
         var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)? {
             didSet {
-                let hook = test_afterConfiguredCreationAcknowledgement
+                let bridged: (@Sendable (AgentSessionCreationHandle) async -> Void)? = test_afterConfiguredCreationAcknowledgement.map { fn in
+                    { handle in await fn(handle) }
+                }
+                runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgementSync(bridged)
                 Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgement(
-                        hook.map { fn in { handle in await fn(handle) } }
-                    )
+                    await runtimeHost.w25_testSetAfterConfiguredCreationAcknowledgement(bridged)
                 }
             }
         }

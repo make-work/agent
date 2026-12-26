@@ -149,6 +149,19 @@ extension AgentSessionRuntimeHost {
                         resources: resources,
                         workspace: .init(fallbackWorkspacePath: fallback)
                     )
+                },
+                captureVisualProviderLaunchInput: { [weak self, weak aux] command in
+                    guard let self else {
+                        throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+                    }
+                    let onCapture = aux?.presentationCallbacks?.onCaptureVisualWorkspace
+                    return try await self.w25_captureVisualProviderLaunchInput(
+                        for: command,
+                        captureWorkspace: { workspaceID in
+                            guard let onCapture else { return nil }
+                            return await onCapture(workspaceID)
+                        }
+                    )
                 }
             )
             return await w25_startDebugAgentRun(

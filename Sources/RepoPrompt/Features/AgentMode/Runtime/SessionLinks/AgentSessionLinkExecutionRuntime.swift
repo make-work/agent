@@ -104,7 +104,14 @@ final class AgentSessionLinkExecutionRuntime {
     }
 
     var agentSessionLinkPromptInventoryBySessionID: [UUID: AgentSessionLinkPublishedPromptInventory] = [:]
-    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:]
+    var agentSessionLinkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:] {
+        didSet {
+            let projection = agentSessionLinkRunCatalogProjectionByEndpoint
+            scope?.executableHost?.w25SnapshotCache.withLock {
+                $0.linkRunCatalogProjectionByEndpoint = projection
+            }
+        }
+    }
     var agentSessionLinkPromptInventoryHoldsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventoryHold] = [:]
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
     var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]

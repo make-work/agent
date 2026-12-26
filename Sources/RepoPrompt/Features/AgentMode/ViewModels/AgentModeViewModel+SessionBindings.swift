@@ -457,6 +457,7 @@ extension AgentModeViewModel {
                 return nil
             #endif
         }()
+        let singleClaimWorkspaceID = explicitSessionID != nil ? w25_lookupSingleClaimWorkspaceID(forTabID: tabID) : nil
         guard let resolved = await host.w25_resolveOrCreateSession(
             tabID: tabID,
             explicitSessionID: explicitSessionID,
@@ -474,9 +475,7 @@ extension AgentModeViewModel {
             approvalStore: applyEditsApprovalStore,
             perfRecorder: perfRecorder,
             coalescesDerivedRefresh: coalescesDerivedRefresh,
-            lookupSingleClaimWorkspaceID: { [weak self] targetTabID in
-                await self?.w25_lookupSingleClaimWorkspaceID(forTabID: targetTabID)
-            }
+            singleClaimWorkspaceID: singleClaimWorkspaceID
         ) else {
             if let pendingDraft, tabDraftText[tabID] == nil {
                 tabDraftText[tabID] = pendingDraft
@@ -579,6 +578,26 @@ extension AgentModeViewModel {
                 w25_applyTabSessionSnapshot(snapshot)
             }
         }
+    }
+
+    func markSessionAsFreshlyCreatedAsync(_ session: TabSession) async {
+        guard let tabID = w25_tabID(for: session) else { return }
+        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], !snapshot.isCreating {
+            return
+        }
+        let isLiveSession = sessions[tabID] === session
+        if isLiveSession { transcriptRestoration.invalidateBinding(for: tabID) }
+        sessionIndexStore.removeSortDate(forTabID: tabID)
+        if currentTabID == tabID {
+            activeSessionLoadInProgressTabID = nil
+            workspaceSwitchInFlight = false
+            setActiveTranscriptBindingsHydrated(true)
+        }
+        _ = await runtimeHost.w25_markSessionAsFreshlyCreated(tabID: tabID)
+        if let snapshot = await runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
+        if sessions[tabID] === session { syncTranscriptUIState() }
     }
 
     func session(for tabID: UUID) async -> TabSession {
@@ -686,8 +705,9 @@ extension AgentModeViewModel {
         case .runtimeOnly: nil
         case let .compareAndSet(workspaceID): workspaceID
         }
-        let hasPreparedRuntime: Bool = if let sessionID, let owners = preparedSessionRuntimes {
-            await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: sessionID)
+        let requestedSessionID = freshCreation?.sessionID ?? sessionID
+        let hasPreparedRuntime: Bool = if let requestedSessionID, let owners = preparedSessionRuntimes {
+            await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: requestedSessionID)
         } else {
             false
         }
@@ -1503,6 +1523,10 @@ extension AgentModeViewModel {
         }
         let expectedSessionID = hydrationToken?.requestedSessionID
         let loadOperationID = UUID()
+        await runtimeHost.w25_reservePersistedLoadOperation(
+            tabID: tabID,
+            loadOperationID: loadOperationID
+        )
         let persistedLoadTask = Task { [weak self, loadAttempt] in
             guard let self else { return }
             #if DEBUG
@@ -1517,26 +1541,28 @@ extension AgentModeViewModel {
                 loadOperationID: loadOperationID
             )
         }
-        await runtimeHost.w25_beginPersistedLoadTask(
-            tabID: tabID,
-            loadOperationID: loadOperationID,
-            task: persistedLoadTask
-        )
         if let loadAttempt,
            sessions[tabID] === session,
            loadAttempt.scope == transcriptPresentationScope(for: session)
         {
             transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
         }
-        Self.logCodexDebug(
-            "[AgentModeVM][PersistedLoad] start tab=\(tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
-        )
-        await persistedLoadTask.value
-        await runtimeHost.w25_finishPersistedLoadTask(
+        await runtimeHost.w25_attachPersistedLoadTask(
             tabID: tabID,
             loadOperationID: loadOperationID,
             task: persistedLoadTask
         )
+        Self.logCodexDebug(
+            "[AgentModeVM][PersistedLoad] start tab=\(tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
+        )
+        await persistedLoadTask.value
+        if let snapshot = await runtimeHost.w25_finishPersistedLoadTask(
+            tabID: tabID,
+            loadOperationID: loadOperationID,
+            task: persistedLoadTask
+        ) {
+            w25_applyTabSessionSnapshot(snapshot)
+        }
         transcriptRestoration.finishProducer(persistedLoadTask, tabID: tabID)
         #if DEBUG
             logLoadTask(outcome: "createdTaskComplete")

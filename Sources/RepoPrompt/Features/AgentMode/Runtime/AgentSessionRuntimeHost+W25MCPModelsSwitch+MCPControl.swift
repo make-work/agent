@@ -1448,6 +1448,8 @@ extension AgentSessionRuntimeHost {
         case .human:
             break
         }
+        scope.noteDirectoryStateChanged(for: hydrated)
+        w25_refreshSnapshotCache(for: hydrated)
     }
 
     func w25_verifyLiveSessionID(

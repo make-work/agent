@@ -1247,6 +1247,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         await AgentSessionActor.run {
             child.parentSessionID = ownerID
             child.draftText = "keep this"
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: child)
         }
         XCTAssertTrue(vm.sessionTreeCascadePlan(composeTabIDs: [ownerTab]).composeTabIDs.contains(child.tabID))
         _ = try await vm.deleteSession(tabID: ownerTab, workspace: workspace)

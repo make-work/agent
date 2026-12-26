@@ -174,7 +174,15 @@ struct W25HostSnapshotCache {
     var provisionalClaimStateByRecoveryID: [UUID: AgentProvisionalAdmissionClaim.State] = [:]
     var unsettledProvisionalSessionIDs: Set<UUID> = []
     var providerSwitchByTabID: [UUID: W25ProviderSwitchTabCache] = [:]
+    var linkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:]
     var drafts: AgentSessionDraftRuntime?
+    var persistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
+    var bypassesSuppressionOverride: Bool?
+    #if DEBUG
+        var testAfterConfiguredCreationAcknowledgement: (@Sendable (AgentSessionCreationHandle) async -> Void)?
+        var testAfterMCPControlRegistration: (@Sendable (UUID) async -> Void)?
+        var testAfterProviderInputAugmentation: (@Sendable () async -> Void)?
+    #endif
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport = {
         #if DEBUG
             return .unrestricted
@@ -357,4 +365,5 @@ struct W25HostPresentationCallbacks {
         _ destinationReasoningEffortRaw: String?,
         _ isStillAuthorized: @escaping @Sendable () async -> Bool
     ) async throws -> AgentSessionAdministrationRuntime.ForkReceipt)?
+    let onCaptureVisualWorkspace: (@Sendable (UUID) async -> AgentSessionRuntimeHost.W25VisualWorkspaceSnapshot?)?
 }

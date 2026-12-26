@@ -551,15 +551,52 @@ extension AgentSessionRuntimeHost {
         func w25_testSetPersistenceSaver(
             _ saver: @escaping @Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
         ) async {
-            scope.persistence.saver = { session, workspace, count in
-                try await saver(session, workspace, count)
+            await w25_setPersistenceSaver(saver)
+        }
+
+        nonisolated func w25_testSetAfterProviderInputAugmentationSync(_ hook: (@Sendable () async -> Void)?) {
+            w25SnapshotCache.withLock { $0.testAfterProviderInputAugmentation = hook }
+        }
+
+        nonisolated func w25_testSetAfterMCPControlRegistrationSync(_ hook: (@Sendable (UUID) async -> Void)?) {
+            w25SnapshotCache.withLock { $0.testAfterMCPControlRegistration = hook }
+        }
+
+        nonisolated func w25_testSetAfterConfiguredCreationAcknowledgementSync(
+            _ hook: (@Sendable (AgentSessionCreationHandle) async -> Void)?
+        ) {
+            w25SnapshotCache.withLock { $0.testAfterConfiguredCreationAcknowledgement = hook }
+        }
+
+        func w25_installLockBackedTestHooksIfNeeded() {
+            if scope.persistence.test_afterConfiguredCreationAcknowledgement == nil {
+                scope.persistence.test_afterConfiguredCreationAcknowledgement = { [weak self] handle in
+                    if let hook = self?.w25SnapshotCache.withLock({ $0.testAfterConfiguredCreationAcknowledgement }) {
+                        await hook(handle)
+                    }
+                }
+            }
+            if scope.mcp.test_afterMCPControlRegistration == nil {
+                scope.mcp.test_afterMCPControlRegistration = { [weak self] id in
+                    if let hook = self?.w25SnapshotCache.withLock({ $0.testAfterMCPControlRegistration }) {
+                        await hook(id)
+                    }
+                }
+            }
+            if let providerInput = scope.installedProviderInput,
+               providerInput.test_afterProviderInputAugmentation == nil
+            {
+                providerInput.test_afterProviderInputAugmentation = { [weak self] in
+                    if let hook = self?.w25SnapshotCache.withLock({ $0.testAfterProviderInputAugmentation }) {
+                        await hook()
+                    }
+                }
             }
         }
 
         func w25_testSetAfterProviderInputAugmentation(_ hook: (@Sendable () async -> Void)?) async {
-            scope.installedProviderInput?.test_afterProviderInputAugmentation = hook.map { fn in
-                { await fn() }
-            }
+            w25_testSetAfterProviderInputAugmentationSync(hook)
+            w25_installLockBackedTestHooksIfNeeded()
         }
 
         func w25_testSetBeforeScheduledACPFollowUpStart(_ hook: (@Sendable () async -> Void)?) async {
@@ -575,15 +612,13 @@ extension AgentSessionRuntimeHost {
         }
 
         func w25_testSetAfterMCPControlRegistration(_ hook: (@Sendable (UUID) async -> Void)?) async {
-            scope.mcp.test_afterMCPControlRegistration = hook.map { fn in
-                { id in await fn(id) }
-            }
+            w25_testSetAfterMCPControlRegistrationSync(hook)
+            w25_installLockBackedTestHooksIfNeeded()
         }
 
         func w25_testSetAfterConfiguredCreationAcknowledgement(_ hook: (@Sendable (AgentSessionCreationHandle) async -> Void)?) async {
-            scope.persistence.test_afterConfiguredCreationAcknowledgement = hook.map { fn in
-                { handle in await fn(handle) }
-            }
+            w25_testSetAfterConfiguredCreationAcknowledgementSync(hook)
+            w25_installLockBackedTestHooksIfNeeded()
         }
 
         func w25_testSetLinkHasActiveOutboundLink(

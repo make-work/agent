@@ -113,7 +113,7 @@ extension AgentModeViewModel {
 
     /// Visual starts borrow the window's existing workspace, not a prepared-host lease.
     /// Freeze its launch path and bindings so an external input cannot follow a later projection.
-    private func captureVisualWorkspaceSnapshot(
+    func captureVisualWorkspaceSnapshot(
         workspaceID: UUID
     ) -> AgentSessionRuntimeHost.W25VisualWorkspaceSnapshot? {
         guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID else {

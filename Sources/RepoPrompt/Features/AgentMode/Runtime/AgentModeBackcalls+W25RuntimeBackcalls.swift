@@ -414,49 +414,6 @@ enum W25LeaseHelpers {
     }
 }
 
-// MARK: - Lock-Backed Codex Controller Routing Ownership Registry
-
-/// Mirrors installed Codex controller `(runID, controllerID, generation)` by session identity so
-/// `MCPBootstrapLease`'s synchronous `@MainActor` `routingStateOwner` fence can verify ownership
-/// without touching `@AgentSessionActor` properties synchronously from the main actor.
-enum W25CodexControllerOwnershipRegistry {
-    private struct Entry {
-        let runID: UUID?
-        let controllerID: ObjectIdentifier
-        let generation: UUID
-    }
-
-    private static let storage = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: Entry]())
-
-    static func recordControllerInstalled(
-        sessionKey: ObjectIdentifier,
-        runID: UUID?,
-        controllerID: ObjectIdentifier,
-        generation: UUID
-    ) {
-        storage.withLock {
-            $0[sessionKey] = Entry(runID: runID, controllerID: controllerID, generation: generation)
-        }
-    }
-
-    static func recordControllerCleared(sessionKey: ObjectIdentifier) {
-        storage.withLock { _ = $0.removeValue(forKey: sessionKey) }
-    }
-
-    static func ownsRoutingState(
-        sessionKey: ObjectIdentifier,
-        runID: UUID,
-        startupControllerID: ObjectIdentifier?,
-        startupControllerGeneration: UUID
-    ) -> Bool {
-        storage.withLock { entries in
-            guard let entry = entries[sessionKey], entry.runID == runID else { return true }
-            return entry.generation == startupControllerGeneration
-                && entry.controllerID == startupControllerID
-        }
-    }
-}
-
 // MARK: - Lock-Backed Standalone Oracle Reservation Mirror
 
 /// Lock-backed mirror of active standalone Oracle background chat reservations so synchronous

@@ -237,25 +237,13 @@ extension AgentModeViewModel {
         guard let tabID = w25TabID(for: session),
               let scope = transcriptPresentationScope(for: session)
         else { return nil }
-        let attempt = AgentPersistedLoadAttempt(
-            scope: scope,
-            attemptID: UUID(),
-            sourceItemsRevision: sourceItemsRevision,
+        let attempt = transcriptRestoration.admit(
+            in: scope,
             commitToken: commitToken,
+            sourceItemsRevision: sourceItemsRevision,
             retriedAttemptID: retriedAttemptID
         )
         ui.statusPills.cacheRestorationRecord(.init(scope: scope, phase: .loading(attempt)), for: tabID)
-        let host = runtimeHost
-        let restorationStore = transcriptRestoration
-        Task {
-            _ = await host.w25AdmitSavedLoadAttempt(
-                in: restorationStore,
-                scope: scope,
-                commitToken: commitToken,
-                sourceItemsRevision: sourceItemsRevision,
-                retriedAttemptID: retriedAttemptID
-            )
-        }
         syncTranscriptUIState()
         return attempt
     }

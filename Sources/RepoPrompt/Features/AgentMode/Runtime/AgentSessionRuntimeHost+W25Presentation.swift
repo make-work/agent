@@ -1245,6 +1245,8 @@ extension AgentSessionRuntimeHost {
             if let attempt, scope.sessions[attempt.scope.tabID] === session, currentScope() == attempt.scope {
                 _ = restorationStore.settle(attempt, exit: exit, missingOrigin: missingOrigin)
             }
+            scope.noteDirectoryStateChanged(for: session)
+            w25_refreshSnapshotCache(for: session)
             return .init(
                 outcome: .settled(exit: exit, missingOrigin: missingOrigin, shouldApplyBindings: shouldApplyBindings),
                 bindingsSnapshot: w25BuildBindingsSnapshot(for: session, revision: baseRevision, restorationStore: restorationStore)
@@ -1291,11 +1293,18 @@ extension AgentSessionRuntimeHost {
         if let hydration, !hydration.ownsBinding { return settleEarlyExit() }
         if suppressesPersistence { session.hasLoadedPersistedState = true; return settled(.persistenceSuppressed) }
         guard let workspace else {
-            if expectedSessionID == nil { session.hasLoadedPersistedState = true; return .init(outcome: .ignored, bindingsSnapshot: nil) }
+            if expectedSessionID == nil {
+                session.hasLoadedPersistedState = true
+                scope.noteDirectoryStateChanged(for: session)
+                w25_refreshSnapshotCache(for: session)
+                return .init(outcome: .ignored, bindingsSnapshot: nil)
+            }
             return settleEarlyExit()
         }
         guard let sessionID = expectedSessionID, let hydrationToken else {
             session.hasLoadedPersistedState = true
+            scope.noteDirectoryStateChanged(for: session)
+            w25_refreshSnapshotCache(for: session)
             return .init(outcome: .ignored, bindingsSnapshot: nil)
         }
         guard let hydration, hydration.ownsBinding, workspace.id == hydration.writer.identity.workspaceID else { return settleEarlyExit() }

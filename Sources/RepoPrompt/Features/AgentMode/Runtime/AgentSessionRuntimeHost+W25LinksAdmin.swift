@@ -463,6 +463,7 @@ extension AgentSessionRuntimeHost {
                   session.unpublishedCarrier?.ownerID == handle.ownerID
             else { return .deferred("The destination was rebound before publication.") }
             session.unpublishedCarrier?.installed = true
+            scope.executableHost?.w25_refreshSnapshotCache(for: session)
         }
         let saved = await Task {
             guard await isCurrent(), writer.isCurrent,
@@ -474,6 +475,7 @@ extension AgentSessionRuntimeHost {
               await w25CarrierMatchesAsync(handle, in: scope, handoff: false, workspaceProjection: workspaceProjection),
               session.confirmCarrierPublication(handle)
         else { return .deferred("The conversation was saved but its workspace binding could not be confirmed.") }
+        scope.executableHost?.w25_refreshSnapshotCache(for: session)
         return .durablySaved(handle.bindingToken)
     }
 
@@ -553,7 +555,11 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25CommitConfiguredCreation(_ handle: AgentSessionCreationHandle) async -> AgentSessionSaveCoreResult {
-        await scope.persistence.commitConfiguredCreation(handle)
+        w25_installLockBackedPersistenceSaverIfNeeded()
+        let result = await scope.persistence.commitConfiguredCreation(handle)
+        scope.noteDirectoryStateChanged(for: handle.session)
+        w25_refreshSnapshotCache(for: handle.session)
+        return result
     }
 
     func w25CleanupACPState(session: AgentTabSession) async {
@@ -721,7 +727,11 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25CommitFirstSendCreation(_ handle: AgentSessionCreationHandle, claim: AgentSessionComposerSubmitClaim) async -> AgentSessionSaveCoreResult {
-        await scope.submissions.commitFirstSendCreation(handle, claim: claim)
+        w25_installLockBackedPersistenceSaverIfNeeded()
+        let result = await scope.submissions.commitFirstSendCreation(handle, claim: claim)
+        scope.noteDirectoryStateChanged(for: handle.session)
+        w25_refreshSnapshotCache(for: handle.session)
+        return result
     }
 
     func w25FinalizeCapturedFreshCreationSync(
@@ -1207,6 +1217,8 @@ extension AgentSessionRuntimeHost {
             session.delegationScopeID = stampScopeID
         }
         session.isDirty = true
+        scope.noteDirectoryStateChanged(for: session)
+        w25_refreshSnapshotCache(for: session)
         return true
     }
 

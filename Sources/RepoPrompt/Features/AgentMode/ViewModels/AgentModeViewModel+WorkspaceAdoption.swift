@@ -360,6 +360,12 @@ extension AgentModeViewModel {
             detachRunPresentation()
         }
         if let destination {
+            if let customSaver = w25_customPersistenceSaverOverride {
+                destination.w25_setPersistenceSaverOverrideSync(customSaver)
+            }
+            if bypassesAgentSessionPersistenceSuppressionForTesting {
+                destination.w25_setBypassesPersistenceSuppressionOverrideSync(true)
+            }
             let retryDraftsToMove = destination !== outgoing ? retryDraftTexts() : [:]
             let adoptedSnapshot = await destination.w25_adoptDestinationHost(
                 retryDraftsByTabID: retryDraftsToMove,
@@ -1451,15 +1457,16 @@ extension AgentModeViewModel {
     }
 
     func w25_captureWorkspaceInputs() -> W25HostWorkspaceInputs {
-        let activeWorkspace = workspaceManager?.activeWorkspace
+        w25_syncPresentationWindowState()
+        let activeWorkspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
         var workspacesByID: [UUID: WorkspaceModel] = [:]
         if let manager = workspaceManager {
             for workspace in manager.workspaces {
                 workspacesByID[workspace.id] = workspace
             }
-            if let activeWorkspace {
-                workspacesByID[activeWorkspace.id] = activeWorkspace
-            }
+        }
+        if let activeWorkspace {
+            workspacesByID[activeWorkspace.id] = activeWorkspace
         }
         var tabNamesByID: [UUID: String] = [:]
         if let tabs = promptManager?.currentComposeTabs {
@@ -1483,7 +1490,9 @@ extension AgentModeViewModel {
         return W25HostWorkspaceInputs(
             activeWorkspace: activeWorkspace,
             workspacesByID: workspacesByID,
-            activeWorkspaceID: workspaceManager?.activeWorkspaceID,
+            activeWorkspaceID: workspaceManager?.activeWorkspaceID
+                ?? activeWorkspaceIDForSessionIndexOwnership
+                ?? activeWorkspace?.id,
             workspacePaths: currentWorkspacePaths(),
             fallbackWorkspacePath: workspacePathProvider(),
             declaredRepoPaths: activeWorkspace?.repoPaths ?? [],
@@ -1650,6 +1659,13 @@ extension AgentModeViewModel {
         )
     }
 
+    private static func w25_captureVisualWorkspace(
+        _ box: W25WeakViewModelBox,
+        workspaceID: UUID
+    ) -> AgentSessionRuntimeHost.W25VisualWorkspaceSnapshot? {
+        box.value?.captureVisualWorkspaceSnapshot(workspaceID: workspaceID)
+    }
+
     func w25_makeHostPresentationCallbacks() -> W25HostPresentationCallbacks {
         let box = W25WeakViewModelBox(self)
         return W25HostPresentationCallbacks(
@@ -1697,6 +1713,9 @@ extension AgentModeViewModel {
                     destinationModelRaw: destinationModelRaw,
                     destinationReasoningEffortRaw: destinationReasoningEffortRaw
                 )
+            },
+            onCaptureVisualWorkspace: { workspaceID in
+                await Self.w25_captureVisualWorkspace(box, workspaceID: workspaceID)
             }
         )
     }

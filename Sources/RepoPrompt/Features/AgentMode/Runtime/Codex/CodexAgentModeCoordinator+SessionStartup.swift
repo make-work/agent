@@ -169,7 +169,6 @@ extension CodexAgentModeCoordinator {
             session.queuedUserInputRequests.removeAll()
         }
         session.codexController = nil
-        W25CodexControllerOwnershipRegistry.recordControllerCleared(sessionKey: ObjectIdentifier(session))
         session.codexControllerPermissionProfile = nil
         session.codexControllerTaskLabelKind = nil
         session.codexControllerWorkspacePaths = nil
@@ -1022,12 +1021,6 @@ extension CodexAgentModeCoordinator {
                     return nil
                 }
                 session.codexController = controller
-                W25CodexControllerOwnershipRegistry.recordControllerInstalled(
-                    sessionKey: ObjectIdentifier(session),
-                    runID: session.runID,
-                    controllerID: ObjectIdentifier(controller),
-                    generation: session.codexControllerGeneration
-                )
                 session.codexControllerPermissionProfile = controllerPermissionProfile
                 session.codexControllerTaskLabelKind = currentTaskLabelKind
                 session.codexControllerWorkspacePaths = runtimeWorkspacePaths
@@ -1251,24 +1244,13 @@ extension CodexAgentModeCoordinator {
             let startupController = session.codexController
             let startupControllerID = startupController.map(ObjectIdentifier.init)
             let startupControllerGeneration = session.codexControllerGeneration
-            let sessionKey = ObjectIdentifier(session)
-            if let startupController {
-                W25CodexControllerOwnershipRegistry.recordControllerInstalled(
-                    sessionKey: sessionKey,
-                    runID: session.runID,
-                    controllerID: ObjectIdentifier(startupController),
-                    generation: startupControllerGeneration
-                )
-            }
-            let routingStateOwner: (@Sendable () -> Bool)? = if forIdleNativeCompact {
+            let routingStateOwner: (@Sendable () async -> Bool)? = if forIdleNativeCompact {
                 { [weak session] in
-                    guard session != nil else { return true }
-                    return W25CodexControllerOwnershipRegistry.ownsRoutingState(
-                        sessionKey: sessionKey,
-                        runID: runID,
-                        startupControllerID: startupControllerID,
-                        startupControllerGeneration: startupControllerGeneration
-                    )
+                    await AgentSessionActor.run {
+                        guard let session, session.runID == runID, session.codexController != nil else { return true }
+                        return session.codexControllerGeneration == startupControllerGeneration
+                            && session.codexController.map(ObjectIdentifier.init) == startupControllerID
+                    }
                 }
             } else {
                 nil

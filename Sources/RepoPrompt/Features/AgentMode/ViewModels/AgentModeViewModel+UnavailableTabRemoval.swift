@@ -221,7 +221,7 @@ extension AgentModeViewModel {
         workspace: WorkspaceModel
     ) -> Bool {
         guard sessions[tabID] === session,
-              let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID) ?? w25_tabSessionSnapshotsByTabID[tabID],
               snapshot.terminalFailure == .missingPayload,
               snapshot.persistentBinding == origin.writer.restoration.bindingIdentity,
               snapshot.bindingTransitionGeneration == origin.writer.restoration.bindingTransitionGeneration,

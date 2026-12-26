@@ -685,11 +685,18 @@ extension AgentModeViewModel {
     /// The pane refuses a session whose owner is shutting down, being deleted or ambiguous. Only a
     /// confirmed absence permits the ordinary disk restoration path to acquire a local writer.
     func presentUnavailableSessionIfNeeded(tabID: UUID) -> Bool {
-        guard canonicalWorkspaceHostPreparation != nil, sessions[tabID] == nil,
+        guard canonicalWorkspaceHostPreparation != nil,
+              sessions[tabID] == nil,
+              runtimeHost.w25_cachedTabSnapshot(for: tabID) == nil,
               let sessionID = explicitActiveSessionID(for: tabID) else { return false }
+        let blocked = AgentSessionDeletionRegistry.isDeletionInProgressSnapshot(sessionID: sessionID)
+            || AgentSessionDeletionRegistry.isPermanentlyDeletedSnapshot(sessionID: sessionID)
         _ = sessionDirectory.flushPendingBatch()
-        let entries = sessionDirectory.entries(forSessionID: sessionID)
-        guard !entries.isEmpty else { return false }
+        let localScopeID = w25EnsureScopeIDCached()
+        let entries = sessionDirectory.entries(forSessionID: sessionID).filter {
+            localScopeID == nil || $0.scopeID != localScopeID
+        }
+        guard !entries.isEmpty || blocked else { return false }
         ui.sharedSession.unavailableTabID = tabID
         guard let owner = sessionIndexOwner, let manager = workspaceManager else { return true }
         let isCurrent = sessionSelectionCheck(tabID: tabID, sessionID: sessionID, owner: owner, manager: manager)

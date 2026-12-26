@@ -1231,6 +1231,7 @@ extension AgentSessionRuntimeHost {
         let snapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let instructions = links.providerSwitchInstructionStrings(session, destination: resolvedDestination)
         let provenance = links.providerSwitchInstructionStrings(session, destination: resolvedDestination, includeOwedContent: false)
+        w25_refreshSnapshotCache(for: session)
         return W25ProviderSwitchOpenSnapshot(
             sessionSnapshot: snapshot,
             descriptor: descriptor,
@@ -1300,6 +1301,7 @@ extension AgentSessionRuntimeHost {
             for: session,
             context: summaryContext
         )
+        w25_refreshSnapshotCache(for: session)
         return W25ProviderSwitchPostProjection(
             readReferenceIsCurrent: readCurrent,
             reusableSummary: reusable
@@ -1360,6 +1362,7 @@ extension AgentSessionRuntimeHost {
         else { return nil }
         let snapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let provenance = links.providerSwitchInstructionStrings(session, destination: destination, includeOwedContent: false)
+        w25_refreshSnapshotCache(for: session)
         return (snapshot, provenance)
     }
 
