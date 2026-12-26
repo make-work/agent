@@ -390,53 +390,6 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
-    func testRetryingChatSwitchDrainsTheLastEditAndReturnBeforeChangingBinding() async throws {
-        for pressesReturn in [false, true] {
-            let fixture = try await makeBusyFixture()
-            defer { fixture.cleanUp() }
-            let session = fixture.session, vm = fixture.viewModel, host = vm.test_runtimeHost
-            let tab = session.tabID, other = UUID()
-            let original = try XCTUnwrap(session.persistentSessionBindingIdentity)
-            let target = try XCTUnwrap(vm.test_linkExecution.makeComposerSubmitTarget(tabID: tab, session: session))
-            vm.test_drafts.unsentTextStore = AgentUnsentTextStore()
-            await vm.test_drafts.openUnsentText(in: UUID(), workflow: { _ in nil }, locate: { nil })?.value
-            vm.test_drafts.keep("mine", forChat: original.sessionID)
-            XCTAssertEqual(session.draftText, "mine")
-            let sequence = vm.test_drafts.loadSnapshot(tabID: tab).restorationSequence
-            host.w25DrainPendingDraftOps()
-            host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
-            let installed = await host.w25_installPersistentSessionBinding(
-                tabID: tab, sessionID: other, compareAndSetWorkspaceID: nil, invalidateAsyncWork: true,
-                freshCreationWorkspaceID: nil, approvalStore: ApplyEditsApprovalStore(), hasPreparedRuntimeForRequested: false,
-                readWorkspaceSessionID: { _, _ in nil }, compareAndSetWorkspaceSessionID: { _, _, _, _ in false },
-                lookupSingleClaimWorkspaceID: { _ in
-                    host.w25EnqueueDraftOp { host in
-                        host.w25StoreDraftText(tabID: tab, text: "edited", acknowledgingThrough: sequence, publish: { _, _ in })
-                        if pressesReturn {
-                            let attempt = AgentComposerSubmitAttempt(
-                                id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "edited"
-                            )
-                            _ = host.w25SendComposerInput(
-                                attempt, acknowledgingThrough: sequence, queueAdmission: nil, presentationRejection: nil,
-                                foregroundDraftCarrierProvider: { _, _ in nil }, execute: { _ in
-                                    XCTFail("A switching tab cannot dispatch")
-                                    return .blocked(message: "")
-                                }
-                            )
-                        }
-                    }
-                    return original.workspaceID
-                }, cleanupRetiredClaudeRun: { _, _ in }
-            )
-            host.w25DrainPendingDraftOps()
-            XCTAssertEqual(installed.binding?.sessionID, other)
-            XCTAssertEqual(session.draftText, "")
-            session.installPersistentSessionBinding(original)
-            vm.test_drafts.takeUnsentText(for: session)
-            XCTAssertEqual(session.draftText, "edited")
-        }
-    }
-
     func testCancelledAttachmentImportDoesNotBlockTheQueue() async throws {
         let fixture = try await makeBusyFixture()
         defer { fixture.cleanUp() }

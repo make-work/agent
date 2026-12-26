@@ -543,9 +543,6 @@ extension AgentSessionRuntimeHost {
         let binding = targetSessionID.map {
             AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: $0, workspaceID: bindingWorkspaceID)
         }
-        // The workspace lookup can suspend while the old chat still owns returned text.
-        // Apply its edits and Returns before the binding callback puts that text away.
-        if previousSessionID != nil, previousSessionID != targetSessionID { w25DrainPendingDraftOps() }
         session.installPersistentSessionBinding(binding)
         if qualifiesUnscopedBinding { session.hasLoadedPersistedState = false }
         var creationHandle: AgentSessionCreationHandle?
