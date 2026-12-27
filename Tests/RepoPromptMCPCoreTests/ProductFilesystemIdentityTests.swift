@@ -125,8 +125,9 @@ final class ProductFilesystemIdentityTests: XCTestCase {
 
     func testMinibrainNames() {
         let rows: [(name: KeyPath<MCPFilesystemIdentity, String>, release: String, debug: String)] = [
-            (\.productDisplayName, "Minibrain Agent", "Minibrain Agent Debug"),
-            (\.shortDisplayName, "Minibrain Agent", "Minibrain Agent Debug"),
+            (\.productDisplayName, "minibrain Agent", "minibrain Agent Debug"),
+            (\.shortDisplayName, "minibrain Agent", "minibrain Agent Debug"),
+            (\.appBundleFileName, "Minibrain Agent.app", "Minibrain Agent Debug.app"),
             (\.preferencesDomain, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
             (\.launchBundleIdentifier, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
             (\.appExecutableName, "MinibrainAgent", "MinibrainAgentDebug"),

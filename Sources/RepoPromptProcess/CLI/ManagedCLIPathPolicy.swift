@@ -118,7 +118,7 @@ package enum ManagedCLIPathPolicy {
     }
 
     static func bundledHelper(for identity: MCPFilesystemIdentity) -> String {
-        "\(identity.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
+        "\(identity.appBundleFileName)/Contents/MacOS/repoprompt-mcp"
     }
 
     /// Where this flavor's own app can be installed. The opposite flavor and other products
@@ -128,7 +128,7 @@ package enum ManagedCLIPathPolicy {
         let directories = [
             "/Applications",
             home.appendingPathComponent("Applications").path,
-            home.appendingPathComponent("Library/Application Support/\(identity.productDisplayName) Apps").path
+            home.appendingPathComponent("Library/Application Support/\(identity.applicationSupportDirectoryName) Apps").path
         ]
         return Set(directories.map { "\($0)/\(helper)" })
     }

@@ -27,10 +27,16 @@ public extension MCPFilesystemIdentity {
     // MARK: - Application and profile
 
     var productDisplayName: String {
-        switch product {
-        case .repoPromptCE: "RepoPrompt CE"
-        case .minibrainAgent: applicationStateDirectoryName
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "RepoPrompt CE"
+        case (.minibrainAgent, .release): "minibrain Agent"
+        case (.minibrainAgent, .debug): "minibrain Agent Debug"
         }
+    }
+
+    /// The installed file keeps the capitalization of its Application Support folder.
+    var appBundleFileName: String {
+        "\(applicationSupportDirectoryName).app"
     }
 
     /// The name used in menus.
@@ -288,7 +294,7 @@ public extension MCPFilesystemIdentity {
     var cliClientNamePrefix: String {
         switch product {
         case .repoPromptCE: "RepoPrompt CLI"
-        case .minibrainAgent: "\(productDisplayName) CLI"
+        case .minibrainAgent: "\(applicationStateDirectoryName) CLI"
         }
     }
 
