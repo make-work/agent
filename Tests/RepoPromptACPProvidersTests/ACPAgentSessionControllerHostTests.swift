@@ -496,7 +496,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             ), includeRepoPromptMCPServer: false
         )
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
-        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        let host = RecordingHost(expectsManualPermission: true)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
         do {
             _ = try await controller.bootstrap()
             let firstEvent = XCTestExpectation(description: "Initial prompt started")
