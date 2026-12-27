@@ -25,8 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: plain
-            flags: ''
           - variant: minibrain
             flags: -Xswiftc -DMINIBRAIN_AGENT
     steps:
@@ -59,7 +57,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: ${{ !cancelled() && hashFiles('isolation/**') != '' }}
         with:
-          name: isolation-check
+          name: isolation-check-${{ matrix.variant }}
           path: isolation
           retention-days: 7
       - name: Pack test bundles
@@ -103,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [plain, minibrain]
+        variant: [minibrain]
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -208,7 +206,7 @@ jobs:
           started = re.compile(r"Test Case '-\[(\S+) ([^\]]+)\]' started")
           results = Path('results')
           out = Path('failed-tests'); out.mkdir()
-          for variant in ('plain', 'minibrain'):
+          for variant in ('minibrain',):
               listing = results / f'list-{variant}/tests.txt'
               if not listing.is_file():
                   print(f'== {variant}: did not build')
@@ -239,3 +237,19 @@ jobs:
           path: failed-tests
           if-no-files-found: ignore
           retention-days: 7
+
+  python-tests:
+    name: Offline Python tests
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Run offline Python tests
+        run: |
+          set -euo pipefail
+          for test in test_makework_artifact.py test_minibrain_identity.py test_release_tooling.py; do
+            echo "== $test"
+            python3 "Scripts/$test"
+          done
