@@ -1070,7 +1070,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 let editor = oracle.ephemeralState.editor(for: chat.messages[index].id, in: chat.id)
                 editor.begin(chat.messages[index].rawText)
                 editor.text = "Draft"
-                editor.submit(oracle, messageID: chat.messages[index].id, sessionID: chat.id)
+                editor.submit(oracle, messageID: chat.messages[index].id, sessionID: chat.id, policy: .standard)
                 let task = try XCTUnwrap(editor.submission)
                 await self.fulfillment(of: [staged], timeout: 5)
                 XCTAssertEqual(oracle.sessions.map(\.id), ids)
@@ -1136,7 +1136,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             let editor = oracle.ephemeralState.editor(for: chat.messages[0].id, in: chat.id)
             editor.begin("Original")
             editor.text = "Rejected"
-            editor.submit(oracle, messageID: chat.messages[0].id, sessionID: chat.id)
+            editor.submit(oracle, messageID: chat.messages[0].id, sessionID: chat.id, policy: .standard)
             await editor.submission?.value
             XCTAssertTrue(editor.isEditing)
             XCTAssertEqual(oracle.messages.map(\.content), ["Winner"])
@@ -1244,7 +1244,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             let editor = oracle.ephemeralState.editor(for: rowID, in: chat.id)
             editor.begin("Original")
             editor.text = "Rejected"
-            editor.submit(oracle, messageID: rowID, sessionID: chat.id)
+            editor.submit(oracle, messageID: rowID, sessionID: chat.id, policy: .standard)
             await editor.submission?.value
             XCTAssertTrue(editor.isEditing)
             await oracle.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
@@ -1408,6 +1408,23 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testGeneratedAnswerDoesNotExposeOrSubmitRetainedEdit() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let row = chat.messages[0]
+            let editor = oracle.ephemeralState.editor(for: row.id, in: chat.id)
+            editor.begin(row.rawText)
+            editor.text = "Private draft"
+            let reopened = oracle.ephemeralState.editor(for: row.id, in: chat.id)
+            let policy = AgentOraclePillLogic.transcriptActionPolicy(for: .generatedAnswerReadOnly)
+            XCTAssertFalse(reopened.isVisible(in: policy))
+            reopened.submit(oracle, messageID: row.id, sessionID: chat.id, policy: policy)
+            XCTAssertNil(reopened.submission)
+            XCTAssertTrue(editor.isVisible(in: .standard))
+            XCTAssertEqual(editor.text, "Private draft")
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
     func testMiddleEditConfirmsForkAndPreservesPinnedSource() async throws {
         try await withEditableChat { oracle, chat, url in
             oracle.pinSession(chat.id)
@@ -1423,7 +1440,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 await fence.enterAndWait()
                 throw CocoaError(.fileWriteOutOfSpace)
             }
-            editor.submit(oracle, messageID: chat.messages[2].id, sessionID: chat.id)
+            editor.submit(oracle, messageID: chat.messages[2].id, sessionID: chat.id, policy: .standard)
             await self.fulfillment(of: [staged], timeout: 5)
             editor.begin("Do not reset draft")
             XCTAssertEqual(oracle.sessions.map(\.id), ids)
@@ -1441,7 +1458,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                     response.finish()
                 })
             }
-            editor.submit(oracle, messageID: chat.messages[2].id, sessionID: chat.id)
+            editor.submit(oracle, messageID: chat.messages[2].id, sessionID: chat.id, policy: .standard)
             await editor.submission?.value
             XCTAssertFalse(editor.isEditing)
             XCTAssertEqual(oracle.sessions.count, ids.count + 1)

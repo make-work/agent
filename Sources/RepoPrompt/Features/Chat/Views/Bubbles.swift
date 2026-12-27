@@ -346,7 +346,7 @@ struct MessageBubble: View {
         VStack(alignment: .trailing, spacing: 4) {
             // The user bubble content
             Group {
-                if editor.isEditing {
+                if editor.isVisible(in: actionPolicy) {
                     // Edit mode: show text editor
                     VStack(alignment: .leading, spacing: 8) {
                         TextEditor(text: $editor.text)
@@ -369,7 +369,7 @@ struct MessageBubble: View {
                             .keyboardShortcut(.escape, modifiers: [])
 
                             Button {
-                                if let sessionID { editor.submit(viewModel, messageID: message.id, sessionID: sessionID) }
+                                if let sessionID { editor.submit(viewModel, messageID: message.id, sessionID: sessionID, policy: actionPolicy) }
                             } label: {
                                 HStack(spacing: 4) {
                                     Text("Submit")

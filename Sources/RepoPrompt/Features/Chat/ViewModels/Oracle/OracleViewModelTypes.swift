@@ -183,8 +183,12 @@ class EphemeralMessageState {
             isEditing = true
         }
 
-        func submit(_ viewModel: OracleViewModel, messageID: UUID, sessionID: UUID) {
-            guard isEditing, submission == nil else { return }
+        func isVisible(in policy: ChatTranscriptActionPolicy) -> Bool {
+            policy.allowsMutatingActions && isEditing
+        }
+
+        func submit(_ viewModel: OracleViewModel, messageID: UUID, sessionID: UUID, policy: ChatTranscriptActionPolicy) {
+            guard isVisible(in: policy), submission == nil else { return }
             submission = Task {
                 defer { submission = nil }
                 if await viewModel.editAndResendMessage(messageId: messageID, newContent: text, in: sessionID) {
