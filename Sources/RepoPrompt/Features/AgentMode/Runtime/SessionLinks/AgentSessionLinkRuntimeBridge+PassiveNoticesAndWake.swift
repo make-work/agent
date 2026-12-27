@@ -637,6 +637,45 @@ extension AgentSessionLinkRuntimeBridge {
         return .success(host)
     }
 
+    static func providerSwitchSupplement(
+        _ context: AgentSessionLinkPromptContext, excludingMessages: Bool, includeOwedContent: Bool,
+        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+    ) -> String {
+        let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if includeOwedContent, let passive = context.passiveNotices {
+            excludingMessages
+                ? AgentSessionLinkPassiveStatusNotices.Snapshot(
+                    observerEndpoint: passive.observerEndpoint,
+                    queueEpoch: passive.queueEpoch,
+                    queueRevision: passive.queueRevision,
+                    linkSetRevision: passive.linkSetRevision,
+                    communicationRevision: passive.communicationRevision,
+                    isEnabled: passive.isEnabled,
+                    isDeliverable: passive.isDeliverable,
+                    isCommunicationDeliverable: false,
+                    entries: passive.entries,
+                    attentionRequests: passive.attentionRequests,
+                    overseerMessages: [],
+                    communicationPeers: [],
+                    unacknowledgedOverflowCount: passive.unacknowledgedOverflowCount,
+                    overflowProduced: passive.overflowProduced,
+                    autoWakeLanes: passive.autoWakeLanes
+                )
+                : passive
+        } else {
+            nil
+        }
+        let baseline = AgentSessionLinkPrompts.rendered(.init(
+            membershipKind: context.inventory.hasAnyMembership ? .inventory : nil,
+            inventory: context.inventory,
+            passiveNotices: offeredPassive,
+            toolReference: context.epoch.toolReference,
+            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
+        ))
+        return includeOwedContent ? (shared.localInputDecoration(
+            observer: context.epoch.endpoint, inventory: context.inventory, baseline: baseline
+        )?.fragment ?? baseline.fragment) : baseline.fragment
+    }
+
     /// Claim-time pull over baseline-selected status entries only. No transcript/global census.
     func localInputDecoration(
         observer: DomainAgentSessionLinkEndpointIdentity,
