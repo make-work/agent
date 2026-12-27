@@ -2256,8 +2256,9 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
                 await MainActor.run {
                     vm.test_flushPendingUIRefresh()
                     XCTAssertGreaterThan(frames.count, count)
-                    XCTAssertTrue(members.isSubset(of: frames.ids))
-                    XCTAssertTrue(frames.text.contains("[rp:noop]"))
+                    XCTAssertTrue(members.subtracting([reply]).isSubset(of: frames.ids))
+                    XCTAssertFalse(frames.ids.contains(reply))
+                    XCTAssertFalse(frames.text.contains("[rp:noop]"))
                 }
                 XCTAssertEqual(session.sourceItemsRevision, revision)
                 XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
@@ -2326,7 +2327,7 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("detached viewer reveals staged rows on veto without source edit") {
                     await MainActor.run {
                         guard let rows = viewer.snapshot?.workingRows else { return false }
-                        return members.isSubset(of: Set(rows.map(\.id)))
+                        return members.intersection(rows.map(\.id)) == [marker.id, thought.id]
                     }
                 }
                 XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
@@ -2389,7 +2390,7 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
         try await AsyncTestWait.waitUntil("late-attaching detached viewer refreshes stale inactive mask") {
             await MainActor.run {
                 guard let rows = viewer.snapshot?.workingRows else { return false }
-                return members.isSubset(of: Set(rows.map(\.id)))
+                return members.intersection(rows.map(\.id)) == [marker.id, thought.id]
             }
         }
         XCTAssertGreaterThan(rebuilds, 0)
@@ -2457,21 +2458,21 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
                 "Certified quiet rows must stay hidden regardless of hydration order (itemsFirst=\(itemsFirst))"
             )
 
-            // Revoking the turn's quietLocal carrier exposes the certified row immediately.
+            // Revoking whole-turn omission still leaves a bare acknowledgement out of the preview.
             var revokedTranscript = savedTranscript
             revokedTranscript.turns[0].quietLocal = nil
             restored.transcript = revokedTranscript
-            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop]")
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
 
-            // Malformed quietLocal (missing completedAt) also fails open and exposes the row.
+            // Missing completedAt also invalidates the carrier without making the token a preview.
             var malformedTranscript = savedTranscript
             malformedTranscript.turns[0].quietLocal = AgentTranscriptQuietLocalTurn(
                 summary: nil, conclusionActivityID: nil, completedAt: nil
             )
             restored.transcript = malformedTranscript
-            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop]")
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
 
-            // Restoring valid quietLocal hides it again; editing the row revokes its stamp and exposes it.
+            // Editing the row revokes its stamp and makes the entire reply visible.
             restored.transcript = savedTranscript
             XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
             let lastIndex = restored.items.count - 1

@@ -272,6 +272,11 @@ package enum AgentQuietCheckInMode: Hashable {
     package static func isExactToken(_ text: String) -> Bool {
         matchedTokenBytes(0, appending: text) == tokenBytes.count
     }
+
+    /// Presentation only. A tool or a peer message can keep the turn visible without showing its acknowledgement.
+    static func hidesReply(_ text: String, isStreaming: Bool) -> Bool {
+        isStreaming ? matchedTokenBytes(0, appending: text) != nil : isExactToken(text)
+    }
 }
 
 /// Exhaustive, nonlocalized identity of the **provider context** a supplement is rendered for.

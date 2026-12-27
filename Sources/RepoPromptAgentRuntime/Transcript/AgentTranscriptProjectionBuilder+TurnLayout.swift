@@ -366,7 +366,7 @@ extension AgentTranscriptProjectionBuilder {
                 protectBufferedNarration: turn.request != nil
             ).visibleRowCount
         }
-        if emittedConclusionActivityIDs.isEmpty, conclusionRow(for: turn) != nil {
+        if emittedConclusionActivityIDs.isEmpty, conclusionRow(for: turn, excludingQuiet: excludingQuiet) != nil {
             count += 1
         }
         return count

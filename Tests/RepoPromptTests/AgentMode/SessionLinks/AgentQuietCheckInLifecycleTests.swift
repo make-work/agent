@@ -1449,7 +1449,8 @@ extension AgentQuietCheckInLifecycleTests {
             XCTAssertEqual(session.items.contains { $0.kind == .system && $0.text == "Restart to finish" }, label == "telemetry with text", label)
             vm.test_refreshDerivedTranscriptState(session)
             let shown = AgentTranscriptProjectionBuilder.build(from: session.transcript, excludingQuiet: true)
-            XCTAssertEqual(shown.workingRows.contains { $0.text.contains(token) }, !quiet, label)
+            XCTAssertEqual(shown.workingRows.contains { $0.id == f.wakeID }, !quiet, label)
+            XCTAssertEqual(shown.workingRows.contains { $0.text == reply }, reply != token, label)
         }
     }
 

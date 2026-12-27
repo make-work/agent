@@ -15,7 +15,7 @@ package enum AgentTranscriptReplyClassifier {
                 self = .awaitingReply
             case .assistant, .assistantInline:
                 guard AgentDisplayableText.hasDisplayableBody(activity.text),
-                      !AgentQuietCheckInMode.isExactToken(activity.text),
+                      !AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: activity.isStreaming),
                       self != .inactive
                 else { return false }
                 self = .inReply
@@ -1605,7 +1605,7 @@ package enum AgentTranscriptProjectionBuilder {
             let activity = entry.activity
             ordinals[activity.id] = ordinal
             guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
-            if isSuppressedActivity(activity) {
+            if isSuppressedActivity(activity, excludingQuiet: excludingQuiet) {
                 if activity.itemKind == .toolCall || activity.itemKind == .toolResult { _ = state.consume(activity) }
                 continue
             }
