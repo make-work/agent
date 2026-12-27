@@ -240,6 +240,7 @@ struct AgentsMapConfirmation: View {
     static let explanation = "\(AgentsMapDirectSend.shortName) can send messages, start chats, answer questions, approve requests and stop turns."
     let replacing: Bool
     let answer: (Bool) -> Void
+    @State private var connectEnabled = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -251,6 +252,12 @@ struct AgentsMapConfirmation: View {
                 Spacer()
                 Button("Cancel") { answer(false) }.keyboardShortcut(.defaultAction)
                 Button("Connect") { answer(true) }
+                    .disabled(!connectEnabled)
+                    .task {
+                        // Ignore a click already in progress when the panel comes forward.
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        connectEnabled = true
+                    }
             }
         }
         .padding(24).frame(width: 440).fixedSize(horizontal: false, vertical: true)
