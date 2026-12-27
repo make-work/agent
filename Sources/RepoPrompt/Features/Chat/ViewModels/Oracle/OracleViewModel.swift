@@ -232,8 +232,8 @@ class OracleViewModel: ObservableObject {
     var latestTokenCountsTask: Task<Void, Never>?
     var upcomingTokenEstimateTask: Task<Void, Never>?
     struct TrackedAutosave {
-        let sessionID: UUID
-        let task: Task<Void, Never>
+        let id: UUID
+        let task: Task<ChatSession?, Never>
     }
 
     struct PhysicalOracleWork {
@@ -361,7 +361,7 @@ class OracleViewModel: ObservableObject {
                 && runStateBySession[id]?.pendingAttachmentPreparationID == nil
                 && pinnedSessionRefCounts[id, default: 0] == 0
                 && sessionSwitchInProgressID != id
-                && autosaveTasksByWorkspaceID[workspaceID]?.values.contains(where: { $0.sessionID == id }) != true
+                && autosaveTasksByWorkspaceID[workspaceID]?[id] == nil
                 && OracleHistoryAdmission.shared.activeTurn(for: id) == nil
         }
     }

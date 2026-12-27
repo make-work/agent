@@ -1511,12 +1511,7 @@ extension OracleViewModel {
             scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
                 guard let self else { return }
                 do {
-                    let savedURL = try await autosaveSession(sessionToSave)
-                    // Update the sessions array with the saved fileURL
-                    if let idx = sessions.firstIndex(where: { $0.id == id }) {
-                        sessions[idx].fileURL = savedURL
-                        sessions[idx].savedAt = Date()
-                    }
+                    try await autosaveSession(sessionToSave)
                 } catch {
                     setSessionOperationError("Couldn’t save the chat name “\(newName)”. Reopen the chat and try again.")
                     print("Error saving renamed session: \(error)")

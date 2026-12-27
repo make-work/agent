@@ -1460,7 +1460,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             do {
                 _ = try await queued.value
                 XCTFail("The old snapshot overwrote a committed replacement")
-            } catch ChatDataError.replacedUserMessage {}
+            } catch ChatDataError.transcriptChanged {}
             await oracle.loadChatSession(from: url)
             XCTAssertEqual(oracle.messages.map(\.content), ["Accepted", "New reply"])
             let question = try XCTUnwrap(oracle.messages.first)
@@ -1489,6 +1489,116 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testStaleSaveRecoversInputAfterTwoChatSwitchesWithoutOverwritingNewDraft() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.messages.append(StoredMessage(isUser: true, rawText: "Winner", sequenceIndex: 4))
+            _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+            let input = AIChatMessage(content: "Unsent", isUser: true, sequenceIndex: 4)
+            let newer = AIChatMessage(content: "First draft", isUser: true, sequenceIndex: 5)
+            oracle.withSessionMessages(chat.id) { $0 += [input, newer] }
+            await oracle.startNewChatSession(reuseBlankSession: false)
+            await oracle.startNewChatSession(reuseBlankSession: false)
+            XCTAssertNil(oracle.messageStore[chat.id])
+            oracle.editor(for: newer.id, in: chat.id).begin("Fresh draft")
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.messages.last?.content, "Winner")
+            XCTAssertEqual(oracle.unmatchedEditors(in: chat.id, rows: oracle.messages).map(\.text).sorted(), ["Fresh draft", "Unsent"])
+        }
+    }
+
+    func testDeleteQueuedBehindFirstSaveUsesCommittedTranscript() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            let question = AIChatMessage(content: "Question", isUser: true, sequenceIndex: 4)
+            let answer = AIChatMessage(content: "Answer", isUser: false, isFinalized: true, sequenceIndex: 5)
+            oracle.withSessionMessages(chat.id) { $0 += [question, answer] }
+            let written = TestReleaseFence(name: "Saved before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertEqual(oracle.currentSession?.messages, chat.messages)
+            await oracle.removeMessage(question.id, from: chat.id)
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let expected = chat.messages.map(\.id) + [answer.id]
+            XCTAssertEqual(oracle.messages.map(\.id), expected)
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.messages.map(\.id), expected)
+        }
+    }
+
+    func testSuccessorWithOnlyQuestionCannotOverwriteFinalAnswer() async throws {
+        try await withPendingAnswerHandoff { closing, successor, chat, url, query, response in
+            response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await closing.chatData.loadChatSession(from: url)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "Answer"])
+            await successor.startNewChatSession(reuseBlankSession: false)
+            await successor.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            await successor.loadChatSession(from: url)
+            XCTAssertEqual(successor.messages.map(\.content), ["Edited", "Answer"])
+        }
+    }
+
+    func testSuccessorDeletionSurvivesLateAnswerAndReleasesTurn() async throws {
+        try await withPendingAnswerHandoff { closing, successor, chat, url, query, response in
+            await successor.deleteSession(try XCTUnwrap(successor.currentSession))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            XCTAssertThrowsError(try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspaceID, sessionID: chat.id))
+            response.yield(.init(text: "Late", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            XCTAssertNil(closing.physicalOracleWork[query])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            closing.autosaveChatHistory(for: chat.id, force: true)
+            await closing.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    private func withPendingAnswerHandoff(
+        _ body: (OracleViewModel, OracleViewModel, ChatSession, URL, UUID, AsyncThrowingStream<ChatStreamOutput, Error>.Continuation) async throws -> Void
+    ) async throws {
+        try await withEditableChat { closing, chat, url in
+            let workspace = try XCTUnwrap(closing.workspaceManager.activeWorkspace)
+            let next = WindowStateCompositionFactory.make(
+                windowID: -9343, sharedMCPService: MCPService(), loadStoredAPISettingsDataOnInit: false,
+                automaticProviderModelDiscoveryEnabled: false
+            )
+            let manager = next.workspaceManager
+            let successor = next.oracleViewModel
+            await manager.awaitInitialized()
+            defer { manager.prepareForWindowClose() }
+            successor.disableActiveComposeTabChangedListenerForTesting()
+            manager.workspaces.append(workspace)
+            closing.afterEditCommitForTesting = {
+                closing.workspaceManager.prepareForWindowClose()
+                guard let lease = manager.beginWindowActivation(workspace) else { return XCTFail("Window handoff refused") }
+                defer { manager.workspaceActivityCoordinator.endActivation(lease) }
+                manager.activeWorkspace = workspace
+                next.promptManager.loadComposeTabsFromWorkspace(workspace)
+                successor.prepareChatSessionCatalog(for: workspace)
+                await successor.loadChatSession(from: url)
+            }
+            let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            defer { response.finish() }
+            closing.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream) }
+            let accepted = await closing.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            XCTAssertTrue(accepted)
+            XCTAssertEqual(successor.messages.map(\.content), ["Edited"])
+            let query = try XCTUnwrap(closing.activeQueryId(for: chat.id))
+            try await body(closing, successor, chat, url, query, response)
+        }
+    }
+
     func testNewChatAfterWindowHandoffCannotRestorePreEditReplies() async throws {
         try await withEditableChat { closing, chat, url in
             let workspace = try XCTUnwrap(closing.workspaceManager.activeWorkspace)
@@ -1509,6 +1619,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 defer { manager.workspaceActivityCoordinator.endActivation(lease) }
                 manager.activeWorkspace = workspace
                 next.promptManager.loadComposeTabsFromWorkspace(workspace)
+                successor.prepareChatSessionCatalog(for: workspace)
                 await successor.loadChatSession(from: url)
                 XCTAssertEqual(successor.messages.map(\.id), chat.messages.map(\.id))
                 let draft = successor.editor(for: chat.messages[0].id, in: chat.id)
