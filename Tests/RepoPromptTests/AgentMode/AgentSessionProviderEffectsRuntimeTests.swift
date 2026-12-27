@@ -496,7 +496,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             f.session.assistantDeltaFlushTask?.cancel()
         }
         for (signal, name) in endSignals {
-            let custom = "Inspecting the parser"
+            let custom = "Inspecting \(name)"
             XCTAssertTrue(f.session.setRunningStatus(custom, source: .transport))
             await consume(signal)
             XCTAssertEqual(f.session.runningStatusText, custom, "\(name) must leave other labels intact")
