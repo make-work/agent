@@ -12,6 +12,8 @@ final class OracleHistoryAdmission {
         let workspaceID: UUID
         fileprivate let generation: UUID
         fileprivate var invalidTargets: Set<Scope> = []
+        fileprivate var writeSession: UUID?
+        nonisolated let publication = EditPermit()
         fileprivate init(workspaceID: UUID, generation: UUID) {
             self.workspaceID = workspaceID
             self.generation = generation
@@ -155,8 +157,15 @@ final class OracleHistoryAdmission {
         let ticket = Ticket(workspaceID: workspaceID, generation: generation)
         try require(ticket)
         // A caller admitted during targeted deletion must not race a later reopen while resolving an alias.
-        ticket.invalidTargets = Set(closed.keys.filter { $0.workspaceID == workspaceID })
+        ticket.invalidTargets = Set(closed.keys.filter { $0.workspaceID == nil || $0.workspaceID == workspaceID })
         tickets.add(ticket)
+        return ticket
+    }
+
+    func captureWrite(workspaceID: UUID, sessionID: UUID) throws -> Ticket {
+        let ticket = try capture(workspaceID: workspaceID)
+        try require(ticket, sessionID: sessionID)
+        ticket.writeSession = sessionID
         return ticket
     }
 
@@ -167,7 +176,7 @@ final class OracleHistoryAdmission {
 
     func isCurrent(_ ticket: Ticket, sessionID: UUID? = nil, groupID: UUID? = nil) -> Bool {
         guard workspaceGenerations[ticket.workspaceID] == ticket.generation, closed[.workspace(ticket.workspaceID)] == nil else { return false }
-        return sessionID.map { !ticket.invalidTargets.contains(.session(ticket.workspaceID, $0)) } != false
+        return sessionID.map { !ticket.invalidTargets.contains(.session(ticket.workspaceID, $0)) && !ticket.invalidTargets.contains(.session(nil, $0)) } != false
             && groupID.map { !ticket.invalidTargets.contains(.group(ticket.workspaceID, $0)) } != false
     }
 
@@ -194,9 +203,12 @@ final class OracleHistoryAdmission {
             }
         }
         if case let .workspace(workspaceID) = scope { workspaceGenerations.removeValue(forKey: workspaceID) }
-        else {
-            for ticket in tickets.allObjects where ticket.workspaceID == scope.workspaceID {
-                ticket.invalidTargets.insert(scope)
+        for ticket in tickets.allObjects where scope.workspaceID == nil || ticket.workspaceID == scope.workspaceID {
+            ticket.invalidTargets.insert(scope)
+            switch scope {
+            case .workspace: ticket.publication.revoke()
+            case let .session(_, id) where ticket.writeSession == id: ticket.publication.revoke()
+            default: break
             }
         }
         return true

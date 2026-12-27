@@ -50,6 +50,8 @@ extension OracleViewModel {
         do {
             var target = session.fileURL
             if target == nil, let id = session.workspaceID, let workspace = workspaceManager.workspace(withID: id) {
+                // A first save that claimed publication before close may still be writing its file.
+                await ChatDataService.drainFileSaveQueue()
                 target = try await chatData.oracleSession(id: session.id, workspace: workspace)?.fileURL
             }
             if let target, invalidateDeletedSnapshot.isCurrent() {
@@ -1136,7 +1138,7 @@ extension OracleViewModel {
     /// If the session is a stub (messages unloaded), loads the full session first
     /// to avoid overwriting disk content with empty messages.
     @discardableResult
-    func autosaveSession(_ session: ChatSession) async throws -> URL {
+    func autosaveSession(_ session: ChatSession, basedOn original: ChatSession? = nil) async throws -> URL {
         // Every app-managed Chat file save enters through this MainActor owner. Register
         // before hopping to storage so projection admission cannot race its submission.
         if let tabID = session.composeTabID {
@@ -1154,6 +1156,7 @@ extension OracleViewModel {
             throw ChatSessionError.invalidFilename("Session is missing a valid workspaceID.")
         }
 
+        let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: wsId, sessionID: session.id)
         var sessionToSave = session
 
         // Stub-safe: if the session is a stub (messages unloaded), we need to
@@ -1180,7 +1183,9 @@ extension OracleViewModel {
         }
 
         guard OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { throw CancellationError() }
-        return try await chatData.saveChatSession(sessionToSave, for: ws)
+        // A deliberate delete omits the removed row from the proposal. Its identity belongs to the base.
+        let base = original ?? sessionToSave
+        return try await chatData.saveChatSession(sessionToSave, for: ws, basedOn: base.messages, writeTicket: ticket)
     }
 
     // MARK: - Loading All Sessions
@@ -1203,16 +1208,22 @@ extension OracleViewModel {
 
     // Reconcile even when no autosave was deferred. A later rename must see the winning transcript.
     func reconcileEditConflict(base: ChatSession, rows: [AIChatMessage], workspace: WorkspaceModel) async -> Bool {
-        guard let winner = try? await chatData.oracleSession(id: base.id, workspace: workspace),
-              let index = sessions.firstIndex(where: { $0.id == base.id }), messageStore[base.id] == rows else { return false }
-        var expected = base
-        expected.savedAt = winner.savedAt
-        guard winner != expected else { return false }
+        guard let winner = try? await chatData.oracleSession(id: base.id, workspace: workspace) else { return false }
+        let conflict = await Task.detached { () -> (saved: [AIChatMessage], unsaved: [AIChatMessage])? in
+            // A failed rename or a refreshed timestamp does not make older replies authoritative.
+            guard !winner.messages.elementsEqual(base.messages, by: { $0.id == $1.id && $0.rawText == $1.rawText }) else { return nil }
+            let known = Dictionary(base.messages.map { ($0.id, $0.rawText) }, uniquingKeysWith: { first, _ in first })
+            let incoming = Dictionary(winner.messages.map { ($0.id, $0.rawText) }, uniquingKeysWith: { first, _ in first })
+            let unsaved = rows.filter { !$0.content.isEmpty && known[$0.id] != $0.content && incoming[$0.id] != $0.content }
+            return (winner.messages.map(Self.parseSingleRawMessage), unsaved)
+        }.value
+        guard let conflict, let index = sessions.firstIndex(where: { $0.id == base.id }), messageStore[base.id] == rows else { return false }
+        for row in conflict.unsaved { editor(for: row.id, in: base.id).begin(row.content) }
         if sessions[index].name != base.name, sessions[index].name != winner.name {
             setSessionOperationError("Couldn’t rename “\(base.name)” to “\(sessions[index].name)” because the chat changed in another window. Review it and try again.")
         }
         sessions[index] = winner
-        installSessionMessages(winner.messages.map(Self.parseSingleRawMessage), for: base.id, shouldAffectDisplayed: currentSessionID == base.id)
+        installSessionMessages(conflict.saved, for: base.id, shouldAffectDisplayed: currentSessionID == base.id)
         // Replacing the source must leave shared message IDs routed to the displayed fork.
         if let currentSessionID, currentSessionID != base.id, let current = messageStore[currentSessionID] {
             for message in current where sessionIDByMessageId[message.id] != currentSessionID {
@@ -1228,11 +1239,14 @@ extension OracleViewModel {
     func scheduleTrackedAutosave(
         for session: ChatSession,
         matching base: ChatSession? = nil,
+        onInvalidation: (() -> Void)? = nil,
         operation: @escaping @MainActor () async -> Void
     ) -> Bool {
         // Reject stale snapshots at capture, even if the task wouldn't start until the edit releases its turn.
         guard let workspaceID = session.workspaceID,
-              base != nil || OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { return false }
+              base != nil || OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil,
+              let ticket = try? OracleHistoryAdmission.shared.capture(workspaceID: workspaceID),
+              OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) else { return false }
         let taskID = UUID()
         if let tabID = session.composeTabID {
             beginTabChatWork(for: tabID)
@@ -1243,7 +1257,11 @@ extension OracleViewModel {
                     OracleHistoryAdmission.shared.endTabWork(tabID)
                 }
             }
-            await operation()
+            if OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) {
+                await operation()
+            } else {
+                onInvalidation?()
+            }
             self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
         }
         autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = TrackedAutosave(sessionID: session.id, task: task)
@@ -1336,15 +1354,16 @@ extension OracleViewModel {
         if !session.isListStub { sessionCopy.messageCount = nil }
         sessionCopy.savedAt = Date()
 
-        let scheduled = scheduleTrackedAutosave(for: sessionCopy, matching: base) { [weak self] in
+        let scheduled = scheduleTrackedAutosave(for: sessionCopy, matching: base, onInvalidation: { completion?(false) }) { [weak self] in
             guard let self else { return }
             do {
                 var updated = sessionCopy
                 if let base {
                     guard let workspaceID = base.workspaceID, let workspace = workspaceManager.workspace(withID: workspaceID) else { throw CancellationError() }
-                    updated = try await chatData.saveOracleSession(sessionCopy, for: workspace, matching: base, requireCurrent: {})
+                    let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspaceID, sessionID: sessionID)
+                    updated = try await chatData.saveOracleSession(sessionCopy, for: workspace, matching: base, writeTicket: ticket, requireCurrent: {})
                 } else {
-                    updated.fileURL = try await autosaveSession(sessionCopy)
+                    updated.fileURL = try await autosaveSession(sessionCopy, basedOn: session)
                 }
                 if let idx = sessions.firstIndex(where: { $0.id == sessionCopy.id }) {
                     // Keep only the active session loaded; list entries should be lightweight.
@@ -1358,7 +1377,10 @@ extension OracleViewModel {
                 workspaceManager.pollAndSaveState()
                 completion?(true)
             } catch {
-                if let base, let workspace = workspaceForOracleAdmission(base.workspaceID) {
+                if case ChatDataError.replacedUserMessage = error, let workspace = workspaceForOracleAdmission(session.workspaceID) {
+                    _ = await reconcileEditConflict(base: session, rows: liveMessages, workspace: workspace)
+                    setSessionOperationError("This chat was edited in another window. The older copy wasn’t saved.")
+                } else if let base, let workspace = workspaceForOracleAdmission(base.workspaceID) {
                     #if DEBUG
                         await beforeDeferredEditReconciliationForTesting?()
                     #endif

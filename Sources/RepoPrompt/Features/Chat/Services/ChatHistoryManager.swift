@@ -12,6 +12,7 @@ enum ChatDataError: Error {
     case decodingFailed(Error)
     case loadFailed(Error)
     case saveFailed(Error)
+    case replacedUserMessage
 }
 
 /// Lightweight metadata for chat session listing
@@ -175,9 +176,22 @@ actor ChatDataService {
         let workspaceID: UUID?
     }
 
+    private struct FileHistory: Decodable {
+        struct Row: Decodable {
+            let id: UUID
+            let isUser: Bool
+        }
+
+        let id: UUID
+        let workspaceID: UUID?
+        let messages: [Row]
+    }
+
     /// Absent projections can be created or cleaned up by the group store. An existing
     /// projection must belong to this workspace and its name must match the stored ID.
-    private nonisolated static func validateOwnerIfPresent(_ url: URL, location: WorkspaceSessionLocation) throws {
+    private nonisolated static func validateOwnerIfPresent(
+        _ url: URL, location: WorkspaceSessionLocation, knownUsers: Set<UUID>? = nil
+    ) throws {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             if errno == ENOENT { return }
@@ -185,7 +199,18 @@ actor ChatDataService {
         }
         guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw WorkspaceSessionLocation.Failure.unavailable }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        let owner = try JSONDecoder().decode(FileOwner.self, from: data)
+        let owner: FileOwner
+        if let knownUsers {
+            // An edit assigns a fresh user UUID. Never erase a question that neither the captured
+            // base nor the proposed transcript has seen, even when an older save was already queued.
+            let history = try JSONDecoder().decode(FileHistory.self, from: data)
+            owner = FileOwner(id: history.id, workspaceID: history.workspaceID)
+            guard !history.messages.contains(where: { $0.isUser && !knownUsers.contains($0.id) }) else {
+                throw ChatDataError.replacedUserMessage
+            }
+        } else {
+            owner = try JSONDecoder().decode(FileOwner.self, from: data)
+        }
         guard url.lastPathComponent == "ChatSession-\(owner.id.uuidString).json",
               owner.workspaceID == nil || owner.workspaceID == location.workspaceID
         else { throw WorkspaceSessionLocation.Failure.conflictingHistory }
@@ -252,6 +277,12 @@ actor ChatDataService {
         }
     }
 
+    nonisolated static func drainFileSaveQueue() async {
+        await withCheckedContinuation { continuation in
+            fileSaveQueue.async { continuation.resume() }
+        }
+    }
+
     #if DEBUG
         nonisolated static func test_setWorkspaceRootOverride(_ root: URL?) async {
             await withCheckedContinuation { continuation in
@@ -263,9 +294,7 @@ actor ChatDataService {
         }
 
         nonisolated static func test_drainFileSaveQueue() async {
-            await withCheckedContinuation { continuation in
-                fileSaveQueue.async { continuation.resume() }
-            }
+            await drainFileSaveQueue()
         }
 
         nonisolated static func test_workspaceRootURL() -> URL {
@@ -399,6 +428,7 @@ actor ChatDataService {
         for workspace: WorkspaceModel,
         matching original: ChatSession? = nil,
         editPermit: OracleHistoryAdmission.EditPermit? = nil,
+        writeTicket: OracleHistoryAdmission.Ticket? = nil,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
@@ -435,9 +465,7 @@ actor ChatDataService {
         defer { try? FileManager.default.removeItem(at: staged) }
         try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
         // Let prior writes drain before validating UI ownership. Only storage waits on the queue.
-        await withCheckedContinuation { continuation in
-            Self.fileSaveQueue.async { continuation.resume() }
-        }
+        await Self.drainFileSaveQueue()
         try await requireCurrent()
         try await requireHistory()
         try Task.checkCancellation()
@@ -451,6 +479,7 @@ actor ChatDataService {
                 if editPermit != nil { beforeEditRenameForTesting?() }
             #endif
             try Task.checkCancellation()
+            try writeTicket?.publication.claim()
             try editPermit?.claim()
             if expectedFileNumber != nil {
                 _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
@@ -472,7 +501,9 @@ actor ChatDataService {
     /// Performs file I/O inline (still off the main thread due to actor isolation).
     func saveChatSession(
         _ session: ChatSession,
-        for workspace: WorkspaceModel
+        for workspace: WorkspaceModel,
+        basedOn rows: [StoredMessage]? = nil,
+        writeTicket: OracleHistoryAdmission.Ticket? = nil
     ) async throws -> URL {
         guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
         // 1) Get "Chats" folder
@@ -499,7 +530,11 @@ actor ChatDataService {
                     let data = try freshEncoder.encode(sessionCopy)
                     try AppProfileLocations.current.validateMetadataFile(fileURL)
                     try location.validate(folder: "Chats", filename: filename)
-                    try Self.validateOwnerIfPresent(fileURL, location: location)
+                    let knownUsers = rows.map { base in
+                        Set(base.lazy.filter(\.isUser).map(\.id)).union(sessionCopy.messages.lazy.filter(\.isUser).map(\.id))
+                    }
+                    try Self.validateOwnerIfPresent(fileURL, location: location, knownUsers: knownUsers)
+                    try writeTicket?.publication.claim()
                     try data.write(to: fileURL, options: .atomic)
                     return fileURL
                 }

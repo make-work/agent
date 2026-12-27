@@ -162,7 +162,8 @@ extension OracleViewModel {
         } catch {
             if !(error is CancellationError), sessionOperationError == nil { setSessionOperationError(error.asFriendlyString()) }
         }
-        if committed == nil, await reconcileEditConflict(base: source, rows: rows, workspace: workspace) {
+        let reconciled = committed == nil ? await reconcileEditConflict(base: source, rows: rows, workspace: workspace) : false
+        if reconciled || (try? admission.requirePublication(sourceTurn)) == nil {
             deferredEditSaves.removeValue(forKey: sessionID)?.completions.forEach { $0?(false) }
         } else if let pending = deferredEditSaves.removeValue(forKey: sessionID), !pending.completions.isEmpty {
             let base = forks ? source : (committed?.session ?? source)
@@ -1517,6 +1518,7 @@ extension OracleViewModel {
                         sessions[idx].savedAt = Date()
                     }
                 } catch {
+                    setSessionOperationError("Couldn’t save the chat name “\(newName)”. Reopen the chat and try again.")
                     print("Error saving renamed session: \(error)")
                 }
             }
