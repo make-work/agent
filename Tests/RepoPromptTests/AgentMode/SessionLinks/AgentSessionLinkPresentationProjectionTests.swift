@@ -526,9 +526,19 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         }
         XCTAssertTrue(intervalSet)
         XCTAssertTrue(enabledSet)
-        await Task { @MainActor in }.value
-        XCTAssertEqual(first.viewModel.ui.statusPills.snapshot.keepAlive?.intervalSeconds, 7200)
-        XCTAssertEqual(first.viewModel.ui.statusPills.snapshot.keepAlive?.enabled, true)
+        // The writer accepts the change before the window publishes its status pills.
+        try await AsyncTestWait.waitUntil("original endpoint publishes enabled two-hour keep-alive") {
+            let value = first.viewModel.ui.statusPills.snapshot.keepAlive
+            return value?.endpoint == first.endpoint && value?.intervalSeconds == 7200 && value?.enabled == true
+        }
+        let published = try XCTUnwrap(first.viewModel.ui.statusPills.snapshot.keepAlive)
+        XCTAssertEqual(published.endpoint, first.endpoint)
+        XCTAssertEqual(published.intervalSeconds, 7200)
+        XCTAssertTrue(published.enabled)
+        await AgentSessionActor.run {
+            XCTAssertEqual(first.session.oversight.periodicIdleWakeIntervalSeconds, 7200)
+            XCTAssertTrue(first.session.oversight.periodicIdleWakeEnabled)
+        }
         XCTAssertEqual(second.viewModel.makeStatusPillsSnapshot().keepAlive?.enabled, false)
         let rebound = await first.viewModel.test_installPersistentSessionBinding(
             sessionID: UUID(), on: first.session, updateWorkspaceMetadata: true

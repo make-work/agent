@@ -3264,7 +3264,19 @@ final class DelegationMembershipCensusTests: XCTestCase {
                 peer.oracleViewModel.prepareChatSessionCatalog(for: current)
                 peer.oracleViewModel.sessions = [ownerForegroundChat]
                 let peerChatID = await peer.oracleViewModel.ensureActiveSessionForCurrentTab(createIfMissing: true)
-                XCTAssertEqual(peerChatID, ownerChatID)
+                if let peerChatID { XCTAssertEqual(peerChatID, ownerChatID) }
+                // The tab listener can supersede the explicit activation with the same chat.
+                do {
+                    try await AsyncTestWait.waitUntil("peer displays the owner's foreground chat") {
+                        peer.oracleViewModel.currentSessionID == ownerChatID
+                    }
+                } catch {
+                    XCTFail("Peer chat publication failed: \(error)")
+                }
+                XCTAssertEqual(peer.oracleViewModel.currentSession?.id, ownerChatID)
+                XCTAssertEqual(peer.oracleViewModel.currentSession?.workspaceID, current.id)
+                XCTAssertEqual(peer.oracleViewModel.currentSession?.composeTabID, keepAlive.id)
+                XCTAssertEqual(peer.promptManager.activeComposeTabID, keepAlive.id)
                 XCTAssertEqual(peer.workspaceManager.activeWorkspace, current)
                 self.installCarrierIndex(owner.agentModeViewModel.sessionIndex, workspace: current, on: peer)
             }
