@@ -6652,7 +6652,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
     }
 
-    func testOperatorPresenceUIActionAwayIsSilentAndBackWakesIdleSharingChats() async throws {
+    func testOperatorPresenceUIActionsAreSilentAndAnnounceIsBoundToPreview() async throws {
         var sent: [(tabID: UUID, announcement: OperatorPresenceAnnouncement)] = []
         let chats = try (0 ..< 2).map { _ in
             try fixture(start: { session, _, recorder in
@@ -6677,37 +6677,135 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )), endpoint: chat.endpoint, runtime: chat.runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
             ))
         })
-        let index = try await MainActor.run {
+        let source = chats[0], other = chats[1]
+        let binding = try XCTUnwrap(source.session.persistentSessionBindingIdentity)
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: source.endpoint.workspaceID, activationEpoch: 1)
+        let identity = ObjectIdentifier(source.session)
+        let (index, presence) = try await MainActor.run {
             let mainDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             let index = OperatorPresenceCoordinator(defaults: mainDefaults) { carriers[$0].map { .live($0) } ?? .gone }
-            index.presentation = .init(window: { _ in nil }, ordered: { [] }, activate: { _ in }, backgroundProjects: { [] }, reopen: { _, _, _ in })
+            index.presentation = .init(
+                window: { _ in XCTFail("No window lookup")
+                    return nil
+                },
+                ordered: { XCTFail("No window ordering")
+                    return []
+                },
+                activate: { _ in XCTFail("No activation") },
+                backgroundProjects: { XCTFail("No project lookup")
+                    return []
+                },
+                reopen: { _, _, _ in XCTFail("No reopen") }
+            )
             index.start(in: nil)
-            chats.forEach { index.refresh($0.endpoint.sessionID) }
-            return index
+            let presence = WindowOperatorPresence(index: index)
+            presence.install(windowID: source.endpoint.windowID, pane: .init(
+                owner: .owner(owner), tabID: binding.tabID, sessionActivationGeneration: 1, scope: .init(
+                    owner: owner, tabID: binding.tabID, sessionIdentity: identity, binding: binding,
+                    bindingTransitionGeneration: source.endpoint.bindingTransitionGeneration
+                )
+            ))
+            index.refresh(other.endpoint.sessionID)
+            return (index, presence)
         }
-
-        // I'm Back wakes idle sharing chats and marks them Here.
-        let back = await MainActor.run { index.performUIAction(.here) }.value
-        XCTAssertEqual(Set(back.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
-        XCTAssertTrue(back.wakes.values.allSatisfy { $0 == "requested" })
-        try await AsyncTestWait.waitUntil("I'm Back announcements dispatch") { @AgentSessionActor in
-            let settled = await MainActor.run { index.records.values.allSatisfy { $0.pending == nil } }
-            return sent.count == 2 && settled
+        try await AsyncTestWait.waitUntil("both writers are proven") {
+            index.presenceState(for: other.endpoint.sessionID) == .away
         }
-        let hereStates = await MainActor.run { Set(index.records.values.map(\.state)) }
-        XCTAssertEqual(hereStates, ["here"])
-        XCTAssertTrue(sent.allSatisfy { $0.announcement.state == .here && $0.announcement.origin == .global })
+        for state in [OperatorPresenceState.here, .away] {
+            let outcome = await index.performUIAction(state).value
+            XCTAssertEqual(Set(outcome.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
+            XCTAssertTrue(outcome.wakes.values.allSatisfy { $0 == "none" })
+            XCTAssertTrue(outcome.fronted.isEmpty)
+            XCTAssertTrue(chats.allSatisfy { index.presenceState(for: $0.endpoint.sessionID) == state })
+            XCTAssertTrue(sent.isEmpty)
+        }
+        func preview() async throws -> WindowOperatorPresence.AnnouncementPreview {
+            let result = await presence.announcementPreview()
+            return try XCTUnwrap(result)
+        }
+        let stale = try await preview()
+        _ = await index.performUIAction(.here).value
+        let staleCount = await presence.announce(stale, allSubscribers: true)
+        XCTAssertEqual(staleCount, 0)
+        let revoked = try await preview()
+        await presence.setSharing(false)
+        let revokedCount = await presence.announce(revoked, allSubscribers: true)
+        XCTAssertEqual(revokedCount, 0)
+        await presence.setSharing(true)
+        let both = try await preview()
+        await MainActor.run {
+            XCTAssertEqual(both.state, .here)
+            XCTAssertEqual(both.thisChatCount, 1)
+            XCTAssertEqual(both.allCount, 2)
+        }
+        other.session.draftText = "busy"
+        source.session.parentSessionID = UUID()
+        let blocked = await presence.announce(both, allSubscribers: true)
+        XCTAssertEqual(blocked, 0)
+        source.session.parentSessionID = nil
+        let limited = try await preview()
+        await MainActor.run { XCTAssertEqual(limited.allCount, 1) }
+        other.session.draftText = ""
+        let count = await presence.announce(limited, allSubscribers: true)
+        let repeated = await presence.announce(limited, allSubscribers: true)
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(repeated, 0)
+        XCTAssertEqual(sent.map(\.tabID), [source.session.tabID])
+        XCTAssertEqual(sent.first?.announcement.state, .here)
+        XCTAssertEqual(sent.first?.announcement.origin, .global)
+        await index.stop()
+    }
 
-        // I'm Away marks all sharing chats Away silently without waking agents or fronting windows.
-        sent.removeAll()
-        let away = await MainActor.run { index.performUIAction(.away) }.value
-        XCTAssertEqual(Set(away.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
-        XCTAssertTrue(away.wakes.values.allSatisfy { $0 == "none" })
-        XCTAssertTrue(away.fronted.isEmpty)
-        XCTAssertEqual(away.summary(.away), "Away")
-        let awayStates = await MainActor.run { Set(index.records.values.map(\.state)) }
-        XCTAssertEqual(awayStates, ["away"])
-        XCTAssertTrue(sent.isEmpty, "UI I'm Away must not wake idle agents")
+    func testOperatorAnnouncementDefaultsToThisChatAndSendsCurrentAwayOnce() async throws {
+        var sent: [OperatorPresenceAnnouncement] = []
+        let f = try fixture(start: { session, _, recorder in
+            guard let recorder, recorder.allowsStartup(), let event = recorder.dispatchObservation?.announcement else { return }
+            sent.append(event)
+            recorder.recordNewAttempt(session.beginRunAttempt(source: "acp"))
+            recorder.recordAccepted()
+            recorder.dispatchObservation?.confirmDispatch()
+        })
+        let (_, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
+        let result = await presence.announcementPreview()
+        let preview = try XCTUnwrap(result)
+        let count = await presence.announce(preview)
+        let repeated = await presence.announce(preview)
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(repeated, 0)
+        XCTAssertEqual(sent.map(\.state), [.away])
+        XCTAssertEqual(sent.first?.origin, .window)
+    }
+
+    func testOperatorPresenceRefusesUnrestoredDisconnectedCodexAndSubagents() async throws {
+        let f = try fixture()
+        let (index, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
+        let initial = await presence.announcementPreview()
+        let preview = try XCTUnwrap(initial)
+        f.session.selectedAgent = .codexExec
+        XCTAssertNil(f.session.codexController)
+        let disconnected = await presence.announcementPreview()
+        await MainActor.run { XCTAssertEqual(disconnected?.allCount, 0) }
+        let sent = await presence.announce(preview)
+        XCTAssertEqual(sent, 0)
+        let result = await announce(f)
+        XCTAssertEqual(result, "unavailable")
+        XCTAssertTrue(f.session.items.isEmpty)
+        f.session.selectedAgent = .openCode
+        f.session.hasLoadedPersistedState = false
+        XCTAssertFalse(f.runtime.operatorAnnouncementIsIdle(f.endpoint))
+        let unrestored = await presence.announcementPreview()
+        XCTAssertNil(unrestored)
+        f.session.hasLoadedPersistedState = true
+        f.session.parentSessionID = UUID()
+        XCTAssertNil(f.runtime.operatorPresence(for: f.session, dispatchID: .codexNativeSend(UUID())))
+        XCTAssertNil(index.presenceState(for: f.endpoint.sessionID))
+        XCTAssertNil(index.listedState(windowID: f.endpoint.windowID, workspaceID: f.endpoint.workspaceID, tabID: f.endpoint.tabID))
+        let child = await presence.announcementPreview()
+        XCTAssertNil(child)
+        let refused = await announce(f)
+        XCTAssertEqual(refused, "unavailable")
+        let outcome = await index.perform(.here, on: [f.endpoint.sessionID]).value
+        XCTAssertTrue(outcome.wakes.isEmpty)
     }
 
     func testOperatorAnnouncementRechecksPresenceAndDraftAtDispatch() async throws {
