@@ -30,6 +30,11 @@ actor AgentsMapLiveStateProjection {
         activeState.withLock { $0.projection }?.markDirty()
     }
 
+    static func flushConnectionChange() async {
+        let active = activeState.withLock { $0.projection }
+        _ = await active?.flushNow(onlyIfStarted: true)
+    }
+
     static func registerActive(_ projection: AgentsMapLiveStateProjection?) {
         activeState.withLock { $0.projection = projection }
     }
@@ -138,11 +143,13 @@ actor AgentsMapLiveStateProjection {
 
     /// Semantic projection payload compared off-main so unchanged ticks perform zero disk writes.
     struct Content: Equatable {
+        var connectionTokenID: String?
         let windows: [WindowEntry]
         let sessions: [String: SessionEntry]
     }
 
     struct Document: Encodable {
+        let connectionTokenID: String?
         let version: Int
         let appEpoch: String
         let pid: Int32
@@ -152,11 +159,23 @@ actor AgentsMapLiveStateProjection {
 
         private enum CodingKeys: String, CodingKey {
             case version
+            case connectionTokenID = "connection_token_id"
             case appEpoch = "app_epoch"
             case pid
             case updatedAt = "updated_at"
             case windows
             case sessions
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var box = encoder.container(keyedBy: CodingKeys.self)
+            try box.encode(connectionTokenID, forKey: .connectionTokenID)
+            try box.encode(version, forKey: .version)
+            try box.encode(appEpoch, forKey: .appEpoch)
+            try box.encode(pid, forKey: .pid)
+            try box.encode(updatedAt, forKey: .updatedAt)
+            try box.encode(windows, forKey: .windows)
+            try box.encode(sessions, forKey: .sessions)
         }
     }
 
@@ -363,9 +382,9 @@ actor AgentsMapLiveStateProjection {
 
     /// Captures and writes immediately off-main if content changed. Returns true iff disk was written.
     @discardableResult
-    func flushNow() async -> Bool {
+    func flushNow(onlyIfStarted: Bool = false) async -> Bool {
         let flushGeneration = gate.withLock { state -> UInt64? in
-            guard !state.isFrozen else { return nil }
+            guard !state.isFrozen, !onlyIfStarted || state.isStarted else { return nil }
             state.generation &+= 1
             state.hasScheduledFlush = false
             state.dirtyDuringFlush = false
@@ -374,7 +393,7 @@ actor AgentsMapLiveStateProjection {
         guard let flushGeneration else { return false }
         cancelPendingDebounce(throughGeneration: flushGeneration)
         guard let content = await captureSnapshot() else { return false }
-        guard gate.withLock({ !$0.isFrozen }) else { return false }
+        guard gate.withLock({ !$0.isFrozen && $0.generation == flushGeneration }) else { return false }
         return writeIfChanged(content)
     }
 
@@ -397,6 +416,7 @@ actor AgentsMapLiveStateProjection {
             rows[key]?.settledAt = stamp
         }
         let document = Document(
+            connectionTokenID: content.connectionTokenID,
             version: Self.schemaVersion,
             appEpoch: appEpochString,
             pid: pid,
@@ -476,6 +496,7 @@ extension WindowStatesManager {
         agentRuntimeStore.addWriterLiveStateObserver(notify)
             .store(in: &cancellables)
         for name in [
+            AgentsMapConnection.didChange,
             Notification.Name.windowCountDidChange,
             Notification.Name.repoPromptWindowInstanceNumberDidChange,
             Notification.Name.activeComposeTabChanged,

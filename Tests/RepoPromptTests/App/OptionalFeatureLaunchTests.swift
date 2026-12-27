@@ -7,6 +7,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import XCTest
 
 /// What the optional features cost with a large number of windows and chats.
@@ -141,6 +142,50 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir
+    }
+
+    func testAgentsMapConnectPublishesOnlyIDBeforeReplyEvenWithoutWindows() async throws {
+        let dir = try makeTempDirectory()
+        let file = dir.appendingPathComponent("live-state.json")
+        let record = dir.appendingPathComponent("connection.json")
+        let connection = AgentsMapConnection(recordURL: record)
+        let service = AgentsMapDirectSendService(connection: connection)
+        let writer = AgentsMapLiveStateProjection(fileURL: file, debounceNanoseconds: 60_000_000_000) {
+            let id = await connection.cachedTokenID
+            return .init(connectionTokenID: id, windows: [], sessions: [:])
+        }
+        writer.start()
+        defer { writer.stop() }
+        func document() throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        }
+        await AgentsMapLiveStateProjection.flushConnectionChange()
+        XCTAssertTrue(try document()["connection_token_id"] is NSNull)
+        var previous: String?
+        for _ in 0 ..< 2 {
+            let reply = await service.handle(.connect(id: UUID())) { _ in .approved }
+            guard case let .connect(_, payload?, nil) = reply else { return XCTFail("Connect failed") }
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(payload)) as? [String: Any])
+            let current = try XCTUnwrap(fields["token_id"] as? String)
+            let secret = try XCTUnwrap(fields["token"] as? String)
+            XCTAssertNotEqual(previous, current)
+            XCTAssertEqual(try document()["connection_token_id"] as? String, current)
+            XCTAssertEqual(try document()["version"] as? Int, 1)
+            XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains(secret))
+            previous = current
+        }
+        try FileManager.default.removeItem(at: record)
+        let cached = await connection.cachedTokenID
+        XCTAssertEqual(cached, previous)
+        try await connection.disconnect()
+        await AgentsMapLiveStateProjection.flushConnectionChange()
+        XCTAssertTrue(try document()["connection_token_id"] is NSNull)
+        writer.stop()
+        let count = await writer.recordedWriteCount()
+        let reply = await service.handle(.connect(id: UUID())) { _ in .approved }
+        guard case .connect(_, .some, nil) = reply else { return XCTFail("Disabled projection blocked connection") }
+        let after = await writer.recordedWriteCount()
+        XCTAssertEqual(count, after)
     }
 
     func testLiveStateTimestampsKeepUTCMilliseconds() {
