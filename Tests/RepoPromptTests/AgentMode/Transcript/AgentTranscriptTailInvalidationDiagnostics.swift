@@ -438,6 +438,92 @@
             XCTAssertLessThan(worstStep, 1_000_000_000, "One wheel event consumed a second of main-thread CPU")
         }
 
+        func testDisclosureDuringRegroup() async throws {
+            let recorder = Recorder()
+            let output = (1 ... 14).map { "line \($0)" }.joined(separator: "\n")
+            let tools = (1 ... 12).map { i in
+                let raw = BashToolResultParser.resultJSON(
+                    statusWord: "completed", command: "fixture \(i)", processID: nil, output: output, exitCode: 0
+                )
+                return AgentChatItem.toolResult(name: "bash", invocationID: Self.id(i), resultJSON: raw, sequenceIndex: i)
+            }
+            let request = AgentChatItem.user(Self.paragraphs(5), sequenceIndex: 0)
+            let tail = AgentChatItem.assistant(Self.paragraphs(12), sequenceIndex: 13)
+            let fixture = try await makeFixture(
+                turns: 1, recorder: recorder, mount: .uncompressed, viewportHeight: 1150,
+                sourceItems: [request] + Array(tools.prefix(9)) + [tail]
+            )
+            defer {
+                fixture.window.contentView = nil
+                fixture.window.close()
+            }
+
+            // Prepare both real projections before mounting so regrouping can interrupt disclosure.
+            let vm = fixture.state.agentModeViewModel
+            let initial = vm.ui.transcript.snapshot
+            let session = await vm.session(for: fixture.tabID)
+            await AgentSessionActor.run { session.items = [request] + tools + [tail] }
+            await vm.refreshDerivedTranscriptStateAsync(for: session, reason: .liveMutation)
+            await vm.updateBindingsFromSessionAsync(session)
+            let next = vm.ui.transcript.snapshot
+            for (snapshot, first) in [(initial, 1), (next, 4)] {
+                let entries = try XCTUnwrap(snapshot.renderEntries?.entries)
+                XCTAssertTrue(entries.contains { $0.block.kind == .groupedHistory })
+                XCTAssertEqual(entries.compactMap(\.item).filter { $0.kind == .toolResult }.map(\.id), tools[first ..< first + 8].map(\.id))
+            }
+
+            var toggle: (() -> Void)?
+            var expanded = false
+            var regrouped = false
+            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
+            ToolCardHeaderProbe.disclosure = { id, open, action in
+                if id == tools[1].id {
+                    toggle = action
+                    expanded = open
+                }
+                if id == tools[11].id { regrouped = true }
+            }
+            defer {
+                ToolCardHeaderProbe.disclosure = nil
+                AgentTranscriptTailRenderProbe.sink = nil
+            }
+            fixture.store.update(initial)
+            fixture.window.contentView = fixture.host
+            try await wait(fixture, seconds: 5, gate: "mounted tool and message") {
+                toggle != nil && !recorder.attached(request.id, window: fixture.window).isEmpty
+            }
+            let text = try XCTUnwrap(recorder.attached(request.id, window: fixture.window).first)
+            let scroll = try XCTUnwrap(text.enclosingScrollView)
+            let document = try XCTUnwrap(scroll.documentView)
+            try await wait(fixture, seconds: 5, gate: "initial reveal") {
+                guard let viewport = RevealViewport(scrollView: scroll, window: fixture.window) else { return false }
+                return abs(viewport.bottomGap) < 24
+            }
+            try sendWheel(0, phase: .began, to: scroll)
+            for _ in 0 ..< 6 {
+                try sendWheel(100, phase: .changed, to: scroll)
+                await Self.runLoopTurn()
+            }
+            try sendWheel(0, phase: .ended, to: scroll)
+            await Self.runLoopTurn()
+            fixture.host.layoutSubtreeIfNeeded()
+            let height = document.bounds.height
+            let selection = NSRange(location: 1, length: 4)
+            text.setSelectedRange(selection)
+            try XCTUnwrap(toggle)()
+            try await wait(fixture, seconds: 5, gate: "tool expanded") { expanded }
+            XCTAssertGreaterThan(document.bounds.height, height)
+            XCTAssertGreaterThan(try XCTUnwrap(RevealViewport(scrollView: scroll, window: fixture.window)).bottomGap, 50)
+            fixture.store.update(next)
+            try await wait(fixture, seconds: 5, gate: "three newer tools replaced the oldest three") { regrouped }
+            // The same eight header slots remain. An unfinished disclosure used to subtract
+            // the expanded height twice, displacing the five surviving cards over the request.
+            XCTAssertEqual(document.bounds.height, height, accuracy: 1)
+            XCTAssertGreaterThan(try XCTUnwrap(RevealViewport(scrollView: scroll, window: fixture.window)).bottomGap, 50)
+            XCTAssertTrue(recorder.attached(request.id, window: fixture.window).contains { $0 === text })
+            XCTAssertEqual(text.selectedRange(), selection)
+        }
+
         func testGrowingPastExactLayoutLimitKeepsSelectedRowMounted() async throws {
             let limit = TranscriptRowStackPolicy.exactLayoutRowLimit
             let selected = limit - 1
