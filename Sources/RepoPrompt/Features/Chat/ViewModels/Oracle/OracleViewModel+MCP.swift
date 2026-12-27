@@ -445,7 +445,8 @@ extension OracleViewModel {
         guard let loaded = await ensureSessionLoadedForBackground(session, contextBuilderScope: contextBuilderScope),
               let targetTabID = await resolveBackgroundTabID(
                   for: loaded, fallbackTabID: resolvedTabID, contextBuilderScope: contextBuilderScope
-              ) else {
+              )
+        else {
             try contextBuilderScope?.checkpoint()
             throw ChatToolError.internalError("Could not assign the selected chat to a tab.")
         }
