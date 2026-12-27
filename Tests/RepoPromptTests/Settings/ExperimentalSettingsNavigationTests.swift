@@ -168,6 +168,13 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         }
     }
 
+    func testProviderAliasesFindOnlyTheirSetupPages() {
+        XCTAssertEqual(SettingsView.searchResults(for: "Kimi"), [.cliProviders])
+        XCTAssertEqual(SettingsView.searchResults(for: "OpenCode CLI"), [.cliProviders])
+        XCTAssertEqual(SettingsView.searchResults(for: "Other API providers"), [.apiGeneral])
+        XCTAssertEqual(SettingsView.searchResults(for: "OpenRouter"), [.openRouter])
+    }
+
     func testOverviewProviderStatusRowsCoverAllBindings() {
         for (capacity, counts) in [(7, [7]), (4, [4, 3]), (3, [3, 3, 1]), (2, [2, 2, 2, 1]), (1, [1, 1, 1, 1, 1, 1, 1])] {
             let rows = AgentModeGeneralSettingsView.providerStatusRows(maxPerRow: capacity)
