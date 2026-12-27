@@ -52,7 +52,7 @@ package actor CLIEnvironmentCache {
         loadGenerations[captureMode, default: 0] &+= 1
         let generation = loadGenerations[captureMode, default: 0]
         let task = Task<CLIEnvironmentSnapshot, Never> {
-            Self.loadLoginShellEnvironment(
+            await Self.loadLoginShellEnvironment(
                 enableLogging: enableLogging,
                 previousEnvironment: previousEnvironment,
                 captureMode: captureMode
@@ -86,7 +86,7 @@ package actor CLIEnvironmentCache {
         enableLogging: Bool,
         previousEnvironment: [String: String]?,
         captureMode: ShellEnvironmentCaptureMode
-    ) -> CLIEnvironmentSnapshot {
+    ) async -> CLIEnvironmentSnapshot {
         // Native app launches can inherit a minimal launchd PATH, while terminal launches
         // usually inherit a fully initialized shell PATH. Capture the user's login shell
         // when possible and then enrich with shared native defaults so providers do not
@@ -117,7 +117,7 @@ package actor CLIEnvironmentCache {
         case .loginShell:
             ["-l", "-c", "env"]
         }
-        guard var captured = captureEnvironment(
+        guard var captured = await captureEnvironment(
             shell: shell,
             arguments: primaryArguments,
             environment: seededEnv,
@@ -130,7 +130,7 @@ package actor CLIEnvironmentCache {
            pathLooksInsufficient(captured["PATH"])
         {
             log("Captured PATH is minimal; retrying without interactive flag", enabled: enableLogging)
-            if let retry = captureEnvironment(
+            if let retry = await captureEnvironment(
                 shell: shell,
                 arguments: ["-l", "-c", "env"],
                 environment: seededEnv,
@@ -152,11 +152,12 @@ package actor CLIEnvironmentCache {
         environment: [String: String],
         enableLogging: Bool,
         timeout: TimeInterval,
+        onProcessStarted: (@Sendable () -> Void)? = nil,
         beforeStdoutRead: (@Sendable () -> Void)? = nil,
         beforeStderrRead: (@Sendable () -> Void)? = nil,
         beforeDrain: (@Sendable () -> Void)? = nil,
         onPipeClosed: (@Sendable () -> Void)? = nil
-    ) -> [String: String]? {
+    ) async -> [String: String]? {
         guard !Task.isCancelled else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
@@ -197,16 +198,17 @@ package actor CLIEnvironmentCache {
             log("Failed to run login shell: \(error)", enabled: enableLogging)
             return nil
         }
-        if terminationGroup.wait(timeout: captureDeadline) == .timedOut {
-            log("Login shell capture timed out after \(timeout)s; terminating process", enabled: enableLogging)
+        onProcessStarted?()
+        guard await terminationGroup.finishedBy(captureDeadline) else {
+            log("Login shell capture cancelled or timed out", enabled: enableLogging)
+            // Cleanup must still grant the child its exit grace period after cancellation.
             if process.isRunning {
                 process.terminate()
-            }
-            let killDeadline = DispatchTime.now() + loginShellTerminationGraceInterval
-            if terminationGroup.wait(timeout: killDeadline) == .timedOut {
-                log("Login shell did not exit after SIGTERM; sending SIGKILL", enabled: enableLogging)
-                kill(process.processIdentifier, SIGKILL)
-                _ = terminationGroup.wait(timeout: .now() + loginShellTerminationGraceInterval)
+                if await !CLIProcessRunner.waitForGroup(terminationGroup, timeout: loginShellTerminationGraceInterval), process.isRunning {
+                    log("Login shell did not exit after SIGTERM; sending SIGKILL", enabled: enableLogging)
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = await CLIProcessRunner.waitForGroup(terminationGroup, timeout: loginShellTerminationGraceInterval)
+                }
             }
             return nil
         }
@@ -214,8 +216,8 @@ package actor CLIEnvironmentCache {
         // after both drains finish, under the same deadline as the shell itself.
         // DispatchIO can stop a drain if a shell descendant keeps its writer open.
         beforeDrain?()
-        guard let stdoutAccum = stdoutCapture.drainedData(deadline: captureDeadline),
-              let stderrAccum = stderrCapture.drainedData(deadline: captureDeadline),
+        guard let stdoutAccum = await stdoutCapture.drainedDataAsync(deadline: captureDeadline),
+              let stderrAccum = await stderrCapture.drainedDataAsync(deadline: captureDeadline),
               !Task.isCancelled
         else {
             log("Login shell output did not finish before the capture deadline", enabled: enableLogging)
@@ -362,17 +364,19 @@ package actor CLIEnvironmentCache {
             arguments: [String],
             environment: [String: String] = [:],
             timeout: TimeInterval = 5,
+            onProcessStarted: (@Sendable () -> Void)? = nil,
             beforeStdoutRead: (@Sendable () -> Void)? = nil,
             beforeStderrRead: (@Sendable () -> Void)? = nil,
             beforeDrain: (@Sendable () -> Void)? = nil,
             onPipeClosed: (@Sendable () -> Void)? = nil
-        ) -> [String: String]? {
-            captureEnvironment(
+        ) async -> [String: String]? {
+            await captureEnvironment(
                 shell: shell,
                 arguments: arguments,
                 environment: environment,
                 enableLogging: false,
                 timeout: timeout,
+                onProcessStarted: onProcessStarted,
                 beforeStdoutRead: beforeStdoutRead,
                 beforeStderrRead: beforeStderrRead,
                 beforeDrain: beforeDrain,
@@ -409,6 +413,19 @@ package actor CLIEnvironmentCache {
     private static func userLoginShell() -> String? {
         guard let passwdPointer = getpwuid(getuid()), let shellPointer = passwdPointer.pointee.pw_shell else { return nil }
         return String(cString: shellPointer)
+    }
+}
+
+private extension DispatchGroup {
+    /// Cancellation ends iteration even if a shell descendant still holds the pipe open.
+    func finishedBy(_ deadline: DispatchTime) async -> Bool {
+        let (events, completion) = AsyncStream<Void>.makeStream()
+        notify(queue: .global()) { completion.yield(()) }
+        DispatchQueue.global().asyncAfter(deadline: deadline) { completion.finish() }
+        for await _ in events {
+            return !Task.isCancelled
+        }
+        return false
     }
 }
 
@@ -452,6 +469,11 @@ final class ShellOutputCapture: @unchecked Sendable {
 
     func drainedData(deadline: DispatchTime) -> Data? {
         guard completion.wait(timeout: deadline) == .success else { return nil }
+        return queue.sync { readError == 0 ? data : nil }
+    }
+
+    func drainedDataAsync(deadline: DispatchTime) async -> Data? {
+        guard await completion.finishedBy(deadline) else { return nil }
         return queue.sync { readError == 0 ? data : nil }
     }
 

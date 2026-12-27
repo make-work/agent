@@ -105,6 +105,27 @@ package extension AgentSessionLinkDeliveryReadiness {
         ignoresSelfCompactRequestID: UUID? = nil,
         ignoresProviderSwitchStalenessAfterAcceptance: Bool = false
     ) -> Snapshot {
+        var result = activitySnapshot(
+            session: session, endpointMatchesGrant: endpointMatchesGrant, isClosing: isClosing,
+            ignoresComposerSubmissionInFlight: ignoresComposerSubmissionInFlight, ignoresSelfCompactRequestID: ignoresSelfCompactRequestID
+        )
+        result.providerSwitchUnconfirmed = providerSwitchUnconfirmed(session)
+        result.providerHandoverNeedsReview = !ignoresProviderSwitchStalenessAfterAcceptance && providerSwitchNeedsReview(session)
+        return result
+    }
+
+    /// Local activity uses the send queue and interaction gates without inspecting handover history or permissions.
+    static func isLocallyIdle(_ session: AgentTabSession) -> Bool {
+        var activity = activitySnapshot(session: session, endpointMatchesGrant: true, isClosing: false)
+        // A saved installation failure still blocks sends after the work has ended.
+        activity.isPreparingInitialWorktree = session.initialWorktreePreparationInProgress || session.isInstallingHandoffWorktreeBindings
+        return !isTargetBusy(activity) && session.pendingCodexHookReview == nil && providerQueueIsIdle(session)
+    }
+
+    private static func activitySnapshot(
+        session: AgentTabSession, endpointMatchesGrant: Bool, isClosing: Bool,
+        ignoresComposerSubmissionInFlight: Bool = false, ignoresSelfCompactRequestID: UUID? = nil
+    ) -> Snapshot {
         Snapshot(
             hasLoadedPersistedState: session.hasLoadedPersistedState && !session.isAwaitingWorkspaceAdoption,
             restorationReadiness: session.qualifiedRestorationReadiness,
@@ -134,8 +155,6 @@ package extension AgentSessionLinkDeliveryReadiness {
             stopInProgress: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
             backgroundCompactionSettling: session.isSettlingACPBackgroundCompaction,
             subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations,
-            providerSwitchUnconfirmed: providerSwitchUnconfirmed(session),
-            providerHandoverNeedsReview: !ignoresProviderSwitchStalenessAfterAcceptance && providerSwitchNeedsReview(session),
             hasWaitingPrompt: session.waitingPrompt != nil,
             hasPendingAskUser: session.pendingAskUser != nil,
             hasPendingUserInputRequest: session.pendingUserInputRequest != nil,
@@ -150,8 +169,11 @@ package extension AgentSessionLinkDeliveryReadiness {
     static func periodicWakeSessionIsIdle(_ session: AgentTabSession) -> Bool {
         evaluate(snapshot: snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
-        )).isReady
-            && session.runState != .waitingForUser
+        )).isReady && providerQueueIsIdle(session)
+    }
+
+    private static func providerQueueIsIdle(_ session: AgentTabSession) -> Bool {
+        session.runState != .waitingForUser
             && session.instructionContinuation == nil
             && !session.hasActiveCodexHookGateOperation
             && session.codexFallbackQueue.isEmpty

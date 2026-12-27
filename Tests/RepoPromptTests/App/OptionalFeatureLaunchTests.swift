@@ -159,6 +159,152 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
     }
 
     @AgentSessionActor
+    func testSettlementFollowsQueuesHelpersAndTerminalFacts() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspace = UUID(), parentID = UUID(), childID = UUID()
+        let parent = scope.makeSession(tabID: UUID()), child = scope.makeSession(tabID: UUID())
+        parent.installPersistentSessionBinding(.init(tabID: parent.tabID, sessionID: parentID, workspaceID: workspace))
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: childID, workspaceID: workspace))
+        child.parentSessionID = parentID
+        scope.replaceSessions([parent.tabID: parent, child.tabID: child])
+        let window = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+            scope: scope, workspaceID: workspace, workspaceName: "Project", primaryRepoPath: nil,
+            isSystemWorkspace: false, activeTabID: nil, fallbackActiveSessionID: nil, tabName: { _ in nil }, savedName: { _ in nil }
+        )
+        let url = try makeTempDirectory().appendingPathComponent("live-state.json")
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let writer = AgentsMapLiveStateProjection(fileURL: url, now: { clock.withLock { $0 } }, registerAsActive: false) { nil }
+        @AgentSessionActor func readParent() async throws -> [String: Any] {
+            let content = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: store)
+            await writer.writeIfChanged(content)
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let rows = try XCTUnwrap(document["sessions"] as? [String: [String: Any]])
+            return try XCTUnwrap(rows[parentID.uuidString])
+        }
+        parent.runState = .completed
+        var row = try await readParent()
+        XCTAssertNil(row["last_outcome"])
+        XCTAssertNil(row["settled_at"])
+        child.runState = .running
+        row = try await readParent()
+        XCTAssertEqual(row["settled"] as? Bool, false)
+        child.runState = .completed
+        parent.mcpFollowUpRunPending = true
+        row = try await readParent()
+        XCTAssertEqual(row["settled"] as? Bool, false)
+        parent.mcpFollowUpRunPending = false
+        parent.waitingPrompt = "Question"
+        row = try await readParent()
+        XCTAssertEqual(row["settled"] as? Bool, false)
+        parent.waitingPrompt = nil
+        let outcomes: [(AgentSessionRunState, String)] = [(.completed, "finished"), (.cancelled, "interrupted"), (.failed, "failed")]
+        for (state, expected) in outcomes {
+            parent.runState = state
+            parent.runLifecycle.stageTerminalRevision(.init(
+                commitID: UUID(), ownership: .init(binding: .init(tabID: parent.tabID, persistentSessionID: parentID)),
+                terminalState: state, failureReason: state == .failed ? .outputLimitReached : nil, expectedRunID: nil,
+                sourceItemsRevision: 0, assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            ))
+            row = try await readParent()
+            XCTAssertEqual(row["settled"] as? Bool, true)
+            XCTAssertEqual(row["last_outcome"] as? String, expected)
+            let stamp = AgentsMapLiveStateProjection.formatISO8601UTC(clock.withLock { $0 })
+            XCTAssertEqual(row["settled_at"] as? String, stamp)
+            clock.withLock { $0.addTimeInterval(1) }
+            child.runState = child.runState == .completed ? .idle : .completed
+            row = try await readParent()
+            XCTAssertEqual(row["settled_at"] as? String, stamp)
+        }
+        parent.runLifecycle.invalidateTerminalRevisionForBindingTransition()
+        row = try await readParent()
+        XCTAssertNil(row["last_outcome"])
+    }
+
+    @AgentSessionActor
+    func testParentStaysUnsettledDuringChildPublicationAndQueuedSuccessor() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspace = UUID(), parentID = UUID(), childID = UUID()
+        let parent = scope.makeSession(tabID: UUID()), child = scope.makeSession(tabID: UUID())
+        parent.installPersistentSessionBinding(.init(tabID: parent.tabID, sessionID: parentID, workspaceID: workspace))
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: childID, workspaceID: workspace))
+        child.parentSessionID = parentID
+        scope.replaceSessions([parent.tabID: parent, child.tabID: child])
+        let window = AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+            scope: scope, workspaceID: workspace, workspaceName: "Project", primaryRepoPath: nil,
+            isSystemWorkspace: false, activeTabID: nil, fallbackActiveSessionID: nil, tabName: { _ in nil }, savedName: { _ in nil }
+        )
+        let url = try makeTempDirectory().appendingPathComponent("live-state.json")
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let writer = AgentsMapLiveStateProjection(fileURL: url, now: { clock.withLock { $0 } }, registerAsActive: false) { nil }
+        @AgentSessionActor func checkRows(settled: Bool) async throws {
+            let content = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: store)
+            await writer.writeIfChanged(content)
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let rows = try XCTUnwrap(document["sessions"] as? [String: [String: Any]])
+            for id in [parentID, childID] {
+                XCTAssertEqual(rows[id.uuidString]?["settled"] as? Bool, settled)
+                let stamp = AgentsMapLiveStateProjection.formatISO8601UTC(Date(timeIntervalSince1970: 3))
+                XCTAssertEqual(rows[id.uuidString]?["settled_at"] as? String, settled ? stamp : nil)
+            }
+            clock.withLock { $0.addTimeInterval(1) }
+        }
+
+        parent.runState = .completed
+        child.runState = .running
+        child.pendingInstructions = ["continue"]
+        let release = TestReleaseFence(name: "helper terminal publication")
+        defer { release.release() }
+        let barrier = AgentRunTerminalCommitBarrier()
+        let binding = AgentRunTerminalSessionBinding(
+            tabID: child.tabID, lifecycle: child.runLifecycle, hooks: .init(
+                flushPendingAssistantDelta: {}, finalizeStreamingItems: {}, finalizePendingToolCalls: { _ in },
+                finalizeNonCodexTurnUsage: {}, cancelPendingInteractions: { _ in }, finalizeAttachments: { _, _ in },
+                setAgentRunInactive: {}, prepareTerminalPublication: {}, makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
+                updateBindings: {}, notifyAgentTurnComplete: {}, scheduleSave: {},
+                publishTerminalCommit: { _, successor in
+                    if successor != nil { await release.enterAndWait() }
+                    return .accepted(successorEpoch: nil)
+                }, startFollowUpRun: { _ in
+                    child.runState = .running
+                    child.mcpFollowUpRunPending = false
+                }
+            ),
+            validatesOwnership: { child.isCurrentRunAttemptForCurrentBinding($0, expectedRunID: $1) },
+            providerDrainGeneration: { 0 }, terminalTurnID: { nil }, queuedFollowUp: { child.pendingInstructions.first },
+            setFollowUpPending: { child.mcpFollowUpRunPending = $0 }, removeFirstQueuedFollowUp: { child.pendingInstructions.removeFirst() },
+            appendError: { _ in }, finishActiveState: { owner, state, source in
+                _ = child.endRunAttempt(ifCurrent: owner, source: source)
+                child.runState = state
+            }, retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { child.sourceItemsRevision },
+            assistantDeltaFlushGeneration: { child.assistantDeltaFlushGeneration }, latestFailureText: { nil }
+        )
+        @AgentSessionActor func finishChildTurn() async {
+            let revision = await barrier.commit(.init(
+                binding: binding, ownership: child.beginRunAttempt(source: "helper"), expectedRunID: child.runID,
+                terminalState: .completed, source: "helper", attachmentDisposition: .deleteFiles,
+                finalizeNonCodexUsage: false, supportsFollowUp: true, notifyTurnComplete: false
+            ))
+            XCTAssertNotNil(revision)
+        }
+        try await checkRows(settled: false)
+        let first = Task { @AgentSessionActor in await finishChildTurn() }
+        await release.waitUntilEntered()
+        XCTAssertEqual(child.runState, .completed)
+        XCTAssertTrue(child.mcpFollowUpRunPending)
+        try await checkRows(settled: false)
+        release.release()
+        await first.value
+        XCTAssertEqual(child.runState, .running)
+        try await checkRows(settled: false)
+        await finishChildTurn()
+        try await checkRows(settled: true)
+        try await checkRows(settled: true)
+    }
+
+    @AgentSessionActor
     func testCaptureLooksUpNamesOnlyForLoadedChats() async {
         let store = AgentSessionRuntimeStore()
         let scope = store.makeScope()
@@ -201,6 +347,50 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(tabReads.withLock { $0 }, 300)
         XCTAssertEqual(savedReads.withLock { $0 }, 150)
     }
+
+    #if DEBUG
+        func testWindowDescriptorsRefreshOnlyChangedWindowsAndStopObserving() async throws {
+            let dir = try makeTempDirectory()
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: dir.appendingPathComponent("session.json"))
+            let windows = (0 ..< 3).map { _ in WindowState(windowStatesManager: manager) }
+            for window in windows {
+                manager.registerWindowState(window)
+                await window.workspaceManager.awaitInitialized()
+            }
+            let owner = windows[1].workspaceManager
+            let workspace = WorkspaceModel(name: "First", repoPaths: [], ephemeralFlag: true)
+            owner.workspaces = [workspace]
+            owner.activeWorkspace = workspace
+            var observations = manager.observeAgentsMapLiveStateChanges {}
+            do {
+                let cache = try XCTUnwrap(manager.agentsMapWindowCache)
+                XCTAssertTrue(manager.agentsMapWindowSnapshot().contains { $0?.workspaceName == "First" })
+                XCTAssertEqual(cache.refreshCount, windows.count)
+                _ = manager.agentsMapWindowSnapshot()
+                XCTAssertEqual(cache.refreshCount, windows.count)
+                owner.workspaces[0].name = "Second"
+                owner.workspaces[0].name = "Final"
+                XCTAssertTrue(manager.agentsMapWindowSnapshot().contains { $0?.workspaceName == "Final" })
+                XCTAssertEqual(cache.refreshCount, windows.count + 1)
+                windows[1].beginClose()
+                XCTAssertFalse(manager.agentsMapWindowSnapshot().contains { $0?.workspaceID == workspace.id })
+                manager.unregisterWindowState(windows[1])
+                XCTAssertEqual(manager.agentsMapWindowSnapshot().count, 2)
+            }
+            observations.removeAll()
+            XCTAssertNil(manager.agentsMapWindowCache)
+            let stopped = await manager.captureAgentsMapLiveStateContent(observedOnly: true)
+            XCTAssertNil(stopped)
+            manager.setTerminatingForTesting(true)
+            for window in windows {
+                if !window.isClosing {
+                    window.beginClose()
+                    manager.unregisterWindowState(window)
+                }
+                await window.tearDown()
+            }
+        }
+    #endif
 
     /// The same names through a real window: an open tab's name comes before the saved one.
     func testWindowCaptureNamesOnlyLoadedChatsAndPrefersTheirTabs() async throws {
@@ -257,6 +447,35 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         manager.unregisterWindowState(window)
         await window.tearDown()
     }
+
+    #if DEBUG
+        func testWriteFailureLoggedOnceUntilRecovery() async throws {
+            let parent = try makeTempDirectory().appendingPathComponent("AgentsMap")
+            let file = parent.appendingPathComponent("live-state.json")
+            let writer = AgentsMapLiveStateProjection(fileURL: file, registerAsActive: false) { nil }
+            let empty = AgentsMapLiveStateProjection.Content(windows: [], sessions: [:])
+            try Data().write(to: parent)
+            for _ in 0 ..< 3 {
+                let written = await writer.writeIfChanged(empty)
+                XCTAssertFalse(written)
+            }
+            let first = await writer.writeFailureLogCount
+            XCTAssertEqual(first, 1)
+            try FileManager.default.removeItem(at: parent)
+            let recovered = await writer.writeIfChanged(empty)
+            XCTAssertTrue(recovered)
+            try FileManager.default.removeItem(at: parent)
+            try Data().write(to: parent)
+            let window = AgentsMapLiveStateProjection.WindowEntry(
+                workspaceID: UUID().uuidString, workspaceName: "Project", primaryRepoPath: nil,
+                isSystemWorkspace: false, isWindowless: false, activeTabID: nil, activeSessionID: nil
+            )
+            let written = await writer.writeIfChanged(.init(windows: [window], sessions: [:]))
+            XCTAssertFalse(written)
+            let second = await writer.writeFailureLogCount
+            XCTAssertEqual(second, 2)
+        }
+    #endif
 
     func testAtomicSchemaEncodingAndExplicitNulls() async throws {
         let dir = try makeTempDirectory()
@@ -355,6 +574,36 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(session["agent_kind"] as? String, AgentProviderKind.claudeCode.rawValue)
         XCTAssertEqual(session["agent_model"] as? String, "claude-sonnet-4-6")
         XCTAssertEqual(session["agent_reasoning_effort"] as? String, "high")
+    }
+
+    @AgentSessionActor
+    func testLiveStateReusesLastUserAcrossCapturesAndTracksTurnEdits() async {
+        let session = AgentTabSession(tabID: UUID())
+        let workspaceID = UUID()
+        let first = UUID()
+        session.items = [.user("First", id: first, sequenceIndex: 0)] + (1 ... 300).map {
+            AgentChatItem(kind: .assistant, text: "Output", sequenceIndex: $0)
+        }
+        session.runState = .running
+        let reads = session.test_latestUserIndexReads
+        for _ in 0 ..< 100 {
+            let entry = AgentsMapDirectSendRouting.makeLiveStateSessionEntry(
+                session: session, workspaceID: workspaceID, name: "Running"
+            )
+            XCTAssertEqual(entry.activeTurnID, first.uuidString)
+        }
+        XCTAssertEqual(session.test_latestUserIndexReads - reads, 100)
+        let next = UUID()
+        session.appendItem(.user("Next", id: next))
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentTurnRequestID(for: session), next)
+
+        let replacement = UUID()
+        session.replaceItem(at: 301, with: .user("Replacement", id: replacement, sequenceIndex: 301))
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentTurnRequestID(for: session), replacement)
+        session.removeItem(at: 301)
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentTurnRequestID(for: session), first)
+        session.items = []
+        XCTAssertNil(session.latestUserItemID)
     }
 
     @AgentSessionActor
@@ -682,6 +931,51 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         try await AsyncTestWait.waitUntil("document written during the stop") { await projection.recordedWriteCount() == 3 }
         try await AsyncTestWait.waitUntil("removal after the write") { !FileManager.default.fileExists(atPath: fileURL.path) }
         stoppedDuringWrite.withLock { $0 = nil }
+    }
+
+    @AgentSessionActor
+    func testRestartPreservesSettlementUntilAnotherTurnEnds() async throws {
+        let url = try makeTempDirectory().appendingPathComponent("live-state.json")
+        let workspace = UUID(), id = UUID()
+        let session = AgentTabSession(tabID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: id, workspaceID: workspace))
+        session.runState = .completed
+        @AgentSessionActor func completeTurn() {
+            session.runLifecycle.stageTerminalRevision(.init(
+                commitID: UUID(), ownership: .init(binding: .init(tabID: session.tabID, persistentSessionID: id)),
+                terminalState: .completed, failureReason: nil, expectedRunID: nil,
+                sourceItemsRevision: 0, assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            ))
+        }
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1))
+        let writer = AgentsMapLiveStateProjection(
+            fileURL: url, debounceNanoseconds: 0, now: { clock.withLock { $0 } }, registerAsActive: false
+        ) {
+            let row = await AgentsMapDirectSendRouting.makeLiveStateSessionEntry(session: session, workspaceID: workspace, name: "Chat")
+            return .init(windows: [], sessions: [id.uuidString: row])
+        }
+        defer { writer.stop() }
+        func stamp() throws -> String {
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let rows = try XCTUnwrap(document["sessions"] as? [String: [String: Any]])
+            return try XCTUnwrap(rows[id.uuidString]?["settled_at"] as? String)
+        }
+        completeTurn()
+        writer.start()
+        try await AsyncTestWait.waitUntil("first completion") { await writer.recordedWriteCount() == 1 }
+        let original = try stamp()
+        writer.stop()
+        try await AsyncTestWait.waitUntil("file removed") { !FileManager.default.fileExists(atPath: url.path) }
+        clock.withLock { $0.addTimeInterval(1) }
+        writer.start()
+        try await AsyncTestWait.waitUntil("file recreated") { await writer.recordedWriteCount() == 2 }
+        XCTAssertEqual(try stamp(), original)
+        clock.withLock { $0.addTimeInterval(1) }
+        completeTurn()
+        writer.markDirty()
+        try await AsyncTestWait.waitUntil("next completion") { await writer.recordedWriteCount() == 3 }
+        XCTAssertEqual(try stamp(), AgentsMapLiveStateProjection.formatISO8601UTC(clock.withLock { $0 }))
     }
 
     func testSwitchingOffNeverRemovesADirectoryAtTheFilePath() async throws {

@@ -11,22 +11,40 @@ extension AgentModeViewModel {
     func syncSidebarUIState(
         refresh: Bool = false,
         reason: SidebarRefreshReason = .explicit,
-        sidebarTabs: [ComposeTabState]? = nil
+        sidebarTabs: [ComposeTabState]? = nil,
+        changedTabIDs: Set<UUID>? = nil
     ) {
         guard refresh, sidebarTabs == nil, ui.screenUpdates.hasWindow else {
             syncSidebarRows(refresh: refresh, reason: reason, sidebarTabs: sidebarTabs)
             return
         }
         syncSidebarRows(refresh: false, reason: reason, sidebarTabs: nil)
-        admitSidebarRestoreCoverageForOwnerWorkspace()
-        // The first sight of a chat's owner only sets a baseline, so waiting for the comparison would
-        // lose the unseen badge of a run that ends before it.
-        _ = sessionDirectory.flushPendingBatch()
-        reconcileSidebarWriters(sidebarContentFingerprintTabs.compactMap { tab in
-            tab.activeAgentSessionID
-                .flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0, flushDirectory: false) }
-                .map { (tab.id, $0) }
-        })
+        // A new carrier needs its writer baseline before a hidden run can finish. After that,
+        // writerRunStateChanges supplies the session IDs even while display updates are paused.
+        switch reason {
+        case .sessionList, .restoreProjection, .explicit:
+            admitSidebarRestoreCoverageForOwnerWorkspace()
+            _ = sessionDirectory.flushPendingBatch()
+            if let changedTabIDs {
+                for tabID in changedTabIDs {
+                    let carrier = workspaceManager?.sessionCarriers(sessionIDs: [], tabIDs: [tabID]).first {
+                        $0.workspaceID == sidebarRuntimeWorkspaceID && $0.stashedTabID == nil
+                    }
+                    let writer = carrier?.tab.activeAgentSessionID.flatMap {
+                        sidebarForeignWriter(tabID: tabID, sessionID: $0, flushDirectory: false)
+                    }
+                    observeSidebarWriter(tabID: tabID, writer: writer)
+                }
+            } else {
+                reconcileSidebarWriters(sidebarContentFingerprintTabs.compactMap { tab in
+                    tab.activeAgentSessionID
+                        .flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0, flushDirectory: false) }
+                        .map { (tab.id, $0) }
+                })
+            }
+        default:
+            break
+        }
         ui.screenUpdates.request(.sidebarRows) { [weak self] in
             self?.syncSidebarRows(refresh: true, reason: reason, sidebarTabs: nil)
         }
@@ -636,6 +654,9 @@ extension AgentModeViewModel {
         sessionID: UUID,
         flushDirectory: Bool = true
     ) -> AgentSessionRuntimeStore.WriterRunState? {
+        #if DEBUG
+            test_sidebarWriterLookups += 1
+        #endif
         guard sessions[tabID] == nil, let workspaceID = sidebarRuntimeWorkspaceID, let workspaceManager,
               workspaceManager.activeWorkspaceID == workspaceID,
               !isSidebarOwnerPending else { return nil }
@@ -684,7 +705,10 @@ extension AgentModeViewModel {
         guard let workspaceManager, let workspaceID = sidebarRuntimeWorkspaceID,
               workspaceManager.activeWorkspaceID == workspaceID else { return }
         var refresh = false
-        for carrier in workspaceManager.sessionCarriers(sessionIDs: changed) where carrier.workspaceID == workspaceID {
+        let carriers = workspaceManager.sessionCarriers(sessionIDs: changed)
+        guard !carriers.isEmpty else { return }
+        _ = sessionDirectory.flushPendingBatch()
+        for carrier in carriers where carrier.workspaceID == workspaceID {
             let tabID = carrier.tab.id
             guard sessions[tabID] == nil, let id = carrier.tab.activeAgentSessionID else { continue }
             // Stashed rows have searchable status but no unseen badge.
@@ -692,7 +716,7 @@ extension AgentModeViewModel {
                 refresh = true
                 continue
             }
-            let writer = sidebarForeignWriter(tabID: tabID, sessionID: id)
+            let writer = sidebarForeignWriter(tabID: tabID, sessionID: id, flushDirectory: false)
             guard writer != sidebarForeignWriters[tabID] else { continue }
             observeSidebarWriter(tabID: tabID, writer: writer)
             refresh = true
@@ -793,7 +817,7 @@ extension AgentModeViewModel {
         let snapshots = sidebarLiveSessionSnapshots()
         let signatures: [AgentSessionSidebarTabSignature] = snapshots
             .keys
-            .sorted { $0.uuidString < $1.uuidString }
+            .sorted()
             .compactMap { tabID -> AgentSessionSidebarTabSignature? in
                 guard let snapshot = snapshots[tabID] else { return nil }
                 return AgentSessionSidebarTabSignature(

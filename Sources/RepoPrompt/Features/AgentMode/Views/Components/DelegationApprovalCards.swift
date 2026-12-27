@@ -94,8 +94,9 @@ struct DelegationApprovalActions {
 
     @AgentSessionActor
     func cancelStale() {
-        // The tab may show another session by now; that one has its own call.
-        guard !Task.isCancelled else { return }
+        // The tab may show another session by now; that one has its own call. After a workspace switch the view
+        // is drawn before it knows the tab's session, which says nothing about who asked.
+        guard !Task.isCancelled, let sessionID else { return }
         runtime.cancelStaleRequests(tabID: tabID, currentSessionID: sessionID)
         runtime.confirmations.invalidateStaleConfirmations(tabID: tabID, currentSessionID: sessionID)
     }

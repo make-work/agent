@@ -463,19 +463,35 @@ final class AppDeepLinkRouter {
         trace?.mark(.catalogReady)
     }
 
+    private func linkDriftHandler(interactive: Bool = true) -> (@Sendable (UUID) async -> Void)? {
+        guard interactive else { return nil }
+        return { id in await self.reportChatLoadFailure(in: id) }
+    }
+
+    private func reportChatLoadFailure(in workspaceID: UUID) async {
+        guard !Task.isCancelled, !windowStatesManager.isTerminating else { return }
+        let window = windowStatesManager.findWindowState(showing: workspaceID) ?? windowStatesManager.allWindows.first { !$0.isClosing }
+        window?.workspaceManager.setPendingWorkspaceSwitchBlockedNotice(.init(
+            title: "Couldn\u{2019}t Open Chat",
+            message: "This chat did not finish loading. Try the link again. If it still fails, the chat may have been moved or deleted."
+        ))
+    }
+
     private enum LinkClaim {
         case absent, refused, selected(WindowState)
     }
 
     /// Only narrow a saved carrier to a window after checking the live writer and exact tab evidence.
     private func claimLink(
-        workspace: WorkspaceModel, windowID: Int?, tabID: UUID?, sessionID: UUID?
+        workspace: WorkspaceModel, windowID: Int?, tabID: UUID?, sessionID: UUID?, interactive: Bool = true
     ) async -> LinkClaim {
         let id = workspace.id
         let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
         let active = windows.filter { $0.workspaceManager.activeWorkspaceID == id }
         if let sessionID {
-            let evidence = await AgentSessionCarrierResolver.judge(windows: windows, sessionID: sessionID, workspaceID: id)
+            let evidence = await AgentSessionCarrierResolver.judgeLink(
+                windows: windows, sessionID: sessionID, workspaceID: id, onDrift: linkDriftHandler(interactive: interactive)
+            )
             guard evidence.agrees else { return .refused }
             if let owner = evidence.presenter {
                 guard tabID == nil || owner.location.tab.id == tabID else { return .refused }
@@ -501,8 +517,9 @@ final class AppDeepLinkRouter {
         defer { trace.mark(outcome) }
         let id = route.workspaceID
         let sessionID = route.sessionID
+        var refused = false
         func available() -> Bool {
-            !Task.isCancelled && !windowStatesManager.isTerminating
+            !refused && !Task.isCancelled && !windowStatesManager.isTerminating
         }
         guard available() else { return }
         guard windowStatesManager.hasLinkDestination else {
@@ -527,13 +544,14 @@ final class AppDeepLinkRouter {
             eligible(window) && window.workspaceManager.activeWorkspaceID == id
                 && window.workspaceManager.activeWorkspace?.composeTabsDecodeWasLossy == false
         }
-        func carriers(
-            tabID: UUID? = nil, includeWriters: Bool = true
-        ) async -> (census: AgentSessionCarrierResolver.Snapshot, agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
-            await AgentSessionCarrierResolver.judge(
-                windows: windowStatesManager.allWindows.filter { !$0.isClosing },
-                sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters
+        func carriers(tabID: UUID? = nil, includeWriters: Bool = true) async -> (agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
+            guard available() else { return (false, nil) }
+            let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
+            let evidence = await AgentSessionCarrierResolver.judgeLink(
+                windows: windows, sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters, onDrift: linkDriftHandler()
             )
+            refused = !evidence.agrees
+            return evidence
         }
         func live(_ sessionID: UUID) async -> [AgentSessionLinkEndpointCandidate] {
             let evidence = await carriers()
@@ -683,19 +701,15 @@ final class AppDeepLinkRouter {
             if hydrationState.activeSessionID == sessionID, hydrationState.hasLoadedPersistedState, hydrationState.permitsBoundOperationAndSave {
                 await focus(window, tabID: tabID, isRaised: true)
             } else if vm.ui.sharedSession.current == nil {
-                window.workspaceManager.setPendingWorkspaceSwitchBlockedNotice(.init(
-                    title: "Couldn\u{2019}t Open Chat",
-                    message: "This chat did not finish loading. Try the link again. If it still fails, the chat may have been moved or deleted."
-                ))
+                await reportChatLoadFailure(in: id)
             }
             return true
         }
         func navigateLive() async -> Bool {
-            guard available() else { return true }
-            guard await carriers().agrees else { return true }
             trace.mark(.matchStart)
             let matches = await live(sessionID)
             trace.mark(.matchEnd)
+            guard available() else { return true }
             guard !matches.isEmpty else { return false }
             guard matches.count == 1, let match = matches.first,
                   let window = self.window(presenting: match.windowID, workspaceID: id) else { return true }
@@ -1085,7 +1099,7 @@ final class AppDeepLinkRouter {
             return
         }
         guard let workspace = await resolve() else { return }
-        claim = await claimLink(workspace: workspace, windowID: nil, tabID: route.tabID, sessionID: route.sessionID)
+        claim = await claimLink(workspace: workspace, windowID: nil, tabID: route.tabID, sessionID: route.sessionID, interactive: presence == nil)
         if case .refused = claim { return }
         if case .selected = claim, await resolve() == nil { return }
         // A window opened only for this presence reveal, until it has shown the chat.
@@ -1247,8 +1261,8 @@ final class AppDeepLinkRouter {
             // A notification's window is a hint. Resolve the exact live binding
             // before focusing or switching anything, including after a catalog await.
             if let sessionID = route.sessionID {
-                let evidence = await AgentSessionCarrierResolver.judge(
-                    windows: windows, sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
+                let evidence = await AgentSessionCarrierResolver.judgeLink(
+                    windows: windows, sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID, onDrift: self.linkDriftHandler()
                 )
                 guard evidence.agrees else { return [] }
                 if let owner = evidence.presenter {

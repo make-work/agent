@@ -23,6 +23,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_makeSession(
         tabID: UUID,
+        inheritSelectionFrom owner: AgentModeViewModel.ModelSelectionOwner? = nil,
         selectedAgent: AgentProviderKind,
         selectedModelRaw: String,
         selectedReasoningEffortRaw: String?,
@@ -38,9 +39,15 @@ extension AgentSessionRuntimeHost {
             }
         #endif
         let newSession = scope.makeSession(tabID: tabID, perfRecorder: perfRecorder)
-        newSession.selectedAgent = selectedAgent
-        newSession.selectedModelRaw = selectedModelRaw
-        newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        if let owner, owner.host == ObjectIdentifier(self), let source = w25SettingTargetSync(owner) {
+            newSession.selectedAgent = source.selectedAgent
+            newSession.selectedModelRaw = source.selectedModelRaw
+            newSession.selectedReasoningEffortRaw = source.selectedReasoningEffortRaw
+        } else {
+            newSession.selectedAgent = selectedAgent
+            newSession.selectedModelRaw = selectedModelRaw
+            newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        }
         newSession.autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
         if let indexEntry {
             w25_seedUnhydratedSession(newSession, from: indexEntry)
@@ -622,18 +629,21 @@ extension AgentSessionRuntimeHost {
         owners.hasPreparedRuntime(sessionID)
     }
 
-    func w25_claimPreparedRuntimeVisit(
-        _ owners: any PreparedAgentSessionRuntimeRegistry,
-        sessionID: UUID
+    func w25_prepareStashedRuntimeVisit(
+        _ owners: any PreparedAgentSessionRuntimeRegistry, sessionID: UUID, tabID: UUID, workspaceID: UUID
     ) async -> Bool {
-        owners.claimPreparedRuntimeVisit(sessionID)
-    }
-
-    func w25_finishPreparedRuntimeVisit(
-        _ owners: any PreparedAgentSessionRuntimeRegistry,
-        sessionID: UUID
-    ) async {
-        owners.finishPreparedRuntimeVisit(sessionID)
+        guard !Task.isCancelled else { return false }
+        if owners.hasPreparedRuntime(sessionID) {
+            guard owners.claimPreparedRuntimeVisit(sessionID) else { return false }
+            defer { owners.finishPreparedRuntimeVisit(sessionID) }
+            return await owners.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: false)
+        }
+        switch scope.resolveWriter(sessionID: sessionID) {
+        case .unavailable(.absent): return true
+        case let .unique(writer):
+            return writer.scope === scope && writer.identity.workspaceID == workspaceID && writer.binding.tabID == tabID
+        default: return false
+        }
     }
 
     func w25_isRuntimeVisitIntentCurrent(
@@ -810,7 +820,10 @@ extension AgentSessionRuntimeHost {
         if preservesDrafts {
             for tabID in currentWorkspaceTabIDs {
                 if let session = scope.sessions[tabID] {
-                    retryDrafts[tabID] = AgentQueuedDraft(text: session.draftText, tags: [], workflow: nil)
+                    retryDrafts[tabID] = AgentQueuedDraft(
+                        text: session.draftText, attachments: session.pendingFileAttachments,
+                        tags: session.pendingTaggedFileAttachments, workflow: nil
+                    )
                 } else if let pending = scope.drafts.pendingTabDrafts[tabID] {
                     retryDrafts[tabID] = pending
                 }
@@ -918,10 +931,17 @@ extension AgentSessionRuntimeHost {
 
     /// The editor can already show one of this host's tabs, but it has loaded from the previous host. What was typed
     /// there goes below the text saved here. Where the two differ, the editor has to load again before it can save.
-    func w25MoveDrafts(_ typedTexts: [UUID: String]) {
+    func w25MoveDrafts(_ typedTexts: [UUID: String], of tabIDs: Set<UUID>, from outgoing: AgentSessionRuntimeHost) {
+        scope.drafts.ledger.continueCounts(for: tabIDs, after: outgoing.scope.drafts.ledger)
+        for tabID in tabIDs {
+            outgoing.scope.drafts.movePendingAttachments(for: tabID, to: scope.drafts)
+        }
         for tabID in Set(scope.sessions.keys).union(scope.drafts.pendingTabDrafts.keys).union(typedTexts.keys) {
             let saved = scope.drafts.text(for: tabID), typed = typedTexts[tabID] ?? ""
-            let text = typed.hasPrefix(saved) ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
+            // A different editor can type the same prefix without ever loading this draft.
+            // Keep its input as a separate suffix so replacing it cannot erase the saved text.
+            let continued = saved.isEmpty || (outgoing.scope.drafts === scope.drafts && typed.hasPrefix(saved))
+            let text = continued ? typed : AgentComposerDraftRestorationReducer.compose(restoredText: saved, above: typed)
             if text != saved { scope.drafts.write(tabID: tabID, text: text) }
             // What came back unseen is in the text already.
             if text != typed || scope.drafts.ledger.tabs[tabID]?.pendingFragments.isEmpty == false {
@@ -938,29 +958,50 @@ extension AgentSessionRuntimeHost {
         return String(text.dropLast(moved.count)) + typed
     }
 
+    /// No editor wrote this text, so a message that came back during the move stays unseen, and in the text once.
+    nonisolated func w25ReplaceMovedText(_ moved: String, with typed: String, tabID: UUID) {
+        let current = w25CachedDraftState(for: tabID).snapshot
+        let draft = AgentSessionDraftRuntime.DraftSnapshotPayload(
+            text: Self.w25ReplacingMovedText(moved, with: typed, in: current.text), restorationSequence: current.restorationSequence
+        )
+        w25SetOptimisticDraft(draft, for: tabID)
+        w25EnqueueDraftOp { host in
+            let text = host.scope.drafts.text(for: tabID)
+            host.scope.drafts.write(tabID: tabID, text: Self.w25ReplacingMovedText(moved, with: typed, in: text))
+            host.w25ClearOptimisticDraft(ifMatching: draft, for: tabID)
+            if let session = host.scope.sessions[tabID] { host.w25_refreshSnapshotCache(for: session) }
+        }
+    }
+
     /// The editor adds only the parts it has not seen, so this can repeat an event that did arrive.
+    /// The reason is shown once, also if the editor has loaded the text by now. For other tabs it is out of date later.
     func w25UnseenReturn(tabID: UUID) -> AgentComposerDraftRestorationEvent? {
-        guard let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments, !fragments.isEmpty else { return nil }
+        let message = scope.drafts.missedReturnMessages[tabID] ?? ""
+        scope.drafts.missedReturnMessages.removeAll()
+        let fragments = scope.drafts.ledger.tabs[tabID]?.pendingFragments ?? []
+        guard !fragments.isEmpty || !message.isEmpty else { return nil }
         let text = scope.drafts.text(for: tabID)
-        return .init(id: UUID(), tabID: tabID, text: text, message: "", strategy: .replaceAlways, operation: .init(
+        return .init(id: UUID(), tabID: tabID, text: text, message: message, strategy: .replaceAlways, operation: .init(
             rejectedDraftText: "", draftTextBeforeRestoration: "", composedDraftText: text, fragments: fragments
         ))
     }
 
     func w25_adoptDestinationHost(
         movedDrafts: [UUID: String]?,
+        of tabIDs: Set<UUID>,
+        from outgoing: AgentSessionRuntimeHost,
         owner: AgentModeViewModel.SessionIndexOwner,
         sessionIndexStore: AgentWorkspaceSessionIndexStore,
         inputs: W25HostWorkspaceInputs,
         callbacks: W25HostPresentationCallbacks
     ) async -> W25HostBootstrapSnapshot? {
-        // Shutdown can retire the destination while the outgoing editor drains.
+        // Shutdown can win while the presenter drains the outgoing editor.
         guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return nil }
         w25Aux.hasExplicitWorkspaceInputsUpdate = true
         w25Aux.workspaceInputs = inputs
         w25Aux.presentationCallbacks = callbacks
         w25_installLockBackedPersistenceSaverIfNeeded()
-        if let movedDrafts { w25MoveDrafts(movedDrafts) }
+        if let movedDrafts { w25MoveDrafts(movedDrafts, of: tabIDs, from: outgoing) }
         scope.retainExecutableHost()
         for session in scope.sessions.values {
             w25_installRestorationRecoveryObserverSync(on: session)
@@ -1266,7 +1307,17 @@ extension AgentSessionRuntimeHost {
         return stillAbsent
     }
 
-    func w25_flushSave(tabID: UUID) async {
+    func w25_flushSave(tabID: UUID, workspace: WorkspaceModel?, name: String?, restoring: Bool) async {
+        // A save has no authority to replace another workspace's metadata or the host's link census.
+        let aux = w25Aux
+        if let workspace, aux.workspaceInputs.activeWorkspaceID == nil || aux.workspaceInputs.activeWorkspaceID == workspace.id {
+            aux.workspaceInputs.activeWorkspace = workspace
+            aux.workspaceInputs.activeWorkspaceID = workspace.id
+            aux.workspaceInputs.workspacesByID[workspace.id] = workspace
+            aux.workspaceInputs.tabNamesByID[tabID] = name
+            aux.workspaceInputs.isRestoringState = restoring
+            aux.workspaceInputs.suppressesAgentSessionPersistence = false
+        }
         await scope.persistence.flushSave(for: tabID)
     }
 
@@ -1375,6 +1426,7 @@ extension AgentSessionRuntimeHost {
         else { return false }
         scope.removeSession(tabID: tabID)
         guard scope.sessions[tabID] !== session else { return false }
+        session.onRestorationRecoveryNoticeChanged = nil
         session.persistedLoadTask?.cancel()
         session.persistedLoadTask = nil
         session.cancelEphemeralRuntimeState()

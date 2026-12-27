@@ -143,9 +143,10 @@ struct AgentComposerView: View, Equatable {
     }
 
     func flushDraftOnDeparture(tabID: UUID) {
-        actions.storeDraft(tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
+        actions.storeLoadedDraft(tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0, loaded: loadedDraftOwner, in: viewModel)
     }
 
+    @State var loadedDraftOwner: (tabID: UUID, workspaceID: UUID?)?
     @State var localInputText: String = ""
     @State var nativeComposerEditor = TextFieldNativeEditor()
     @State var externalTextUpdateTick: Int = 0
@@ -473,7 +474,7 @@ struct AgentComposerView: View, Equatable {
             let isTakenInput = newValue.isEmpty && inputWasTaken
             inputWasTaken = false
             guard let tabID = currentTabID, !isSyncingDraftFromSession, !isTakenInput else { return }
-            actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
+            actions.storeLoadedDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0, loaded: loadedDraftOwner, in: viewModel)
         }
         .onChange(of: props.draftReplacementSequence) { _, _ in loadReplacedDraft() }
         // Two tabs can have the same number.

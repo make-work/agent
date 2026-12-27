@@ -93,8 +93,12 @@ final class SessionLinkPlacementIndex {
 
     // MARK: - Incremental updates
 
-    func start(store: DomainWorkspaceStore, windowReports: @escaping (Snapshot) -> [WindowReport]?) {
+    func start(
+        store: @autoclosure () -> DomainWorkspaceStore,
+        windowReports: @escaping (Snapshot) -> [WindowReport]?
+    ) {
         guard updates == nil else { return }
+        let store = store()
         self.store = store
         self.windowReports = windowReports
         updates = Task(priority: .utility) { [weak self] in

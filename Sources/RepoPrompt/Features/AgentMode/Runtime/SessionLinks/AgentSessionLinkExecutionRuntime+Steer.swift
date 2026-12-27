@@ -62,7 +62,7 @@ extension AgentSessionLinkExecutionRuntime {
     /// Bound on waiting for the provider-level outcome of an already-submitted managed steer. The
     /// Codex acknowledgement tracker settles far sooner; this only stops a route that never reports
     /// from parking the observer's tool call.
-    static let agentSessionLinkManagedSteerOutcomeTimeoutSeconds: TimeInterval = 30
+    nonisolated static let agentSessionLinkManagedSteerOutcomeTimeoutSeconds: TimeInterval = 30
 
     /// Pre-mutation steer admission from this exact live target's facts.
     func agentSessionLinkSteerAdmission(

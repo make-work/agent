@@ -4111,7 +4111,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
-                    try await waitForOwnerValidatedSessionList(vm)
                     let rows = await AgentSessionActor.run {
                         session.providerSessionID = "native-context-must-survive-discard"
                         session.pendingHandoff = .init(payload: malformed, createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending)
@@ -4132,6 +4131,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let switched = await vm.applyProviderSwitch(review.id)
                     XCTAssertFalse(switched)
                     vm.cancelProviderSwitchPreview()
+                    let probe = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
+                    let ownsSession = await probe(session)
+                    XCTAssertTrue(ownsSession, "Discard requires the fixture to own the restored chat")
                     let discarded = await vm.discardProviderSwitchHandover(tabID: session.tabID)
                     XCTAssertTrue(discarded)
                     XCTAssertNil(vm.providerSwitchPreview, "Banner Discard must not publish or render a Review")
@@ -4162,7 +4164,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
-                        try await waitForOwnerValidatedSessionList(vm)
                         try await installSwitch(fixture)
                         let (originalHandoff, originalRows, sessionID) = await AgentSessionActor.run {
                             session.providerSessionID = "discard-must-not-retire-native-context"
@@ -6543,16 +6544,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         await release.value()
                     }
                     do {
-                        var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
                         var starts = 0
                         vm.test_providerSwitchStart = { _, _, _ in await MainActor.run { starts += 1 } }
-                        let immediate = await vm.submitUserTurn(
-                            text: "old input", tabID: session.tabID, scheduledProviderSwitchSubmission: { pending = $0 }
-                        )
-                        XCTAssertEqual(immediate, .submitted)
-                        let deferred = try XCTUnwrap(pending)
-                        if whileReading { await entered.value() }
-                        await AgentSessionActor.run {
+                        typealias Baseline = ([AgentChatItem], UInt64)
+                        @AgentSessionActor func changeWriter() -> Baseline {
                             let binding = session.persistentSessionBindingIdentity
                             let members = writer.scope.sessions
                             if change == "retire" {
@@ -6564,12 +6559,29 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 XCTAssertFalse(writer.ownsPersistentClaim)
                             }
                             XCTAssertEqual(session.persistentSessionBindingIdentity, binding)
+                            writer.scope.drafts.store(tabID: session.tabID, text: change == "retire" ? "" : "successor draft")
+                            return (session.items, session.saveRequestGeneration)
                         }
-                        vm.storeDraftText(for: session.tabID, change == "retire" ? "" : "successor draft")
-                        let (items, saveGeneration) = await AgentSessionActor.run {
-                            let state = (session.items, session.saveRequestGeneration)
+                        let (deferred, items, saveGeneration) = try await onSessionActor {
+                            var baseline: Baseline?
+                            var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
+                            let immediate = await vm.submitUserTurn(
+                                text: "old input", tabID: session.tabID,
+                                scheduledProviderSwitchSubmission: { task in
+                                    // This callback still owns the actor turn that scheduled the deferred send.
+                                    pending = task
+                                    if !whileReading { baseline = changeWriter() }
+                                }
+                            )
+                            XCTAssertEqual(immediate, .submitted)
+                            let deferred = try XCTUnwrap(pending)
+                            if whileReading {
+                                await entered.value()
+                                baseline = changeWriter()
+                            }
+                            let (items, saveGeneration) = try XCTUnwrap(baseline)
                             release.finish(())
-                            return state
+                            return (deferred, items, saveGeneration)
                         }
                         let result = await deferred.value
                         guard case .blocked = result else {
@@ -6687,6 +6699,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
+                        // Initial hydration can schedule a save of the default effort. Finish it before
+                        // replacing the file, while the live session still has no handover.
+                        try await onSessionActor {
+                            try await vm.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspace.id).get()
+                        }
                         let (sessionID, lastItemID, nextSeq, existingItems) = try await AgentSessionActor.run {
                             try (
                                 XCTUnwrap(session.activeAgentSessionID),
@@ -6712,7 +6729,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 nextSequenceIndex: later.sequenceIndex + 1
                             )
                         }
-                        _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: fixture.workspace)
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: fixture.workspace, durability: .requireOwnCommit)
                         fixture.window.promptManager.apiSettingsViewModel?.isOpenCodeConnected = true
                         await AgentSessionActor.run {
                             session.selectedAgent = .openCode
@@ -6749,11 +6766,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             XCTAssertEqual(scheduled, .submitted)
                             let task = try XCTUnwrap(pending)
                             let result = await task.value
-                            XCTAssertEqual(result, .blocked(message: expected))
-                            try await AsyncTestWait.waitUntil("the restored switch refusal notice is shown") {
-                                vm.draftRestorationEvent?.message == expected
+                            let refusal = AgentModeViewModel.UserTurnSubmissionResult.blocked(message: expected)
+                            XCTAssertEqual(result, refusal)
+                            // On an unexpected result, still check the actual loaded state below.
+                            if result == refusal {
+                                try await AsyncTestWait.waitUntil("the restored switch refusal notice is shown") {
+                                    vm.draftRestorationEvent?.message == expected
+                                }
+                                XCTAssertEqual(vm.draftRestorationEvent?.message, expected)
                             }
-                            XCTAssertEqual(vm.draftRestorationEvent?.message, expected)
                         }
                         XCTAssertEqual(starts, 0)
                         let savedPayload = saved.pendingHandoffPayload
@@ -8887,6 +8908,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(sourceSession.items.count, 2)
             }
             viewModel.setAgentModeActive(true)
+            #if DEBUG
+                try await waitForOwnerValidatedSessionList(viewModel)
+            #endif
 
             return Fixture(
                 window: window,

@@ -1069,7 +1069,11 @@ package struct DomainPersistenceCoordinator {
 
     /// Read-only probe shared by workspace creation and saved-target lookup.
     /// Never acquire persistence locks: even opening a lock can recreate a directory.
-    func unavailableDocumentsAreProvenAbsent(_ candidates: [DomainPersistenceBootstrap.UnavailableWorkspace]) async -> Bool {
+    func unavailableDocumentsAreProvenAbsent(
+        _ candidates: [DomainPersistenceBootstrap.UnavailableWorkspace],
+        catalogRevision: UInt64 = 0,
+        registrations: [UUID: URL] = [:]
+    ) async -> Bool {
         do {
             return try await DomainBlockingIO.run { cancellation in
                 guard let device = try absenceProofReferenceDevice() else { return false }
@@ -1092,21 +1096,19 @@ package struct DomainPersistenceCoordinator {
                         guard errno == ENOENT else { return false }
                         continue
                     }
-                    guard info.st_mode & S_IFMT == S_IFREG,
-                          case let .success(journal?) = loadJournal(workspaceID: candidate.workspaceID),
-                          journal.version == DomainWorkingJournal.schemaVersion,
+                    // Decode only the journal. Recovery can follow a dirty journal to a
+                    // revision record, which a read-only absence check must never consult.
+                    guard info.st_mode & S_IFMT == S_IFREG, info.st_dev == device else { return false }
+                    let journal = try decoder.decode(DomainWorkingJournal.self, from: Data(contentsOf: url))
+                    guard journal.version == DomainWorkingJournal.schemaVersion,
                           journal.workspaceID == candidate.workspaceID,
                           journal.fileURL.standardizedFileURL == candidate.fileURL.standardizedFileURL,
                           journal.workingDocument == nil, journal.pendingSave == nil, journal.revisions.dirtyRevision == nil,
                           journal.revisions.workingRevision == journal.revisions.savedRevision else { return false }
                 }
-                var directory = stat()
-                if lstat(journalDirectory.path, &directory) == 0 {
-                    guard directory.st_mode & S_IFMT == S_IFDIR else { return false }
-                } else {
-                    guard errno == ENOENT else { return false }
-                }
-                return true
+                try cancellation.check()
+                guard try absenceProofReferenceDevice() == device else { return false }
+                return try catalogMatches(revision: catalogRevision, registrations: registrations)
             }
         } catch {
             // Cancellation and metadata policy refusals are uncertainty, never evidence of absence.
@@ -1114,26 +1116,61 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
-    private func absenceProofReferenceDevice() throws -> dev_t? {
-        try validateMetadata(journalDirectory)
-        let journalPath = journalDirectory.standardizedFileURL.path
-        let stopPath = configuration.storageDirectory.standardizedFileURL.path
-        var current = journalDirectory.standardizedFileURL
-        while true {
-            var info = stat()
-            if lstat(current.path, &info) == 0 {
-                guard info.st_mode & S_IFMT == S_IFDIR else { return nil }
-                if current.path != journalPath {
-                    try validateMetadata(current)
-                    guard access(current.path, R_OK | X_OK) == 0 else { return nil }
-                }
-                return info.st_dev
-            }
-            guard errno == ENOENT, current.path != stopPath else { return nil }
-            let parent = current.deletingLastPathComponent()
-            guard parent.path != current.path else { return nil }
-            current = parent
+    /// Another runtime can change membership while this authority's snapshot is still cached.
+    /// Match both the revision and the registered URLs, including legacy profiles at revision zero.
+    private func catalogMatches(revision: UInt64, registrations: [UUID: URL]) throws -> Bool {
+        try validateMetadata(catalogURL)
+        var info = stat()
+        let entries: [RuntimeWorkspaceCatalog.Entry]
+        if lstat(catalogURL.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+            let catalog = try decoder.decode(RuntimeWorkspaceCatalog.self, from: Data(contentsOf: catalogURL))
+            guard catalog.version == RuntimeWorkspaceCatalog.schemaVersion, catalog.revision == revision,
+                  !(catalog.deletions ?? []).contains(where: { registrations[$0.workspaceID] != nil }) else { return false }
+            entries = catalog.entries
+        } else {
+            guard errno == ENOENT, revision == 0 else { return false }
+            try validateMetadata(indexURL)
+            guard lstat(indexURL.path, &info) == 0 else { return errno == ENOENT && registrations.isEmpty }
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+            entries = try legacyCatalogEntries()
         }
+        try validateUniqueCatalogEntries(entries)
+        guard entries.count == registrations.count,
+              entries.allSatisfy({ registrations[$0.workspaceID] == $0.fileURL }) else { return false }
+
+        // A restored catalog may predate a deletion sidecar. Read the directory names
+        // once without following or decoding individual tombstones.
+        try validateMetadata(deletionDirectory)
+        guard lstat(deletionDirectory.path, &info) == 0 else { return errno == ENOENT }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return false }
+        let names = try fileManager.contentsOfDirectory(atPath: deletionDirectory.path)
+        return !names.contains { name in
+            guard name.hasSuffix(".json"), let id = UUID(uuidString: String(name.dropLast(5))) else { return false }
+            return registrations[id] != nil
+        }
+    }
+
+    private func absenceProofReferenceDevice() throws -> dev_t? {
+        // Walk from the owned root down, even when the journal directory already exists.
+        var directories = [journalDirectory]
+        while let directory = directories.last, directory.path != configuration.storageDirectory.path {
+            let parent = directory.deletingLastPathComponent()
+            guard parent.path != directory.path else { return nil }
+            directories.append(parent)
+        }
+        var device: dev_t?
+        for directory in directories.reversed() {
+            try validateMetadata(directory)
+            var info = stat()
+            if lstat(directory.path, &info) != 0 {
+                return errno == ENOENT ? device : nil
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR, access(directory.path, R_OK | X_OK) == 0,
+                  device == nil || info.st_dev == device else { return nil }
+            device = info.st_dev
+        }
+        return device
     }
 
     private func verifiedTemporaryRoot(_ root: String, device: dev_t) -> String? {

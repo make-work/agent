@@ -710,7 +710,7 @@ extension AgentSessionRuntimeHost {
         else { return }
         @AgentSessionActor @Sendable func ownsDiscard() -> Bool {
             claim.scope === scope && scope.sessions[tabID] === session && w25IsFreshFirstSendDestination(session)
-                && session.draftText.isEmpty && !isPinned
+                && session.draftText.isEmpty && !session.hasDraftIntake && !isPinned
         }
         guard ownsDiscard() else { return }
         if hasCarrier {

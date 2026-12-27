@@ -2,14 +2,14 @@ import Foundation
 import MCP
 import os
 
-package enum DomainAgentRunEpochTransitionKind: String, Codable, Equatable, Hashable, Sendable {
+package enum DomainAgentRunEpochTransitionKind: String, Codable, Equatable, Hashable {
     case initial
     case relatedFollowUp
     case steering
     case unrelated
 }
 
-package struct DomainAgentRunTurnEpoch: Codable, Equatable, Hashable, Sendable {
+package struct DomainAgentRunTurnEpoch: Codable, Equatable, Hashable {
     package let runtimeID: UUID
     package let runtimeGeneration: UInt64
     package let sessionID: UUID
@@ -43,7 +43,7 @@ package struct DomainAgentRunTurnEpoch: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-package struct DomainAgentRunTerminalPublicationEnvelope: Equatable, Sendable {
+package struct DomainAgentRunTerminalPublicationEnvelope: Equatable {
     package let epoch: DomainAgentRunTurnEpoch
     package let snapshot: DomainAgentRunSnapshot
 
@@ -53,7 +53,7 @@ package struct DomainAgentRunTerminalPublicationEnvelope: Equatable, Sendable {
     }
 }
 
-package enum DomainAgentRunTerminalPublicationResult: Equatable, Sendable {
+package enum DomainAgentRunTerminalPublicationResult: Equatable {
     case accepted(successorEpoch: DomainAgentRunTurnEpoch?)
     case stale
     case rejected(reason: String)
@@ -73,10 +73,10 @@ package enum DomainAgentRunTerminalPublicationResult: Equatable, Sendable {
     }
 }
 
-package struct DomainAgentRunSnapshot: Equatable, Sendable {
+package struct DomainAgentRunSnapshot: Equatable {
     package static let startupPendingStatusText = "Queued to start"
 
-    package enum Status: String, Codable, Equatable, Sendable {
+    package enum Status: String, Codable, Equatable {
         case running
         case waitingForInput = "waiting_for_input"
         case completed
@@ -94,7 +94,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         }
     }
 
-    package struct ModelParameterSelection: Codable, Equatable, Sendable {
+    package struct ModelParameterSelection: Codable, Equatable {
         package let providerID: String
         package let baseModelRaw: String
         package let kind: String
@@ -126,7 +126,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         }
     }
 
-    package struct WorktreeBinding: Codable, Equatable, Sendable {
+    package struct WorktreeBinding: Codable, Equatable {
         package let id: String
         package let repositoryID: String
         package let repoKey: String
@@ -202,7 +202,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         }
     }
 
-    package struct WorktreeMergeSummary: Codable, Equatable, Sendable {
+    package struct WorktreeMergeSummary: Codable, Equatable {
         package let id: String
         package let status: String
         package let repositoryID: String
@@ -251,8 +251,8 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         }
     }
 
-    package struct Interaction: Equatable, Sendable {
-        package enum Kind: String, Equatable, Sendable {
+    package struct Interaction: Equatable {
+        package enum Kind: String, Equatable {
             case instruction
             case question
             case userInput = "user_input"
@@ -261,7 +261,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
             case mcpElicitation = "mcp_elicitation"
         }
 
-        package enum ResponseType: String, Equatable, Sendable {
+        package enum ResponseType: String, Equatable {
             case text
             case choice
             case structured
@@ -269,7 +269,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
             case elicitation
         }
 
-        package struct Option: Equatable, Sendable {
+        package struct Option: Equatable {
             package let label: String
             package let description: String?
 
@@ -286,7 +286,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
             }
         }
 
-        package struct Field: Equatable, Sendable {
+        package struct Field: Equatable {
             package let id: String
             package let header: String?
             package let prompt: String
@@ -346,7 +346,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
             }
         }
 
-        package struct Detail: Equatable, Sendable {
+        package struct Detail: Equatable {
             package let label: String
             package let value: String
             package let isCode: Bool
@@ -428,8 +428,8 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         }
     }
 
-    package struct HookGate: Equatable, Sendable {
-        package enum Status: String, Equatable, Sendable {
+    package struct HookGate: Equatable {
+        package enum Status: String, Equatable {
             case approvedAll = "approved_all"
             case approvedSelected = "approved_selected"
             case continuedWithoutHooks = "continued_without_hooks"
@@ -461,7 +461,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         }
     }
 
-    package enum FailureReason: String, Equatable, Sendable {
+    package enum FailureReason: String, Equatable {
         case processCrash = "process_crash"
         case timeout
         case agentError = "agent_error"
@@ -510,7 +510,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
     /// empty binding list. On the wire `unknown` is represented by omitting
     /// `worktree_binding_state` and the binding keys entirely, which keeps those legacy
     /// payload shapes byte-identical; `bound`/`unbound` are always explicit.
-    package enum WorktreeBindingState: String, Codable, Equatable, Sendable {
+    package enum WorktreeBindingState: String, Codable, Equatable {
         case bound
         case unbound
         case unknown
@@ -526,7 +526,7 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
     ///
     /// These limits bound the decoded text value, not its JSON encoding (escaping can expand
     /// it) or the whole response, which also carries metadata, bindings, and interactions.
-    package static let assistantTextCharacterLimit = 16_000
+    package static let assistantTextCharacterLimit = 16000
 
     /// UTF-8 ceiling on the published `assistant_text`, truncation marker included. Characters
     /// are grapheme clusters of unbounded byte length, so a character cap alone is not a size cap.
@@ -879,6 +879,10 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
 
     package static func timestamp(_ date: Date) -> String {
         timestampFormatter.withLock { $0.string(from: date) }
+    }
+
+    package static func parseTimestamp(_ text: String) -> Date? {
+        timestampFormatter.withLock { $0.date(from: text) }
     }
 }
 

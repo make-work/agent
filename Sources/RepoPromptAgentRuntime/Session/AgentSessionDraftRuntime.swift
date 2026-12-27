@@ -66,6 +66,10 @@ package final class AgentSessionDraftRuntime {
         )
     }
 
+    /// Why text came back while no window was attached to its chat. The next workspace switch that ends in this chat
+    /// takes it. It goes with the text, and saved text that is only loaded has none.
+    package var missedReturnMessages: [UUID: String] = [:]
+
     private var writingDraftTabID: UUID?
     private nonisolated let draftCache = OSAllocatedUnfairLock(initialState: [UUID: CachedDraftState]())
 
@@ -261,6 +265,8 @@ package final class AgentSessionDraftRuntime {
     }
 
     private var workspaceID: UUID?
+    /// A workspace whose host is being installed and one waiting behind it can both have edits here.
+    private var incoming: [UUID: UUID] = [:]
     private var isReturning = false
     private var workflow: @Sendable (String) -> AgentWorkflowDefinition? = { _ in nil }
     private var composerTextVersions: [UUID: UInt64] = [:]
@@ -298,7 +304,7 @@ package final class AgentSessionDraftRuntime {
         for session in scope?.sessions.values.filter(\.composerState.hasDraft) ?? [] {
             composerInputChanged(session)
         }
-        for (tabID, draft) in pendingTabDrafts {
+        for (tabID, draft) in pendingTabDrafts where incoming[tabID] == nil {
             // A retried switch copies the text of the chats it closed. That is saved already, with its files.
             let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) {
                 $0.owner === self && $0.draft.queuedID == nil && $0.draft.text == draft.text
@@ -316,6 +322,38 @@ package final class AgentSessionDraftRuntime {
                     takeUnsentText(for: session)
                 }
             }
+        }
+    }
+
+    /// Leave superseded input in its own workspace's store, free for the next editor to take.
+    package func releaseIncomingDrafts(except workspaceID: UUID? = nil, keeping installing: UUID?) {
+        for (tabID, id) in incoming where id != workspaceID && id != installing {
+            incoming[tabID] = nil
+            guard pendingTabDrafts[tabID] != nil else { continue }
+            pendingTabDrafts[tabID] = nil
+            releaseUnsentText(tabID, in: id)
+        }
+    }
+
+    /// Saves what is typed into these tabs under their own workspace, also if it can't be opened.
+    package func expect(tabIDs: Set<UUID>, of workspaceID: UUID?, keeping installing: UUID? = nil, from previous: AgentSessionDraftRuntime? = nil, locate: @escaping AgentUnsentTextStore.Locate) {
+        releaseIncomingDrafts(except: workspaceID, keeping: installing)
+        defer { previous?.releaseIncomingDrafts(keeping: installing) }
+        guard let workspaceID, workspaceID != self.workspaceID else { return }
+        unsentTextStore.openIfNeeded(workspaceID, locate: locate)
+        tabIDs.forEach { incoming[$0] = workspaceID }
+        if let previous {
+            for (id, draft) in previous.pendingTabDrafts where tabIDs.contains(id) && previous.scope?.sessions[id] == nil {
+                pendingTabDrafts[id] = draft
+                previous.pendingTabDrafts[id] = nil
+                _ = unsentTextStore.claim(id, in: workspaceID, for: self) { $0.owner === previous && $0.draft.queuedID == nil && $0.draft == draft }
+                if let old = previous.workspaceID, old != workspaceID { unsentTextStore.record(nil, for: id, in: old, by: previous) }
+            }
+        }
+        // The composer shows the new tabs a moment before this.
+        for (tabID, draft) in pendingTabDrafts where tabIDs.contains(tabID) {
+            if let previous = self.workspaceID { unsentTextStore.record(nil, for: tabID, in: previous, by: self) }
+            unsentTextStore.record(draft, for: tabID, in: workspaceID, by: self)
         }
     }
 
@@ -499,7 +537,7 @@ package final class AgentSessionDraftRuntime {
         let previous = pendingTabDrafts[tabID]
         let draft = draft.isEmpty ? nil : draft
         pendingTabDrafts[tabID] = draft
-        guard let workspaceID else { return }
+        guard let workspaceID = incoming[tabID] ?? workspaceID else { return }
         if previous == nil { releaseUnsentText(tabID, in: workspaceID) }
         unsentTextStore.record(draft, for: tabID, in: workspaceID, by: self)
     }
@@ -893,6 +931,33 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
+    /// Text is reconciled again after the switch. Move chips once, even if there is no text.
+    package func movePendingAttachments(for tabID: UUID, to destination: AgentSessionDraftRuntime) {
+        guard destination !== self, scope?.sessions[tabID] == nil, let draft = pendingTabDrafts[tabID],
+              !draft.attachments.isEmpty || !draft.tags.isEmpty else { return }
+        let current = destination.cachedDraftState(for: tabID)
+        var ids = Set(current.pendingAttachments.map(\.id))
+        var paths = Set(current.pendingTaggedFiles.map(\.relativePath))
+        let files = draft.attachments.filter { ids.insert($0.id).inserted }
+        let tags = draft.tags.filter { paths.insert($0.relativePath).inserted }
+        if !files.isEmpty || !tags.isEmpty { destination.attach(files, tags: tags, tabID: tabID) }
+
+        let remaining = AgentQueuedDraft(text: draft.text, tags: [], workflow: nil)
+        if !draft.text.isEmpty {
+            pendingTabDrafts[tabID] = remaining
+        } else if destination.workspaceID == nil,
+                  let savedIn = incoming[tabID] ?? workspaceID
+        {
+            // Keep the saved copy until the arriving host opens its unsent text.
+            _ = unsentTextStore.claim(tabID, in: savedIn, for: destination) {
+                $0.owner === self && $0.draft == draft
+            }
+            pendingTabDrafts[tabID] = nil
+        } else {
+            setPendingDraft(remaining, tabID: tabID)
+        }
+    }
+
     package func text(for tabID: UUID) -> String {
         pendingTabDrafts[tabID]?.text ?? draftOwner(tabID)?.draftText ?? ""
     }
@@ -916,6 +981,7 @@ package final class AgentSessionDraftRuntime {
         defer { writingDraftTabID = previousWritingTabID }
         // Store and both restoration paths share this write boundary, including equal-text edits.
         composerTextVersions[tabID, default: 0] &+= 1
+        if text.isEmpty { missedReturnMessages[tabID] = nil }
         if let scope, let session = draftOwner(tabID) {
             // Left over from a deletion that failed.
             if let kept = pendingTabDrafts.removeValue(forKey: tabID),
@@ -993,6 +1059,9 @@ package final class AgentSessionDraftRuntime {
         // A synchronous presentation observer may replace the tab while handling draftChanged.
         // Never deliver this originating restoration event to that replacement.
         if let scope, let receivingSession, scope.sessions[tabID] === receivingSession {
+            if isReturned, !message.isEmpty, !scope.presentation.hasPresenter(for: receivingSession) {
+                missedReturnMessages[tabID] = message
+            }
             scope.presentation.draftRestored(receivingSession, event: event)
         }
         return event

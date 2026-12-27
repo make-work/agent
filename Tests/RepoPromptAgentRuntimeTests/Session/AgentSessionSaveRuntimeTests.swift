@@ -259,15 +259,57 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         }
     }
 
+    func testRequiredFirstSaveRetriesEditedQueueButNeverChangedConfiguration() async throws {
+        for changesConfiguration in [false, true] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let persistence = f.scope.persistence
+            let session = f.session
+            let edited = AgentQueuedDraft(text: "Updated draft", tags: [], workflow: nil)
+            var writes: [AgentSession] = []
+            persistence.composition = .withValues(
+                workspace: f.workspace, isPreparedSavedHost: false,
+                creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
+                admitBinding: { draft in draft.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
+            )
+            persistence.saver = { payload, _, _ in
+                writes.append(payload)
+                if writes.count == 1 {
+                    session.composerState.recoveredQueue = [edited]
+                    if changesConfiguration { session.autoEditEnabled.toggle() }
+                    session.isDirty = true
+                }
+                return f.root.appendingPathComponent("session.json")
+            }
+            let result = await persistence.saveSessionCore(for: session.tabID, creationSave: .configured(f.creation))
+            if changesConfiguration {
+                XCTAssertEqual(writes.count, 1)
+                XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
+                XCTAssertTrue(session.isDirty)
+            } else {
+                guard case .durablySaved = result else { return XCTFail("The first write lost only to an edit") }
+                XCTAssertEqual(writes.count, 2)
+                XCTAssertEqual(writes.last?.pendingComposerQueueRecovery, [edited])
+                XCTAssertEqual(writes.first?.transcript, writes.last?.transcript)
+                XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
+                XCTAssertFalse(session.isDirty)
+            }
+        }
+    }
+
     func testRequiredFlushJoinsFirstSaveDuringBindingAdmission() async throws {
-        try await checkFirstSaveOverlap(required: true)
+        try await checkFirstSaveOverlap(.required)
     }
 
     func testPeriodicSaveFollowsFirstSaveDuringBindingAdmission() async throws {
-        try await checkFirstSaveOverlap(required: false)
+        try await checkFirstSaveOverlap(.periodic)
     }
 
-    private func checkFirstSaveOverlap(required: Bool) async throws {
+    func testQuitJoinsFirstSaveAndWritesOnlyTheLaterEdit() async throws {
+        try await checkFirstSaveOverlap(.quitting)
+    }
+
+    private func checkFirstSaveOverlap(_ kind: AgentSessionSaveKind) async throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         defer { withExtendedLifetime(scope) {} }
@@ -326,9 +368,14 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let secondStarted = expectation(description: "Overlapping request entered persistence")
         let second = Task { @AgentSessionActor in
             secondStarted.fulfill()
-            if required {
+            switch kind {
+            case .quitting:
+                await persistence.finishSavesForQuit()
+                XCTAssertFalse(session.isDirty)
+                XCTAssertEqual(writes.count, 2)
+            case .required:
                 try await persistence.flushSaveRequired(for: tabID, workspaceID: workspace.id).get()
-            } else {
+            case .periodic:
                 guard case .deferred = await persistence.saveSessionCore(for: tabID, kind: .periodic) else {
                     return XCTFail("Periodic overlap must coalesce into a follow-up")
                 }

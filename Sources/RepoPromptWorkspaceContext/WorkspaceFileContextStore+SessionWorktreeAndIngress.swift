@@ -713,8 +713,8 @@ extension WorkspaceFileContextStore {
     }
 
     func yieldFileSystemDeltaEvent(_ event: WorkspaceFileSystemDeltaEvent) {
-        for continuation in fileSystemDeltaContinuations.values {
-            continuation.yield(event)
+        for subscription in fileSystemDeltaContinuations.values where subscription.accepts(event.delta) {
+            subscription.continuation.yield(event)
         }
     }
 

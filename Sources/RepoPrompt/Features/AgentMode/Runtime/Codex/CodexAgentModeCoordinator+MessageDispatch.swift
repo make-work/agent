@@ -105,7 +105,7 @@ extension CodexAgentModeCoordinator {
         terminalizeRejectedSend: Bool = true,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
-        recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String) async -> Void)? = nil,
+        recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String, _ beforeTurn: Bool) async -> Void)? = nil,
         returnsUnsentMessage: Bool = false,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping HandoverCurrentCheck = { true },
         validateInputResources: (@AgentSessionActor () async -> Bool)? = nil,
@@ -301,7 +301,7 @@ extension CodexAgentModeCoordinator {
                 writerReceipt.disposition(for: session) == .current && session.activeRunOwnership == ownership
                     && session.pendingHandoffRevision == handoffRevision && effectiveStopFence.permitsStart(of: session)
                     && inputResourcesAreCurrent()
-            }, reject: { message in await recover(ownership, message) })
+            }, reject: { message in await recover(ownership, message, true) })
         }
         await ensureCodexNativeSession(
             session: session,
@@ -405,7 +405,7 @@ extension CodexAgentModeCoordinator {
             }
             if terminalizeRejectedSend {
                 // An unclaimed message can only go back before the error row changes the chat.
-                await recoverRejectedCodexStart?(ownership, message)
+                await recoverRejectedCodexStart?(ownership, message, false)
                 await finalizeCodexRun(
                     session,
                     turnStatus: .failed,

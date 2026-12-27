@@ -8,6 +8,30 @@ import XCTest
 
 @MainActor
 final class AgentModelDefaultsTests: XCTestCase {
+    func testStartSeesConnectionChangesWithoutWaitingForTheMainQueue() {
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false
+        )
+        defer { settings.prepareForWindowClose() }
+
+        let published = settings.agentAvailability
+        let direct = settings.directConnectedCLIProviders
+        settings.isOpenCodeConnected = false
+        XCTAssertFalse(settings.agentAvailabilitySnapshot.openCodeAvailable)
+        settings.isOpenCodeConnected = true
+        XCTAssertTrue(settings.agentAvailabilitySnapshot.openCodeAvailable)
+        settings.isCursorConnected.toggle()
+        XCTAssertEqual(settings.agentAvailability, published)
+        XCTAssertEqual(settings.directConnectedCLIProviders, direct)
+        settings.isOpenCodeConnected = false
+        XCTAssertFalse(settings.agentAvailabilitySnapshot.openCodeAvailable)
+        XCTAssertEqual(settings.agentAvailability, published)
+        XCTAssertEqual(settings.directConnectedCLIProviders, direct)
+    }
+
     func testInstalledAntigravityIsAvailableBeforeConnectionVerification() async {
         let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         var runtimeInstalled = true

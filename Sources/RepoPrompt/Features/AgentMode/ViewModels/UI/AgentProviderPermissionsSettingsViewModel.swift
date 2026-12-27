@@ -100,23 +100,6 @@ struct AgentProviderControlsProjection {
         return nil
     }
 
-    static func writeClaudeToolSettingMutation(
-        _ mutation: ClaudeToolSettingMutation,
-        defaults: UserDefaults,
-        securePermissions: AgentPermissionSecureStore?
-    ) {
-        switch mutation {
-        case let .bashTool(enabled):
-            ClaudeAgentToolPreferences.setBashToolEnabled(enabled, defaults: defaults, secureStore: securePermissions)
-        case let .mcpStrictMode(enabled):
-            ClaudeAgentToolPreferences.setMCPStrictModeEnabled(enabled, defaults: defaults, secureStore: securePermissions)
-        case let .toolSearch(enabled):
-            ClaudeAgentToolPreferences.setToolSearchEnabled(enabled, defaults: defaults)
-        case let .agentModePromptDelivery(delivery):
-            ClaudeAgentToolPreferences.setAgentModePromptDelivery(delivery, defaults: defaults)
-        }
-    }
-
     private func runtimePermission(
         for agent: AgentProviderKind,
         profile: AgentProviderPermissionProfile,
@@ -525,6 +508,15 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     /// re-reads preference helpers, summaries, and controls snapshots.
     @Published private(set) var revision: Int = 0
 
+    struct SummariesKey: Equatable {
+        let revision: Int
+        let availability: AgentModelCatalog.AvailabilityContext
+    }
+
+    /// For display only. Permission decisions still read the authoritative store.
+    @Published private var loadedSummaries: (key: SummariesKey, values: [AgentPermissionCapabilitySummary])?
+    private var latestSummariesRequest = 0
+
     let defaults: UserDefaults
     let bindingService: AgentModeProviderBindingService?
     let securePermissions: AgentPermissionSecureStore?
@@ -641,14 +633,45 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
         )
     }
 
-    func summaries(
-        availability: AgentModelCatalog.AvailabilityContext
-    ) -> [AgentPermissionCapabilitySummary] {
-        _ = revision
-        return AgentPermissionCapabilitySummaryBuilder(
-            defaults: defaults,
-            securePermissions: securePermissions
-        ).summaries(profile: .userConfigured, availability: availability)
+    func summariesKey(availability: AgentModelCatalog.AvailabilityContext) -> SummariesKey {
+        SummariesKey(revision: revision, availability: availability)
+    }
+
+    /// SwiftUI may evaluate the rows before the replacement task starts. Do not
+    /// offer controls for a disconnected provider or show an obsolete permission warning.
+    func cachedSummaries(availability: AgentModelCatalog.AvailabilityContext) -> [AgentPermissionCapabilitySummary]? {
+        guard let loadedSummaries, loadedSummaries.key == summariesKey(availability: availability) else { return nil }
+        return loadedSummaries.values
+    }
+
+    /// Always rebuilds: summaries also read `UserDefaults` values that other surfaces edit
+    /// without bumping `revision`, so a matching key does not prove the cache is current.
+    func refreshSummaries(availability: AgentModelCatalog.AvailabilityContext) async {
+        guard !Task.isCancelled else { return }
+        latestSummariesRequest &+= 1
+        let request = latestSummariesRequest
+        let key = summariesKey(availability: availability)
+
+        // `UserDefaults` is documented as thread-safe but is not marked `Sendable`.
+        nonisolated(unsafe) let defaults = defaults
+        let summaries: [AgentPermissionCapabilitySummary] = if let securePermissions {
+            await securePermissions.readOffMain { store in
+                AgentPermissionCapabilitySummaryBuilder(
+                    defaults: defaults,
+                    securePermissions: store
+                ).summaries(profile: .userConfigured, availability: availability)
+            }
+        } else {
+            AgentPermissionCapabilitySummaryBuilder(
+                defaults: defaults,
+                securePermissions: nil
+            ).summaries(profile: .userConfigured, availability: availability)
+        }
+
+        // `readOffMain` runs to completion even when the view's task is cancelled, so only
+        // the newest request may publish, and never values read before a later mutation.
+        guard !Task.isCancelled, request == latestSummariesRequest, revision == key.revision else { return }
+        loadedSummaries = (key, summaries)
     }
 
     func setPermissionLevel(_ id: AgentProviderPermissionLevelID) {
@@ -665,13 +688,9 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     }
 
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        if defaults === UserDefaults.standard, let change = mutation.booleanPreference {
-            change.preference.setEnabledInGlobalSettingsStore(change.enabled)
-        } else {
-            AgentProviderPreferenceSnapshotStore.writeLocalCodexToolSettingMutation(
-                mutation, defaults: defaults, securePermissions: securePermissions
-            )
-        }
+        AgentProviderPreferenceSnapshotStore.writeCodexToolSettingMutation(
+            mutation, defaults: defaults, securePermissions: securePermissions
+        )
         if let bindingService {
             Task { await bindingService.w25BumpRevision(for: .codex) }
         }
@@ -679,7 +698,7 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
     }
 
     func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        AgentProviderControlsProjection.writeClaudeToolSettingMutation(
+        AgentProviderPreferenceSnapshotStore.writeClaudeToolSettingMutation(
             mutation,
             defaults: defaults,
             securePermissions: securePermissions

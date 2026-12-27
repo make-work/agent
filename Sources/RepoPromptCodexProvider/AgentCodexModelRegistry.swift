@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 package final class AgentCodexModelRegistry {
     /// App storage and option policy stay authoritative; assembling these operations is pure.
     package struct Dependencies {
+        let currentLocale: () -> Locale
         package let canonicalRecords: ([CodexAppServerClient.RemoteModel]) -> [CodexDynamicModelRecord]
         package let save: ([CodexAppServerClient.RemoteModel]) -> Void
         package let load: () -> [CodexDynamicModelRecord]
@@ -13,12 +14,14 @@ package final class AgentCodexModelRegistry {
         package let resolveOptions: ([AgentModelOption], [AgentModelOption], [CodexDynamicModelRecord]) -> [AgentModelOption]
 
         package init(
+            currentLocale: @escaping () -> Locale = { .current },
             canonicalRecords: @escaping ([CodexAppServerClient.RemoteModel]) -> [CodexDynamicModelRecord],
             save: @escaping ([CodexAppServerClient.RemoteModel]) -> Void,
             load: @escaping () -> [CodexDynamicModelRecord],
             storedOptions: @escaping ([CodexDynamicModelRecord]) -> [AgentModelOption],
             resolveOptions: @escaping ([AgentModelOption], [AgentModelOption], [CodexDynamicModelRecord]) -> [AgentModelOption]
         ) {
+            self.currentLocale = currentLocale
             self.canonicalRecords = canonicalRecords
             self.save = save
             self.load = load
@@ -32,14 +35,18 @@ package final class AgentCodexModelRegistry {
     private let lock = NSLock()
     private var liveModels: [CodexAppServerClient.RemoteModel] = []
     private var liveModelSignature: [CodexDynamicModelRecord] = []
-    private struct DynamicOptionsCacheEntry {
-        let input: [CodexDynamicModelRecord]
-        let options: [AgentModelOption]
+    private var lastPreferred: (models: [CodexAppServerClient.RemoteModel], locale: Locale, records: [CodexDynamicModelRecord])?
+    private struct OptionsCacheEntry {
+        let records: [CodexDynamicModelRecord]
+        let locale: Locale
+        let dynamicOptions: [AgentModelOption]
+        let staticOptions: [AgentModelOption]
+        let resolved: [AgentModelOption]
     }
 
     /// Preferred, live, and persisted model lists can differ. Keep a few exact
     /// input snapshots rather than treating the most recent sort as universal.
-    private var cachedDynamicOptions: [DynamicOptionsCacheEntry] = []
+    private var cachedOptions: [OptionsCacheEntry] = []
 
     package init(dependencies: Dependencies, invalidate: @escaping () -> Void) {
         self.dependencies = dependencies
@@ -71,10 +78,12 @@ package final class AgentCodexModelRegistry {
         return liveModels
     }
 
-    private func currentLiveRecords() -> [CodexDynamicModelRecord] {
-        lock.lock()
-        defer { lock.unlock() }
-        return liveModelSignature
+    private func liveRecords(preferred: [CodexAppServerClient.RemoteModel]?, locale: Locale) -> [CodexDynamicModelRecord] {
+        guard let preferred else { return lock.withLock { liveModelSignature } }
+        if let cached = lock.withLock({ lastPreferred }), cached.locale == locale, cached.models == preferred { return cached.records }
+        let records = dependencies.canonicalRecords(preferred)
+        lock.withLock { lastPreferred = (preferred, locale, records) }
+        return records
     }
 
     package func resolvedOptions(
@@ -84,46 +93,27 @@ package final class AgentCodexModelRegistry {
         // Resolve one catalog snapshot for the whole projection. Nested parsing,
         // labels, sorting, and variant generation must not consult persistence
         // again or mix this window's catalog with a different persisted catalog.
-        let liveRecords = preferredLiveModels.map { dependencies.canonicalRecords($0) }
-            ?? currentLiveRecords()
-        let records = liveRecords.isEmpty ? dependencies.load() : liveRecords
-        let dynamicOptions = records.isEmpty ? [] : codexDynamicOptions(from: records)
-        return dependencies.resolveOptions(dynamicOptions, staticOptions, records)
-    }
+        let locale = dependencies.currentLocale()
+        let live = liveRecords(preferred: preferredLiveModels, locale: locale)
+        let records = live.isEmpty ? dependencies.load() : live
+        let cached = lock.withLock { cachedOptions.first { $0.records == records && $0.locale == locale } }
+        if let cached, cached.staticOptions == staticOptions { return cached.resolved }
 
-    private func codexDynamicOptions(
-        from records: [CodexDynamicModelRecord]
-    ) -> [AgentModelOption] {
-        cachedOptions(for: records) {
-            dependencies.storedOptions(records)
-        }
-    }
-
-    private func cachedOptions(
-        for input: [CodexDynamicModelRecord],
-        makeDynamicOptions: () -> [AgentModelOption]
-    ) -> [AgentModelOption] {
-        lock.lock()
-        if let cached = cachedDynamicOptions.first(where: { $0.input == input }) {
-            lock.unlock()
-            return cached.options
-        }
-        lock.unlock()
-
-        // Sorting may be expensive; do it outside the registry lock. A concurrent
-        // miss can duplicate work, but an older result cannot overwrite a newer
-        // catalog because each entry retains the input that produced it.
-        let result = makeDynamicOptions()
-
-        lock.lock()
-        if !cachedDynamicOptions.contains(where: { $0.input == input }) {
-            cachedDynamicOptions.insert(DynamicOptionsCacheEntry(input: input, options: result), at: 0)
-            if cachedDynamicOptions.count > 3 {
-                cachedDynamicOptions.removeLast()
+        // A change to static defaults needs a fresh merge, but no new dynamic mapping.
+        // Keep dependency callbacks outside the lock, including on concurrent misses.
+        let dynamic = cached?.dynamicOptions ?? (records.isEmpty ? [] : dependencies.storedOptions(records))
+        let result = dependencies.resolveOptions(dynamic, staticOptions, records)
+        let entry = OptionsCacheEntry(
+            records: records, locale: locale, dynamicOptions: dynamic, staticOptions: staticOptions, resolved: result
+        )
+        lock.withLock {
+            if let index = cachedOptions.firstIndex(where: { $0.records == records }) {
+                cachedOptions[index] = entry
+            } else {
+                cachedOptions.insert(entry, at: 0)
+                if cachedOptions.count > 3 { cachedOptions.removeLast() }
             }
         }
-        lock.unlock()
-
         return result
     }
 

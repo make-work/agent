@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 /// One synchronous view of presented identities and every physical claim touching them. This is
 /// request-local evidence, never a cache or authority retained across an await or mutation.
@@ -83,26 +84,31 @@ enum AgentSessionCarrierResolver {
 
         /// Agreement across windows is useful evidence for reads. It never confers
         /// write access. Only the current runtime binding can identify a presenter.
-        @AgentSessionActor
-        func agrees(sessionID: UUID, workspaceID: UUID) -> Bool {
+        fileprivate func hasConsistentClaims(sessionID: UUID, workspaceID: UUID) -> Bool {
             !ambiguousSessionIDs.contains(sessionID) && runtimeWriterRejections[sessionID] == nil
                 && affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
-                && isCurrent()
+        }
+
+        @AgentSessionActor
+        func agrees(sessionID: UUID, workspaceID: UUID) -> Bool {
+            hasConsistentClaims(sessionID: sessionID, workspaceID: workspaceID) && isCurrent()
         }
 
         @AgentSessionActor
         func agreesAsync(sessionID: UUID, workspaceID: UUID) async -> Bool {
-            guard !ambiguousSessionIDs.contains(sessionID),
-                  runtimeWriterRejections[sessionID] == nil,
-                  affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == workspaceID })
-            else { return false }
+            guard hasConsistentClaims(sessionID: sessionID, workspaceID: workspaceID) else { return false }
             return await isCurrentAsync()
         }
 
         @AgentSessionActor
         func presenter(sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil) -> RuntimeOwner? {
-            guard agrees(sessionID: sessionID, workspaceID: workspaceID),
-                  let owner = uniqueRuntimeOwners[sessionID], owner.writer.isCurrent,
+            guard agrees(sessionID: sessionID, workspaceID: workspaceID) else { return nil }
+            return matchingPresenter(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID)
+        }
+
+        @AgentSessionActor
+        fileprivate func matchingPresenter(sessionID: UUID, workspaceID: UUID, tabID: UUID?) -> RuntimeOwner? {
+            guard let owner = uniqueRuntimeOwners[sessionID], owner.writer.isCurrent,
                   owner.location.workspaceID == workspaceID,
                   tabID == nil || owner.location.tab.id == tabID
             else { return nil }
@@ -679,17 +685,36 @@ enum AgentSessionCarrierResolver {
         return snapshot
     }
 
+    #if DEBUG
+        nonisolated static let test_afterLinkCapture = BoxedTaskLocal<(@Sendable () async -> Void)?>(nil)
+    #endif
+
+    /// Windows can publish readiness concurrently with a census. Bound the work even during a full restore.
+    static func judgeLink(
+        windows: [WindowState], sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil,
+        includeRuntimeOwners: Bool = true, onDrift: (@Sendable (UUID) async -> Void)?
+    ) async -> (agrees: Bool, presenter: RuntimeOwner?) {
+        for _ in 0 ..< (onDrift == nil ? 1 : 4) {
+            let census = capture(windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: includeRuntimeOwners)
+            #if DEBUG
+                if let hook = test_afterLinkCapture.get() { await hook() }
+            #endif
+            guard census.isCurrent() else { continue }
+            guard census.hasConsistentClaims(sessionID: sessionID, workspaceID: workspaceID) else { return (false, nil) }
+            return (true, census.matchingPresenter(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID))
+        }
+        await onDrift?(workspaceID)
+        return (false, nil)
+    }
+
     /// Reads one chat's evidence and judges it in the same turn. A window can finish loading between two
     /// hops, and evidence judged after that looks outdated although nothing about the chat changed.
     static func judge(
         windows: [WindowState], sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil, includeRuntimeOwners: Bool = true
     ) -> (census: Snapshot, agrees: Bool, presenter: RuntimeOwner?) {
         let census = capture(windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: includeRuntimeOwners)
-        return (
-            census,
-            census.agrees(sessionID: sessionID, workspaceID: workspaceID),
-            census.presenter(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID)
-        )
+        let agrees = census.agrees(sessionID: sessionID, workspaceID: workspaceID)
+        return (census, agrees, census.presenter(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID))
     }
 
     static func captureAsync(

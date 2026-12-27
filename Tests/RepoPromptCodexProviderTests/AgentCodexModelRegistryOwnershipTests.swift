@@ -49,6 +49,44 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
         XCTAssertEqual(ports.loadCount, 0)
     }
 
+    func testPreferredRecordsAreRebuiltAfterLocaleChange() {
+        let ports = RegistryPorts()
+        let registry = ports.makeRegistry()
+        let preferred = [remoteModel(id: "first", displayName: "First", isDefault: true)]
+        for language in ["en_US", "en_US", "sv_SE", "sv_SE"] {
+            ports.locale = Locale(identifier: language)
+            _ = registry.resolvedOptions(staticOptions: [], preferredLiveModels: preferred)
+        }
+        XCTAssertEqual(ports.canonicalCount, 2)
+        XCTAssertEqual(ports.mappingCount, 2)
+    }
+
+    func testRepeatedReadsResolveOnceUntilAnInputChanges() {
+        let ports = RegistryPorts()
+        let registry = ports.makeRegistry()
+        let preferred = [remoteModel(id: "first", displayName: "First", isDefault: true)]
+        let fallback = option(id: "fallback", displayName: "Original", isDefault: false)
+        for _ in 0 ..< 300 {
+            let options = registry.resolvedOptions(staticOptions: [fallback], preferredLiveModels: preferred)
+            XCTAssertEqual(options.map(\.displayName), ["First", "Original"])
+        }
+        XCTAssertEqual(ports.canonicalCount, 1)
+        XCTAssertEqual(ports.mappingCount, 1)
+        XCTAssertEqual(ports.resolvedRecords.count, 1)
+
+        let renamed = option(id: "fallback", displayName: "Renamed", isDefault: false)
+        XCTAssertEqual(registry.resolvedOptions(staticOptions: [renamed], preferredLiveModels: preferred).last, renamed)
+        XCTAssertEqual(ports.mappingCount, 1)
+        XCTAssertEqual(ports.resolvedRecords.count, 2)
+        ports.stored = [modelRecord(preferred[0])]
+        _ = registry.resolvedOptions(staticOptions: [renamed], preferredLiveModels: [])
+        XCTAssertEqual(ports.resolvedRecords.count, 2)
+        ports.stored = []
+        XCTAssertEqual(registry.resolvedOptions(staticOptions: [renamed], preferredLiveModels: []), [renamed])
+        XCTAssertEqual(ports.resolvedRecords.count, 3)
+        XCTAssertEqual(ports.loadCount, 2)
+    }
+
     func testOneRecordsSnapshotDrivesTheWholeProjection() {
         let ports = RegistryPorts()
         let registry = ports.makeRegistry()
@@ -80,18 +118,24 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
     }
 
     private final class RegistryPorts {
+        var locale = Locale.current
         var stored: [CodexDynamicModelRecord] = []
         var saved: [[CodexAppServerClient.RemoteModel]] = []
         var events: [String] = []
         var invalidationCount = 0
         var loadCount = 0
+        var canonicalCount = 0
         var mappingCount = 0
         var resolvedRecords: [[CodexDynamicModelRecord]] = []
 
         func makeRegistry() -> AgentCodexModelRegistry {
             AgentCodexModelRegistry(
                 dependencies: .init(
-                    canonicalRecords: { $0.map(modelRecord) },
+                    currentLocale: { self.locale },
+                    canonicalRecords: {
+                        self.canonicalCount += 1
+                        return $0.map(modelRecord)
+                    },
                     save: { self.saved.append($0)
                         self.events.append("save")
                     },

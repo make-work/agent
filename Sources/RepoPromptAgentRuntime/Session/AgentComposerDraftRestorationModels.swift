@@ -118,8 +118,22 @@ package struct AgentComposerDraftRestorationLedger {
         tabs.removeValue(forKey: tabID)
     }
 
+    /// For a tab that stays open. Its editor keeps the numbers it has seen, so the count goes on.
+    package mutating func reset(tabID: UUID) {
+        tabs[tabID] = tabs[tabID].map { TabState(nextSequence: $0.nextSequence) }
+    }
+
+    /// The editor keeps the numbers it has seen, so the count goes on.
     package mutating func removeAll() {
-        tabs.removeAll()
+        tabs = tabs.mapValues { TabState(nextSequence: $0.nextSequence) }
+    }
+
+    /// The tab's editor comes from another host and keeps the numbers it has seen there.
+    package mutating func continueCounts(for tabIDs: Set<UUID>, after other: Self) {
+        for tabID in tabIDs {
+            guard let last = other.tabs[tabID]?.nextSequence, last > tabs[tabID]?.nextSequence ?? 0 else { continue }
+            tabs[tabID, default: TabState()].nextSequence = last
+        }
     }
 }
 

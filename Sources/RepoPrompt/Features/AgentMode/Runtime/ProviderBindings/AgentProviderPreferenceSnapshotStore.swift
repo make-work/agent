@@ -211,7 +211,7 @@ final class AgentProviderPreferenceSnapshotStore {
         }
     }
 
-    nonisolated static func writeLocalCodexToolSettingMutation(_ mutation: CodexToolSettingMutation, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
+    @MainActor static func writeCodexToolSettingMutation(_ mutation: CodexToolSettingMutation, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
         switch mutation {
         case let .bashTool(enabled):
             CodexAgentToolPreferences.setBashToolEnabled(enabled, defaults: defaults, secureStore: securePermissions)
@@ -225,13 +225,16 @@ final class AgentProviderPreferenceSnapshotStore {
                 secureStore: securePermissions
             )
         default:
-            if let change = mutation.booleanPreference {
+            guard let change = mutation.booleanPreference else { return }
+            if defaults === UserDefaults.standard {
+                change.preference.setEnabledInGlobalSettingsStore(change.enabled)
+            } else {
                 change.preference.setEnabled(change.enabled, injectedDefaults: defaults)
             }
         }
     }
 
-    static func writeClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
+    nonisolated static func writeClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation, defaults: UserDefaults, securePermissions: AgentPermissionSecureStore?) {
         switch mutation {
         case let .bashTool(enabled):
             ClaudeAgentToolPreferences.setBashToolEnabled(enabled, defaults: defaults, secureStore: securePermissions)
@@ -242,82 +245,6 @@ final class AgentProviderPreferenceSnapshotStore {
         case let .agentModePromptDelivery(delivery):
             ClaudeAgentToolPreferences.setAgentModePromptDelivery(delivery, defaults: defaults)
         }
-    }
-
-    @discardableResult
-    func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) async -> AgentProviderBindingID {
-        if defaults === UserDefaults.standard, let change = mutation.booleanPreference {
-            await change.preference.setEnabledInGlobalSettingsStore(change.enabled)
-        } else {
-            Self.writeLocalCodexToolSettingMutation(mutation, defaults: defaults, securePermissions: securePermissions)
-        }
-        bumpRevision(for: .codex)
-        return .codex
-    }
-
-    func setCodexBashToolEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.bashTool(enabled: enabled))
-    }
-
-    func setCodexSearchToolEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.searchTool(enabled: enabled))
-    }
-
-    func setCodexGoalSupportEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.goalSupport(enabled: enabled))
-    }
-
-    func setCodexComputerUseEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.computerUse(enabled: enabled))
-    }
-
-    func setCodexReasoningSummariesEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.reasoningSummaries(enabled: enabled))
-    }
-
-    func setCodexMemoriesEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.memories(enabled: enabled))
-    }
-
-    func setCodexAppsEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.apps(enabled: enabled))
-    }
-
-    func setCodexPluginsEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.plugins(enabled: enabled))
-    }
-
-    func setCodexMCPElicitationEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.mcpElicitation(enabled: enabled))
-    }
-
-    func setCodexToolSuggestionsEnabled(_ enabled: Bool) async {
-        await applyCodexToolSettingMutation(.toolSuggestions(enabled: enabled))
-    }
-
-    func setCodexMCPServerEnabled(normalizedName: String, enabled: Bool) async {
-        await applyCodexToolSettingMutation(
-            .mcpServer(normalizedName: normalizedName, enabled: enabled)
-        )
-    }
-
-    @discardableResult
-    func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) -> AgentProviderBindingID {
-        Self.writeClaudeToolSettingMutation(mutation, defaults: defaults, securePermissions: securePermissions)
-        bumpRevision(for: .claude)
-        return .claude
-    }
-
-    func setClaudeBashToolEnabled(_ enabled: Bool) {
-        applyClaudeToolSettingMutation(.bashTool(enabled: enabled))
-    }
-
-    func setClaudeMCPStrictModeEnabled(_ enabled: Bool) {
-        applyClaudeToolSettingMutation(.mcpStrictMode(enabled: enabled))
-    }
-
-    func setClaudeToolSearchEnabled(_ enabled: Bool) {
-        applyClaudeToolSettingMutation(.toolSearch(enabled: enabled))
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
@@ -341,10 +268,6 @@ final class AgentProviderPreferenceSnapshotStore {
             defaults: defaults
         )
         bumpRevision(for: .claude)
-    }
-
-    func setClaudeAgentModePromptDelivery(_ delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery) {
-        applyClaudeToolSettingMutation(.agentModePromptDelivery(delivery: delivery))
     }
 
     func bumpRevision(for providerID: AgentProviderBindingID) {

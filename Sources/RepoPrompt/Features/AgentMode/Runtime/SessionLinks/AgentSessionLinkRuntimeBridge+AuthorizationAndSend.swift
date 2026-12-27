@@ -1376,7 +1376,7 @@ extension AgentSessionLinkRuntimeBridge {
                 self?.hasCommittedInboundPendingSend(to: targetEndpoint) ?? true
             },
             withdrawInbound: { [weak self] in
-                self?.withdrawCancellableInboundPendingSends(to: targetEndpoint) ?? false
+                self?.withdrawCancellableInboundPendingSends(to: targetEndpoint, requiringNoCommittedDrain: false) ?? false
             },
             commitAuthorization: {
                 guard !Task.isCancelled else { return .unknownReservation }

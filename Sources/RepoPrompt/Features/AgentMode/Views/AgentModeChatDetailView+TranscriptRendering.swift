@@ -59,7 +59,7 @@ extension AgentTranscriptPaneView {
                 retargetBottomRevealIfNeeded()
             }
             .task(id: pendingBottomReveal?.witnessID) { [witnessID = pendingBottomReveal?.witnessID] in
-                guard let witnessID else { return }
+                guard let witnessID, pendingBottomReveal?.finish != nil else { return }
                 // Give an already mounted row a layout pass without moving the viewport.
                 do { try await Task.sleep(for: BottomReveal.revealDelay) } catch { return }
                 applyBottomReveal(.reveal(witnessID))
@@ -526,7 +526,7 @@ extension AgentTranscriptPaneView {
         let restoreToken: UInt64?
         let move: (AnyHashable) -> Void
         let place: () -> Void
-        let finish: () -> Void
+        var finish: (() -> Void)?
     }
 
     var bottomRevealScope: BottomRevealScope {
@@ -567,6 +567,8 @@ extension AgentTranscriptPaneView {
                 return
             }
             action = scrollEngine.restoreLayout.resolve(action, for: event, revision: currentTranscriptPresentationRevision)
+            // The sentinel move can expose the row during settlement. Observe without scrolling again.
+            if reveal.finish == nil, action != .cancel { return }
         }
         switch action {
         case .ignore: break
@@ -591,9 +593,9 @@ extension AgentTranscriptPaneView {
                 currentRehydrateLayoutSampleKey = nil
                 reveal.place()
             case .finish, .finishInPlace:
-                pendingBottomReveal = nil
+                if reveal.restoreToken == nil { pendingBottomReveal = nil } else { pendingBottomReveal?.finish = nil }
                 if landing == .finish { reveal.place() }
-                reveal.finish()
+                reveal.finish?()
             }
         }
     }
@@ -623,7 +625,7 @@ extension AgentTranscriptPaneView {
 
     @available(macOS 15.0, *)
     func modernScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
-        let holdBottom = pendingBottomReveal?.scope == bottomRevealScope
+        let holdBottom = pendingBottomReveal?.finish != nil && pendingBottomReveal?.scope == bottomRevealScope
             && AgentTranscriptRehydrateRestoreLayoutPolicy.holdsBottomDuringResize(
                 phase: rehydrateRestorePhase, requestToken: pendingBottomReveal?.restoreToken,
                 layoutPassToken: rehydrateLayoutPassToken, isUserScrolling: isUserInteractingWithScroll
@@ -1022,6 +1024,7 @@ extension AgentTranscriptPaneView {
                 onDraftChange: { questionID, draft in
                     guard let activeSessionID,
                           var edited = interactionUI.pendingAskUser(id: pendingAskUser.id) else { return }
+                    let base = edited.draftsByQuestionID[questionID] ?? .init()
                     edited.draftsByQuestionID[questionID] = draft
                     interactionUI.answerEdits.edit(edited) {
                         await host.w25_updateAskUserDraft(
@@ -1029,7 +1032,7 @@ extension AgentTranscriptPaneView {
                             approvalStore: approvalStore,
                             interactionID: pendingAskUser.interaction.id,
                             questionID: questionID,
-                            draft: draft
+                            draft: draft, editing: base
                         )
                     }
                 },

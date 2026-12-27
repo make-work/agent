@@ -112,7 +112,8 @@ final class SparkleUpdaterManager: ObservableObject {
     private let defaults: UserDefaults
     private let clock: () -> Date
     private let launchCheckDelay: TimeInterval?
-    private let invokeProbe: @MainActor (SPUUpdater) -> Void
+    typealias ProbeInvoker = @MainActor (SPUUpdater) -> Void
+    private let invokeProbe: ProbeInvoker
     private let installedBuildNumber: Int?
     private var cancellables = Set<AnyCancellable>()
     private var startAttempted = false
@@ -283,7 +284,7 @@ final class SparkleUpdaterManager: ObservableObject {
         defaults: UserDefaults = .standard,
         clock: @escaping () -> Date = { Date() },
         launchCheckDelay: TimeInterval? = 3.0,
-        invokeProbe: @escaping @MainActor (SPUUpdater) -> Void = { $0.checkForUpdateInformation() }
+        invokeProbe: @escaping ProbeInvoker = { $0.checkForUpdateInformation() }
     ) {
         self.updater = updater
         self.updaterController = updaterController
@@ -889,7 +890,6 @@ final class SparkleUpdaterManager: ObservableObject {
             return succeeded
         }
 
-        @MainActor
         func debugPublishedSnapshot() -> [String: Any] {
             var snapshot: [String: Any] = [
                 "sparkle_configuration_valid": sparkleConfigurationValid,

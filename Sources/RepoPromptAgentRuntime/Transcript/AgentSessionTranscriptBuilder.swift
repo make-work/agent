@@ -486,14 +486,14 @@ package enum AgentSessionTranscriptBuilder {
         #endif
         var localInputSeedBuilder = AgentSessionLinkRetainedLocalInputIndex.SeedBuilder(trackedIDs: trackedLocalInputIDs)
         let analytics: AgentTranscriptAnalyticsSnapshot
-        if sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
-           let previousSanitizedTranscript,
+        if let previousSanitizedTranscript,
            let previousAnalyticsSnapshot,
            let incrementalAnalytics = AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
                from: sanitizedTranscript,
                previousTranscript: previousSanitizedTranscript,
                previousSnapshot: previousAnalyticsSnapshot,
-               selectedAgent: selectedAgent
+               selectedAgent: selectedAgent,
+               reusedTurnCount: sanitizeMetrics.reusedTurnCount
            )
         {
             if !trackedLocalInputIDs.isEmpty {

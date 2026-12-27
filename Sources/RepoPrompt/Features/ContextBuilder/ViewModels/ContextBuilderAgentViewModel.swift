@@ -158,7 +158,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 _ runID: UUID,
                 _ snapshot: MCPServerViewModel.ContextBuilderCommittedTabSnapshot
             ) async -> Void)?
-            let afterOracleArtifactReservationReleased: (@MainActor @Sendable (_ generation: UInt64) async -> Void)?
             let beforeOracleGroupPackaging: (@MainActor @Sendable () async throws -> Void)?
 
             init(
@@ -176,9 +175,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     _ runID: UUID,
                     _ snapshot: MCPServerViewModel.ContextBuilderCommittedTabSnapshot
                 ) async -> Void)? = nil,
-                afterOracleArtifactReservationReleased: (@MainActor @Sendable (
-                    _ generation: UInt64
-                ) async -> Void)? = nil,
                 beforeOracleGroupPackaging: (@MainActor @Sendable () async throws -> Void)? = nil
             ) {
                 self.beforeProcessingProviderEvent = beforeProcessingProviderEvent
@@ -190,7 +186,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 self.validateContextBuilderProviders = validateContextBuilderProviders
                 self.committedTabSnapshotCaptured = committedTabSnapshotCaptured
                 self.afterCommittedTabSnapshotCaptured = afterCommittedTabSnapshotCaptured
-                self.afterOracleArtifactReservationReleased = afterOracleArtifactReservationReleased
                 self.beforeOracleGroupPackaging = beforeOracleGroupPackaging
             }
         }

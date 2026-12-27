@@ -1722,17 +1722,15 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         }
 
         let runtimeRequests: [AgentSessionRuntimeStore.W25SpotlightSessionRequest] = requests.map { req in
-            var scopeByWindowID: [Int: AgentSessionRuntimeStore.Scope] = [:]
+            var request = AgentSessionRuntimeStore.W25SpotlightSessionRequest(
+                sessionID: req.sessionID, agreedTabID: req.agreedTabID, candidates: [:]
+            )
             for windowID in req.candidateWindowIDs {
-                if let window = registrationsByWindowID[windowID]?.window {
-                    scopeByWindowID[windowID] = window.agentModeViewModel.runtimeSessionStore
+                if let vm = registrationsByWindowID[windowID]?.window?.agentModeViewModel {
+                    request.candidates[windowID] = (vm.runtimeSessionStore, vm.preparedSessionRuntimes)
                 }
             }
-            return .init(
-                sessionID: req.sessionID,
-                agreedTabID: req.agreedTabID,
-                candidateScopeByWindowID: scopeByWindowID
-            )
+            return request
         }
         let runtimeFactsBySessionID = await manager.agentRuntimeStore.w25CaptureSpotlightRuntimeFacts(
             requests: runtimeRequests,
@@ -1802,18 +1800,13 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                     && (store.ownerValidatedSessionListCacheReady || entry != nil)
                     && entry?.id == sid
                 let allowsCold = runtimeFacts?.allowsColdIndexingByWindowID[windowID] ?? true
-                let hasPreparedRuntime: Bool = if let prepared = vm.preparedSessionRuntimes {
-                    await prepared.hasPreparedRuntime(sid)
-                } else {
-                    false
-                }
 
                 candidateFacts[windowID] = SpotlightSessionCaptureFacts.CandidateWindowFact(
                     hasValidUniqueCarrier: validCarrier,
                     carrierTabName: validCarrier ? unique?.tab.name : nil,
                     hasOwnerValidatedMetadata: hasMetadata,
                     allowsColdIndexing: allowsCold,
-                    hasPreparedRuntime: hasPreparedRuntime
+                    hasPreparedRuntime: runtimeFacts?.preparedWindowIDs.contains(windowID) == true
                 )
             }
 
@@ -1824,7 +1817,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                     || !other.workspaceManager.sessionCarriers(sessionIDs: [sid], tabIDs: [req.agreedTabID]).isEmpty
             }
 
-            let hasManagerPreparedRuntime = await manager.hasPreparedRuntime(sid)
+            let hasManagerPreparedRuntime = manager.hasPreparedRuntime(sid)
             results[sid] = SpotlightSessionCaptureFacts(
                 isPermanentlyDeleted: false,
                 isTerminating: false,

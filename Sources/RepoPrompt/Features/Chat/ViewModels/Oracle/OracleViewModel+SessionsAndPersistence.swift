@@ -22,17 +22,15 @@ extension OracleViewModel {
         }
     }
 
-    /// Deletes the given session from disk and memory, mimicking the old logic.
-    /// 1) If it has a file URL, we remove the file from disk via `chatData`.
-    /// 2) Animate removal from `sessions`.
-    /// 3) If this was the current session, switch to another or create a new one.
+    /// Invalidate prepared and incoming sends before yielding to the worker being drained.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
-        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
         let admission = OracleHistoryAdmission.shared
         guard admission.close(.session(session.workspaceID, session.id), workspace: workspaceForOracleAdmission(session.workspaceID)) else { return }
         defer { admission.reopen(.session(session.workspaceID, session.id)) }
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
+        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
+        guard invalidateDeletedSnapshot.isCurrent() else { return }
         do {
             if try await deleteOracleGroupIfNeeded(containing: session) { return }
         } catch {
@@ -64,7 +62,6 @@ extension OracleViewModel {
         }
 
         await OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
-        // 2) Remove from in-memory list with animation on the main actor
         #if DEBUG
             await workspaceChatSessionDeletionBeforeCommitForTesting?(session.id)
         #endif
@@ -1383,6 +1380,8 @@ extension OracleViewModel {
         // ------------------------------------------------------------------
         var sessionCopy = session
         sessionCopy.messages = storedMessages
+        // An empty live transcript after deleting the last row is not an unloaded stub.
+        if !session.isListStub { sessionCopy.messageCount = nil }
         sessionCopy.savedAt = Date()
         sessionCopy.selectedFilePaths = sessionSelectedFilePaths
         sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs

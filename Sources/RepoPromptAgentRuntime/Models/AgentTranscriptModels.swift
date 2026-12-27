@@ -665,7 +665,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
     }
 
     /// In-memory change marker; never encoded or used for durable equality.
-    package var activityRevision = UUID()
+    package private(set) var activityRevision = UUID()
     /// Durable for compacted turns; rebuildable cache for full turns.
     public var collapsedSummary: AgentTranscriptGroupedHistorySummary?
     public var quietLocal: AgentTranscriptQuietLocalSpan?
@@ -1634,6 +1634,16 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
     package var selectedAgent: AgentProviderKind?
     /// Exact input to the estimate, available when built from a transcript.
     let transcriptCharacterCount: Int?
+
+    /// A single checkpoint lets a streaming turn replace or remove its own tool results.
+    struct Prefix: Equatable {
+        var observedReadFiles: Set<String> = []
+        var latestWorkspaceContextItem: AgentChatItem?
+        var latestManageSelectionItem: AgentChatItem?
+        var characterCount = 0
+    }
+
+    var beforeFinalTurn: Prefix?
 
     package init(
         observedReadFiles: Set<String> = [],

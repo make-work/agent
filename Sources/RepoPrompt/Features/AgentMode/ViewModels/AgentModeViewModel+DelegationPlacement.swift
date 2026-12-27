@@ -21,19 +21,18 @@ extension AgentModeViewModel {
         organizationalParentID: UUID?,
         delegationScopeID: UUID?
     ) async throws -> DelegationPlacementCommit? {
-        try await runtimeHost.w25CommitDelegationPlacement(
+        guard let committed = try await runtimeHost.w25CommitDelegationPlacement(
             sessionID: sessionID,
             organizationalParentID: organizationalParentID,
-            delegationScopeID: delegationScopeID,
-            projectWriter: { [self] writer in
-                projectLocalDelegationPlacement(
-                    writer: writer,
-                    sessionID: sessionID,
-                    organizationalParentID: organizationalParentID,
-                    delegationScopeID: delegationScopeID
-                )
-            }
+            delegationScopeID: delegationScopeID
+        ) else { return nil }
+        projectLocalDelegationPlacement(
+            writer: committed.writer,
+            sessionID: sessionID,
+            organizationalParentID: organizationalParentID,
+            delegationScopeID: delegationScopeID
         )
+        return committed.commit
     }
 
     private func projectLocalDelegationPlacement(

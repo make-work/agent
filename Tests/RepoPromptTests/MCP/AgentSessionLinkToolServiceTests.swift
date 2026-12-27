@@ -3449,6 +3449,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         // One key names one delivery: different words, or a send under the steer's key, conflict.
         let conflict = try await steer("Different instruction")
         XCTAssertEqual(conflict["result"]?.stringValue, "idempotency_conflict")
+        XCTAssertEqual(conflict["detail"]?.stringValue, "That idempotency_key belongs to a different request. Use a new key for a new request.")
         XCTAssertEqual(fixture.host.steerRequests.count, 1)
         let sendUnderSteerKey = try await Self.executeObject(fixture.service, args: [
             "op": .string("send"),
@@ -3474,7 +3475,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(busy["result"]?.stringValue, "target_busy")
         XCTAssertEqual(
             busy["detail"]?.stringValue,
-            "The session could not accept the message. Nothing was delivered. You can send it again with the same idempotency_key."
+            "The target was busy or changed. Poll first. Retry with the same idempotency_key only if you still want to steer or start a turn."
         )
         // The key was released, so the same instruction can be retried once the prompt is answered.
         fixture.host.steerOutcome = .delivered(AgentSessionLinkSendDelivery(
@@ -3486,7 +3487,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let retried = try await steer("Keep going.", key: "steer-2")
         XCTAssertEqual(retried["delivery_state"]?.stringValue, "queued_interrupt")
 
-        // Compaction refuses before acceptance: release the key and retain the existing wire body.
+        // Compaction releases the key. Retry the steer without changing operations.
         fixture.host.steerOutcome = .blocked(.targetNotIdle)
         let compactBlocked = try await steer("Continue after compaction.", key: "compact-held")
         XCTAssertEqual(compactBlocked, [
@@ -3494,7 +3495,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             "session_id": sessionID,
             "delivered": .bool(false),
             "retryable": .bool(true),
-            "detail": .string("The overseen session is not ready to accept a message. Wait for it with until: \"sendable\" and send when a snapshot reports idle_for_send: true; until: \"idle\" is satisfied by targets this call still refuses."),
+            "detail": .string("The target was busy or changed. Poll first. Retry with the same idempotency_key only if you still want to steer or start a turn."),
             "managed": .bool(true),
             "steered_by_session_id": .string(fixture.observer.sessionID.uuidString)
         ])
@@ -5194,6 +5195,64 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             }
         }
 
+        func testDashboardSharesReadsAcrossWindowsAndKeepsOnlyNewestChange() async {
+            func exercise(_ service: isolated MCPService) async {
+                let windows = (0 ..< 35).map { _ in service.subscribeToDashboardUpdates() }
+                for _ in 0 ..< 100 {
+                    service.notifyDashboardUpdate()
+                }
+                let initial = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(initial, 1)
+                for index in 1 ... 2 {
+                    service.updateDiagnostics(.init(listenerStateDescription: "Update \(index)"))
+                    let count = await service.dashboardReadCountForTesting()
+                    XCTAssertEqual(count, initial + index)
+                }
+                var iterators = windows.map { $0.stream.makeAsyncIterator() }
+                for index in iterators.indices {
+                    let latest = await iterators[index].next()
+                    XCTAssertEqual(latest?.diagnostics.listenerStateDescription, "Update 2")
+                }
+                service.notifyDashboardUpdate()
+                let reads = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(reads, initial + 3)
+                for (index, window) in windows.enumerated() {
+                    service.unsubscribeFromDashboardUpdates(id: window.id)
+                    let duplicate = await iterators[index].next()
+                    XCTAssertNil(duplicate)
+                }
+                service.notifyDashboardUpdate()
+                let stopped = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(stopped, reads)
+            }
+            await exercise(MCPService(controller: ServerController(), hostBootstrapOperation: {}))
+        }
+
+        func testLateDashboardSubscribersShareOneFreshReadWithoutRepublishingEqualState() async {
+            func exercise(_ service: isolated MCPService) async {
+                let original = service.subscribeToDashboardUpdates()
+                let initial = await service.dashboardReadCountForTesting()
+                var reader = original.stream.makeAsyncIterator()
+                let first = await reader.next()
+                XCTAssertNotNil(first)
+
+                let late = (0 ..< 35).map { _ in service.subscribeToDashboardUpdates() }
+                let reads = await service.dashboardReadCountForTesting()
+                XCTAssertEqual(reads, initial + 1)
+                service.unsubscribeFromDashboardUpdates(id: original.id)
+                let duplicate = await reader.next()
+                XCTAssertNil(duplicate)
+                for subscriber in late {
+                    service.unsubscribeFromDashboardUpdates(id: subscriber.id)
+                    var iterator = subscriber.stream.makeAsyncIterator()
+                    let seed = await iterator.next()
+                    XCTAssertEqual(seed, first)
+                }
+            }
+            let controller = ServerController(networkManager: ServerNetworkManager(), installNetworkCallbacks: false)
+            await exercise(MCPService(controller: controller, hostBootstrapOperation: {}))
+        }
+
         func testDashboardProjectionTracksSourceReplacementRemovalAndWindowMode() async throws {
             try await withFixture { fixture in
                 let server = fixture.contextA.window.mcpServer
@@ -5211,7 +5270,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                         lastToolCallAt: nil,
                         totalToolCalls: 0,
                         idleSeconds: nil,
-                        hasInFlightCalls: !scopes.isEmpty,
                         activeToolScope: scopes.first,
                         activeToolScopes: scopes,
                         sessionKey: nil

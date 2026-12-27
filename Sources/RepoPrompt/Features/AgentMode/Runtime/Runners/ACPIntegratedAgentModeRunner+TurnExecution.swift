@@ -29,6 +29,9 @@ extension ACPIntegratedAgentModeRunner {
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         localComposerCandidate: UUID? = nil
     ) async -> TransientOperationResult {
+        // Capabilities are known after bootstrap. Keep an unsupported image in setup
+        // so terminal settlement returns the opening input before any prompt write.
+        let refusesImages = if attachments.isEmpty { false } else { await controller.refusesImages(in: attachments) }
         // Canonical resource IO precedes decoration/proof. The original writer, controller,
         // and attempt are checked again after the await; no resource await follows proof.
         guard await admitStartupTask(
@@ -37,6 +40,11 @@ extension ACPIntegratedAgentModeRunner {
             attachmentReservationID: attachmentReservationID, retainsController: retainsControllerOnRefusal,
             dedicatedNoteID: dedicatedNoteID
         ) else { return .superseded }
+        if refusesImages {
+            hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+            return .failed(errorText: "This agent does not accept images. Retry without images or use an image-capable provider.")
+        }
+        phase = .entered
         let antigravityPermissionAtDispatch: AgentProviderRuntimePermissionBinding? = runRequest.agentKind == .antigravity
             && runRequest.sessionModeID != nil ? antigravityPermission(session.permissionProfile) : nil
         let antigravityPermissionIsCurrent = { [self] in

@@ -230,6 +230,11 @@ final class CodexIntegratedAgentModeRunner {
             }
             return cancelledBeforeWrite
         }
+        if createdOwnership, !attemptedPhysicalSend, startOutcome?.returnsUnsentMessage == true,
+           case let .failed(message) = outcome
+        {
+            return .preDispatchRejected(message: "Message not sent. \(message)")
+        }
         return outcome
     }
 

@@ -1961,7 +1961,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// already reserved, or dropping one that a retry was about to reuse.
     package func abandon(_ claim: AgentSessionLinkOutboundPromptClaim) {
         guard var state = states[claim.observerSessionID] else { return }
-        guard state.epochToken == claim.epochToken else { return }
+        guard state.pending[claim.dispatchID] == claim else { return }
         state.removePending(claim.dispatchID)
         states[claim.observerSessionID] = state
     }
@@ -1984,7 +1984,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     package func accept(_ claim: AgentSessionLinkOutboundPromptClaim) {
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
-        state.removePending(claim.dispatchID)
+        if state.pending[claim.dispatchID] == claim {
+            state.removePending(claim.dispatchID)
+        }
         // The guidance the model was physically handed. Monotone, and advanced only for a batch that
         // actually reached the provider, so a failed or budget-omitted render leaves the full block
         // owed. Two claims rendered before the first acceptance may both carry it — harmless
@@ -2046,11 +2048,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         state.lastAcceptedHadOutboundLinks = membership.hasOutboundLinks
         state.lastAcceptedHadConnections = membership.hasConnections
         state.lastAcceptedExcludedRestoredReferences = membership.excludedRestoredReferences
-        if membership.hasLinks {
-            state.possiblyDeliveredLinkRevision = membership.revision
-        }
+        state.recordPossibleDelivery(of: claim)
+        // A replacement on the same dispatch may carry different passive notices.
         for dispatchID in state.pendingOrder
-            where (state.pending[dispatchID]?.membership?.revision)
+            where dispatchID != claim.dispatchID && (state.pending[dispatchID]?.membership?.revision)
             .map({ membership.revision.isNotRegressing(comparedTo: $0) }) == true
         {
             state.removePending(dispatchID)

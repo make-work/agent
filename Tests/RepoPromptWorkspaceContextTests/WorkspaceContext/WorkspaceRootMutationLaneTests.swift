@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -230,6 +231,57 @@ import XCTest
             XCTAssertEqual(observed, [true])
             let tokens = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "late.txt")
             XCTAssertEqual(tokens, 0)
+        }
+
+        func testRefusedCommitWakesCancelledEditWaitingOnTheSameFile() async throws {
+            struct Refused: Error {}
+            let store = WorkspaceFileContextStore()
+            let path = "draft.txt"
+            let root = try await loadRoot(in: store, name: "RefusedEdit", files: [path])
+            let loadedService = await store.fileSystemServiceForTesting(rootID: root.id)
+            let service = try XCTUnwrap(loadedService)
+            let approval = Gate()
+            addTeardownBlock { await approval.open() }
+            let controller = DomainMutationCommitController(willCommit: {
+                await approval.pass()
+                throw Refused()
+            })
+            let first = Task {
+                try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+                    _ = try await store.editFile(rootID: root.id, relativePath: path, newContent: "refused")
+                }
+            }
+            try await waitUntil("first edit holds the path") { await approval.wasReached }
+
+            let start = Gate()
+            let second = Task {
+                await start.pass()
+                _ = try await store.editFile(rootID: root.id, relativePath: path, newContent: "cancelled")
+            }
+            second.cancel()
+            await start.open()
+            do {
+                try await second.value
+                XCTFail("The second edit should be cancelled")
+            } catch is CancellationError {}
+            try await waitUntil("cancelled edit waits for the path") {
+                await service.pendingMutationDrainWaiterCountForTesting() == 1
+            }
+
+            await approval.open()
+            do {
+                try await first.value
+                XCTFail("The first edit should be refused")
+            } catch is Refused {}
+            // A later write would wake a stranded waiter and hide the missed notification.
+            let waiting = await service.pendingMutationDrainWaiterCountForTesting()
+            XCTAssertEqual(waiting, 0)
+            try await waitUntil("cancelled edit releases its path token") {
+                await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: path) == 0
+            }
+            _ = try await store.editFile(rootID: root.id, relativePath: path, newContent: "third", expectedOriginalContent: "content")
+            let saved = try await store.readContent(rootID: root.id, relativePath: path)
+            XCTAssertEqual(saved, "third")
         }
 
         func testRootsDoNotBlockEachOther() async throws {

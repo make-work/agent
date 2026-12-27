@@ -783,13 +783,17 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
     }
 
     private func canonicalRetainedHost(_ sessionID: UUID) -> AgentSessionRuntimeHost? {
+        canonicalRetainedWriter(sessionID)?.scope.executableHost
+    }
+
+    private func canonicalRetainedWriter(_ sessionID: UUID) -> AgentSessionRuntimeStore.Writer? {
         guard case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
               let host = writer.scope.executableHost, let activation = host.workspaceActivation,
               activation.retainedCarrierSessionID == sessionID else { return nil }
         // The creation transaction owns disposal until configured persistence admits a normal
         // command. An unconnected provisional tab is not an idle retained child.
         guard activation.savedCarrierSessionID == sessionID || (try? writer.admitCommand().get()) != nil else { return nil }
-        return host
+        return writer
     }
 
     func startSavedHostRetirement(
@@ -826,28 +830,41 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
     /// A UI visit may take over an idle saved runtime, but never creates a second writer or
     /// cancels an accepted managed task. Active ownership is the ordinary binding-transition block.
     func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool = false) async -> Bool {
-        if let host = canonicalRetainedHost(sessionID) {
-            let coordinatorHeld = visitState.withLock { $0.coordinatorPreparationInFlight[sessionID] != nil }
+        guard !Task.isCancelled, !isTerminating else { return false }
+        func writerReleased(in scope: AgentSessionRuntimeStore.Scope) -> Bool {
+            guard !Task.isCancelled, !isTerminating,
+                  case .unavailable(.absent) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
+                  !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID) else { return false }
+            return scope.hasReleasedWriterClaims || scope.retainedDrain?.sessionOutcomes.values.contains {
+                $0.sessionID == sessionID && $0.outcome == .released
+            } == true
+        }
+
+        let drain: AgentSessionHostDrainRuntime
+        if let writer = canonicalRetainedWriter(sessionID), let host = writer.scope.executableHost {
             let managerHeld = await MainActor.run { [weak windowStatesManager] in
                 windowStatesManager?.preparedOversightPreparationInFlight[sessionID] != nil
             }
-            guard !preparingReplacement, !coordinatorHeld, !managerHeld,
-                  let session = host.scope.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }),
-                  host.scope.settlement(for: session).canJoinHostDrain else { return false }
-            let drain = startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
-            let released = await drain.wait(until: .now.advanced(by: .seconds(2))) == .released
-            refreshRuntimeHints()
-            return released
-        }
-        if let retiringDrain = agentRuntimeStore.retainedDrains.first(where: {
+            guard !Task.isCancelled, !isTerminating, !preparingReplacement, !managerHeld,
+                  visitState.withLock({ $0.coordinatorPreparationInFlight[sessionID] == nil }) else { return false }
+            // Cleanup may have released this writer while we checked the window. Never retire its replacement.
+            guard writer.isCurrent else { return writerReleased(in: writer.scope) }
+            guard writer.scope.settlement(for: writer.session).canJoinHostDrain else { return false }
+            drain = startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
+        } else if let retiring = agentRuntimeStore.retainedDrains.first(where: {
             $0.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == sessionID
         }) {
             guard !preparingReplacement else { return false }
-            let released = await retiringDrain.wait(until: .now.advanced(by: .seconds(2))) == .released
-            refreshRuntimeHints()
-            return released && !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
+            drain = retiring
+        } else {
+            return !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
         }
-        return !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
+        // Releasing routes and workspace resources can outlast the writer's final save and release.
+        if !drain.scope.hasReleasedWriterClaims {
+            _ = await drain.wait(until: .now.advanced(by: .seconds(2)))
+        }
+        refreshRuntimeHints()
+        return writerReleased(in: drain.scope)
     }
 
     /// Event-driven lifetime, not a polling timer or an independent link authority. The bridge's

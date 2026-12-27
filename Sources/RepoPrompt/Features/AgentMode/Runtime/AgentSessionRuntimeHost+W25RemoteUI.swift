@@ -640,9 +640,8 @@ extension AgentSessionRuntimeHost {
         sessionID: UUID,
         message: String,
         files: [RemoteAttachmentUploads.File],
-        isTerminating: @escaping @Sendable () async -> Bool,
-        authorizeDispatch: @escaping @Sendable () async throws -> Void,
-        ownsWindowCarriers: @escaping @Sendable (UUID) async -> Bool
+        authorizeDispatch: @escaping RemoteDispatchAuthorization,
+        activeWindows: @escaping @MainActor @Sendable () -> [WindowState]?
     ) async throws -> RemoteCommandResponse {
         let session = writer.session
         guard let command = try? writer.admitCommand().get(),
@@ -658,12 +657,18 @@ extension AgentSessionRuntimeHost {
                 && stopFence.permitsStart(of: session)
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: self)
         }
+        /// Check the live grant last, without yielding between window lookup and authorization.
+        @MainActor func authorizedWindows() throws -> [WindowState]? {
+            let windows = activeWindows()
+            try authorizeDispatch()
+            return windows
+        }
         func revalidate() async throws {
             try Task.checkCancellation()
-            try await authorizeDispatch()
-            guard await !isTerminating(),
-                  isTargetCurrent(),
-                  await ownsWindowCarriers(workspaceID)
+            guard let windows = try await authorizedWindows(), isTargetCurrent(),
+                  AgentSessionCarrierResolver.judge(
+                      windows: windows, sessionID: sessionID, workspaceID: workspaceID, includeRuntimeOwners: false
+                  ).agrees
             else {
                 throw RemoteAgentControlServiceError.sessionNotFound
             }
@@ -990,7 +995,9 @@ private final class W25DetachedAgentNotificationTarget: AgentNotificationActionT
                 if let instructionID {
                     _ = try await AgentMCPCanonicalSessionResolver.submitDetachedActiveInput(
                         writer: writer, host: host, command: command, text: text, workflow: nil,
-                        expectedInstructionID: instructionID, noteAppended: { rowID = $0 },
+                        // The background reply owns its text until delivery or withdrawal. The
+                        // tool timeout could otherwise settle the sink while the row is provisional.
+                        expectedInstructionID: instructionID, outcomeTimeout: nil, noteAppended: { rowID = $0 },
                         isTargetCurrent: isCurrent, revalidateTarget: revalidate
                     )
                 } else {
@@ -1160,7 +1167,7 @@ extension AgentSessionRuntimeStore {
     struct W25SpotlightSessionRequest {
         let sessionID: UUID
         let agreedTabID: UUID
-        let candidateScopeByWindowID: [Int: AgentSessionRuntimeStore.Scope]
+        var candidates: [Int: (scope: Scope, prepared: (any PreparedAgentSessionRuntimeRegistry)?)]
     }
 
     struct W25SpotlightSessionRuntimeFacts {
@@ -1168,6 +1175,7 @@ extension AgentSessionRuntimeStore {
         let writer: SpotlightSessionCaptureFacts.WriterState
         let uniqueWriterOwnerWindowID: Int?
         let allowsColdIndexingByWindowID: [Int: Bool]
+        var preparedWindowIDs: Set<Int> = []
     }
 
     static func w25SpotlightWriterState(
@@ -1209,8 +1217,10 @@ extension AgentSessionRuntimeStore {
             let resolution = resolveWriter(sessionID: sid)
             var ownerWindowID: Int?
             var allowsColdByWindowID: [Int: Bool] = [:]
-            for (windowID, scope) in req.candidateScopeByWindowID {
-                let local = scope.sessions[req.agreedTabID]
+            var preparedWindowIDs = Set<Int>()
+            for (windowID, candidate) in req.candidates {
+                if candidate.prepared?.hasPreparedRuntime(sid) == true { preparedWindowIDs.insert(windowID) }
+                let local = candidate.scope.sessions[req.agreedTabID]
                 if case let .unique(writer) = resolution, local === writer.session {
                     ownerWindowID = windowID
                 }
@@ -1224,7 +1234,8 @@ extension AgentSessionRuntimeStore {
                 isPermanentlyDeleted: false,
                 writer: Self.w25SpotlightWriterState(from: resolution),
                 uniqueWriterOwnerWindowID: ownerWindowID,
-                allowsColdIndexingByWindowID: allowsColdByWindowID
+                allowsColdIndexingByWindowID: allowsColdByWindowID,
+                preparedWindowIDs: preparedWindowIDs
             )
         }
         return results
@@ -1267,9 +1278,16 @@ extension AgentSessionRuntimeStore {
         return states
     }
 
-    func w25RetainedSessionIDs() async -> Set<UUID> {
-        let sessions = retainedExecutionHosts.flatMap(\.scope.sessions.values)
-        return Set(sessions.compactMap(\.activeAgentSessionID))
+    func w25ResolveOperatorPresenceCarriers(
+        for sessionIDs: Set<UUID>, includingRetained: Bool
+    ) -> [UUID: W25OperatorPresenceResolution] {
+        var ids = sessionIDs
+        if includingRetained {
+            for host in retainedExecutionHosts {
+                ids.formUnion(host.scope.sessions.values.compactMap(\.activeAgentSessionID))
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: ids.map { ($0, w25ResolveOperatorPresenceCarrier(sessionID: $0)) })
     }
 
     func w25UniqueWriterIdentity(for sessionID: UUID) async -> AgentSessionRuntimeStore.WriterIdentity? {
@@ -1295,7 +1313,7 @@ extension AgentSessionRuntimeStore {
         case gone
     }
 
-    func w25ResolveOperatorPresenceCarrier(sessionID: UUID) async -> W25OperatorPresenceResolution {
+    private func w25ResolveOperatorPresenceCarrier(sessionID: UUID) -> W25OperatorPresenceResolution {
         switch resolveWriter(sessionID: sessionID) {
         case .unavailable(.bindingTransition):
             return .suspended
@@ -1494,7 +1512,7 @@ extension AgentSessionRuntimeStore {
         )
     }
 
-    func w25ResolveDetachedWriters() async -> [RemoteDetachedCanonicalHostResolver.ResolvedWriter] {
+    func w25ResolveDetachedWriters(windows: [WindowState]) -> [RemoteDetachedCanonicalHostResolver.ResolvedWriter] {
         var candidates: [RemoteDetachedCanonicalHostResolver.ResolvedWriter] = []
         var seen: Set<UUID> = []
         for host in retainedExecutionHosts {
@@ -1518,13 +1536,20 @@ extension AgentSessionRuntimeStore {
                 candidates.append(Self.w25MakeResolvedDetachedWriter(writer: writer, host: host))
             }
         }
-        return candidates
+        guard !windows.isEmpty, !candidates.isEmpty else { return candidates }
+        let census = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: Set(candidates.map(\.sessionID)))
+        guard census.isCurrent() else { return [] }
+        return candidates.filter { candidate in
+            !census.ambiguousSessionIDs.contains(candidate.sessionID)
+                && census.affectedWorkspaceIDs(for: candidate.sessionID).allSatisfy { $0 == candidate.workspaceID }
+        }
     }
 
     func w25ResolveDetachedWriter(
         sessionID: UUID,
-        expectedWorkspaceID: UUID?
-    ) async -> RemoteDetachedCanonicalHostResolver.LookupResult {
+        expectedWorkspaceID: UUID?,
+        windows: [WindowState]
+    ) -> RemoteDetachedCanonicalHostResolver.LookupResult {
         switch resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID) {
         case .conflicting:
             return .conflicting
@@ -1534,6 +1559,9 @@ extension AgentSessionRuntimeStore {
             guard AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
                   let host = writer.scope.executableHost
             else { return .absent }
+            guard AgentSessionCarrierResolver.judge(
+                windows: windows, sessionID: sessionID, workspaceID: writer.identity.workspaceID, includeRuntimeOwners: false
+            ).agrees else { return .conflicting }
             return .found(Self.w25MakeResolvedDetachedWriter(writer: writer, host: host))
         }
     }

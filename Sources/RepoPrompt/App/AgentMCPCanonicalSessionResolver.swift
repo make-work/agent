@@ -370,6 +370,7 @@ enum AgentMCPCanonicalSessionResolver {
         text: String,
         workflow: AgentWorkflowDefinition?,
         expectedInstructionID: UUID? = nil,
+        outcomeTimeout: TimeInterval? = AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds,
         noteAppended: (@AgentSessionActor (UUID) -> Void)? = nil,
         isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
         revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
@@ -451,9 +452,7 @@ enum AgentMCPCanonicalSessionResolver {
         ) else {
             throw MCPError.invalidParams("The requested agent run changed before input could be submitted.")
         }
-        let result = await sink.awaitOutcome(
-            timeoutSeconds: AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds
-        )
+        let result = await sink.awaitOutcome(timeoutSeconds: outcomeTimeout)
         switch result {
         case let .delivered(state):
             switch state {

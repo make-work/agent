@@ -98,8 +98,11 @@ public class APISettingsViewModel: ObservableObject {
     @Published var zaiApiKey: String = ""
     @Published var isZaiKeyValid: Bool = false
 
-    // Claude Code
-    @Published var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected")
+    /// Claude Code
+    @Published var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") {
+        didSet { if oldValue != isClaudeCodeConnected { connectionFlagChanged() } }
+    }
+
     @Published private(set) var claudeCodeCLIStatus: ClaudeCodeCLIStatus = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") ? .binaryPresent : .unknown
     @Published var claudeCodeError: String? = nil
     var claudeCodeLogCollector: CLIProcessLogCollector?
@@ -127,8 +130,11 @@ public class APISettingsViewModel: ObservableObject {
         isClaudeCodeConnected
     }
 
-    // Codex CLI
-    @Published var isCodexConnected: Bool = UserDefaults.standard.bool(forKey: "CodexCLIConnected")
+    /// Codex CLI
+    @Published var isCodexConnected: Bool = UserDefaults.standard.bool(forKey: "CodexCLIConnected") {
+        didSet { if oldValue != isCodexConnected { connectionFlagChanged() } }
+    }
+
     @Published var codexError: String? = nil
     @Published private(set) var codexConnectionPhase: CodexConnectionPhase = UserDefaults.standard.bool(forKey: "CodexCLIConnected") ? .connected(resolvedExecutable: nil) : .idle
     @Published private(set) var codexManagedLoginFlow: CodexManagedLoginFlow?
@@ -136,18 +142,27 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var availableCodexModels: [CodexAppServerClient.RemoteModel] = []
     var codexLogCollector: CLIProcessLogCollector?
     var codexManagedLoginOperationID: UUID?
-    // OpenCode CLI / ACP
-    @Published var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
+    /// OpenCode CLI / ACP
+    @Published var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected") {
+        didSet { if oldValue != isOpenCodeConnected { connectionFlagChanged() } }
+    }
+
     @Published var openCodeError: String? = nil
     @Published private(set) var availableOpenCodeModelOptions: [AgentModelOption] = []
     var openCodeLogCollector: CLIProcessLogCollector?
-    // Cursor Agent CLI / ACP
-    @Published var isCursorConnected: Bool = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
+    /// Cursor Agent CLI / ACP
+    @Published var isCursorConnected: Bool = UserDefaults.standard.bool(forKey: "CursorCLIConnected") {
+        didSet { if oldValue != isCursorConnected { connectionFlagChanged() } }
+    }
+
     @Published var cursorError: String? = nil
     @Published private(set) var availableCursorModelOptions: [AgentModelOption] = []
     var cursorLogCollector: CLIProcessLogCollector?
-    // Grok Build CLI / ACP
-    @Published var isGrokBuildConnected: Bool = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
+    /// Grok Build CLI / ACP
+    @Published var isGrokBuildConnected: Bool = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected") {
+        didSet { if oldValue != isGrokBuildConnected { connectionFlagChanged() } }
+    }
+
     @Published var grokBuildError: String? = nil
     @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
     var grokBuildLogCollector: CLIProcessLogCollector?
@@ -418,6 +433,12 @@ public class APISettingsViewModel: ObservableObject {
         providers = providers.filter { isOn($0.optionalFeature) }
         guard providers != directConnectedCLIProviders else { return }
         directConnectedCLIProviders = providers
+    }
+
+    /// A start can read the snapshot before the next main queue turn.
+    private func connectionFlagChanged() {
+        let next = agentModeAvailabilityContext
+        agentAvailabilityLock.withLock { $0 = next }
     }
 
     /// Safety net behind the explicit `refreshAgentAvailability()` calls: recompute

@@ -1100,20 +1100,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         }
     }
 
-    private static func isAppTerminating() -> Bool {
-        WindowStatesManager.shared.isTerminating
-    }
-
-    private func ownsDetachedWindowCarriers(sessionID: UUID, workspaceID: UUID) async -> Bool {
-        let openWindows = RemoteDetachedCanonicalHostResolver.activeWindows(
-            from: windowStatesManager?.allWindows
-        )
-        guard !openWindows.isEmpty else { return true }
-        let census = await AgentSessionCarrierResolver.capture(windows: openWindows, sessionIDs: [sessionID])
-        return !census.ambiguousSessionIDs.contains(sessionID)
-            && census.affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
-    }
-
     private func continueDetachedWriter(
         _ request: RemoteCommandRequest,
         writer: AgentSessionRuntimeStore.Writer,
@@ -1129,11 +1115,10 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             sessionID: sessionID,
             message: message,
             files: files,
-            isTerminating: { await Self.isAppTerminating() },
-            authorizeDispatch: { try await authorizeDispatch() },
-            ownsWindowCarriers: { [weak self] workspaceID in
-                guard let self else { return false }
-                return await ownsDetachedWindowCarriers(sessionID: sessionID, workspaceID: workspaceID)
+            authorizeDispatch: authorizeDispatch,
+            activeWindows: { [weak self] in
+                guard let self, !WindowStatesManager.shared.isTerminating else { return nil }
+                return RemoteDetachedCanonicalHostResolver.activeWindows(from: windowStatesManager?.allWindows)
             }
         )
     }

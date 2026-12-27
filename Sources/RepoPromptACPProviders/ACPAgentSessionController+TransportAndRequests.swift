@@ -191,7 +191,10 @@ extension ACPAgentSessionController {
                 supersededPromptRequestKeys.removeValue(forKey: storageKey)
                 if activePromptRequestKey == storageKey { activePromptRequestKey = nil }
                 pendingRequest.timeoutTask?.cancel()
-                if let result = json["result"] as? [String: Any] {
+                let grokSelection = provider.providerID == .grokBuild && pendingRequest.method == "session/set_model"
+                if grokSelection, json["result"] != nil, json["error"] != nil {
+                    pendingRequest.continuation.resume(throwing: ControllerError.protocolViolation("Conflicting session/set_model reply"))
+                } else if let result = json["result"] as? [String: Any] {
                     pendingRequest.continuation.resume(returning: RequestResponse(
                         result: result,
                         inboundSequence: messageSequence
@@ -211,8 +214,10 @@ extension ACPAgentSessionController {
                     } else {
                         diagnose(.info("ACP request \(pendingRequest.method) failed\(codeText): \(message)"))
                     }
-                    if pendingRequest.method == "session/prompt",
-                       let preserved = provider.sessionPreservingPromptFailure(forResponseError: error)
+                    if grokSelection, let refusal = GrokModelRefusal(error) {
+                        pendingRequest.continuation.resume(throwing: refusal)
+                    } else if pendingRequest.method == "session/prompt",
+                              let preserved = provider.sessionPreservingPromptFailure(forResponseError: error)
                     {
                         // Latched before the prompt's catch runs, so a steer arriving in between
                         // cannot send session/cancel for a turn the provider already ended.

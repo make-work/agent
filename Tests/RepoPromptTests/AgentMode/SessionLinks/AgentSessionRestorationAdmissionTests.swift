@@ -417,7 +417,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
     }
 
     func testRefusedFirstMessageKeepsItsNewTabWhileAFileIsBeingAttached() async throws {
-        for isAttaching in [false, true] {
+        // A dropped file counts from the drop, before it starts being copied.
+        for (isAttaching, isDropped) in [(false, false), (true, false), (false, true)] {
             let fixture = try await makeFixture()
             let vm = fixture.vm
             let sourceTabID = try XCTUnwrap(vm.currentTabID)
@@ -436,12 +437,14 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
             var newTabID: UUID?
             var intake: Task<Void, Never>?
+            var drop: AnyCancellable?
             let result = await vm.submitUserTurnCreatingSessionIfNeeded(text: "Refuse this", target: target, createAndActivateSessionTab: {
                 newTabID = await vm.createAndActivateSessionTab()
                 if isAttaching, let newTabID {
                     intake = vm.attachFiles(tabID: newTabID, urls: [file])
                     await copied.waitUntilEntered()
                 }
+                if isDropped, let newTabID { drop = vm.beginDraftAttachmentIntake(tabID: newTabID) }
                 // The source no longer matches what was sent, so the message is refused.
                 await AgentSessionActor.run { source.autoEditEnabled.toggle() }
                 return newTabID
@@ -449,7 +452,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
             guard case .blocked = result else { return XCTFail("The message must be refused") }
             let tabID = try XCTUnwrap(newTabID)
-            XCTAssertEqual(fixture.prompt.currentComposeTabs.contains { $0.id == tabID }, isAttaching)
+            XCTAssertEqual(fixture.prompt.currentComposeTabs.contains { $0.id == tabID }, isAttaching || isDropped)
+            XCTAssertEqual(drop != nil, isDropped)
+            drop?.cancel()
             guard isAttaching else { continue }
             copied.release()
             await intake?.value
@@ -651,6 +656,37 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 writer.scope.presentation.detach(attachment)
             }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+        }
+    }
+
+    func testWindowCloseDuringDraftTransferKeepsOneCopyEvenIfTheChatChanges() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.vm, workspaceID = fixture.workspaceID
+        let created = await vm.createAndActivateSessionTab()
+        let tabID = try XCTUnwrap(created)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        let host = vm.runtimeHost
+        let bound = await AgentSessionActor.run { session.activeAgentSessionID }
+        let sessionID = try XCTUnwrap(bound)
+        for changesChat in [false, true] {
+            let window = AgentWindowSessionStore()
+            window.unsentTextStore = AgentUnsentTextStore()
+            let draft = window.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            draft.text = "transfer"
+            await AgentSessionActor.run {
+                host.w25DrainPendingDraftOps()
+                host.w25SnapshotCache.withLockUnchecked { $0.isDraftDrainScheduled = true }
+                if changesChat {
+                    session.draftText = ""
+                    session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: workspaceID))
+                }
+            }
+            window.transferDraft(draft, to: host, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+            window.saveDrafts()
+            await host.w25DrainPendingDraftOps()
+            let restored = await AgentSessionActor.run { session.draftText }
+            XCTAssertEqual(restored, changesChat ? "" : "transfer")
+            XCTAssertEqual(window.unsentTextStore.takeKept(ofChat: sessionID, in: workspaceID), changesChat ? ["transfer"] : [])
         }
     }
 
@@ -935,6 +971,34 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 guard case .success = save else { return XCTFail("The unchanged source must remain saveable: \(save)") }
             }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, priorState)
+        }
+    }
+
+    func testRouteOvertakenAsBindingTransitionBeginsLeavesOriginalChatReady() async throws {
+        let fixture = try await makeFixture()
+        let created = await fixture.vm.createAndActivateSessionTab()
+        let tabID = try XCTUnwrap(created)
+        let session = try XCTUnwrap(fixture.vm.sessions[tabID])
+        let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+        let host = fixture.vm.runtimeHost
+        let original = await AgentSessionActor.run { session.persistentSessionBindingIdentity }
+        XCTAssertNotNil(original)
+        var overtaken = false
+        let lookup = AgentModeViewModel.SessionLookup {
+            if host.w25_cachedTabSnapshot(for: tabID)?.bindingTransitionInProgress == true {
+                overtaken = true
+            }
+            return !overtaken
+        }
+        let result = await fixture.vm.activateRoutedAgentSession(
+            tabID: tabID, sessionID: UUID(), workspace: workspace, lookup: lookup
+        )
+        XCTAssertTrue(overtaken)
+        XCTAssertEqual(result, .blockedByActiveDifferentSession)
+        await AgentSessionActor.run {
+            XCTAssertFalse(session.bindingTransitionInProgress)
+            XCTAssertEqual(session.persistentSessionBindingIdentity, original)
+            XCTAssertTrue(session.permitsBoundOperationAndSave)
         }
     }
 
@@ -1237,6 +1301,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(result, .removed)
         XCTAssertEqual(AgentUnsentTextStore.shared.takeKept(ofChat: sessionID, in: workspace.id), ["Typed elsewhere"])
         XCTAssertNil(fixture.vm.sessions[tabID])
+        XCTAssertNil(fixture.vm.transcriptRestoration.record(for: tabID))
         XCTAssertEqual(fixture.prompt.activeComposeTabID, next.id)
         XCTAssertEqual(try Data(contentsOf: siblingFile), siblingBytes)
         XCTAssertEqual(try Data(contentsOf: historyFile), historyBytes)
@@ -2041,6 +2106,39 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(saves.events.isEmpty)
     }
 
+    func testUnavailableTabCleanupAfterHostNoticeClearsOriginalPresentation() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let vm = fixture.vm
+        let original = await vm.ensureSessionReady(tabID: tabID)
+        let target = try XCTUnwrap(vm.captureUnavailableTabRemoval(for: original))
+        let host = vm.runtimeHost
+        let membership = await host.w25_membershipIdentity(forTabID: tabID)
+        let identity = ObjectIdentifier(original)
+        await vm.synchronizeRunPresentationAttachmentsAsync(previous: [:])
+        XCTAssertNotNil(vm.runPresentationAttachments[identity])
+        _ = await host.w25_installRestorationRecoveryObserver(tabID: tabID)
+        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspace.id, tabID: tabID, itemID: UUID(), control: "details")
+        vm.ui.transcript.setDisclosureChoice(true, for: key)
+
+        let detached = try await host.w25_detachUnavailableSession(
+            tabID: tabID, membership: XCTUnwrap(membership), expectedRestoration: target.origin.writer.restoration,
+            archiving: false, workspaceID: workspace.id
+        )
+        XCTAssertTrue(detached)
+        vm.w25_applySessionSnapshotChange(tabID: tabID)
+        XCTAssertNil(vm.sessions[tabID])
+        vm.detachUnavailableRuntimeSession(tabID: tabID, original: original)
+        XCTAssertNil(vm.ui.transcript.disclosureChoice(for: key))
+        let observerCleared = await AgentSessionActor.run { original.onRestorationRecoveryNoticeChanged == nil }
+        XCTAssertTrue(observerCleared)
+        try await AsyncTestWait.waitUntil("original presentation detached") {
+            await MainActor.run { vm.runPresentationAttachments[identity] == nil }
+        }
+    }
+
     func testRemoveUnavailableTabDoesNotCancelLoadOfObjectReacquiredDuringDetachment() async throws {
         @AgentSessionActor
         final class ReacquireFlag {
@@ -2085,6 +2183,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
         XCTAssertTrue(wasReacquired)
         XCTAssertTrue(liveMatches)
+        XCTAssertTrue(fixture.vm.sessions[tabID] === missing, "A refused detach must keep the presentation")
+        XCTAssertEqual(fixture.vm.transcriptRestoration.record(for: tabID)?.attempt, target.attempt)
         XCTAssertEqual(persistedLoad, load)
         XCTAssertFalse(load.isCancelled)
         await AgentSessionActor.run {

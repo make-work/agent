@@ -3214,6 +3214,24 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(session.pendingFileAttachments.isEmpty)
     }
 
+    func testFirstImageRefusalReturnsTextAndFileWithoutWritingPrompt() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        let image = try await managedFile(fixture, .image)
+        session.pendingFileAttachments = [image.file]
+        let result = await fixture.viewModel.submitUserTurn(text: "Inspect this image", tabID: session.tabID)
+        XCTAssertEqual(result, .submitted)
+        try await AsyncTestWait.waitUntil("the refused opening message returns") {
+            session.runState == .failed && session.draftText == "Inspect this image"
+        }
+        XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("does not accept images") })
+        XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "Inspect this image" })
+        XCTAssertEqual(session.pendingFileAttachments, [image.file])
+        XCTAssertFalse(fixture.scheduler.hasPrompt(1))
+        await fixture.viewModel.test_attachments.waitForRetention()
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path(of: image.file))), image.data)
+    }
+
     func testAntigravityImageRefusalRestoresComposerWithoutEndingTurn() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let vm = fixture.viewModel

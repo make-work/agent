@@ -934,6 +934,7 @@ package final class AgentSessionRuntimeStore {
     private func refreshBindingObservation(for session: AgentTabSession) {
         let owners = scopes.values.compactMap(\.value).filter { $0.sessions[session.tabID] === session }
         guard !owners.isEmpty else {
+            session.storageCache = nil
             session.withdrawStartupCatalog?()
             session.withdrawStartupCatalog = nil
             session.writerRunStateDidChange = nil

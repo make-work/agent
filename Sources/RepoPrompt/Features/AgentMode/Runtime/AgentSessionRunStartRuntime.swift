@@ -109,13 +109,17 @@ final class AgentSessionRunStartRuntime {
               !owner.isRetiring, !owner.hasReleasedWriterClaims,
               let originalMembership = owner.membership(of: session) else { return nil }
         defer { withExtendedLifetime(owner) {} }
+        func refuseBeforeDispatch(_ message: String) -> CodexAgentModeCoordinator.NativeSendOutcome {
+            startOutcome?.recordStartFailure(message: message)
+            guard startOutcome?.returnsUnsentMessage == true else { return .failed(message: message) }
+            return .preDispatchRejected(message: "Message not sent. \(message)")
+        }
         func overflowInputIsAllowed() -> Bool {
             !session.pendingHandoff.awaitsLocalClaudeOverflowInput || directStartOptions.localComposerCandidate != nil
         }
         guard overflowInputIsAllowed() else {
             let message = "Send a new message in the composer to continue the fresh Claude conversation."
-            startOutcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            return refuseBeforeDispatch(message)
         }
         let tabID = session.tabID
         var writer: AgentSessionRuntimeStore.Writer?
@@ -124,8 +128,7 @@ final class AgentSessionRunStartRuntime {
                   existing.scope === owner, existing.session === session
             else {
                 let message = "The session no longer has an exclusive runtime writer."
-                startOutcome?.recordStartFailure(message: message)
-                return .failed(message: message)
+                return refuseBeforeDispatch(message)
             }
             writer = existing
         }
@@ -164,8 +167,7 @@ final class AgentSessionRunStartRuntime {
         guard isCurrent() else { return nil }
         if session.pendingHandoff.providerSwitchDelivery != nil, providerSwitchPreparation == nil {
             let message = environment.providerSwitchRefusal(session)
-            startOutcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            return refuseBeforeDispatch(message)
         }
         guard directStartOptions.stopFence?.permitsStart(of: session) ?? true else {
             startOutcome?.recordStartFailure(message: "This scheduled run was cancelled by Stop.")
@@ -281,16 +283,14 @@ final class AgentSessionRunStartRuntime {
         await environment.prepareSession(session)
         guard isCurrent(), originalStopFence.permitsStart(of: session) else { return nil }
         if let message = session.operationAdmissionFailureMessage {
-            startOutcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            return refuseBeforeDispatch(message)
         }
         if let message = environment.availabilityFailure(session.selectedAgent) {
             if session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
                 owner.mcp.handleObservedMCPStateChange(for: session)
             }
-            startOutcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            return refuseBeforeDispatch(message)
         }
         defer {
             // A failed preparation cannot clear a successor's follow-up marker. The original
@@ -305,8 +305,7 @@ final class AgentSessionRunStartRuntime {
         }
         guard let bindingAdmission = await environment.bindSession(session) else {
             let message = "The tab could not be bound to an agent session."
-            startOutcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            return refuseBeforeDispatch(message)
         }
         if writer == nil {
             guard case let .unique(created) = owner.resolveWriter(sessionID: bindingAdmission.sessionID),
@@ -317,8 +316,7 @@ final class AgentSessionRunStartRuntime {
         if let directCreation = bindingAdmission.creation {
             guard case .durablySaved = await owner.persistence.commitConfiguredCreation(directCreation, writer: writer) else {
                 let message = "The new session could not save its initial configuration. Retry saving it before starting a run."
-                startOutcome?.recordStartFailure(message: message)
-                return .failed(message: message)
+                return refuseBeforeDispatch(message)
             }
         }
         guard isCurrent() else { return nil }
@@ -397,8 +395,7 @@ final class AgentSessionRunStartRuntime {
             guard inputIsCurrent() else { return nil }
             guard switchMessages != nil else {
                 let message = environment.providerSwitchRefusal(session)
-                startOutcome?.recordStartFailure(message: message)
-                return .failed(message: message)
+                return refuseBeforeDispatch(message)
             }
         } else {
             switchMessages = nil
@@ -427,8 +424,7 @@ final class AgentSessionRunStartRuntime {
             guard inputIsCurrent() else { return nil }
             if directStartOptions.requiresCompleteTaggedFiles, !taggedFileFailures.isEmpty {
                 let message = taggedFileFailures.map(\.message).joined(separator: "\n")
-                startOutcome?.recordStartFailure(message: message)
-                return .failed(message: message)
+                return refuseBeforeDispatch(message)
             }
             // A provider control command is exactly its fixed native text: prepending initial-thread
             // context would make it ordinary prose the provider no longer recognizes as a command.

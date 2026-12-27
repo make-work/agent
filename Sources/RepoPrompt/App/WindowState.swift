@@ -101,6 +101,7 @@ class WindowState: ObservableObject {
             Task { await AgentSessionLinkCandidateReadinessSignal.didChange() }
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
             if isClosing {
+                windowStatesManager?.invalidateAgentsMapWindow(self)
                 windowStatesManager?.spotlightObserver?.windowStatesManagerDidBeginClosingWindow(self)
             }
         }
@@ -416,10 +417,11 @@ class WindowState: ObservableObject {
     /// Lazily scheduled task to coalesce window title updates outside of mutation scopes.
     var pendingWindowTitleUpdateTask: Task<Void, Never>?
     #if DEBUG
+        typealias TitleResolutionHandler = @MainActor () -> Void
         /// Passive checkpoint after each deferred title resolution, including deduplicated ones.
-        var windowTitleResolutionDidCompleteHandlerForTesting: (@MainActor () -> Void)?
+        var windowTitleResolutionDidCompleteHandlerForTesting: TitleResolutionHandler?
 
-        func setWindowTitleResolutionDidCompleteHandlerForTesting(_ handler: (@MainActor () -> Void)?) {
+        func setWindowTitleResolutionDidCompleteHandlerForTesting(_ handler: TitleResolutionHandler?) {
             windowTitleResolutionDidCompleteHandlerForTesting = handler
         }
     #endif

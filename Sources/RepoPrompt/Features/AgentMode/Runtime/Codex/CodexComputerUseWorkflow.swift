@@ -1,5 +1,4 @@
 import Foundation
-import os
 import OSLog
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -78,7 +77,7 @@ private enum CodexNativeFeatureGate: Hashable {
     static func postDidChangeIfNeeded(previousValue: Bool, currentValue: Bool, notification: Notification.Name) {
         guard currentValue != previousValue else { return }
         if notification == .codexComputerUseDidChange, !currentValue {
-            CodexComputerUseWorkflow.recordSwitchOff()
+            CodexComputerUseActivation.recordSwitchOff()
         }
         NotificationCenter.default.post(name: notification, object: nil)
     }
@@ -246,16 +245,10 @@ enum CodexComputerUseWorkflow {
         isEnabled(persistedValue: GlobalSettingsStore.sharedSessionSettings().codexComputerUseEnabledStored)
     }
 
-    private static let switchOffCounter = OSAllocatedUnfairLock(initialState: 0)
-
     /// Goes up before the setter returns, so a controller sees that Computer Use was off in the
     /// meantime even if it is on again.
     static var switchOffCount: Int {
-        switchOffCounter.withLock { $0 }
-    }
-
-    fileprivate static func recordSwitchOff() {
-        switchOffCounter.withLock { $0 += 1 }
+        CodexComputerUseActivation.switchOffCount
     }
 
     static func isEnabled(defaults: UserDefaults) -> Bool {

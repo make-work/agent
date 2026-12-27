@@ -216,10 +216,20 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         localInputIndex.invalidateStructure()
     }
 
+    /// The newest user in the working items can change during an active tool turn.
+    var indexedUserItemID: UUID?
+    package var latestUserItemID: UUID? {
+        #if DEBUG
+            test_latestUserIndexReads += 1
+        #endif
+        return indexedUserItemID
+    }
+
     var peerAssistantPositions = IndexSet()
     var stampedPeerAssistantPositions: [UUID: IndexSet] = [:]
     package internal(set) var stagedPeerAssistantPosition: (startKey: Int, position: Int?)?
 
+    var storageCache: AgentToolResultPersistencePolicy.StorageCache?
     package var transcript: AgentTranscript = .empty {
         didSet {
             // Reconcile stamped peer preview visibility against the current full-tier carriers
@@ -531,6 +541,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     private var lastObservedRestorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
     #if DEBUG
         package var test_incrementalRetentionCompactionCount = 0
+        package var test_latestUserIndexReads = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
         package var test_commandFactsReadCount = 0
     #endif
@@ -779,16 +790,15 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     /// These gate delivery readiness and published `idle_for_send`, so wake observers when either
     /// non-published transition changes.
-    private var initialWorktreePreparationInProgress = false
+    private(set) var initialWorktreePreparationInProgress = false {
+        didSet {
+            if oldValue != initialWorktreePreparationInProgress { noteMonitorObservationInputsChanged() }
+        }
+    }
+
     package var isPreparingInitialWorktree: Bool {
         get { initialWorktreePreparationInProgress || pendingHandoff.executionLocationFailure != nil }
-        set {
-            let wasPreparing = isPreparingInitialWorktree
-            initialWorktreePreparationInProgress = newValue
-            if wasPreparing != isPreparingInitialWorktree {
-                noteMonitorObservationInputsChanged()
-            }
-        }
+        set { initialWorktreePreparationInProgress = newValue }
     }
 
     /// A direct setter takes over the gate; an old runtime lease may only clear its own token.
@@ -833,7 +843,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -843,7 +852,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -853,7 +861,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -865,7 +872,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -955,7 +961,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hookGateStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -990,7 +995,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1000,7 +1004,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1010,7 +1013,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1020,7 +1022,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
-            writerLiveStateDidChange?()
         }
     }
 
@@ -1078,6 +1079,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         syncLiveProjectionMirror()
         monitorObservationSignal.send(())
+        writerLiveStateDidChange?()
         notifyRestorationRecoveryNoticeIfChanged()
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
         scheduleReadyMessageCheck()
@@ -2504,6 +2506,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
             if oldValue != parentSessionID {
                 parentSessionIDDidChangeSignal.send(parentSessionID)
+                writerLiveStateDidChange?()
                 stateChangeSignal.send(())
             }
         }

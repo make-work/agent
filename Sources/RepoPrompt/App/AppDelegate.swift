@@ -47,7 +47,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             guard !AppLaunchConfiguration.current.suppressesNonessentialLaunchSideEffects else { return }
             let manager = WindowStatesManager.shared
             let writer = agentsMapLiveStateProjection ?? AgentsMapLiveStateProjection { [weak manager] in
-                await manager?.captureAgentsMapLiveStateContent()
+                await manager?.captureAgentsMapLiveStateContent(observedOnly: true)
             }
             agentsMapLiveStateProjection = writer
             agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak writer] in

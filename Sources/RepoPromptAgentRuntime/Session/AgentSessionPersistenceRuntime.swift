@@ -717,7 +717,7 @@ package final class AgentSessionPersistenceRuntime {
                   !Task.isCancelled, membership.isCurrent,
                   writer.isCurrent, session.isDirty,
                   renameGenerations[sessionID] ?? 0 == renameGeneration,
-                  token.matchesIdentity(session, creationHandle: nil),
+                  token.matchesIdentity(session, creationHandle: effectiveCreationSave?.handle),
                   session.sourceItemsRevision != token.sourceItemsRevision
                   || session.persistenceMutationGeneration != token.persistenceMutationGeneration
             else { return nil }
@@ -737,7 +737,7 @@ package final class AgentSessionPersistenceRuntime {
                   !Task.isCancelled, membership.isCurrent,
                   writer.isCurrent, session.isDirty,
                   renameGenerations[sessionID] ?? 0 == renameGeneration,
-                  token.matchesIdentity(session, creationHandle: nil)
+                  token.matchesIdentity(session, creationHandle: effectiveCreationSave?.handle)
             else { return nil }
             return refreshed
         }
@@ -759,6 +759,12 @@ package final class AgentSessionPersistenceRuntime {
             }
         }
 
+        let canRetryContent = switch effectiveCreationSave {
+        case nil: true
+        case let .configured(handle): handle.expectedConfigurationStamp == nil
+        case .recovery: false
+        }
+        var supersededCreation: AgentSessionSaveRuntime.PreparedWrite?
         let maxContentSupersessionRetries = 3
         for attempt in 0 ... maxContentSupersessionRetries {
             if attempt > 0 {
@@ -838,7 +844,7 @@ package final class AgentSessionPersistenceRuntime {
             do {
                 preparedWrite = try AgentSessionSaveRuntime.prepare(
                     payload: agentSession, session: session, creation: effectiveCreationSave,
-                    leavesNewerOutput: leavesNewerOutput
+                    leavesNewerOutput: leavesNewerOutput, superseding: supersededCreation
                 )
             } catch {
                 return .failed(.init(operation: .save, tabID: tabID, message: error.localizedDescription))
@@ -870,7 +876,7 @@ package final class AgentSessionPersistenceRuntime {
                 let receipt: AgentSessionSaveRuntime.Receipt
                 switch outcome {
                 case let .deferred(message, requestFreshSave):
-                    if kind == .required, effectiveCreationSave == nil,
+                    if kind == .required, canRetryContent,
                        requestFreshSave, attempt < maxContentSupersessionRetries,
                        let refreshedWorkspace = await retryWorkspaceAfterContentSupersession(
                            for: saveToken,
@@ -879,6 +885,7 @@ package final class AgentSessionPersistenceRuntime {
                            renameGeneration: renameGeneration
                        )
                     {
+                        if case .configured = effectiveCreationSave { supersededCreation = preparedWrite }
                         workspace = refreshedWorkspace
                         continue
                     }
@@ -965,15 +972,25 @@ package final class AgentSessionPersistenceRuntime {
     /// would lose the chat's last messages. Write what each chat has without waiting for that.
     package func finishSavesForQuit() async {
         let saves = sessions.values.compactMap { session -> Task<Void, Never>? in
-            guard let sessionID = session.activeAgentSessionID else { return nil }
+            let draft = ObjectIdentifier(session)
+            let initialID = session.activeAgentSessionID
+            guard initialID != nil || session.isDirty || firstSaves[draft] != nil else { return nil }
             return Task { [self] in
                 // One more attempt if the first was put off or newer output arrived while it wrote.
                 for _ in 0 ..< 2 {
-                    while queue.inFlightSessionIDs.contains(sessionID) {
-                        await waitForInFlightSave(sessionID: sessionID)
+                    // The initial write owns the debounce task even before it has a file ID.
+                    if firstSaves[draft] != nil {
+                        let writer = await withCheckedContinuation { firstSaves[draft]?.waiters.append($0) }
+                        guard writer?.isCurrent == true else { return }
                     }
-                    guard session.isDirty, sessions[session.tabID] === session,
-                          scope?.store.deletionStatus(sessionID) == .live else { return }
+                    if let initialID, session.activeAgentSessionID != initialID { return }
+                    if let sessionID = session.activeAgentSessionID {
+                        while queue.inFlightSessionIDs.contains(sessionID) {
+                            await waitForInFlightSave(sessionID: sessionID)
+                        }
+                        guard session.activeAgentSessionID == sessionID, scope?.store.deletionStatus(sessionID) == .live else { return }
+                    }
+                    guard session.isDirty, sessions[session.tabID] === session else { return }
                     session.saveDebounceTask?.cancel()
                     guard case .deferred = await saveSessionCore(for: session.tabID, kind: .quitting) else { return }
                 }

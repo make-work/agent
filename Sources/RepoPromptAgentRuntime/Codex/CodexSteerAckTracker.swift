@@ -72,10 +72,10 @@ package final class CodexSteerAckTracker {
     private struct AttemptRecord {
         let cancellationFlag = CancellationFlag()
         var isDispatchAuthorized = false
+        var dispatchClaimed = false
         var dispatchContinuation: CheckedContinuation<Bool, Never>?
         var terminalState: TerminalState?
-        var terminalContinuation: CheckedContinuation<TerminalState, Never>?
-        var timeoutTask: Task<Void, Never>?
+        var observers: [CheckedContinuation<TerminalState, Never>] = []
     }
 
     private var attempts: [UUID: AttemptRecord] = [:]
@@ -129,9 +129,10 @@ package final class CodexSteerAckTracker {
     }
 
     package func awaitDispatchAuthorization(attemptID: UUID) async -> Bool {
-        guard let cancellationFlag = attempts[attemptID]?.cancellationFlag else {
-            return false
-        }
+        // Only one producer may claim the write. Any number of callers may observe it.
+        guard let record = attempts[attemptID], !record.dispatchClaimed, record.terminalState == nil else { return false }
+        attempts[attemptID]?.dispatchClaimed = true
+        let cancellationFlag = record.cancellationFlag
         if Task.isCancelled {
             cancellationFlag.cancel()
             cancel(attemptID: attemptID)
@@ -168,17 +169,17 @@ package final class CodexSteerAckTracker {
             ? .cancelled
             : state
         record.terminalState = resolvedState
-        record.timeoutTask?.cancel()
-        record.timeoutTask = nil
         let dispatchContinuation = record.dispatchContinuation
         record.dispatchContinuation = nil
-        let terminalContinuation = record.terminalContinuation
-        record.terminalContinuation = nil
+        let observers = record.observers
+        record.observers.removeAll()
         attempts[attemptID] = record
         terminalAttemptOrder.append(attemptID)
         pruneTerminalTombstonesIfNeeded()
         dispatchContinuation?.resume(returning: false)
-        terminalContinuation?.resume(returning: resolvedState)
+        for observer in observers {
+            observer.resume(returning: resolvedState)
+        }
     }
 
     package func cancel(attemptID: UUID) {
@@ -194,33 +195,33 @@ package final class CodexSteerAckTracker {
         attemptID: UUID,
         timeoutSeconds: TimeInterval? = nil
     ) async -> TerminalState {
-        guard let cancellationFlag = attempts[attemptID]?.cancellationFlag else {
+        guard let record = attempts[attemptID] else {
             return .stale(reason: "Codex dispatch attempt was not registered.")
         }
+        if let result = record.terminalState { return result }
+        let cancellationFlag = record.cancellationFlag
         if Task.isCancelled {
-            cancellationFlag.cancel()
             cancel(attemptID: attemptID)
             return .cancelled
         }
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard var record = attempts[attemptID] else {
-                    continuation.resume(returning: .stale(
-                        reason: "Codex dispatch attempt was not registered."
-                    ))
+            let timeout = max(0.1, timeoutSeconds ?? terminalStateTimeoutSeconds)
+            let timer = Task { @AgentSessionActor [weak self] in
+                try? await Task.sleep(for: .seconds(timeout))
+                guard !Task.isCancelled else { return }
+                self?.resolve(attemptID: attemptID, state: .timedOut)
+            }
+            defer { timer.cancel() }
+            return await withCheckedContinuation { continuation in
+                guard let record = attempts[attemptID] else {
+                    continuation.resume(returning: .stale(reason: "Codex dispatch attempt was not registered."))
                     return
                 }
-                if let terminalState = record.terminalState {
-                    continuation.resume(returning: terminalState)
-                    return
+                if let result = record.terminalState {
+                    continuation.resume(returning: result)
+                } else {
+                    attempts[attemptID]?.observers.append(continuation)
                 }
-                record.terminalContinuation = continuation
-                let timeout = max(0.1, timeoutSeconds ?? terminalStateTimeoutSeconds)
-                record.timeoutTask = Task { @AgentSessionActor [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    self?.resolve(attemptID: attemptID, state: .timedOut)
-                }
-                attempts[attemptID] = record
             }
         } onCancel: {
             cancellationFlag.cancel()
@@ -237,7 +238,7 @@ package final class CodexSteerAckTracker {
             if let record = attempts[expiredID],
                record.terminalState == nil
                || record.dispatchContinuation != nil
-               || record.terminalContinuation != nil
+               || !record.observers.isEmpty
             {
                 // Keep attempts with live waiters tracked so a later prune can still remove them.
                 index += 1

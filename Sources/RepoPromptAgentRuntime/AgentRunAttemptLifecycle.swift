@@ -82,6 +82,8 @@ package final class AgentRunAttemptLifecycle {
     /// inside `beginAttempt` is silent when no commit was in progress.
     package var onTerminalCommitPhaseChange: (() -> Void)?
     package private(set) var lastTerminalCommitRevision: AgentRunTerminalCommitRevision?
+    /// Survives the next attempt, but never a change of chat or a reload.
+    package private(set) var lastEndedTurn: (id: UUID, state: AgentSessionRunState)?
     package private(set) var lastTerminalPublicationResult: AgentRunTerminalPublicationResult?
 
     /// A retried terminal publication can arrive with a fresh binding. Keep the one-shot
@@ -273,6 +275,7 @@ package final class AgentRunAttemptLifecycle {
     /// Does not end the terminal-commit phase.
     package func stageTerminalRevision(_ revision: AgentRunTerminalCommitRevision) {
         lastTerminalCommitRevision = revision
+        lastEndedTurn = (revision.commitID, revision.terminalState)
         lastTerminalPublicationResult = nil
     }
 
@@ -294,6 +297,7 @@ package final class AgentRunAttemptLifecycle {
     /// result; ownership, run ID, drain generation, and any active
     /// terminal-commit phase are preserved.
     package func invalidateTerminalRevisionForBindingTransition() {
+        lastEndedTurn = nil
         lastTerminalCommitRevision = nil
         lastTerminalPublicationResult = nil
     }

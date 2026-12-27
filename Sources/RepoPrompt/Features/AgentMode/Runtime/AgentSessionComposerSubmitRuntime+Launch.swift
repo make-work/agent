@@ -588,11 +588,13 @@ extension AgentSessionComposerSubmitRuntime {
                 }
             }
         }
-        if turn.providerSwitchPreparation?.agent == .codexExec, fallback?.isLocalUserInput == true,
-           let links = host.scope.linkExecution
-        {
-            startup.recoverRejectedCodexStart = { ownership, message in
+        if fallback?.isLocalUserInput == true, let links = host.scope.linkExecution {
+            startup.recoverRejectedCodexStart = { ownership, message, beforeTurn in
                 guard turn.publication.command.isCurrent else { return }
+                if turn.providerSwitchPreparation == nil {
+                    if beforeTurn { receipt.settle(.notDispatched(message)) }
+                    return
+                }
                 await links.providerSwitchRecoverRejectedCodexStart(
                     session: turn.publication.command.writer.session, ownership: ownership, inputID: turn.userItemID
                 ) {

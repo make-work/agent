@@ -51,6 +51,8 @@ extension CodexAgentModeCoordinator {
                       session.codexController != nil,
                       !session.isCodexComputerUseArmed,
                       session.pendingApproval == nil,
+                      // A message that is starting owns the chat before the chat counts as running.
+                      session.activeRunOwnership == nil,
                       !session.runState.isActive
                 else {
                     return
@@ -701,6 +703,7 @@ extension CodexAgentModeCoordinator {
         }
         cancelCodexThreadNameSync(for: session.tabID)
         cancelCodexTabScopedControllerTasks(for: session.tabID)
+        clearCodexRecoveryAttempt(for: expectedRunID)
         clearCodexControllerRuntimeState(for: session)
         // Force reset: user cancel is decided synchronously (expectedRunID was
         // captured by the caller in the same main-actor region).

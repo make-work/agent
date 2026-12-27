@@ -421,10 +421,10 @@ extension AgentSessionRuntimeStore {
     }
 
     static func w25UpdateAskUserDraft(
-        identity: WriterIdentity, tabID: UUID, interactionID: UUID, questionID: String, draft: AgentAskUserDraft
+        identity: WriterIdentity, tabID: UUID, interactionID: UUID, questionID: String, draft: AgentAskUserDraft, editing base: AgentAskUserDraft
     ) async -> AgentAskUserPendingState? {
         guard let context = w25AdmitInteractionContext(identity: identity, tabID: tabID) else { return nil }
-        context.runtime.updateAskUserDraft(command: context.command, interactionID: interactionID, questionID: questionID, draft: draft)
+        context.runtime.updateAskUserDraft(command: context.command, interactionID: interactionID, questionID: questionID, draft: draft, editing: base)
         return context.command.writer.session.pendingAskUser
     }
 
@@ -559,24 +559,6 @@ extension AgentSessionRuntimeHost {
             }
         }
         return false
-    }
-
-    func w25CheckDraftRestoreEligibility(
-        tabID: UUID, expectedSessionID: UUID?, expectedWorkspaceID: UUID, draftText: String
-    ) async -> (eligible: Bool, sessionID: UUID?, needsRestore: Bool) {
-        guard let session = scope.sessions[tabID], let id = session.activeAgentSessionID,
-              expectedSessionID == nil || expectedSessionID == id,
-              session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative,
-              case let .unique(writer) = scope.resolveWriter(sessionID: id, expectedWorkspaceID: expectedWorkspaceID),
-              writer.scope === scope, writer.session === session, writer.isCurrent
-        else { return (false, nil, false) }
-        return (true, id, scope.drafts.text(for: tabID) != draftText)
-    }
-
-    func w25ConfirmRestoredDraftHasPrefix(
-        tabID: UUID, expectedSessionID: UUID, expectedWorkspaceID: UUID, prefix: String
-    ) async -> Bool {
-        w25TabHolds(expectedSessionID, in: expectedWorkspaceID, tabID: tabID) && scope.drafts.text(for: tabID).hasPrefix(prefix)
     }
 
     func w25TabHolds(_ sessionID: UUID, in workspaceID: UUID, tabID: UUID) -> Bool {

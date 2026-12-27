@@ -806,6 +806,16 @@ extension CodexAgentModeCoordinator {
         let wantsMemories = features.memoriesEnabled
         let wantsCapabilities = codexCapabilitiesForLaunch(session.isMCPRelated)
         let computerUseActivationID = session.pendingCodexComputerUseActivation?.id
+        func refuseComputerUseStart(_ error: Error) async {
+            if let handoverStartup {
+                guard handoverStartup.isCurrent() else { return }
+                handoverStartup.failed = true
+                await handoverStartup.reject(AgentRunExecutionContracts.providerStartupFailureMessage(for: error))
+                guard handoverStartup.isCurrent(), session.activeRunAttemptID == runAttemptIDAtEntry else { return }
+            }
+            _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
+            await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
+        }
         var wantsComputerUse: Bool
         do {
             wantsComputerUse = try await computerUseForNextTurn(session: session)
@@ -813,8 +823,7 @@ extension CodexAgentModeCoordinator {
             guard session.activeRunAttemptID == runAttemptIDAtEntry,
                   await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false else { return }
-            _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
-            await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
+            await refuseComputerUseStart(error)
             return
         }
         guard session.selectedAgent == .codexExec,
@@ -959,8 +968,7 @@ extension CodexAgentModeCoordinator {
                 guard session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
                       await allowsCodexInstallation(),
                       providerLaunchInput?.isCurrent(for: session) != false else { return nil }
-                _ = invalidateCodexControllerForReconnect(session: session, expectedController: session.codexController, source: "computer-use-admission")
-                await failCodexStartupBeforeLaunch(session: session, error: error, reason: "computer-use-admission")
+                await refuseComputerUseStart(error)
                 return nil
             }
             guard session.selectedAgent == .codexExec, session.runID == runID,
@@ -969,6 +977,13 @@ extension CodexAgentModeCoordinator {
                   providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting?.stopFence.permitsStart(of: session) != false else { return nil }
             let refreshedFeatures = featurePreferences()
+            if refreshedWantsComputerUse,
+               !refreshedFeatures.computerUseEnabled || session.pendingCodexComputerUseActivation?.stayedOn != true
+               || session.pendingCodexComputerUseActivation?.id != computerUseActivationID
+            {
+                await refuseComputerUseStart(CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.ineligibleMessage))
+                return nil
+            }
             let refreshedFeatureState = AgentTabSession.CodexControllerFeatureState(
                 computerUseEnabled: refreshedWantsComputerUse,
                 goalSupportEnabled: refreshedFeatures.goalSupportEnabled,
@@ -1741,6 +1756,26 @@ extension CodexAgentModeCoordinator {
             if resumeTimeoutCount == nil {
                 resetCodexResumeTimeoutState(for: session)
             }
+            // Only turn/start carries the message. Return it before invalidation clears the
+            // controller generation and run identity used to prove ownership.
+            var threadTimeoutMessage: String?
+            if freshStartFallbackFailure != nil, isControlPlaneTimeout {
+                let detail: String = if case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError {
+                    "\(failure.method): \(effectiveError.localizedDescription)"
+                } else {
+                    effectiveError.localizedDescription
+                }
+                threadTimeoutMessage = "Codex native start failed: \(String(detail.prefix(120))). The fresh-thread start outcome is unconfirmed; a new thread may have been created. The original conversation was retained and no user turn was sent."
+            } else if existingRef == nil, isControlPlaneTimeout,
+                      case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError,
+                      failure.method == "thread/start"
+            {
+                threadTimeoutMessage = "Codex native start failed: \(failure.message). No message was sent."
+            }
+            if let threadTimeoutMessage, let handoverStartup {
+                await handoverStartup.reject(threadTimeoutMessage)
+                guard ownsFailedStart(), providerLaunchInput?.isCurrent(for: session) != false else { return }
+            }
             let invalidatedTimedOutController = (isControlPlaneTimeout || isOversizedResume)
                 ? invalidateCodexControllerForReconnect(
                     session: session,
@@ -1759,18 +1794,12 @@ extension CodexAgentModeCoordinator {
                 if attemptedResume, isControlPlaneTimeout {
                     session.codexNativeStartupDisposition = .resumeTimedOut
                 }
-                let failureMessage: String
-                if attemptedResume, isControlPlaneTimeout {
-                    failureMessage = Self.resumeTimeoutFailureMessage(error: effectiveError, consecutiveTimeouts: resumeTimeoutCount ?? 1)
-                } else if freshStartFallbackFailure != nil, isControlPlaneTimeout {
-                    let detail: String = if case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError {
-                        "\(failure.method): \(effectiveError.localizedDescription)"
-                    } else {
-                        effectiveError.localizedDescription
-                    }
-                    failureMessage = "Codex native start failed: \(String(detail.prefix(120))). The fresh-thread start outcome is unconfirmed; a new thread may have been created. The original conversation was retained and no user turn was sent."
+                let failureMessage: String = if let threadTimeoutMessage {
+                    threadTimeoutMessage
+                } else if attemptedResume, isControlPlaneTimeout {
+                    Self.resumeTimeoutFailureMessage(error: effectiveError, consecutiveTimeouts: resumeTimeoutCount ?? 1)
                 } else {
-                    failureMessage = "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
+                    "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
                 }
                 // Only turn/start carries the handover. A definite fresh thread/start refusal
                 // can return it to the composer before the error row changes the source revision.

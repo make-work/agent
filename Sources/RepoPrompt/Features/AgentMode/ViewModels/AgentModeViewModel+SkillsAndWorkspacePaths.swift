@@ -295,23 +295,4 @@ extension AgentModeViewModel {
             )
         }
     }
-
-    // MARK: - Skill catalog FS-delta filtering
-
-    /// Returns `true` when a workspace file-system delta touches a path relevant to skill discovery.
-    func containsSkillPathDelta(_ event: WorkspaceFileSystemDeltaEvent) -> Bool {
-        Self.isSkillCatalogRelevant(relativePath: FileSystemDeltaPreparation.standardizedRelativePath(for: event.delta))
-    }
-
-    /// Determines whether a relative path falls within a skill or command directory tree.
-    ///
-    /// Returns `true` for:
-    /// - Any `SKILL.md` file (case-insensitive) under `.agents/skills/` or `.claude/skills/`
-    /// - Any immediate child directory of those skill roots (covers directory add/remove
-    ///   when the `SKILL.md` delta may arrive separately or be coalesced away)
-    /// - Any `.md` file under `.claude/commands/` or `.agents/slash/` (legacy flat commands)
-    /// - Any immediate child file/directory of those legacy roots
-    static func isSkillCatalogRelevant(relativePath: String) -> Bool {
-        AgentSkillCatalogPathFilter.isRelevant(relativePath: relativePath)
-    }
 }

@@ -55,12 +55,14 @@ extension AgentModeViewModel {
         }
 
         if refusedWorkspaceActivationOwner != nil {
+            expectUnsentTextInLoadingWorkspace()
             pendingTabIDForLoad = tabID
             activeSessionLoadInProgressTabID = nil
             if !isActiveUISyncSuppressed { syncComposerUIState(tabID: tabID) }
             return
         }
         if shouldDeferForWorkspaceSwitch || (canonicalWorkspaceHostPreparation != nil && isAwaitingWorkspaceAdoption) {
+            expectUnsentTextInLoadingWorkspace()
             pendingTabIDForLoad = tabID
             activeSessionLoadInProgressTabID = tabID
             publishLoadingTranscriptPresentation(tabID: tabID)
@@ -210,28 +212,33 @@ extension AgentModeViewModel {
     /// actively running in another host (preserving active-run safety), or retires an idle retained
     /// oversight host before unstashing so the tab lands directly in its live interactive view.
     func prepareStashedTabForRestore(tabID: UUID, sessionID: UUID?, workspaceID: UUID) async -> Bool {
-        guard let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
+        guard !Task.isCancelled, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
+        let refusal = AgentSidebarBulkActionNotice(
+            severity: .warning, title: "Chat is still archived",
+            message: "Another operation is using this chat. Try restoring it again when that finishes."
+        )
+        func clearRefusal() {
+            if ui.sessionSidebar.selectionState.notice == refusal {
+                ui.sessionSidebar.dismissBulkActionNotice()
+            }
+        }
+        clearRefusal()
         if presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: workspace) {
             return false
         }
-        if let sessionID,
-           let owners = preparedSessionRuntimes,
-           await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: sessionID)
-        {
-            guard await runtimeHost.w25_claimPreparedRuntimeVisit(owners, sessionID: sessionID) else { return false }
-            let released = await owners.releasePreparedOversightOwnerForVisit(
-                sessionID: sessionID,
-                preparingReplacement: false
-            )
-            await runtimeHost.w25_finishPreparedRuntimeVisit(owners, sessionID: sessionID)
-            guard released else {
-                if let current = workspaceManager?.activeWorkspace, current.id == workspaceID {
-                    _ = presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: current)
-                }
-                return false
+        guard let sessionID, let owners = preparedSessionRuntimes else { return true }
+        let host = runtimeHost
+        let released = await host.w25_prepareStashedRuntimeVisit(owners, sessionID: sessionID, tabID: tabID, workspaceID: workspaceID)
+        guard !Task.isCancelled, let current = workspaceManager?.activeWorkspace, current.id == workspaceID,
+              current.stashedTabs.contains(where: { $0.tab.id == tabID }) else { return false }
+        guard host === runtimeHost, released else {
+            if !presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: current) {
+                ui.sessionSidebar.setActionNotice(refusal)
             }
+            return false
         }
-        return !Task.isCancelled && workspaceManager?.activeWorkspaceID == workspaceID
+        clearRefusal()
+        return true
     }
 
     func w25_liveActiveAgentSessionID(
@@ -328,6 +335,9 @@ extension AgentModeViewModel {
     }
 
     func makeSession(for tabID: UUID) async -> TabSession {
+        // A refresh can show the old picker values while the click is still queued.
+        let source = modelSelectionTask == nil ? nil : modelSelectionOwner(for: currentTabID)
+        if source != nil { await modelSelectionTask?.value }
         let explicitSessionID = explicitActiveSessionID(for: tabID)
         let indexEntry = explicitSessionID.flatMap { ownerValidatedSessionIndex[$0] }
         let draft = tabDraftText.removeValue(forKey: tabID)
@@ -341,6 +351,7 @@ extension AgentModeViewModel {
         }()
         let newSession = await runtimeHost.w25_makeSession(
             tabID: tabID,
+            inheritSelectionFrom: source,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw,
@@ -652,7 +663,7 @@ extension AgentModeViewModel {
     ) {
         // Native row providers capture the UUID from the sidebar's cached row.
         // Publish identity changes even when no index refresh is in flight.
-        syncSidebarUIState(refresh: true, reason: .sessionList)
+        syncSidebarUIState(refresh: true, reason: .sessionList, changedTabIDs: [tabID])
         guard let token = activeSessionIndexRefreshToken,
               sessionIndexStore.isOwnerCurrent(token.owner),
               activeSessionIndexRefreshValidTabIDs.contains(tabID)

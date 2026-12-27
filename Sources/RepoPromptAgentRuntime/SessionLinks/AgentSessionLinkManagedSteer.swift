@@ -29,7 +29,7 @@ package enum AgentSessionLinkManagedSteerOutcome: Equatable {
     case unconfirmed(message: String)
 }
 
-/// One-shot main-actor sink every managed submission route resolves exactly once.
+/// One-shot session-actor sink every managed submission route resolves exactly once.
 ///
 /// Later resolutions are ignored, so a route that resolves on both a fast path and a teardown path
 /// reports whichever happened first. `awaitOutcome` is bounded: a route that never resolves reports
@@ -39,7 +39,7 @@ package final class AgentSessionLinkManagedSteerSink {
     package private(set) var outcome: AgentSessionLinkManagedSteerOutcome?
     /// The attributed row the submission appended, recorded synchronously at append time.
     package private(set) var appendedItemID: UUID?
-    private var continuation: CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>?
+    private var observers: [CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>] = []
 
     package nonisolated init() {}
 
@@ -51,9 +51,11 @@ package final class AgentSessionLinkManagedSteerSink {
     package func resolve(_ value: AgentSessionLinkManagedSteerOutcome) {
         guard outcome == nil else { return }
         outcome = value
-        let pending = continuation
-        continuation = nil
-        pending?.resume(returning: value)
+        let pending = observers
+        observers.removeAll()
+        for observer in pending {
+            observer.resume(returning: value)
+        }
     }
 
     package func awaitOutcome(timeoutSeconds: TimeInterval?) async -> AgentSessionLinkManagedSteerOutcome {
@@ -73,7 +75,7 @@ package final class AgentSessionLinkManagedSteerSink {
                 continuation.resume(returning: outcome)
                 return
             }
-            self.continuation = continuation
+            observers.append(continuation)
         }
     }
 }

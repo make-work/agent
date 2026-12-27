@@ -7,6 +7,32 @@ import RepoPromptWorkspaceCore
 import XCTest
 
 final class FileSystemLivenessCorrectionTests: XCTestCase {
+    func testDeltaSubscriptionFiltersBeforeEnqueueingEvents() async {
+        let store = WorkspaceFileContextStore()
+        let skills = await store.fileSystemDeltaEvents { delta in
+            FileSystemDeltaPreparation.standardizedRelativePath(for: delta).hasSuffix("SKILL.md")
+        }
+        let all = await store.fileSystemDeltaEvents()
+        let id = UUID()
+        for index in 0 ... 100 {
+            let path = index == 100 ? ".agents/skills/fixture/SKILL.md" : "Sources/File\(index).swift"
+            await store.yieldFileSystemDeltaEvent(.init(rootID: id, rootPath: "/fixture", delta: .fileAdded(path)))
+        }
+        for subscription in await store.fileSystemDeltaContinuations.values {
+            subscription.continuation.finish()
+        }
+        var delivered: [FileSystemDelta] = []
+        for await event in skills {
+            delivered.append(event.delta)
+        }
+        XCTAssertEqual(delivered, [.fileAdded(".agents/skills/fixture/SKILL.md")])
+        var unfilteredCount = 0
+        for await _ in all {
+            unfilteredCount += 1
+        }
+        XCTAssertEqual(unfilteredCount, 101)
+    }
+
     func testMailboxRejectsCapturedCallbackFromPriorIngressGenerationAfterRestart() {
         let mailbox = FileSystemWatcherIngressMailbox(maxQueuedRawEntries: 10)
         let oldGeneration: UInt64 = 11

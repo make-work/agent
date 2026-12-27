@@ -321,7 +321,7 @@ package enum AgentSessionLinkDeliveryReadiness {
             || snapshot.backgroundCompactionSettling
     }
 
-    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+    static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
         hasPendingWork(snapshot)
             || snapshot.hasWaitingPrompt
             || snapshot.hasPendingAskUser

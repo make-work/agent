@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 package struct AgentSanitizedToolResult: Equatable {
@@ -629,6 +630,64 @@ package enum AgentToolResultPersistencePolicy {
         sanitizeTranscriptWithMetrics(transcript).transcript
     }
 
+    /// One save's cleaned fields, owned by the loaded chat. No raw inputs, images or disk keys.
+    /// Revisions are minted on every activity mutation and decode. Policy is fixed for this process.
+    package final class StorageCache: Sendable {
+        private struct Key: Hashable {
+            let revision: UUID
+            let historical: Bool
+        }
+
+        private struct Change {
+            let index: Int
+            let text: String
+            let execution: AgentTranscriptToolExecution?
+        }
+
+        private let previous = OSAllocatedUnfairLock(initialState: [Key: [Change]]())
+
+        func sanitize(_ compacted: AgentTranscript) -> AgentSanitizedTranscriptMetrics {
+            // Truncation mutates activity revisions even for identical text. Key the input before
+            // truncation and distinguish turns crossing the recent-turn exemption boundary.
+            var result = AgentTranscriptHistoricalTruncationPolicy.truncatedTranscript(compacted)
+            let historicalEnd = compacted.turns.count - AgentTranscriptHistoricalTruncationPolicy.recentTurnExemptionCount
+            let prior = previous.withLock { $0 }
+            var next: [Key: [Change]] = [:]
+            let context = AgentToolResultProcessingContext(cachesToolExecutions: false)
+            var cleaned = 0, reused = 0
+            for (i, turn) in compacted.turns.enumerated() where turn.hasStoredActivities {
+                let eligible = turn.isCompleted && turn.retentionTier == .full
+                var reusedTurn = eligible
+                for (j, span) in turn.responseSpans.enumerated() where !span.activities.isEmpty {
+                    let key = Key(revision: span.activityRevision, historical: i < historicalEnd)
+                    if eligible, let changes = prior[key] {
+                        for change in changes {
+                            var activity = result.turns[i].responseSpans[j].activities[change.index]
+                            activity.text = change.text
+                            activity.toolExecution = change.execution
+                            result.turns[i].responseSpans[j].activities[change.index] = activity
+                        }
+                        if !changes.isEmpty { result.turns[i].responseSpans[j].fullRenderGroupedHistoryCache = nil }
+                        next[key] = changes
+                        continue
+                    }
+                    reusedTurn = false
+                    var changes: [Change] = []
+                    cleaned += AgentToolResultPersistencePolicy.sanitizeActivities(
+                        in: &result.turns[i].responseSpans[j], startingAt: 0, preservedVisibleToolResultRowIDs: [],
+                        context: context, purpose: .persistentStorage
+                    ) { index, activity in
+                        if eligible { changes.append(Change(index: index, text: activity.text, execution: activity.toolExecution)) }
+                    }
+                    if eligible { next[key] = changes }
+                }
+                if reusedTurn { reused += 1 }
+            }
+            previous.withLock { [next] in $0 = next }
+            return .init(transcript: result, sanitizedActivityCount: cleaned, reusedTurnCount: reused)
+        }
+    }
+
     package static func sanitizeTranscriptForPersistence(_ transcript: AgentTranscript) -> AgentTranscript {
         sanitizeTranscriptForPersistenceWithMetrics(transcript).transcript
     }
@@ -917,7 +976,8 @@ package enum AgentToolResultPersistencePolicy {
         startingAt startIndex: Int,
         preservedVisibleToolResultRowIDs: Set<UUID>,
         context: AgentToolResultProcessingContext?,
-        purpose: AgentToolResultSanitizationPurpose
+        purpose: AgentToolResultSanitizationPurpose,
+        onChange: ((Int, AgentTranscriptActivity) -> Void)? = nil
     ) -> Int {
         guard startIndex < span.activities.count else { return 0 }
         var sanitizedActivityCount = 0
@@ -937,6 +997,7 @@ package enum AgentToolResultPersistencePolicy {
             }
             guard didNormalizeToolIdentity || didSanitize else { continue }
             span.activities[activityIndex] = activity
+            onChange?(activityIndex, activity)
             spanDidMutate = true
             sanitizedActivityCount += 1
         }

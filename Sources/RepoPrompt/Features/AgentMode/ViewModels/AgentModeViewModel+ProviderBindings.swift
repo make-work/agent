@@ -10,8 +10,13 @@ extension AgentModeViewModel {
     }
 
     func setAutoEditEnabled(_ enabled: Bool, tabID: UUID? = nil) {
-        guard let tabID = tabID ?? currentTabID else {
+        let tabID = tabID ?? currentTabID
+        // Every window shares the default for new chats. Stored in the click, so the last click wins.
+        // A read-only chat always refuses "on", so that must not become the default either.
+        if !enabled || tabID.flatMap({ w25_liveTabSnapshot(for: $0) })?.blocksProviderOperations != true {
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
+        }
+        guard let tabID else {
             autoEditEnabled = enabled
             syncAllActiveUIState()
             return
@@ -53,30 +58,28 @@ extension AgentModeViewModel {
     }
 
     func applyCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
-        if providerBindingService.preferences.defaults === UserDefaults.standard, let change = mutation.booleanPreference {
-            change.preference.setEnabledInGlobalSettingsStore(change.enabled)
-            providerPreferenceDidChange(.codex)
-            return
-        }
-        Task { @MainActor [weak self] in
-            await self?.applyCodexToolSettingMutationAsync(mutation)
-        }
+        writeCodexToolSettingMutation(mutation)
+        providerPreferenceDidChange(.codex)
     }
 
     func applyCodexToolSettingMutationAsync(_ mutation: CodexToolSettingMutation) async {
-        let host = runtimeHost
-        await host.w25_applyCodexToolSettingMutation(mutation)
-        guard runtimeHost === host else { return }
-        await providerPreferenceDidChangeAsync(.codex, bumpProviderBindingRevision: false)
+        writeCodexToolSettingMutation(mutation)
+        await providerPreferenceDidChangeAsync(.codex)
+    }
+
+    private func writeCodexToolSettingMutation(_ mutation: CodexToolSettingMutation) {
+        let preferences = providerBindingService.preferences
+        AgentProviderPreferenceSnapshotStore.writeCodexToolSettingMutation(
+            mutation, defaults: preferences.defaults, securePermissions: preferences.securePermissions
+        )
     }
 
     func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) {
-        let host = runtimeHost
-        Task { @MainActor [weak self] in
-            await host.w25_applyClaudeToolSettingMutation(mutation)
-            guard let self, runtimeHost === host else { return }
-            providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
-        }
+        let preferences = providerBindingService.preferences
+        AgentProviderPreferenceSnapshotStore.writeClaudeToolSettingMutation(
+            mutation, defaults: preferences.defaults, securePermissions: preferences.securePermissions
+        )
+        providerPreferenceDidChange(.claude)
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
@@ -102,10 +105,13 @@ extension AgentModeViewModel {
         _ providerID: AgentProviderBindingID,
         bumpProviderBindingRevision: Bool = true
     ) {
+        // The chats behind the change hear about it even if the window shows another workspace by now.
+        let host = runtimeHost
         Task { @MainActor [weak self] in
             await self?.providerPreferenceDidChangeAsync(
                 providerID,
-                bumpProviderBindingRevision: bumpProviderBindingRevision
+                bumpProviderBindingRevision: bumpProviderBindingRevision,
+                on: host
             )
         }
     }

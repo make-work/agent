@@ -311,6 +311,31 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    func testComposerAvailabilityRefusalIsDefinitelyNotSent() async throws {
+        let f = try fixture()
+        let outcome = AgentRunStartOutcomeRecorder()
+        outcome.returnsUnsentMessage = true
+        let environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { f.endpoint.workspaceID },
+            prepareSession: { _ in },
+            availabilityFailure: { _ in "Not connected." },
+            bindSession: { _ in XCTFail("Unavailable provider reached binding")
+                return nil
+            },
+            providerSwitchRefusal: { _ in "Unexpected switch" },
+            input: AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog()),
+            workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+            composition: { preconditionFailure("Unavailable provider reached dispatch") }
+        )
+        let result = await f.scope.startup.start(
+            session: f.session, initialMessage: "Keep this", startOutcome: outcome,
+            claudeCoordinator: .init(windowID: 401, workspacePathProvider: { _ in nil }),
+            links: f.runtime, environment: environment
+        )
+        XCTAssertEqual(result, .preDispatchRejected(message: "Message not sent. Not connected."))
+        XCTAssertFalse(outcome.outcome.didStart)
+    }
+
     func testBoundStartupKeepsWriterAcrossAuthoritativeRestoration() async throws {
         let f = try fixture()
         let session = f.session
@@ -1973,11 +1998,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         // Quit can fence first, before its shared-deadline driver begins observing.
         let quitDrain = host.beginFinalShutdown()
         let drain = host.beginAuthorizedRetirement()
+        // A hop to the main actor would let the drain finish before we inspect it.
+        XCTAssertTrue(AgentSessionRuntimeStore.sharedHasUnsettledAgentExecutionSnapshot(), "The drain, not the presenter, owns the pending teardown")
         XCTAssertTrue(drain === quitDrain)
         XCTAssertFalse(fence.permitsStart(of: f.session))
         XCTAssertTrue(host.beginAuthorizedRetirement() === drain)
-        let unsettledAfterDrain = AgentSessionRuntimeStore.sharedHasUnsettledAgentExecutionSnapshot()
-        XCTAssertTrue(unsettledAfterDrain, "The drain, not the presenter, owns the pending teardown")
         let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
         guard result == .released else { return XCTFail("Authorized retirement must complete: \(result)") }
         await originalTask.value
@@ -2241,7 +2266,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         var workspaces: [WorkspaceModel] = []
-        for name in ["First", "Second", "Third"] {
+        for name in ["First", "Second", "Third", "Fourth", "Fifth", "Waiting"] {
             let tab = ComposeTabState(activeAgentSessionID: UUID())
             var workspace = WorkspaceModel(name: name, repoPaths: [], customStoragePath: directory.appendingPathComponent(name))
             workspace.composeTabs = [tab]
@@ -2252,7 +2277,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ), for: workspace)
             workspaces.append(workspace)
         }
-        let first = workspaces[0], second = workspaces[1], third = workspaces[2]
+        let first = workspaces[0], second = workspaces[1], third = workspaces[2], fourth = workspaces[3], fifth = workspaces[4]
         let tabID = try XCTUnwrap(first.activeComposeTabID)
         let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
         let agent = window.agentModeViewModel
@@ -2269,13 +2294,63 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         func editor() -> AgentComposerActions {
             .make(vm: agent, subject: .currentTab, composerUI: agent.ui.composer, windowID: window.windowID)
         }
+        // A file chosen before the new host arrives must follow the session resolved after adoption.
+        let preparing = TestReleaseFence(name: "pick a tag while preparing the second workspace")
+        agent.test_afterPreparingWorkspaceHost = { _ in await preparing.enterAndWait() }
+        defer { preparing.release() }
+        let switching = Task { @MainActor in try await self.activateVisibleLifetimeWorkspace(second, in: window) }
+        guard await preparing.waitUntilEntered() else { return XCTFail("Second workspace did not prepare") }
+        let taggedTab = try XCTUnwrap(second.activeComposeTabID)
+        XCTAssertNil(agent.sessions[taggedTab])
+        agent.addPendingTaggedFile(tabID: taggedTab, relativePath: "note.txt")
+        agent.test_afterPreparingWorkspaceHost = nil
+        preparing.release()
+        try await switching.value
+        let taggedHost = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(taggedHost)
+        try await AsyncTestWait.waitUntil("tag reached the second workspace") {
+            await AgentSessionActor.run {
+                taggedHost.scope.sessions[taggedTab]?.pendingTaggedFileAttachments.map(\.relativePath) == ["note.txt"]
+            }
+        }
+        await AgentSessionActor.run { XCTAssertNil(host.scope.drafts.pendingTabDrafts[taggedTab]) }
+
+        // New Chat waits for the setting in the second workspace. Leave before it settles.
+        let setting = TestReleaseFence(name: "hold the setting before New Chat")
+        defer { setting.release() }
+        agent.enqueueSettingChange { _ in await setting.enterAndWait() }
+        guard await setting.waitUntilEntered() else { return XCTFail("Setting did not start") }
+        let requested = expectation(description: "New Chat reached draft creation")
+        var requestedTab: UUID?
+        agent.test_beforeNewComposerDraft = { id in
+            requestedTab = id
+            requested.fulfill()
+        }
+        let opening = Task { @MainActor in await agent.openNewAgentComposer() }
+        await fulfillment(of: [requested], timeout: 10)
+        agent.test_beforeNewComposerDraft = nil
+        let abandonedTab = try XCTUnwrap(requestedTab)
+        try await activateVisibleLifetimeWorkspace(first, in: window)
+        setting.release()
+        await opening.value
+        await AgentSessionActor.run {
+            XCTAssertNil(host.scope.sessions[abandonedTab])
+            XCTAssertNil(taggedHost.scope.sessions[abandonedTab])
+        }
+        XCTAssertNil(window.workspaceManager.composeTab(with: abandonedTab))
         editor().storeDraft(tabID, "saved", editor().loadDraft(tabID).restorationSequence)
 
         for typed in ["", "typed"] {
+            let loaded = (tabID: tabID, workspaceID: agent.workspaceManager?.activeWorkspaceID)
+            let departing = editor().loadDraft(tabID)
             try await activateVisibleLifetimeWorkspace(second, in: window)
             let other = agent.runtimeHost
             XCTAssertFalse(other === host)
             await addVisibleLifetimeHostCleanup(other)
+            // The tab-change callback runs with the new actions but the old editor contents.
+            editor().storeLoadedDraft(tabID, departing.text, departing.restorationSequence, loaded: loaded, in: agent)
+            await other.w25DrainPendingDraftOps()
+            XCTAssertEqual(other.w25CachedDraftText(for: tabID), "", "Departure must not create a second copy")
             let early = editor().loadDraft(tabID)
             XCTAssertEqual(early.text, "")
             if !typed.isEmpty { editor().storeDraft(tabID, typed, early.restorationSequence) }
@@ -2317,29 +2392,87 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 host.scope.presentation.detach(attachment)
             }
             host.w25Aux.runPresentationAttachments.removeAll()
-            host.scope.drafts.restore(tabID: tabID, text: "returned", message: "", strategy: .prependAlways)
+            host.scope.drafts.restore(tabID: tabID, text: "returned", message: "Not sent", strategy: .prependAlways)
         }
         agent.synchronizeRunPresentationAttachments(previous: [:], showsReturnedText: true)
         try await AsyncTestWait.waitUntil("show the returned text") {
             agent.draftRestorationEvent?.operation?.fragments.map(\.text) == ["returned"]
         }
         XCTAssertEqual(agent.draftRestorationEvent?.text, "returned\nsaved\ntyped")
+        XCTAssertEqual(agent.draftRestorationEvent?.message, "Not sent")
+        // The editor can load the text before the window is attached. The reason is still missing then, but only once.
+        let messages = await AgentSessionActor.run { () -> [String?] in
+            for attachment in host.w25Aux.runPresentationAttachments.values {
+                host.scope.presentation.detach(attachment)
+            }
+            host.w25Aux.runPresentationAttachments.removeAll()
+            host.scope.drafts.restore(tabID: tabID, text: "again", message: "Not sent again", strategy: .prependAlways)
+            host.w25AcknowledgeDraftLedger(tabID: tabID, through: .max)
+            return (0 ..< 2).map { _ in host.w25UnseenReturn(tabID: tabID)?.message }
+        }
+        XCTAssertEqual(messages, ["Not sent again", nil])
+        // Opening a tab loads its saved text before the window is attached. That is not a message that came back.
+        let loaded = await AgentSessionActor.run {
+            host.scope.drafts.restore(
+                tabID: tabID, text: "loaded", message: "Restored unsent text", strategy: .prependAlways, isReturned: false
+            )
+            host.w25AcknowledgeDraftLedger(tabID: tabID, through: .max)
+            let loaded = host.w25UnseenReturn(tabID: tabID)
+            host.scope.drafts.restore(tabID: tabID, text: "sent later", message: "Not sent", strategy: .prependAlways)
+            return loaded
+        }
+        XCTAssertNil(loaded)
+        await agent.synchronizeRunPresentationAttachmentsAsync(previous: [:])
+        // The user sent or deleted the text. The next workspace switch must not explain it.
+        let outdated = await AgentSessionActor.run {
+            host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
+            return host.w25UnseenReturn(tabID: tabID)
+        }
+        XCTAssertNil(outdated)
 
         // The user typed on from text that came back unseen. The editor must not get that text once more.
         let (moved, unseen) = await AgentSessionActor.run {
             host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
             host.scope.drafts.restore(tabID: tabID, text: "X", message: "", strategy: .prependAlways)
-            host.w25MoveDrafts([tabID: "X more"])
+            host.w25MoveDrafts([tabID: "X more"], of: [], from: host)
             return (host.scope.drafts.text(for: tabID), host.w25UnseenReturn(tabID: tabID))
         }
         XCTAssertEqual(moved, "X more")
         XCTAssertNil(unseen)
 
+        // The user types on while the text is moved, and a message comes back at the same time.
+        await AgentSessionActor.run {
+            host.scope.drafts.store(tabID: tabID, text: "", acknowledgingThrough: .max)
+            host.w25MoveDrafts([tabID: "ab"], of: [], from: host)
+            host.scope.drafts.restore(tabID: tabID, text: "X", message: "", strategy: .prependAlways)
+        }
+        host.w25ReplaceMovedText("ab", with: "abc", tabID: tabID)
+        XCTAssertEqual(host.w25CachedDraftText(for: tabID), "X\nabc", "An editor that loads at once gets the same text")
+        let (once, edited) = await AgentSessionActor.run {
+            host.w25DrainPendingDraftOps()
+            let once = host.scope.drafts.text(for: tabID)
+            // The next edit of an editor that has not seen the message.
+            host.scope.drafts.store(tabID: tabID, text: "abcd")
+            return (once, host.scope.drafts.text(for: tabID))
+        }
+        XCTAssertEqual(once, "X\nabc")
+        XCTAssertEqual(edited, "X\nabcd")
+        await AgentSessionActor.run { host.scope.drafts.store(tabID: tabID, text: "X more", acknowledgingThrough: .max) }
+
         // The user goes on to another workspace while the text is moved: to a chat that kept its host, and to one never
         // opened before. That is not the same as emptying the field.
         let manager = window.workspaceManager
         let secondTabID = try XCTUnwrap(second.activeComposeTabID)
+        let waiting = workspaces[5]
+        let waitingTabID = try XCTUnwrap(waiting.activeComposeTabID)
+        try await activateVisibleLifetimeWorkspace(waiting, in: window)
+        _ = await agent.ensureSessionReady(tabID: waitingTabID, expectedWorkspaceID: waiting.id)
+        let waitingHost = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(waitingHost)
+        editor().storeDraft(waitingTabID, "old", editor().loadDraft(waitingTabID).restorationSequence)
+        await waitingHost.w25DrainPendingDraftOps()
         for (target, expected) in [(first, "X more\nab"), (third, "ab")] {
+            let next = target.id == first.id ? second : waiting
             let movedTabID = try XCTUnwrap(target.activeComposeTabID)
             try await activateVisibleLifetimeWorkspace(second, in: window)
             _ = await agent.ensureSessionReady(tabID: secondTabID, expectedWorkspaceID: second.id)
@@ -2352,37 +2485,69 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let adoptionsEnded = expectation(description: "\(target.name): both adoptions ended")
             adoptionsEnded.expectedFulfillmentCount = 2
             agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionsEnded.fulfill() }
+            var textBeforeMove: String?
+            var intermediate: AgentSessionRuntimeHost?
             agent.test_beforeMovingDrafts = {
-                agent.test_beforeMovingDrafts = nil
+                agent.test_beforeMovingDrafts = { intermediate = agent.runtimeHost }
                 // The move goes on as soon as the second switch has queued its own adoption.
                 await withCheckedContinuation { (move: CheckedContinuation<Void, Never>) in
                     agent.test_afterWorkspaceSwitchAdoptionQueued = { _ in
                         agent.test_afterWorkspaceSwitchAdoptionQueued = nil
+                        XCTAssertEqual(agent.workspaceAdoption?.owner.workspaceID, manager.activeWorkspace?.id)
+                        // What a tab change in the second workspace calls.
+                        agent.expectUnsentTextInLoadingWorkspace()
+                        if next.id == waiting.id {
+                            XCTAssertTrue(agent.runtimeHost === left)
+                            let input = AgentComposerActions.make(vm: agent, subject: .currentTab, composerUI: agent.ui.composer, windowID: window.windowID)
+                            input.storeDraft(waitingTabID, "new", input.loadDraft(waitingTabID).restorationSequence)
+                        }
                         move.resume()
                     }
                     moveReached.fulfill()
+                }
+                textBeforeMove = await AgentSessionActor.run {
+                    left.w25DrainPendingDraftOps()
+                    return left.scope.drafts.text(for: movedTabID)
                 }
             }
             let switchToTarget = await manager.requestWorkspaceSwitch(to: target, reason: "draftMoveWitness", silent: true)
             XCTAssertTrue(switchToTarget.didSwitch)
             await fulfillment(of: [moveReached], timeout: 10)
-            let switchBack = await manager.requestWorkspaceSwitch(to: second, reason: "draftMoveWitness", silent: true)
-            XCTAssertTrue(switchBack.didSwitch)
+            let switchAgain = await manager.requestWorkspaceSwitch(to: next, reason: "draftMoveWitness", silent: true)
+            XCTAssertTrue(switchAgain.didSwitch)
             // A refused switch queues nothing. The move must not wait for it then.
             if let owner = agent.sessionIndexStore.latestSessionIndexOwner { agent.test_afterWorkspaceSwitchAdoptionQueued?(owner) }
             await fulfillment(of: [adoptionsEnded], timeout: 10)
             agent.test_beforeMovingDrafts = nil
             agent.test_afterWorkspaceSwitchAdoptionCompleted = nil
+            XCTAssertEqual(textBeforeMove, "ab", "\(target.name): a tab change must not release text that is being moved")
             let leftBehind = await AgentSessionActor.run {
                 left.w25DrainPendingDraftOps()
                 return left.scope.drafts.text(for: movedTabID)
             }
             XCTAssertEqual(leftBehind, "", "\(target.name): the text must move although another workspace is active")
 
-            // The second adoption can be refused because the first one installs its host meanwhile.
-            if let refused = agent.refusedWorkspaceActivationOwner { await agent.retryWorkspaceActivation(refused) }
-            let isSecondReady = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: second.id)
-            XCTAssertTrue(isSecondReady)
+            XCTAssertNil(agent.refusedWorkspaceActivationOwner, "The second switch must wait for the first one's host, not fail")
+            let isReady = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: next.id)
+            XCTAssertTrue(isReady)
+            if next.id == waiting.id {
+                _ = await agent.ensureSessionReady(tabID: waitingTabID, expectedWorkspaceID: waiting.id)
+                XCTAssertEqual(editor().loadDraft(waitingTabID).text, "old\nnew")
+                XCTAssertEqual(left.w25CachedDraftText(for: waitingTabID), "")
+                let middle = try XCTUnwrap(intermediate)
+                await middle.w25DrainPendingDraftOps()
+                XCTAssertEqual(middle.w25CachedDraftText(for: waitingTabID), "")
+                let store = waitingHost.w25CurrentUnsentTextStore
+                for workspace in [second, target, waiting] {
+                    await store.synchronize(workspace.id)
+                    let location = WorkspaceSessionLocation(workspace, root: directory)
+                    let restarted = AgentUnsentTextStore()
+                    restarted.open(workspace.id, locate: { location })
+                    await restarted.synchronize(workspace.id)
+                    let saved = restarted.claim(waitingTabID, in: workspace.id, for: nil) { _ in true }
+                    XCTAssertEqual(saved.map(\.draft.text), workspace.id == waiting.id ? ["old\nnew"] : [])
+                }
+            }
 
             try await activateVisibleLifetimeWorkspace(target, in: window)
             let returned = agent.runtimeHost
@@ -2396,25 +2561,79 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             )
         }
 
-        // Quit retires the retained destination after validation, just before the move.
-        let outgoing = agent.runtimeHost
-        let thirdTabID = try XCTUnwrap(third.activeComposeTabID)
+        // Text for a workspace that can't start is saved there, and returns after a third one was open.
+        let fourthTabID = try XCTUnwrap(fourth.activeComposeTabID)
+        let prepareHost = agent.canonicalWorkspaceHostPreparation
+        agent.canonicalWorkspaceHostPreparation = { _, _, _ in throw CancellationError() }
+        try await activateVisibleLifetimeWorkspace(fourth, in: window, expectsHost: false)
+        agent.canonicalWorkspaceHostPreparation = prepareHost
+        editor().storeDraft(fourthTabID, "waiting", editor().loadDraft(fourthTabID).restorationSequence)
+        guard case let .created(addedTab) = await window.promptManager.createBlankComposeTab(schedulesWorkspaceSave: false) else {
+            return XCTFail("A tab can be added although the workspace could not start")
+        }
+        editor().storeDraft(addedTab.id, "added", editor().loadDraft(addedTab.id).restorationSequence)
+        await window.promptManager.switchComposeTab(fourthTabID)
+        try await activateVisibleLifetimeWorkspace(first, in: window)
+        let unsentText = agent.runtimeHost.w25CurrentUnsentTextStore
+        XCTAssertFalse(unsentText.hasRecordedInput(for: fourthTabID, in: third.id), "The window was in the third workspace before")
+        XCTAssertTrue(unsentText.hasRecordedInput(for: fourthTabID, in: fourth.id))
+        XCTAssertFalse(unsentText.hasRecordedInput(for: addedTab.id, in: third.id))
+        XCTAssertTrue(unsentText.hasRecordedInput(for: addedTab.id, in: fourth.id), "A tab added after the refusal is saved there too")
+        try await activateVisibleLifetimeWorkspace(fourth, in: window)
+        let fourthHost = agent.runtimeHost
+        await addVisibleLifetimeHostCleanup(fourthHost)
+        _ = await agent.ensureSessionReady(tabID: fourthTabID, expectedWorkspaceID: fourth.id)
+        try await AsyncTestWait.waitUntil("show the text typed before the workspace could start", timeout: 10) {
+            await AgentSessionActor.run { fourthHost.scope.drafts.text(for: fourthTabID) } == "waiting"
+        }
+
+        // The window closes while text is moved to a host without a chat. Another window must get that text.
+        let fifthTabID = try XCTUnwrap(fifth.activeComposeTabID)
+        editor().storeDraft(fifthTabID, "closing", editor().loadDraft(fifthTabID).restorationSequence)
+        let adoptionEnded = expectation(description: "The closing window's adoption ended")
+        agent.test_afterWorkspaceSwitchAdoptionCompleted = { _ in adoptionEnded.fulfill() }
         agent.test_beforeMovingDrafts = {
             agent.test_beforeMovingDrafts = nil
-            agent.storeDraftText(for: tabID, "still here")
+            window.beginClose()
+        }
+        _ = await manager.requestWorkspaceSwitch(to: fifth, reason: "closeDuringMoveWitness", silent: true)
+        await fulfillment(of: [adoptionEnded], timeout: 10)
+        XCTAssertTrue(agent.hasDetachedClosingPresentation, "The window must close during the move")
+        await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+        // The window releases the workspace after its final saves.
+        WindowStatesManager.shared.unregisterWindowState(window)
+        await window.tearDown()
+        let otherWindow = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+        try await activateVisibleLifetimeWorkspace(fifth, in: otherWindow)
+        let otherHost = otherWindow.agentModeViewModel.runtimeHost
+        await addVisibleLifetimeHostCleanup(otherHost)
+        _ = await otherWindow.agentModeViewModel.ensureSessionReady(tabID: fifthTabID, expectedWorkspaceID: fifth.id)
+        try await AsyncTestWait.waitUntil("show the closed window's text", timeout: 10) {
+            await AgentSessionActor.run { otherHost.scope.drafts.text(for: fifthTabID) } == "closing"
+        }
+
+        // Quit retires the retained host after destination validation but before the move.
+        let presenter = otherWindow.agentModeViewModel
+        try await activateVisibleLifetimeWorkspace(first, in: otherWindow)
+        let outgoing = presenter.runtimeHost
+        await addVisibleLifetimeHostCleanup(outgoing)
+        presenter.test_beforeMovingDrafts = {
+            presenter.test_beforeMovingDrafts = nil
+            presenter.storeDraftText(for: fifthTabID, "still here")
             await AgentSessionActor.run {
                 outgoing.w25DrainPendingDraftOps()
-                _ = host.beginFinalShutdown()
+                _ = otherHost.beginFinalShutdown()
             }
         }
-        try await activateVisibleLifetimeWorkspace(first, in: window, expectsHost: false)
-        XCTAssertTrue(agent.runtimeHost === outgoing)
-        XCTAssertEqual(agent.refusedWorkspaceActivationOwner?.workspaceID, first.id)
-        XCTAssertFalse(agent.workspaceSwitchInFlight)
-        XCTAssertEqual(outgoing.w25CachedDraftText(for: tabID), "still here")
+        try await activateVisibleLifetimeWorkspace(fifth, in: otherWindow, expectsHost: false)
+        XCTAssertTrue(presenter.runtimeHost === outgoing)
+        XCTAssertEqual(presenter.refusedWorkspaceActivationOwner?.workspaceID, fifth.id)
+        XCTAssertFalse(presenter.workspaceSwitchInFlight)
+        XCTAssertNil(presenter.workspaceAdoptionState.installWaiters)
+        XCTAssertEqual(outgoing.w25CachedDraftText(for: fifthTabID), "still here")
         await AgentSessionActor.run {
-            XCTAssertEqual(outgoing.scope.drafts.text(for: thirdTabID), "ab")
-            XCTAssertEqual(outgoing.scope.drafts.text(for: tabID), "still here")
+            XCTAssertEqual(outgoing.scope.drafts.text(for: tabID), "X more\nab")
+            XCTAssertEqual(outgoing.scope.drafts.text(for: fifthTabID), "still here")
             XCTAssertTrue(AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { $0 === outgoing })
         }
     }
@@ -4251,7 +4470,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let interactions = try XCTUnwrap(host.scope.installedInteractions)
         let command = try host.scope.admit(session: session)
         let approvalScope = ApplyEditsApprovalScope(windowID: host.routeID, tabID: session.tabID)
-        await interactions.approvalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+        await interactions.approvalStore.setAutoEditEnabled(false, for: approvalScope)
         let operationID = "visible-host-edit-witness"
         var earlyResult: Result<Value, Error>?
         let edit = Task<Value, Error> { @AgentSessionActor in
@@ -8496,6 +8715,57 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
+    func testCodexIdleShutdownSparesAMessageThatIsStarting() async throws {
+        let fixture = try await AgentComposerTestFixture(codexIdleShutdownDelayNanos: 1_000_000)
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.selectedAgent = .codexExec
+        let controller = WedgeFakeCodexController(runID: UUID(), responses: [])
+        session.codexController = controller
+        let host = fixture.viewModel.test_runtimeHost
+        let coordinator = host.codexCoordinator
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let origin = try XCTUnwrap(host.w25RuntimeCommandSync(sessionID: sessionID))
+        let harness = await AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            attachmentHooks: origin.writer.scope.attachments.makeRunHooks()
+        )
+        let gate = fixture.startGate
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { await gate.wait() }, codexCoordinator: coordinator, hooks: harness.hooks
+        )
+        let attachment = AgentFileAttachment(source: .localFile(path: "/nonexistent-idle-shutdown.png"))
+        let sending = Task {
+            await runner.startRun(
+                tabID: session.tabID, session: session, origin: origin,
+                initialMessageForRun: "use this file", attachments: [attachment], fallbackContext: nil
+            )
+        }
+        try await AsyncTestWait.waitUntil("the message has reserved its file") { session.activeRunOwnership != nil }
+        let reservation = session.attachmentTurnState
+        guard case .reserved = reservation else { return XCTFail("Expected a real reservation") }
+        XCTAssertFalse(session.runState.isActive)
+
+        // In the app this timer was set when the last turn ended.
+        coordinator.scheduleCodexIdleShutdownIfNeeded(for: session, reason: "test")
+        XCTAssertTrue(coordinator.codexIdleShutdownTasksByTabID.hasTask(for: session.tabID))
+        try await AsyncTestWait.waitUntil("the idle timer has fired") {
+            !coordinator.codexIdleShutdownTasksByTabID.hasTask(for: session.tabID)
+        }
+        XCTAssertTrue(session.codexController === controller)
+        XCTAssertEqual(session.attachmentTurnState, reservation)
+
+        // The gate refuses the start, so the file must return to the message field.
+        await gate.release()
+        let outcome = await sending.value
+        XCTAssertFalse(outcome.didSend)
+        XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
+        await coordinator.shutdownCodexSession(session)
+    }
+
     func testNotificationWakeRetainsUnverifiedAttemptedAndOwnerlessCompactGates() async throws {
         let fixture = try await makeFixture(fenceProviderLaunch: true)
         _ = try installVerifiedParkedNote(fixture)
@@ -9934,8 +10204,18 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
             // Moving the grant lookup after Read is insufficient: an accepted replay can also
             // lose its grant after proof, without any visible change in the local inventory.
-            let accepted = try XCTUnwrap(released.claim).baselineOnly
-            runtime.agentSessionLinkPromptClaimStore.accept(accepted)
+            let original = try XCTUnwrap(released.claim)
+            let store = runtime.agentSessionLinkPromptClaimStore
+            XCTAssertNotNil(original.localInput)
+            XCTAssertTrue(store.isPending(original))
+            let accepted = try XCTUnwrap(runtime.agentSessionLinkRetryPendingBaseline(
+                for: session, dispatchID: id, claim: original, proof: proof
+            ))
+            XCTAssertEqual(accepted, original.baselineOnly)
+            XCTAssertFalse(store.isPending(original))
+            XCTAssertNil(store.test_lastAcceptedRevision(observerSessionID: observer.sessionID))
+            store.accept(accepted)
+            XCTAssertEqual(store.test_lastAcceptedRevision(observerSessionID: observer.sessionID), inventory.linkSetRevision)
             let replayProof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: accepted)
             func replay() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
                 runtime.agentSessionLinkHandoffAcceptedReplay(

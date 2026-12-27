@@ -41,6 +41,8 @@ extension AgentModeViewModel {
         var destructiveOwner: SessionIndexOwner?
         fileprivate var fencedLegacyHost: AgentSessionRuntimeHost?
         fileprivate var current: WorkspaceAdoption?
+        /// Newer adoptions waiting for one in its last steps to install its host. Nil when none is that far.
+        var installWaiters: (workspaceID: UUID?, continuations: [CheckedContinuation<Void, Never>])?
     }
 
     var workspaceAdoption: WorkspaceAdoption? {
@@ -1154,13 +1156,12 @@ extension AgentModeViewModel {
             hasPendingQuestionUI,
             isCompressedHistoryRevealed,
             initialPerformanceSnapshot
-        ) = beginResult.status,
-            routeActivationIsCurrent(),
-            await visitIsCurrent(),
-            sessions[tabID] === session
-        else { return .blockedByActiveDifferentSession }
+        ) = beginResult.status else { return .blockedByActiveDifferentSession }
 
         func executeTransition() async -> AgentRouteSessionActivationResult {
+            guard routeActivationIsCurrent(), await visitIsCurrent(), sessions[tabID] === session else {
+                return .blockedByActiveDifferentSession
+            }
             let hydrationRequest = AgentSessionHydrationRequest(
                 workspace: workspace,
                 tabID: tabID,

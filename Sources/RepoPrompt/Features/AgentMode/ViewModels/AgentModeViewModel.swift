@@ -355,11 +355,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
+    /// An empty composer can choose defaults. A missing or restoring chat cannot.
+    var canPickNewChatDefaults: Bool {
+        guard !isAwaitingWorkspaceAdoption else { return false }
+        guard let tabID = currentTabID else { return true }
+        return sessions[tabID] == nil && w25_tabSessionSnapshotsByTabID[tabID] == nil
+            && promptManager?.currentComposeTabs.contains(where: { $0.id == tabID && $0.activeAgentSessionID == nil }) == true
+            && explicitActiveSessionID(for: tabID) == nil
+    }
+
     /// Selected agent kind
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue, !isRestoringState else { return }
-            guard let owner = modelSelectionOwner(for: currentTabID) else {
+            let owner = modelSelectionOwner(for: currentTabID)
+            guard owner != nil || canPickNewChatDefaults else {
                 isRestoringState = true
                 selectedAgent = oldValue
                 isRestoringState = false
@@ -381,7 +391,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func selectAgentModel(_ agent: AgentProviderKind, rawModel: String) {
-        guard let owner = modelSelectionOwner(for: currentTabID) else { return }
+        let owner = modelSelectionOwner(for: currentTabID)
+        guard owner != nil || canPickNewChatDefaults else { return }
         guard agent != selectedAgent else {
             selectModel(rawModel: rawModel)
             return
@@ -393,7 +404,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         commitAgentSelection(model: rawModel, owner: owner)
     }
 
-    private func commitAgentSelection(model: String, owner: ModelSelectionOwner) {
+    private func commitAgentSelection(model: String, owner: ModelSelectionOwner?) {
         if usesProductionAgentDefaultsAndModelPolling {
             UserDefaults.standard.set(selectedAgent.rawValue, forKey: Self.lastUsedAgentKey)
         }
@@ -403,7 +414,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             selectedModelRaw = modelRaw
             isRestoringState = false
         }
-        enqueueModelSelection(owner: owner, changingProvider: true)
+        if let owner { enqueueModelSelection(owner: owner, changingProvider: true) }
         persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: modelRaw)
         updateDynamicModelPolling()
         syncAllActiveUIState()
@@ -430,11 +441,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let agent = selectedAgent
         let model = selectedModelRaw
         enqueueSettingChange { [weak self] host in
-            guard let self, runtimeHost === host else { return }
             let result = await host.w25_applyModelSelection(
                 owner: owner, agent: agent, model: model, changingProvider: changingProvider
             )
-            guard runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
+            guard let self, runtimeHost === host, sessions[tabID] === session, let snapshot = result?.snapshot else { return }
             w25_applyTabSessionSnapshot(snapshot)
             guard result?.applied == false, currentTabID == tabID, selectedAgent == agent, selectedModelRaw == model else { return }
             isRestoringState = true
@@ -450,7 +460,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
-            guard let owner = modelSelectionOwner(for: currentTabID) else {
+            let owner = modelSelectionOwner(for: currentTabID)
+            guard owner != nil || canPickNewChatDefaults else {
                 isRestoringState = true
                 selectedModelRaw = oldValue
                 isRestoringState = false
@@ -475,7 +486,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             // Persist last-used model for this agent so it survives app reboot
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            enqueueModelSelection(owner: owner, changingProvider: false)
+            if let owner { enqueueModelSelection(owner: owner, changingProvider: false) }
             syncComposerUIState()
             ui.statusPills.update(makeStatusPillsSnapshot())
             syncRuntimeMetricsUIState()
@@ -642,8 +653,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         w25_cachedSessionsByTabID
     }
 
-    func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true, _ mutate: () -> Void) {
-        let previous = sessions
+    func applyRuntimeSessionMutation(
+        removing shouldClearDisclosure: ((UUID) -> Bool)? = nil,
+        keepsOversight: Bool = false, publishWillChange: Bool = true, syncAttachments: Bool = true,
+        alreadyRemoved: (tabID: UUID, session: TabSession)? = nil,
+        _ mutate: () -> Void
+    ) {
+        var previous = sessions
+        if let alreadyRemoved, previous[alreadyRemoved.tabID] == nil {
+            previous[alreadyRemoved.tabID] = alreadyRemoved.session
+        }
         // Preserve @Published's will-change ordering without a second stored dictionary.
         if publishWillChange {
             objectWillChange.send()
@@ -655,7 +674,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ui.transcript.clearDisclosureChoices(for: tabID)
             }
         }
+        var changedTabIDs: Set<UUID> = []
         for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
+            changedTabIDs.insert(tabID)
             clearRestorationRecoveryObserver(on: oldSession)
             if sessions[tabID] == nil {
                 ui.statusPills.clearTabCaches(for: tabID)
@@ -663,13 +684,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         for (tabID, newSession) in sessions where previous[tabID] !== newSession {
+            changedTabIDs.insert(tabID)
             installRestorationRecoveryObserver(on: newSession)
         }
         if syncAttachments {
             synchronizeRunPresentationAttachments(previous: previous)
         }
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
-        syncSidebarUIState(refresh: true, reason: .sessionList)
+        syncSidebarUIState(refresh: true, reason: .sessionList, changedTabIDs: changedTabIDs)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
         // delete, MCP control teardown) instead of five separate call sites that could drift.
         if keepsOversight {
@@ -712,8 +734,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    func detachUnavailableRuntimeSession(tabID: UUID) {
-        applyRuntimeSessionMutation(removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false) {
+    func detachUnavailableRuntimeSession(tabID: UUID, original: TabSession) {
+        // A host notification may have already removed the mirror. Cleanup still owns the old attachment.
+        applyRuntimeSessionMutation(
+            removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false,
+            alreadyRemoved: (tabID, original)
+        ) {
             if let removed = w25_cachedSessionsByTabID.removeValue(forKey: tabID) {
                 w25_tabIDBySessionObjectID.removeValue(forKey: ObjectIdentifier(removed))
             }
@@ -932,17 +958,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
-        var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)? {
-            didSet {
-                let hook = test_beforeACPToolIdleWait
-                Task { [runtimeHost] in
-                    await runtimeHost.w25_testSetBeforeACPToolIdleWait(
-                        hook.map { fn in { try await fn() } }
-                    )
-                }
-            }
-        }
-
         var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)? {
             didSet {
                 let hook = test_beforeScheduledACPFollowUpStart
@@ -964,9 +979,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         }
-
-        /// Replaces only the provider start of a self worktree relocation's continuation turn.
-        var test_selfWorktreeRelocationContinuationStarter: (@MainActor (TabSession, String) async -> Void)?
 
         /// Test-only live-authority seam for prompt readiness orchestration.
         var test_agentSessionLinkHasActiveOutboundLink: ((DomainAgentSessionLinkEndpointIdentity) async -> Bool)?
@@ -1103,12 +1115,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return try body()
     }
 
-    /// Last `AgentSessionRunState` the sidebar attention system observed for
-    /// each tab. Used to detect *transitions* (not steady-state) so we only
-    /// raise an unseen badge when the run state actually moves into a
-    /// user-relevant terminal/waiting state in the background. Seeding on
-    /// first observation prevents persisted restored sessions from showing
-    /// spurious attention badges on launch. Ephemeral, per VM instance.
+    // Last `AgentSessionRunState` the sidebar attention system observed for
+    // each tab. Used to detect *transitions* (not steady-state) so we only
+    // raise an unseen badge when the run state actually moves into a
+    // user-relevant terminal/waiting state in the background. Seeding on
+    // first observation prevents persisted restored sessions from showing
+    // spurious attention badges on launch. Ephemeral, per VM instance.
+    #if DEBUG
+        var test_sidebarWriterLookups = 0
+    #endif
     var sidebarForeignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
     var sidebarObservedRunStateByTabID: [UUID: AgentSessionRunState] = [:]
     var pendingTabIDForLoad: UUID?
@@ -1261,7 +1276,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let lifecycleIdentity: AgentSessionLifecycleAuthority.Identity
     }
 
-    typealias MCPSessionTargetDiscardAuthority = AgentModeMCPSessionTargetDiscardAuthority
+    struct MCPSessionTargetDiscardAuthority {
+        let authorityID: UUID
+        let workspaceID: UUID?
+        let coordinator: WorkspaceAgentAdmissionCoordinator
+    }
 
     /// The registry, rather than an MCP request stack, owns recovery after durable admission.
     /// One outcome-driven retry handles transient settlement without polling; later explicit
@@ -1368,6 +1387,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterPreparingWorkspaceHost: (@MainActor (SessionIndexOwner) async -> Void)?
         /// Suspension after the last currency check, before the text for the destination is read.
         var test_beforeMovingDrafts: (@MainActor () async -> Void)?
+        var test_beforeNewComposerDraft: ((UUID) -> Void)?
         var test_workspaceSwitchOversightBridge: AgentSessionLinkRuntimeBridge?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every exit.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?

@@ -340,7 +340,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeBooleanPreference.swift": {
-      "main_actor_run": 1
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+SessionRecovery.swift": {
       "main_actor": 2
@@ -350,6 +350,9 @@
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeRuntime.swift": {
       "main_actor_run": 5
+    },
+    "Sources/RepoPrompt/Features/AgentMode/Runtime/ProviderBindings/AgentProviderPreferenceSnapshotStore.swift": {
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLanePolicy.swift": {
       "main_actor_run": 1
@@ -434,6 +437,9 @@
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+GitBranchSwitch.swift": {
       "main_actor": 1
     },
+    "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+HostSnapshotBridge.swift": {
+      "main_actor": 1
+    },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+InteractionActions.swift": {
       "main_actor": 1
     },
@@ -457,7 +463,7 @@
       "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ProviderBindings.swift": {
-      "main_actor": 7
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ProviderSwitch.swift": {
       "main_actor": 9
@@ -472,7 +478,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+RunLifecycleAndMCPTools.swift": {
-      "main_actor": 5
+      "main_actor": 7
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+RuntimeMetricsUI.swift": {
       "main_actor": 1
@@ -519,7 +525,7 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+WorkspaceAdoption.swift": {
-      "main_actor": 4
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+WorktreeMerge.swift": {
       "main_actor": 1
@@ -560,6 +566,9 @@
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/SessionLinks/AgentModeViewModel+SessionLinks.swift": {
       "main_actor": 1
+    },
+    "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentAskUserEdits.swift": {
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentComposerPresentation.swift": {
       "main_actor": 1
@@ -738,7 +747,7 @@
       "main_actor_run": 8
     },
     "Sources/RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel.swift": {
-      "main_actor": 15,
+      "main_actor": 14,
       "main_actor_run": 5,
       "main_queue": 4
     },

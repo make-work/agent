@@ -2828,6 +2828,38 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveStatePrefersRenamedOpenTabOverItsRetainedHostTitle() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let workspaceID = fixture.workspace.id
+        let tabID = try XCTUnwrap(fixture.workspace.composeTabs.first?.id)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService)
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let window = await AgentSessionActor.run {
+            host.scope.retainExecutableHost()
+            let session = host.scope.makeSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            host.scope.replaceSessions([tabID: session])
+            return AgentsMapDirectSendRouting.OpenWindowLiveStateDescriptor(
+                scope: host.scope, workspaceID: workspaceID, workspaceName: "Original", primaryRepoPath: nil,
+                isSystemWorkspace: false, activeTabID: tabID, fallbackActiveSessionID: sessionID,
+                tabName: { _ in "Renamed locally" }, savedName: { _ in nil }
+            )
+        }
+        let retained = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [], runtimeStore: .shared)
+        let olderTitle = try XCTUnwrap(retained.sessions[sessionID.uuidString]?.name)
+        XCTAssertNotEqual(olderTitle, "Renamed locally")
+        let open = await AgentsMapDirectSendRouting.captureLiveStateContent(openWindows: [window], runtimeStore: .shared)
+        XCTAssertEqual(open.sessions[sessionID.uuidString]?.name, "Renamed locally")
+    }
+
+    @MainActor
     func testDetachedCanonicalHostIsVisibleToOversightAndAcceptsLiveOutput() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
@@ -3303,6 +3335,30 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 XCTAssertEqual(session.draftText, "too late")
             }
             _ = await cancelled.result
+
+            // Reject only after the provisional row exists. A timeout at that point cannot
+            // distinguish this withdrawal from a successful reply.
+            let pending = try await beginWait()
+            defer { pending.cancel() }
+            let request = try await notificationRequest(.reply, for: session, text: "withdrawn")
+            let log = NotificationReplyLog()
+            let admitted = await host.w25DispatchPresentedNotificationAction(
+                request, preferences: .defaults, approvalStore: ApplyEditsApprovalStore(),
+                isTerminating: {
+                    await AgentSessionActor.run {
+                        guard session.items.contains(where: { $0.kind == .user && $0.text == "withdrawn" }) else { return false }
+                        AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+                        return true
+                    }
+                }, reportFailedReply: { await log.recordFailure($0) }
+            )
+            XCTAssertEqual(admitted, .applied)
+            try await AsyncTestWait.waitUntil("withdrawal after append") { !log.failures.isEmpty }
+            XCTAssertEqual(log.failures, [DetachedAgentNotificationTarget.returnedReplyMessage])
+            await AgentSessionActor.run {
+                XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "withdrawn" })
+                XCTAssertEqual(session.draftText.split(separator: "\n"), ["withdrawn", "too late"])
+            }
         } catch {
             await AgentSessionActor.run {
                 _ = session.endRunAttempt(ifCurrent: attemptBox.value, source: "detached notification reply")
@@ -3564,6 +3620,48 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testDetachedPhoneDowngradeAtFinalWindowLookupKeepsRowWithoutStartingRun() async throws {
+        let (_, host, session, command, route) = try await makeDetachedNotificationFixture(savesSessions: true)
+        let sessionID = try XCTUnwrap(route.sessionID)
+        let log = NotificationReplyLog()
+        host.w25_setProviderSwitchStartOverrideSync { _, text, _ in await log.recordInput(text) }
+        let writer = await AgentSessionActor.run {
+            session.selectedAgent = .openCode
+            session.runState = .completed
+            return command.writer
+        }
+        var authority = RemoteAuthorityLevel.control
+        var denied = false
+        let request = RemoteCommandRequest(operation: .followUp, sessionID: sessionID, message: "Continue")
+        do {
+            _ = try await host.w25ContinueDetachedWriter(
+                request: request, writer: writer, sessionID: sessionID, message: "Continue", files: [],
+                authorizeDispatch: {
+                    guard RemoteAuthorizationState(defaultLevel: authority).allows(.control) else {
+                        denied = true
+                        throw RemoteAgentControlServiceError.commandRejected("Downgraded")
+                    }
+                },
+                activeWindows: {
+                    // The first lookup after append is the final check following the required save.
+                    if session.liveProjectionMirror()?.hasSentFirstMessage == true { authority = .observe }
+                    return []
+                }
+            )
+            XCTFail("Observe access cannot start the saved turn")
+        } catch MCPError.invalidParams {
+            // The saved row remains durable when the final authorization withholds startup.
+            XCTAssertTrue(denied)
+        }
+        XCTAssertTrue(log.inputs.isEmpty)
+        await AgentSessionActor.run {
+            let rows = session.items.filter { $0.kind == .user }
+            XCTAssertEqual(rows.map(\.text), [AgentMCPResidentTaskEnvelope.frame("Continue")])
+            XCTAssertNil(rows.first?.dispatchedProviderText)
+        }
+    }
+
+    @MainActor
     func testDetachedCanonicalHostRemoteContinueRunSteerBlockingAndAuthFence() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
@@ -3619,6 +3717,24 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         )
         XCTAssertTrue(switchedB.didSwitch)
         XCTAssertEqual(windowB.workspaceManager.activeWorkspaceID, workspaceB.id)
+
+        // Both lookups must resolve and check the same writer without leaving the session actor.
+        let original = try XCTUnwrap(windowB.workspaceManager.activeWorkspace)
+        let conflict = ComposeTabState(name: "Conflicting chat", activeAgentSessionID: sessionID)
+        XCTAssertTrue(windowB.workspaceManager.replaceComposeTabCarriers(
+            workspaceID: workspaceB.id, composeTabs: original.composeTabs + [conflict], stashedTabs: original.stashedTabs
+        ))
+        await AgentSessionActor.run {
+            let store = AgentSessionRuntimeStore.shared
+            let visible = store.w25ResolveDetachedWriters(windows: [windowB])
+            XCTAssertFalse(visible.contains { $0.sessionID == sessionID })
+            guard case .conflicting = store.w25ResolveDetachedWriter(
+                sessionID: sessionID, expectedWorkspaceID: nil, windows: [windowB]
+            ) else { return XCTFail("A conflicting window must block the single lookup too") }
+        }
+        XCTAssertTrue(windowB.workspaceManager.replaceComposeTabCarriers(
+            workspaceID: workspaceB.id, composeTabs: original.composeTabs, stashedTabs: original.stashedTabs
+        ))
 
         let remoteService = WindowRemoteAgentControlService(windowStatesManager: WindowStatesManager.shared)
 
