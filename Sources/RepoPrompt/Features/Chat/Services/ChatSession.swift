@@ -34,7 +34,16 @@ struct ChatSession: Codable, Identifiable, Equatable {
     var oracleLaneIndex: Int?
     var oracleGroupSize: Int?
     var oracleModelRaw: String?
-    var name: String
+    // These controls can change in the catalog before an autosave is even requested.
+    // Keep the original values across failed writes, outside CodingKeys.
+    struct Controls: Equatable {
+        let name: String
+        let model: String?
+        let preset: UUID?
+    }
+
+    private(set) var originalControls: Controls?
+    var name: String { willSet { if name != newValue { captureControls() } } }
     var savedAt: Date
     var fileURL: URL?
     var messages: [StoredMessage]
@@ -45,10 +54,10 @@ struct ChatSession: Codable, Identifiable, Equatable {
     var selectedPromptIDs: [UUID]
 
     /// NEW: The user's selected AI model at the time of saving.
-    var preferredAIModel: String?
+    var preferredAIModel: String? { willSet { if preferredAIModel != newValue { captureControls() } } }
 
     /// NEW: The selected Chat Preset for this session
-    var selectedChatPresetID: UUID?
+    var selectedChatPresetID: UUID? { willSet { if selectedChatPresetID != newValue { captureControls() } } }
 
     var oracleExecutionAuthority: OracleExecutionAuthority?
     /// Exact standalone receipts that do not yet have a durable assistant reply.
@@ -203,12 +212,21 @@ struct ChatSession: Codable, Identifiable, Equatable {
 }
 
 extension ChatSession {
+    private mutating func captureControls() {
+        if originalControls == nil { originalControls = Controls(name: name, model: preferredAIModel, preset: selectedChatPresetID) }
+    }
+
+    mutating func markSaved() {
+        savedAt = Date()
+        originalControls = nil
+    }
+
     /// These catalog fields can change independently while a transcript is being saved.
-    mutating func copyNameAndOwnership(from session: ChatSession, changedSince base: ChatSession? = nil) {
-        if base == nil || session.name != base?.name { name = session.name }
-        if base == nil || session.composeTabID != base?.composeTabID { composeTabID = session.composeTabID }
-        if base == nil || session.agentModeSessionID != base?.agentModeSessionID { agentModeSessionID = session.agentModeSessionID }
-        if base == nil || session.agentModeRunID != base?.agentModeRunID { agentModeRunID = session.agentModeRunID }
+    mutating func copyNameAndOwnership(from session: ChatSession, changedSince base: ChatSession) {
+        if session.name != base.name { name = session.name }
+        if session.composeTabID != base.composeTabID { composeTabID = session.composeTabID }
+        if session.agentModeSessionID != base.agentModeSessionID { agentModeSessionID = session.agentModeSessionID }
+        if session.agentModeRunID != base.agentModeRunID { agentModeRunID = session.agentModeRunID }
     }
 
     /// Only an ordinary workspace chat may follow a reassignment to another known tab.
@@ -223,9 +241,15 @@ extension ChatSession {
             && workspace.composeTabs.contains { $0.id == composeTabID }
     }
 
-    mutating func preserveChanges(from latest: ChatSession, since base: ChatSession) {
-        if latest.name != base.name { name = latest.name }
-        if latest.composeTabID != base.composeTabID { composeTabID = latest.composeTabID }
+    mutating func applyChanges(from latest: ChatSession, since captured: ChatSession) {
+        var base = captured
+        if let original = captured.originalControls {
+            base.name = original.name
+            base.preferredAIModel = original.model
+            base.selectedChatPresetID = original.preset
+        }
+        copyNameAndOwnership(from: latest, changedSince: base)
+        if latest.oracleExecutionAuthority != base.oracleExecutionAuthority { oracleExecutionAuthority = latest.oracleExecutionAuthority }
         if latest.selectedFilePaths != base.selectedFilePaths { selectedFilePaths = latest.selectedFilePaths }
         if latest.selectedPromptIDs != base.selectedPromptIDs { selectedPromptIDs = latest.selectedPromptIDs }
         if latest.preferredAIModel != base.preferredAIModel { preferredAIModel = latest.preferredAIModel }

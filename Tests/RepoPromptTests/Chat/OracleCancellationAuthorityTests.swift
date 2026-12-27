@@ -1714,6 +1714,114 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testLateAnswerFollowsTabCreatedOnlyInSuccessor() async throws {
+        try await withPendingAnswerHandoff { closing, successor, chat, url, query, response in
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            let created = await successor.promptViewModel.createBackgroundComposeTab(strategy: .blank, name: "New destination", schedulesWorkspaceSave: false)
+            let tab = try XCTUnwrap(created)
+            XCTAssertNil(closing.workspaceManager.composeTab(with: tab.id))
+            await successor.assignSession(chat.id, toTabID: tab.id, setActiveForTab: false)
+            await successor.drainTrackedAutosaves(for: workspaceID)
+            let assigned = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(assigned.composeTabID, tab.id)
+            response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.composeTabID, tab.id)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "Answer"])
+            XCTAssertEqual(closing.currentSession, saved)
+        }
+    }
+
+    func testLocalRenameAfterOtherWriterResavesSameRows() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            let other = ChatDataService()
+            let original = try await other.loadChatSession(from: url)
+            _ = try await other.saveChatSession(original, for: workspace)
+            let refreshed = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertNotEqual(refreshed.savedAt, original.savedAt)
+            XCTAssertEqual(refreshed.messages, original.messages)
+            oracle.renameSession(id: chat.id, newName: "My rename")
+            let pending = try XCTUnwrap(oracle.currentSession)
+            XCTAssertEqual(pending.originalControls?.name, original.name)
+            let serializedControls = try await Task.detached {
+                let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(pending)) as? [String: Any]
+                return object?.keys.contains("originalControls")
+            }.value
+            XCTAssertEqual(serializedControls, false)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let renamed = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(renamed.name, "My rename")
+            XCTAssertEqual(renamed.messages, original.messages)
+            XCTAssertEqual(oracle.currentSession, renamed)
+        }
+    }
+
+    func testQueuedSnapshotsPreserveMergedControlsAndApplyNewSelection() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var other = try await ChatDataService().loadChatSession(from: url)
+            let prompt = UUID()
+            other.selectedPromptIDs = [prompt]
+            other.name = "Other window"
+            _ = try await ChatDataService().saveChatSession(other, for: workspace)
+            let written = TestReleaseFence(name: "First merged write before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            let entered = await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertTrue(entered)
+            let first = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(first.selectedPromptIDs, [prompt])
+            let input = AIChatMessage(content: "Queued", isUser: true, sequenceIndex: 4)
+            oracle.withSessionMessages(chat.id) { $0.append(input) }
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.selectedPromptIDs, [prompt])
+            XCTAssertEqual(saved.name, "Other window")
+            XCTAssertEqual(saved.messages.last?.id, input.id)
+            XCTAssertEqual(oracle.currentSession, saved)
+            let deliberate = UUID()
+            oracle.promptViewModel.selectedPromptIDsForChat = [deliberate]
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let changed = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(changed.selectedPromptIDs, [deliberate])
+        }
+    }
+
+    func testStubRenameOnlyUpdatesTheObservedOwnerEvenWithIdenticalSaveTime() async throws {
+        for changedOwner in [false, true] {
+            try await withEditableChat { oracle, chat, url in
+                let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+                await oracle.startNewChatSession(reuseBlankSession: false)
+                await oracle.drainTrackedAutosaves(for: workspace.id)
+                let stub = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id })
+                XCTAssertTrue(stub.isListStub)
+                var other = try await ChatDataService().loadChatSession(from: url)
+                other.savedAt = stub.savedAt
+                if changedOwner { other.agentModeSessionID = UUID() }
+                other.selectedPromptIDs = [UUID()]
+                other.messages.append(StoredMessage(isUser: false, rawText: "Later reply", sequenceIndex: 4))
+                let competing = other
+                try await Task.detached { try JSONEncoder().encode(competing).write(to: url, options: .atomic) }.value
+                oracle.renameSession(id: chat.id, newName: "Local rename")
+                await oracle.drainTrackedAutosaves(for: workspace.id)
+                let saved = try await ChatDataService().loadChatSession(from: url)
+                XCTAssertEqual(saved.agentModeSessionID, competing.agentModeSessionID)
+                XCTAssertEqual(saved.messages, competing.messages)
+                XCTAssertEqual(saved.selectedPromptIDs, competing.selectedPromptIDs)
+                XCTAssertEqual(saved.name, changedOwner ? competing.name : "Local rename")
+                XCTAssertEqual(oracle.sessionOperationError != nil, changedOwner)
+            }
+        }
+    }
+
     func testLateAnswerCannotBePublishedToChangedAgentOwner() async throws {
         try await withPendingAnswerHandoff { closing, _, _, url, query, response in
             let workspace = try XCTUnwrap(closing.workspaceManager.activeWorkspace)

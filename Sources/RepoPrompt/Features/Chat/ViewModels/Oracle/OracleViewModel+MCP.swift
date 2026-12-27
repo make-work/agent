@@ -409,6 +409,7 @@ extension OracleViewModel {
         guard agentModeSessionID != nil || agentModeRunID != nil else { return }
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
 
+        let observed = sessions[index]
         var changed = false
         if let tabID, sessions[index].composeTabID == nil {
             sessions[index].composeTabID = tabID
@@ -424,7 +425,7 @@ extension OracleViewModel {
         }
         guard changed else { return }
 
-        scheduleMetadataSave(for: sessions[index])
+        scheduleMetadataSave(for: sessions[index], observed: observed)
     }
 
     @MainActor
@@ -748,6 +749,8 @@ extension OracleViewModel {
             }
         )
         guard let turn = reservedTurn else { throw ChatToolError.internalError("Oracle conversation was not reserved.") }
+        // Resolve the owner assignment before capturing the base for execution settings.
+        if let workspaceID = turn.workspaceID { await drainTrackedAutosaves(for: workspaceID, sessionID: chatID) }
         try OracleHistoryAdmission.shared.requirePublication(turn)
         try contextBuilderScope?.checkpoint()
         pinSession(chatID)
@@ -756,12 +759,13 @@ extension OracleViewModel {
         guard let sessionIndex = sessions.firstIndex(where: { $0.id == chatID }) else {
             throw ChatToolError.internalError("Oracle conversation was not created.")
         }
-        let requiresAuthorityPersistence = sessions[sessionIndex].oracleExecutionAuthority == nil
+        let observed = sessions[sessionIndex]
+        let requiresAuthorityPersistence = observed.oracleExecutionAuthority == nil
         sessions[sessionIndex].preferredAIModel = selectedModel.rawValue
         sessions[sessionIndex].selectedChatPresetID = resolvedExecution.promptConfiguration.chatPresetID
         sessions[sessionIndex].oracleExecutionAuthority = .frozen
         if requiresAuthorityPersistence {
-            try await autosaveSession(sessions[sessionIndex])
+            try await autosaveSession(sessions[sessionIndex], observed: observed)
             try contextBuilderScope?.checkpoint()
         }
         setMCPSessionUIState(

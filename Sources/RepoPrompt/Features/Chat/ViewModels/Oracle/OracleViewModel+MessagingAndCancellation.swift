@@ -1507,14 +1507,15 @@ extension OracleViewModel {
             return
         }
 
+        let observed = sessions[index]
         sessions[index].name = newName
 
         // Persist the rename: use the appropriate save method based on whether
         // this is the current session or not.
         if id == currentSessionID || deferredEditSaves[id] != nil {
-            autosaveChatHistory(for: id, force: true)
+            autosaveChatHistory(for: id, force: true, observed: observed)
         } else {
-            scheduleMetadataSave(for: sessions[index])
+            scheduleMetadataSave(for: sessions[index], observed: observed)
         }
     }
 

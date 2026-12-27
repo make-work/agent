@@ -193,11 +193,8 @@ actor ChatDataService {
         let owner: FileOwner
         var current: ChatSession?
         if let base {
-            // Only replace the transcript this writer actually observed, including assistant replies.
+            guard base.fileURL != nil else { throw ChatDataError.transcriptChanged }
             let prior = try JSONDecoder().decode(ChatSession.self, from: data)
-            guard base.fileURL != nil, base.isListStub ? prior.savedAt == base.savedAt : prior.hasSameTranscript(as: base) else {
-                throw ChatDataError.transcriptChanged
-            }
             owner = FileOwner(id: prior.id, workspaceID: prior.workspaceID)
             current = prior
         } else {
@@ -447,6 +444,9 @@ actor ChatDataService {
             guard prior.id == session.id, prior.workspaceID == nil || prior.workspaceID == workspace.id else {
                 throw ChatToolError.invalidParams("Oracle conversation changed during execution")
             }
+            if let original, !prior.canContinueHistory(of: original, in: workspace) || prior.composeTabID != original.composeTabID {
+                throw ChatToolError.invalidParams("Oracle conversation ownership changed during execution")
+            }
             if prior.savedAt != session.savedAt {
                 // Legacy autosaves timestamp their disk copy independently of the displayed session.
                 guard var expected = original else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
@@ -460,7 +460,7 @@ actor ChatDataService {
         } else { expectedFileNumber = nil }
 
         var copy = session
-        copy.savedAt = Date()
+        copy.markSaved()
         copy.fileURL = destination
         defer { try? FileManager.default.removeItem(at: staged) }
         try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
@@ -506,7 +506,8 @@ actor ChatDataService {
     }
 
     func saveChatSession(
-        _ session: ChatSession, for workspace: WorkspaceModel, basedOn base: ChatSession?, writeTicket: OracleHistoryAdmission.Ticket?
+        _ session: ChatSession, for workspace: WorkspaceModel, basedOn base: ChatSession?, observed: ChatSession? = nil,
+        writeTicket: OracleHistoryAdmission.Ticket?
     ) async throws -> ChatSession {
         guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
         // 1) Get "Chats" folder
@@ -529,13 +530,22 @@ actor ChatDataService {
                     var copy = session
                     let prior = try Self.validateOwnerIfPresent(fileURL, location: location, basedOn: base)
                     if let base, let prior {
-                        if !prior.canContinueHistory(of: base, in: workspace), prior.savedAt != base.savedAt || !prior.hasSameTranscript(as: copy) {
-                            throw ChatDataError.transcriptChanged
+                        // The preceding commit validates the rows. Only the caller's changes
+                        // relative to what it saw may replace the latest saved metadata.
+                        let captured = observed ?? base
+                        guard prior.canContinueHistory(of: base, in: workspace), prior.canContinueHistory(of: captured, in: workspace),
+                              prior.composeTabID == captured.composeTabID || session.canContinueHistory(of: captured, in: workspace),
+                              session.isListStub || (base.isListStub ? prior.savedAt == base.savedAt : prior.hasSameTranscript(as: base))
+                        else { throw ChatDataError.transcriptChanged }
+                        copy = prior
+                        copy.applyChanges(from: session, since: captured)
+                        if !session.isListStub {
+                            copy.messages = session.messages
+                            copy.messageCount = session.messageCount
                         }
-                        if prior.savedAt != base.savedAt { copy.preserveChanges(from: prior, since: base) }
-                    }
+                    } else if session.isListStub { throw ChatDataError.transcriptChanged }
                     copy.fileURL = fileURL
-                    copy.savedAt = Date()
+                    copy.markSaved()
                     let data = try JSONEncoder().encode(copy)
                     try writeTicket?.publication.claim()
                     try data.write(to: fileURL, options: .atomic)

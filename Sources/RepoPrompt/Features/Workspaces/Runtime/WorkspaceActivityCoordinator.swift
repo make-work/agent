@@ -99,6 +99,20 @@ final class WorkspaceActivityCoordinator {
         deletionLeaseIDByWorkspaceID[workspaceID] != nil
     }
 
+    /// A closing window's tab list can predate the handoff. Only the unique current owner
+    /// of the same storage can supply a more recent list.
+    func currentComposeTabs(for workspace: WorkspaceModel) -> [ComposeTabState]? {
+        var tabs: [ComposeTabState]?
+        for entry in workspaceManagersByOwnerID.values {
+            guard let manager = entry.value, !manager.isPreparingForWindowClose,
+                  let active = manager.activeWorkspace, active.id == workspace.id else { continue }
+            guard tabs == nil, active.customStoragePath == workspace.customStoragePath,
+                  active.registeredDocumentURL == workspace.registeredDocumentURL else { return nil }
+            tabs = active.composeTabs
+        }
+        return tabs
+    }
+
     func isOwnedByAnotherWindow(workspaceID: UUID, ownerID: UUID) -> Bool {
         if windowOpenIsReserved?(workspaceID, ownerID) == true { return true }
         if workspaceManagersByOwnerID.contains(where: { id, entry in
