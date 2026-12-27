@@ -4284,6 +4284,19 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         }
         let row = try XCTUnwrap(target.session.items.first { $0.text == marker })
         XCTAssertEqual(row.userInputOrigin, .localComposer)
+        // Trimming can precede the rebuild that includes composer settlement.
+        let session = target.session
+        func logRetention(_ phase: String) {
+            let request = session.transcript.turns.first { $0.request?.id == row.id }?.request
+            let origin = request.map { $0.userInputOrigin?.rawValue ?? "nil" } ?? "missing"
+            let current = AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session)
+            let applied = session.derivedTranscriptSyncState?.sourceItemsRevision
+            print("LOCAL_INPUT_RETENTION_\(phase) current=\(current) origin=\(origin) pending=\(session.derivedTranscriptRefreshTask != nil) source_revision=\(session.sourceItemsRevision) applied_revision=\(applied.map(String.init) ?? "nil") transcript_revision=\(session.remoteTranscriptMutationRevision)")
+        }
+        logRetention("BEFORE")
+        await target.viewModel.test_runtimeScope.observation.waitForBackgroundRefresh(of: session)
+        logRetention("AFTER")
+        XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session))
         let after = try XCTUnwrap(target.viewModel.test_linkExecution.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))
         let record = try XCTUnwrap(after.records.first { $0.itemID == row.id })
         XCTAssertEqual(record.ordinal, 1)
