@@ -51,10 +51,17 @@ extension OracleViewModel {
             guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
                   !Task.isCancelled, stillDisplayed(), messageStore[sessionID]?.last?.id == messageId else { return }
         }
-        guard OracleHistoryAdmission.shared.activeTurn(for: sessionID)?.edit == nil else {
-            setSessionOperationError("Wait for the edit to finish before deleting a message.")
-            return
+        if let turn = OracleHistoryAdmission.shared.activeTurn(for: sessionID) {
+            if case let .physical(owner) = turn.origin, owner != ObjectIdentifier(self) {
+                setSessionOperationError("Another window is finishing a reply. Wait for it to finish before deleting a message.", in: sessionID)
+                return
+            }
+            guard turn.edit == nil else {
+                setSessionOperationError("Wait for the edit to finish before deleting a message.", in: sessionID)
+                return
+            }
         }
+        if sessionOperationErrorID == sessionID { setSessionOperationError(nil) }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
         }

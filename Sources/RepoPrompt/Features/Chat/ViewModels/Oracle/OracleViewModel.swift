@@ -116,6 +116,7 @@ class OracleViewModel: ObservableObject {
     }
 
     @Published private(set) var visibleSessions: [ChatSession] = []
+    private(set) var sessionOperationErrorID: UUID?
     @Published private(set) var sessionOperationError: String?
 
     struct MCPSessionUIState: Equatable {
@@ -1089,7 +1090,8 @@ class OracleViewModel: ObservableObject {
         sessionSwitchInProgressID = sessionID
     }
 
-    func setSessionOperationError(_ error: String?) {
+    func setSessionOperationError(_ error: String?, in sessionID: UUID? = nil) {
+        sessionOperationErrorID = sessionID
         sessionOperationError = error
     }
 
