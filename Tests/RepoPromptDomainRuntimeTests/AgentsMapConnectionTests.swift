@@ -90,12 +90,16 @@ final class AgentsMapConnectionTests: XCTestCase {
 
         let staleRevoke = try await connection.revoke(firstToken)
         XCTAssertFalse(staleRevoke)
+        let liveID = await connection.cachedTokenID
+        XCTAssertNotNil(liveID)
         let stillAccepted = await connection.accepts(secondToken)
         XCTAssertTrue(stillAccepted)
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
 
         let validRevoke = try await connection.revoke(secondToken)
         XCTAssertTrue(validRevoke)
+        let revokedID = await connection.cachedTokenID
+        XCTAssertNil(revokedID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
         let secondState = await connection.state()
         XCTAssertEqual(secondState, .notConnected)

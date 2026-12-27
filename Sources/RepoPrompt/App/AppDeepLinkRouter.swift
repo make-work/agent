@@ -111,6 +111,8 @@ final class AppDeepLinkRouter {
     func route(url: URL, preferredLegacyWindow: WindowState?, trace: WorkspaceRevealTrace? = nil, revealed: WindowState? = nil) async {
         cancelSpotlightNavigation()
         switch AppDeepLinkRoute.parse(url: url) {
+        case .route(.agentsMapSettings):
+            SettingsWindowCoordinator.showAgentsMap(for: url, in: windowStatesManager)
         case let .route(.legacyURL(legacyURL)):
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
         case let .route(.agentSession(route)):
@@ -144,7 +146,7 @@ final class AppDeepLinkRouter {
         switch route {
         case let .agentSession(agentRoute):
             await self.route(notificationRoute: agentRoute)
-        case .workspace, .agentOversight, .sessionLookup:
+        case .workspace, .agentOversight, .sessionLookup, .agentsMapSettings:
             return
         case .legacyURL:
             NSApp.activate(ignoringOtherApps: true)

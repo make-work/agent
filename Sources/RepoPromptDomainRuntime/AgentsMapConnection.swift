@@ -67,20 +67,6 @@ package actor AgentsMapConnection {
         }
     }
 
-    private struct ConnectPayload: Encodable {
-        let version: Int
-        let token: String
-        let tokenID: String
-        let connectedAt: String
-
-        enum CodingKeys: String, CodingKey {
-            case version
-            case token
-            case tokenID = "token_id"
-            case connectedAt = "connected_at"
-        }
-    }
-
     private enum LoadResult {
         case missing
         case loaded(digest: Data, connectedAt: Date)
@@ -96,8 +82,15 @@ package actor AgentsMapConnection {
         self.recordURL = recordURL
     }
 
+    package static let didChange = Notification.Name("AgentsMapConnection.didChange")
+    package private(set) var cachedTokenID: String? {
+        didSet {
+            if cachedTokenID != oldValue { NotificationCenter.default.post(name: Self.didChange, object: self) }
+        }
+    }
+
     package func state() -> State {
-        switch loadRecord() {
+        let result: State = switch loadRecord() {
         case .missing:
             .notConnected
         case let .loaded(digest, connectedAt):
@@ -105,6 +98,8 @@ package actor AgentsMapConnection {
         case .unreadable:
             .unreadable
         }
+        cachedTokenID = if case let .connected(id, _) = result { id } else { nil }
+        return result
     }
 
     package func connect(at date: Date = Date()) throws -> Data {
@@ -120,18 +115,25 @@ package actor AgentsMapConnection {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let recordBytes = try encoder.encode(record)
-        try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
-        let payload = ConnectPayload(
-            version: 1,
+        let id = Self.tokenID(for: digestData)
+        let payload = AgentsMapDirectSend.ConnectPayload(
             token: token,
-            tokenID: Self.tokenID(for: digestData),
+            tokenID: id,
             connectedAt: timestamp
         )
-        return try encoder.encode(payload)
+        let bytes = try encoder.encode(payload)
+        try Task.checkCancellation()
+        try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
+        cachedTokenID = id
+        return bytes
     }
 
     package func accepts(_ token: String) -> Bool {
-        guard case let .loaded(storedDigest, _) = loadRecord() else { return false }
+        guard case let .loaded(storedDigest, _) = loadRecord() else {
+            cachedTokenID = nil
+            return false
+        }
+        cachedTokenID = Self.tokenID(for: storedDigest)
         let candidate = SHA256.hash(data: Data(token.utf8))
         return candidate == storedDigest
     }
@@ -183,12 +185,10 @@ package actor AgentsMapConnection {
     }
 
     private func removeRecordFile() throws -> Bool {
-        guard unlink(recordURL.path) == 0 else {
-            let code = errno
-            if code == ENOENT { return false }
-            throw ConnectionError.removeFailed(code)
-        }
-        return true
+        let removed = unlink(recordURL.path) == 0
+        if !removed, errno != ENOENT { throw ConnectionError.removeFailed(errno) }
+        cachedTokenID = nil
+        return removed
     }
 
     private static func generateToken() -> String {

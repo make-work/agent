@@ -2,6 +2,7 @@ import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
+import RepoPromptShared
 import SwiftUI
 
 struct ExperimentalSettingsView: View {
@@ -59,7 +60,7 @@ private extension OptionalFeature {
         case .contextBuilder: "When off, Context Builder runs stop and agents lose the context_builder tool."
         case .spotlight: "When off, chats and workspaces no longer appear in Spotlight."
         case .operatorPresence: "When off, agents are no longer told whether you are here or away."
-        case .agentsMapLiveState: "When off, Agents Map stops receiving live chat status updates."
+        case .agentsMapLiveState: "When off, \(AgentsMapDirectSend.shortName) stops receiving live chat status updates."
         case .history: "When off, agents cannot search or read past chats."
         case .branchSwitcher: "When off, the sidebar shows the current branch but cannot change it."
         case .openCode, .cursor, .devin, .grokBuild: "When off, its agents and models are unavailable."

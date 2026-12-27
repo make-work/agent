@@ -149,6 +149,20 @@ extension ServerNetworkManager {
         return created
     }
 
+    func handleAgentsMap(_ document: AgentsMapDirectSend.Document, connectionID: UUID) async -> AgentsMapDirectSend.Response {
+        guard let service = await admittedDirectSendService(connectionID: connectionID, clientName: AgentsMapDirectSend.clientName),
+              let socket = connections[connectionID] as? BootstrapSocketConnectionManager
+        else { return AgentsMapDirectSendService.refusal(document, status: .error, code: .unauthorized, unknown: document.refusalAcceptanceUnknown) }
+        guard case .connect = document else { return await service.handle(document) }
+        let busy = AgentsMapDirectSendService.refusal(document, status: .busy, code: .confirmationOpen)
+        return await socket.confirmWhileConnected(busy: busy) {
+            await service.handle(document) { replacing in
+                let decision = await AgentsMapConfirmation.present(replacing: replacing)
+                return await socket.canConfirm() ? decision : .refused(.connectionDenied)
+            }
+        } ?? AgentsMapDirectSendService.refusal(document, status: .error, code: .connectionDenied)
+    }
+
     private enum OperatorPresenceMethod: MCP.Method {
         static let name = OperatorPresence.method
         typealias Parameters = OperatorPresence.SocketParameters
@@ -170,15 +184,8 @@ extension ServerNetworkManager {
             return await OperatorPresenceRouting.handleAdmitted(params)
         }
         await server.withMethodHandler(AgentsMapSendMethod.self) { [weak self] document in
-            guard let service = await self?.admittedDirectSendService(connectionID: connectionID, clientName: AgentsMapDirectSend.clientName) else {
-                return AgentsMapDirectSendService.refusal(
-                    document,
-                    status: .error,
-                    code: .unauthorized,
-                    unknown: document.refusalAcceptanceUnknown
-                )
-            }
-            return await service.handle(document)
+            await self?.handleAgentsMap(document, connectionID: connectionID)
+                ?? AgentsMapDirectSendService.refusal(document, status: .error, code: .unauthorized, unknown: document.refusalAcceptanceUnknown)
         }
         await server.withMethodHandler(ExternalClientSendMethod.self) { [weak self] request in
             guard let service = await self?.admittedDirectSendService(connectionID: connectionID, clientName: ExternalClientSend.clientName) else {

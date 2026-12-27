@@ -86,6 +86,16 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         }
     }
 
+    static func showAgentsMap(for url: URL, in manager: WindowStatesManager) {
+        let windows = manager.allWindows.filter { !$0.isClosing }
+        guard let window = windows.first(where: \.isCurrentlyFocused) ?? windows.last else {
+            manager.pendingURLs.append(url)
+            if manager === WindowStatesManager.shared { AppWindowOpener.shared.requestWindowForQueuedURLs(in: manager) }
+            return
+        }
+        NotificationCenter.default.post(name: .showAgentsMapSettingsTab, object: window)
+    }
+
     @objc private func openRequestedPage(_ note: Notification) {
         guard let request = Self.pageRequest(from: note, windows: .shared) else { return }
         open(windowState: request.windowState, selectedTab: request.page)

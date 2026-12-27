@@ -1,5 +1,6 @@
 import AppKit
 import RepoPromptDesignSystem
+import RepoPromptShared
 import SwiftUI
 
 /// Sidebar vibrancy wrapper so the Settings search bar area blends with the
@@ -639,7 +640,7 @@ enum SettingsTab: String, CaseIterable {
         case .contextBuilder: "Context Builder"
         case .automaticWakes: "Automatic Wakes"
         case .operatorPresence: "Operator Presence"
-        case .agentsMap: "Agents Map"
+        case .agentsMap: AgentsMapDirectSend.displayName
         case .agentMode: "Overview"
         case .agentModels: "Agent Models"
         case .agentPermissions: "Agent Permissions"
@@ -1182,7 +1183,7 @@ enum SettingsTab: String, CaseIterable {
                 "i'm away"
             ]
         case .agentsMap:
-            ["agents map", "connection", "connect agents map", "replace connection", "disconnect"]
+            ["agents map", "connection", "connect \(AgentsMapDirectSend.displayName.lowercased())", "replace connection", "disconnect"]
         case .agentMode:
             [
                 "agent mode",

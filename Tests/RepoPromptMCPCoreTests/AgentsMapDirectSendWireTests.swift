@@ -7,6 +7,56 @@ import XCTest
 final class AgentsMapDirectSendWireTests: XCTestCase {
     private let id = "01234567-89ab-cdef-0123-456789abcdef"
 
+    func testConnectEnvelopeDeadlinesAndFailures() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let uuid = UUID()
+        let request = Wire.Document.connect(id: uuid)
+        let bytes = try JSONEncoder().encode(request)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        XCTAssertEqual(fields as NSDictionary, ["op": "connect", "version": 1, "request_id": uuid.uuidString] as NSDictionary)
+        XCTAssertEqual(try Wire.Document.decodeDocument(bytes), request)
+        XCTAssertEqual(request.replySeconds, 150)
+        XCTAssertEqual(Wire.Document.revoke(bearerToken: "sample").replySeconds, 35)
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(bytes))
+        for extra: [String: Any] in [["bearer_token": "sample"], ["bearer_token": NSNull()], ["target": [:] as [String: String]], ["extra": true]] {
+            let bad = try JSONSerialization.data(withJSONObject: fields.merging(extra) { _, new in new })
+            let failure = await AgentsMapDirectSendCLI.exchange(bad, externalClient: false) { _ in
+                XCTFail("Malformed request reached transport")
+                throw AgentsMapDirectSendCLI.CallFailure.notSent
+            }
+            XCTAssertEqual(failure, .connect(id: uuid, connection: nil, reason: .init(.invalidRequest)))
+        }
+        let wrong = await AgentsMapDirectSendCLI.exchange(bytes, externalClient: false) { _ in
+            .connect(id: UUID(), connection: nil, reason: .init(.declined))
+        }
+        XCTAssertEqual(wrong, .connect(id: uuid, connection: nil, reason: .init(.outcomeUnknown, acceptanceUnknown: true)))
+    }
+
+    func testConnectRepliesRequireExplicitNullsAndMatchingStatus() throws {
+        typealias Wire = AgentsMapDirectSend
+        let uuid = UUID()
+        let payload = Wire.ConnectPayload(token: "example-secret", tokenID: "example-id", connectedAt: "2026-12-27T00:00:00Z")
+        let cases: [(String, Wire.Reason.Code?)] = [("connected", nil), ("declined", .declined), ("expired", .confirmationExpired), ("busy", .confirmationOpen), ("error", .unauthorized)]
+        for (status, code) in cases {
+            let reply = Wire.Response.connect(id: uuid, connection: code == nil ? payload : nil, reason: code.map { Wire.Reason($0) })
+            let data = try JSONEncoder().encode(reply)
+            XCTAssertEqual(try JSONDecoder().decode(Wire.Response.self, from: data), reply)
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(Set(fields.keys), ["version", "request_id", "status", "connection", "reason"])
+            XCTAssertEqual(fields["status"] as? String, status)
+            if let code {
+                XCTAssertTrue(fields["connection"] is NSNull)
+                XCTAssertEqual(fields["reason"] as? NSDictionary, ["code": code.rawValue, "acceptance_unknown": false] as NSDictionary)
+            } else {
+                XCTAssertTrue(fields["reason"] is NSNull)
+                XCTAssertEqual(fields["connection"] as? NSDictionary, ["version": 1, "token": "example-secret", "token_id": "example-id", "connected_at": "2026-12-27T00:00:00Z"] as NSDictionary)
+                XCTAssertFalse(String(reflecting: reply).contains("example-secret"))
+            }
+            fields["status"] = code == nil ? "error" : "connected"
+            XCTAssertThrowsError(try JSONDecoder().decode(Wire.Response.self, from: JSONSerialization.data(withJSONObject: fields)))
+        }
+    }
+
     func testDirectChannelsCannotSilentlyDiscardAnInheritedRunTicket() throws {
         for channel in [AgentsMapDirectSend.clientName, ExternalClientSend.clientName] {
             let request = try InteractiveMCPClientSession.interactiveBootstrapRequest(

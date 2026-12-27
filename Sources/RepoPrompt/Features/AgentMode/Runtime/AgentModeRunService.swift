@@ -7,6 +7,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 extension AgentSessionRuntimeStore.Scope {
     /// Provider events enter through the canonical scope, never through a presenter callback.
@@ -1271,7 +1272,7 @@ final class AgentModeRunService {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !texts.isEmpty {
             hooks.queuedWorkRecovery.restoreDraftText(
-                session, texts.joined(separator: "\n"), "Restored unsent input from Agents Map", strategy
+                session, texts.joined(separator: "\n"), "Restored unsent input from \(AgentsMapDirectSend.shortName)", strategy
             )
             restoreQueuedFiles(
                 session: session,
