@@ -1,0 +1,153 @@
+name: Run Build 84 origin reopen diagnostic
+
+on:
+  push:
+    branches: ['ci/build17-b84-r4-reopen']
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+  CANDIDATE_APP_SHA: a1b76d519394ac0019679e1cbeeaec0ae1052b6f
+  CANDIDATE_APP_TREE: cd92c3b3e8c9ca4d94b88bbc57863abb8315cd9f
+  DIAGNOSTIC_SHA: bc2a6fe0f7df06e040b0402fb7f65da38b74bcb4
+  DIAGNOSTIC_TREE: 08059ea9a09afc332715913c5879f3aeb6696062
+
+jobs:
+  focused:
+    name: Build 84 origin reopen diagnostic
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.DIAGNOSTIC_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify diagnostic commit, tree, and pinned candidate app code
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$DIAGNOSTIC_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$DIAGNOSTIC_TREE"
+          test -z "$(git status --porcelain=v1)"
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE_APP_SHA"
+          git merge-base --is-ancestor "$CANDIDATE_APP_SHA" HEAD
+          test "$(git rev-parse "$CANDIDATE_APP_SHA^{tree}")" = "$CANDIDATE_APP_TREE"
+          unexpected="$(git diff --name-only "$CANDIDATE_APP_SHA" HEAD -- . | grep -Ev '^(Tests/|\.github/workflows/build17-tests\.yml$)' || true)"
+          if [ -n "$unexpected" ]; then
+            echo 'Unexpected non-test changes relative to candidate app:'
+            printf '%s\n' "$unexpected"
+            exit 1
+          fi
+          echo "Verified diagnostic $DIAGNOSTIC_SHA ($DIAGNOSTIC_TREE); app code pinned to $CANDIDATE_APP_SHA ($CANDIDATE_APP_TREE)"
+      - name: Resolve packages
+        run: python3 Scripts/ci_resolve_packages.py
+      - name: Build minibrain test bundles
+        run: |
+          set -o pipefail
+          swift build --build-tests -Xswiftc -gnone -Xswiftc -DMINIBRAIN_AGENT 2>&1 | tee build.log
+      - name: Generate test manifest
+        run: |
+          set -euo pipefail
+          mkdir -p .build/modularization targeted
+          swift test list --skip-build > tests.txt
+          mv tests.txt .build/modularization/ci-test-list.txt
+          cp .build/modularization/ci-test-list.txt targeted/tests.txt
+          wc -l targeted/tests.txt
+      - name: Run exact origin reopen test
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re, shutil, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import ROOT, product_directory
+
+          requested = [
+              'RepoPromptTests.AgentSessionLinkNativeAndHeadlessPromptAdapterTests/testLocalComposerCodexTargetRetentionCompactionReachesClaudeCodeObserverOnce',
+          ]
+          listing = set(Path('.build/modularization/ci-test-list.txt').read_text().splitlines())
+          absent = [test for test in requested if test not in listing]
+          expected = [test for test in requested if test in listing]
+          print(f'Manifest: {len(listing)} listed; requested {len(requested)}, present {len(expected)}, absent {len(absent)}', flush=True)
+          for test in absent:
+              print(f'Absent from manifest: {test}', flush=True)
+          Path('targeted/manifest.txt').write_text('\n'.join([
+              f'listed={len(listing)}',
+              f'requested={len(requested)}',
+              f'present={len(expected)}',
+              f'absent={len(absent)}',
+              *[f'absent {test}' for test in absent],
+              '',
+          ]))
+
+          out = Path('targeted')
+          dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp()))
+          case = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          results = []
+          for index, test in enumerate(expected, 1):
+              cls, name = test.split('/', 1)
+              log = out / f'{index:02d}-{name}.log'
+              bundles = runner.resolve_bundle_selection(
+                  swift_binary='swift', cwd=None, suites=[test], prebuilt_bin_path=product_directory(ROOT))
+              command = runner.command_for_suite(test, swift_binary='swift', bundle_selection=bundles)
+              assert command[-3:-1] == ('-XCTest', test), command
+              domain = f'com.repoprompt.ce.test-sandbox.repeat.84.origin-reopen.{index:02d}'
+              home = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
+              start = time.monotonic()
+              try:
+                  env = runner.isolated_suite_environment(
+                      home, test, userdefaults_dylib=dylib, userdefaults_suite=domain)
+                  env['SWIFT_TESTING_ENABLED'] = '0'
+                  with log.open('wb') as output:
+                      try:
+                          code = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=300).returncode
+                      except subprocess.TimeoutExpired:
+                          code = 124
+                          output.write(b'\nTest exceeded 300 seconds\n')
+              finally:
+                  runner.cleanup_userdefaults_suite(domain)
+                  shutil.rmtree(home, ignore_errors=True)
+              elapsed = round(time.monotonic() - start, 3)
+              text = log.read_text(errors='replace')
+              cases = {f'{case_cls}/{case_name}': (status, float(seconds))
+                       for case_cls, case_name, status, seconds in case.findall(text)}
+              missing = sorted({test} - cases.keys())
+              unexpected = sorted(cases.keys() - {test})
+              passed = code == 0 and not missing and not unexpected and cases[test][0] == 'passed'
+              assertions = [line for line in text.splitlines() if re.search(r'error:|XCTAssert|XCTFail', line)]
+              print(f'{log.name}: exit {code}, results {cases}, {elapsed}s, passed={passed}', flush=True)
+              print('=== origin reopen diagnostic output ===', flush=True)
+              print(text, flush=True)
+              if not passed:
+                  print('\n'.join(assertions or ['No assertion line recorded. See log.']), flush=True)
+              results.append(dict(
+                  order=index, test=test, log=log.name, exit_code=code, seconds=elapsed, passed=passed,
+                  cases=cases, missing=missing, unexpected=unexpected, assertions=assertions,
+              ))
+          summary_lines = [
+              f'Manifest: listed={len(listing)}, requested={len(requested)}, present={len(expected)}, absent={len(absent)}',
+              *[f'Absent from manifest: {test}' for test in absent],
+              *[f"{'PASS' if result['passed'] else 'FAIL'} {result['test']} ({result['seconds']}s)" for result in results],
+              f"Passed: {sum(1 for result in results if result['passed'])}/{len(requested)}",
+          ]
+          summary = '\n'.join(summary_lines) + '\n'
+          (out / 'results.json').write_text(json.dumps(dict(
+              requested=requested, present=expected, absent=absent, listed=len(listing), results=results,
+          ), indent=2))
+          (out / 'summary.txt').write_text(summary)
+          print(summary, flush=True)
+          sys.exit(0 if not absent and len(results) == len(requested) and all(result['passed'] for result in results) else 1)
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: targeted-b84-origin-reopen
+          path: targeted
+          if-no-files-found: ignore
+          retention-days: 7
