@@ -590,6 +590,7 @@ package enum MCPToolExecutionWatchdog {
                                 operationSettlement,
                                 cancellationRequested: true
                             ))
+                            if withdrawn { throw MCPToolExecutionWatchdogError.executionNotStarted }
                             throw MCPToolExecutionWatchdogError.executionTimedOut(
                                 settlement: operationSettlement
                             )

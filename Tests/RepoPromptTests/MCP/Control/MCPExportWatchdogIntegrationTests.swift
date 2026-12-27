@@ -4053,6 +4053,35 @@ import XCTest
             }
         }
 
+        func testWithdrawalPreservesSafeRetryWhenHostReturnsBeforeGraceExpiryIsConsumed() async throws {
+            let host = MCPExecutionIgnoringCancellationGate()
+            let completionRecorded = MCPExecutionIgnoringCancellationGate()
+            try await withPromptWatchdog(gates: [host, completionRecorded]) { fixture, endpoint, clock in
+                let manager = fixture.networkManager
+                await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment(
+                    eventDidProduce: { event in
+                        // OperationState has stored the cancelled result before this hook runs.
+                        if event == .operationCompleted { await completionRecorded.release() }
+                    },
+                    beforeEventConsumption: { event in
+                        guard event == .cleanupGraceExpired else { return }
+                        await host.release()
+                        await completionRecorded.enterAndWait()
+                    }
+                ))
+                let response = try await self.expirePrompt(endpoint, clock: clock, gate: host)
+                let error = try Self.toolResultObject(response)
+                XCTAssertEqual(error["code"] as? String, "tool_execution_not_started")
+                XCTAssertEqual(error["retryable"] as? Bool, true)
+                XCTAssertEqual(error["mutation_state"] as? String, "not_applied")
+                XCTAssertEqual(error["settlement"] as? String, "not_started")
+                XCTAssertEqual(manager.withdrawalBudget.count(for: endpoint.connectionID), 0)
+                let phases = MCPLifecycleDiagnostics.shared.snapshot(connectionID: endpoint.connectionID).map(\.phase)
+                XCTAssertEqual(phases.filter { $0 == .settledDuringGrace }.count, 1)
+                XCTAssertFalse(phases.contains(.providerEntered))
+            }
+        }
+
         func testWithdrawnCallCannotAnswerReusedIDAfterReconnect() async throws {
             let gate = MCPExecutionIgnoringCancellationGate()
             let successor = MCPExecutionIgnoringCancellationGate()
