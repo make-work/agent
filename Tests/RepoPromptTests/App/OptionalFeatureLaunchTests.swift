@@ -202,7 +202,14 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
                 count += 1
                 return count
             }
-            if attempt == 2 { XCTAssertNoThrow(try FileManager.default.removeItem(at: file)) }
+            if attempt == 2 {
+                do {
+                    try FileManager.default.removeItem(at: file)
+                } catch {
+                    XCTFail("Could not clear the live-state write obstruction: \(error)")
+                    return nil
+                }
+            }
             return .init(connectionTokenID: id, windows: [], sessions: [:])
         }
         writer.start()
