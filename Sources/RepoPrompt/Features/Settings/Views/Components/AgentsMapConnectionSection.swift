@@ -108,8 +108,16 @@ struct AgentsMapConnectionSection: View {
         }
     }
 
+    private static let mapRoot = "http://127.0.0.1:47613/"
+
+    static func connectionPage(for response: URLResponse) -> URL? {
+        guard let http = response as? HTTPURLResponse, http.url?.absoluteString == mapRoot,
+              http.statusCode == 200, http.value(forHTTPHeaderField: "X-Agents-Map") != nil else { return nil }
+        return URL(string: mapRoot + "#connect-minibrain-agent")
+    }
+
     private func openMap() {
-        guard let url = URL(string: "http://127.0.0.1:47613/#connect-minibrain-agent") else { return }
+        guard let url = URL(string: Self.mapRoot) else { return }
         isWorking = true
         errorMessage = nil
         Task {
@@ -117,8 +125,9 @@ struct AgentsMapConnectionSection: View {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
             request.httpMethod = "HEAD"
             do {
-                _ = try await URLSession.shared.data(for: request)
-                NSWorkspace.shared.open(url)
+                let (_, response) = try await URLSession.shared.data(for: request)
+                guard let page = Self.connectionPage(for: response) else { throw URLError(.badServerResponse) }
+                NSWorkspace.shared.open(page)
             } catch {
                 errorMessage = "\(AgentsMapDirectSend.shortName) isn't running on this Mac. Open it, then try again."
             }
