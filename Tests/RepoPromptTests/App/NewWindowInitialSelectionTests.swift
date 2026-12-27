@@ -1981,6 +1981,101 @@ import XCTest
             }
         }
 
+        func testStashedChatLinkSurvivesListPublicationDuringLookup() async throws {
+            try await checkLinkDuringPublication(.link)
+        }
+
+        func testStashedChatNotificationSurvivesSuccessiveListPublications() async throws {
+            try await checkLinkDuringPublication(.notification)
+        }
+
+        func testChatLinkReportsContinuallyChangingWindows() async throws {
+            try await checkLinkDuringPublication(.continuous)
+        }
+
+        func testChatLinkRefusesConflictFoundWhenReadingAgain() async throws {
+            try await checkLinkDuringPublication(.conflict)
+        }
+
+        private enum LinkPublication { case link, notification, continuous, conflict }
+
+        private func checkLinkDuringPublication(_ scenario: LinkPublication) async throws {
+            let sessionID = UUID()
+            let selected = ComposeTabState(name: "Selected")
+            let tab = ComposeTabState(name: "Stashed", activeAgentSessionID: sessionID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Loading")
+            workspace.composeTabs = [selected]
+            workspace.activeComposeTabID = selected.id
+            workspace.stashedTabs = [StashedTab(tab: tab)]
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                let vm = window.agentModeViewModel
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let switched = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adopted)
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == active.id })
+                _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                    id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: tab.name,
+                    items: [AgentChatItemPersist(from: .user("Saved message", sequenceIndex: 0))]
+                ), for: active)
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("loading-link-\(UUID()).json")
+                )
+                window.windowStatesManager = registry
+                registry.registerWindowState(window)
+                defer { registry.unregisterWindowState(window) }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+                native.mini = false
+                window.nsWindow = native
+                defer { withExtendedLifetime(native) { window.nsWindow = nil } }
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
+                await vm.test_waitForSessionListCacheRefresh()
+                let store = vm.sessionIndexStore
+                let owner = try XCTUnwrap(vm.currentPaneOwner)
+                store.setSessionListCacheReady(false, for: owner)
+                let captures = Counter()
+                let publish: @MainActor @Sendable () -> Void = {
+                    captures.increment()
+                    if scenario == .conflict, captures.count == 1 {
+                        manager.workspaces[index].stashedTabs.append(StashedTab(tab: ComposeTabState(name: "Competing", activeAgentSessionID: sessionID)))
+                    }
+                    if captures.count == 1 || scenario == .continuous || (scenario == .notification && captures.count <= 3) {
+                        store.setSessionListCacheReady(!store.ownerValidatedSessionListCacheReady, for: owner)
+                    }
+                }
+                await AgentSessionCarrierResolver.test_afterLinkCapture.withValue({ await publish() }) {
+                    if scenario == .notification {
+                        await router.route(notificationRoute: .init(workspaceID: active.id, tabID: tab.id, sessionID: sessionID))
+                    } else {
+                        await router.route(url: url)
+                    }
+                }
+                switch scenario {
+                case .link, .notification:
+                    XCTAssertGreaterThanOrEqual(captures.count, scenario == .notification ? 4 : 2)
+                    let shownID = await vm.runtimeHost.w25ActiveSessionID(forTabID: tab.id)
+                    XCTAssertEqual(shownID, sessionID)
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                    XCTAssertEqual(manager.activeWorkspace?.stashedTabs.count, 0)
+                    XCTAssertGreaterThan(native.fronts, 0)
+                    XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
+                case .continuous, .conflict:
+                    XCTAssertEqual(captures.count, scenario == .continuous ? 4 : 2)
+                    XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, scenario == .continuous ? "Couldn\u{2019}t Open Chat" : nil)
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, selected.id)
+                    XCTAssertEqual(manager.activeWorkspace?.stashedTabs.count, scenario == .continuous ? 1 : 2)
+                    XCTAssertEqual(native.fronts, 0)
+                }
+            }
+        }
+
         func testTablessSessionDeepLinkUnstashesFreshlyStashedTabBeforeDiskSync() async throws {
             let sessionID = UUID()
             let selected = ComposeTabState(name: "Selected")
