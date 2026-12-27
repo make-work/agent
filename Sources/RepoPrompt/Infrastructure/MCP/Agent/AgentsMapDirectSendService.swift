@@ -125,6 +125,8 @@ actor AgentsMapDirectSendService {
 
     func handle(_ document: Wire.Document) async -> Wire.Response {
         switch document {
+        case .connect:
+            return Self.refusal(document, status: .error, code: .unauthorized)
         case let .request(request, nil):
             if request.requiresBearerToken {
                 return Self.refusal(request, status: .error, code: .invalidBearerToken)
@@ -141,7 +143,7 @@ actor AgentsMapDirectSendService {
             return await handle(
                 request,
                 channel: .agentsMap,
-                metadata: .init(origin: .connectedAgentsMap, clientLabel: "Agents Map", requestId: requestID)
+                metadata: .init(origin: .connectedAgentsMap, clientLabel: Wire.displayName, requestId: requestID)
             )
         case let .revoke(token):
             do {
@@ -163,7 +165,7 @@ actor AgentsMapDirectSendService {
         return await handle(
             request,
             channel: .agentsMap,
-            metadata: .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: requestID)
+            metadata: .init(origin: .agentsMap, clientLabel: Wire.displayName, requestId: requestID)
         )
     }
 
@@ -382,6 +384,8 @@ actor AgentsMapDirectSendService {
         switch document {
         case let .request(request, _):
             refusal(request, status: status, code: code, unknown: unknown)
+        case let .connect(id):
+            .connect(id: id, connection: nil, reason: .init(code, acceptanceUnknown: unknown))
         case .revoke:
             .resolve(status: status, target: nil, reason: .init(code, acceptanceUnknown: unknown))
         }

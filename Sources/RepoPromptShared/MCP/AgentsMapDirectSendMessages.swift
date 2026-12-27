@@ -5,6 +5,7 @@ package enum DirectSocketClient {
 }
 
 public enum AgentsMapDirectSend {
+    public static let displayName = "Agents Map"
     public static let method = "repoprompt/agents-map/direct-send"
     public static let clientName = "RepoPrompt Agents Map CLI"
     public static let maximumRequestBytes = 16 * 1024
@@ -291,9 +292,15 @@ public enum AgentsMapDirectSend {
     public enum Document: Codable, Hashable, Sendable {
         case request(Request, bearerToken: String?)
         case revoke(bearerToken: String)
+        case connect(id: UUID)
+
+        package var replySeconds: Int {
+            if case .connect = self { return 150 }
+            return 35
+        }
 
         private enum Operation: String, Codable {
-            case resolve, pending, submit, receipt, revoke, respond, stop, create
+            case resolve, pending, submit, receipt, revoke, respond, stop, create, connect
         }
 
         private enum Key: String, CodingKey, CaseIterable {
@@ -372,6 +379,9 @@ public enum AgentsMapDirectSend {
                     ),
                     bearerToken: bearerToken
                 )
+            case .connect:
+                guard allKeys == [.version, .op, .requestID] else { throw ValidationError.invalidRequest }
+                self = try .connect(id: box.decode(UUID.self, forKey: .requestID))
             case .revoke:
                 guard allKeys == [.version, .op, .bearerToken], let bearerToken else {
                     throw ValidationError.invalidRequest
@@ -467,6 +477,9 @@ public enum AgentsMapDirectSend {
                 if let bearerToken {
                     try box.encode(bearerToken, forKey: .bearerToken)
                 }
+            case let .connect(id):
+                try box.encode(Operation.connect, forKey: .op)
+                try box.encode(id, forKey: .requestID)
             case let .revoke(bearerToken):
                 try box.encode(Operation.revoke, forKey: .op)
                 try box.encode(bearerToken, forKey: .bearerToken)
@@ -619,6 +632,9 @@ public extension AgentsMapDirectSend {
 
     struct Reason: Codable, Hashable, Sendable {
         public enum Code: String, Codable, Hashable, Sendable {
+            case declined
+            case confirmationExpired = "confirmation_expired"
+            case confirmationOpen = "confirmation_open"
             case protectedPrompt = "protected_prompt"
             case manualApprovalRequired = "manual_approval_required"
             case interactionGone = "interaction_gone"
@@ -672,7 +688,52 @@ public extension AgentsMapDirectSend {
         }
     }
 
+    struct ConnectPayload: Codable, Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        let version: Int
+        let token: String
+        let tokenID: String
+        let connectedAt: String
+        public var description: String {
+            "<redacted>"
+        }
+
+        public var debugDescription: String {
+            description
+        }
+
+        enum CodingKeys: String, CodingKey, CaseIterable {
+            case version, token
+            case tokenID = "token_id"
+            case connectedAt = "connected_at"
+        }
+
+        package init(token: String, tokenID: String, connectedAt: String) {
+            version = 1
+            self.token = token
+            self.tokenID = tokenID
+            self.connectedAt = connectedAt
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let box = try decoder.strictContainer(CodingKeys.self)
+            guard try box.decode(Int.self, forKey: .version) == 1 else { throw ValidationError.unsupportedVersion }
+            try self.init(token: box.decode(String.self, forKey: .token), tokenID: box.decode(String.self, forKey: .tokenID), connectedAt: box.decode(String.self, forKey: .connectedAt))
+        }
+    }
+
     enum Response: Codable, Hashable, Sendable {
+        case connect(id: UUID?, connection: ConnectPayload?, reason: Reason?)
+
+        private static func connectStatus(_ reason: Reason?) -> String {
+            switch reason?.code {
+            case nil: "connected"
+            case .declined: "declined"
+            case .confirmationExpired: "expired"
+            case .confirmationOpen: "busy"
+            default: "error"
+            }
+        }
+
         case resolve(status: Status, target: Target?, reason: Reason?)
         case pending(status: Status, target: Target?, interaction: PendingInteraction?, reason: Reason?)
         case receipt(
@@ -681,7 +742,7 @@ public extension AgentsMapDirectSend {
         )
 
         private enum Key: String, CodingKey, CaseIterable {
-            case version, status, target, reason, interaction, accepted, persisted, dispatched
+            case version, status, target, reason, interaction, accepted, persisted, dispatched, connection
             case requestID = "request_id"
             case transcriptItemID = "transcript_item_id"
         }
@@ -695,10 +756,21 @@ public extension AgentsMapDirectSend {
             guard try box.decode(Int.self, forKey: .version) == 1 else {
                 throw ValidationError.unsupportedVersion
             }
-            let status = try box.decode(Status.self, forKey: .status)
-            let target = try box.decode(Target?.self, forKey: .target)
             let reason = try box.decode(Reason?.self, forKey: .reason)
             let keys = Set(box.allKeys)
+            if box.contains(.connection) {
+                let id = try box.decode(UUID?.self, forKey: .requestID)
+                let payload = try box.decode(ConnectPayload?.self, forKey: .connection)
+                let status = Self.connectStatus(reason)
+                guard keys == [.version, .requestID, .status, .connection, .reason],
+                      try box.decode(String.self, forKey: .status) == status,
+                      (payload != nil) == (reason == nil), status == "error" || (id != nil && reason?.acceptanceUnknown != true)
+                else { throw ValidationError.invalidRequest }
+                self = .connect(id: id, connection: payload, reason: reason)
+                return
+            }
+            let status = try box.decode(Status.self, forKey: .status)
+            let target = try box.decode(Target?.self, forKey: .target)
             if box.contains(.requestID) {
                 guard keys == Self.receiptKeys,
                       status != .ready, status != .revoked, status != .waiting, status != .none
@@ -738,6 +810,11 @@ public extension AgentsMapDirectSend {
             var box = encoder.container(keyedBy: Key.self)
             try box.encode(1, forKey: .version)
             switch self {
+            case let .connect(id, payload, reason):
+                try box.encode(id, forKey: .requestID)
+                try box.encode(Self.connectStatus(reason), forKey: .status)
+                try box.encode(payload, forKey: .connection)
+                try box.encode(reason, forKey: .reason)
             case let .resolve(status, target, reason):
                 try box.encode(status, forKey: .status)
                 try box.encode(target, forKey: .target)

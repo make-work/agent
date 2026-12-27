@@ -58,6 +58,7 @@ package enum AgentsMapDirectSendCLI {
     }
 
     private enum ReplyShape {
+        case connect
         case lookup
         case pending
         case receipt
@@ -65,6 +66,7 @@ package enum AgentsMapDirectSendCLI {
 
     private struct OperationShape {
         enum Kind {
+            case connect
             case resolve
             case revoke
             case pending
@@ -78,6 +80,7 @@ package enum AgentsMapDirectSendCLI {
 
         var replyShape: ReplyShape {
             switch kind {
+            case .connect: .connect
             case .resolve, .revoke: .lookup
             case .pending: .pending
             case .receiptShaped: .receipt
@@ -86,6 +89,8 @@ package enum AgentsMapDirectSendCLI {
 
         func accepts(_ reply: AgentsMapDirectSend.Response) -> Bool {
             switch (kind, reply) {
+            case let (.connect, .connect(replyID, _, _)):
+                replyID == id
             case let (.resolve, .resolve(status, _, _)):
                 status != .revoked
             case let (.revoke, .resolve(status, _, _)):
@@ -118,6 +123,8 @@ package enum AgentsMapDirectSendCLI {
                 switch decoded {
                 case let .request(request, _):
                     shape = operationShape(for: request)
+                case let .connect(id):
+                    shape = OperationShape(id: id, kind: .connect, unknownBeforeSend: false, unknownOnUncertainOutcome: true)
                 case .revoke:
                     shape = OperationShape(
                         id: nil,
@@ -141,6 +148,8 @@ package enum AgentsMapDirectSendCLI {
             let op = object["op"] as? String
             let replyShape: ReplyShape = if op == "resolve" || (!externalClient && op == "revoke") {
                 .lookup
+            } else if !externalClient, op == "connect" {
+                .connect
             } else if !externalClient, op == "pending" {
                 .pending
             } else {
@@ -234,6 +243,8 @@ package enum AgentsMapDirectSendCLI {
     ) -> AgentsMapDirectSend.Response {
         let reason = AgentsMapDirectSend.Reason(code, acceptanceUnknown: unknown)
         switch shape {
+        case .connect:
+            return .connect(id: id, connection: nil, reason: reason)
         case .lookup:
             return .resolve(status: .error, target: nil, reason: reason)
         case .pending:

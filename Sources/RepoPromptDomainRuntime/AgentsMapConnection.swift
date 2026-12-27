@@ -67,20 +67,6 @@ package actor AgentsMapConnection {
         }
     }
 
-    private struct ConnectPayload: Encodable {
-        let version: Int
-        let token: String
-        let tokenID: String
-        let connectedAt: String
-
-        enum CodingKeys: String, CodingKey {
-            case version
-            case token
-            case tokenID = "token_id"
-            case connectedAt = "connected_at"
-        }
-    }
-
     private enum LoadResult {
         case missing
         case loaded(digest: Data, connectedAt: Date)
@@ -121,8 +107,7 @@ package actor AgentsMapConnection {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let recordBytes = try encoder.encode(record)
         try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
-        let payload = ConnectPayload(
-            version: 1,
+        let payload = AgentsMapDirectSend.ConnectPayload(
             token: token,
             tokenID: Self.tokenID(for: digestData),
             connectedAt: timestamp
