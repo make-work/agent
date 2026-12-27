@@ -178,18 +178,20 @@ actor ChatDataService {
 
     /// Absent projections can be created or cleaned up by the group store. An existing
     /// projection must belong to this workspace and its name must match the stored ID.
+    @discardableResult
     private nonisolated static func validateOwnerIfPresent(
         _ url: URL, location: WorkspaceSessionLocation, basedOn base: ChatSession? = nil
-    ) throws {
+    ) throws -> ChatSession? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
             guard errno == ENOENT else { throw WorkspaceSessionLocation.Failure.unavailable }
             guard base?.fileURL == nil else { throw ChatDataError.transcriptChanged }
-            return
+            return nil
         }
         guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw WorkspaceSessionLocation.Failure.unavailable }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let owner: FileOwner
+        var current: ChatSession?
         if let base {
             // Only replace the transcript this writer actually observed, including assistant replies.
             let prior = try JSONDecoder().decode(ChatSession.self, from: data)
@@ -197,12 +199,14 @@ actor ChatDataService {
                 throw ChatDataError.transcriptChanged
             }
             owner = FileOwner(id: prior.id, workspaceID: prior.workspaceID)
+            current = prior
         } else {
             owner = try JSONDecoder().decode(FileOwner.self, from: data)
         }
         guard url.lastPathComponent == "ChatSession-\(owner.id.uuidString).json",
               owner.workspaceID == nil || owner.workspaceID == location.workspaceID
         else { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+        return current
     }
 
     private nonisolated static func validateRemoval(
@@ -493,14 +497,17 @@ actor ChatDataService {
         return number
     }
 
-    /// Save a ChatSession for a given workspace, returning the file URL on success.
-    /// Performs file I/O inline (still off the main thread due to actor isolation).
     func saveChatSession(
-        _ session: ChatSession,
-        for workspace: WorkspaceModel,
-        basedOn base: ChatSession? = nil,
-        writeTicket: OracleHistoryAdmission.Ticket? = nil
+        _ session: ChatSession, for workspace: WorkspaceModel, writeTicket: OracleHistoryAdmission.Ticket? = nil
     ) async throws -> URL {
+        let saved = try await saveChatSession(session, for: workspace, basedOn: nil, writeTicket: writeTicket)
+        guard let url = saved.fileURL else { throw WorkspaceSessionLocation.Failure.unavailable }
+        return url
+    }
+
+    func saveChatSession(
+        _ session: ChatSession, for workspace: WorkspaceModel, basedOn base: ChatSession?, writeTicket: OracleHistoryAdmission.Ticket?
+    ) async throws -> ChatSession {
         guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
         // 1) Get "Chats" folder
         let location = try chatLocation(workspace, id: session.id)
@@ -512,24 +519,27 @@ actor ChatDataService {
         let filename = "ChatSession-\(session.id.uuidString).json"
         let fileURL = chatsFolder.appendingPathComponent(filename)
 
-        // 3) Update session with file path & timestamp and capture it as a constant copy
-        var sessionToSave = session
-        sessionToSave.fileURL = fileURL
-        if base == nil { sessionToSave.savedAt = Date() }
-        let sessionCopy = sessionToSave // constant copy to capture in the closure
-
-        // 4) Encode & write using a fresh encoder inside the shared static queue
-        let saved: URL = try await withCheckedThrowingContinuation { continuation in
+        // Read and merge on the same queue that publishes the file. A successor can change
+        // controls while the previous window is still finishing the answer.
+        let saved: ChatSession = try await withCheckedThrowingContinuation { continuation in
             Self.fileSaveQueue.async {
                 let outcome = Result {
-                    let freshEncoder = JSONEncoder()
-                    let data = try freshEncoder.encode(sessionCopy)
                     try AppProfileLocations.current.validateMetadataFile(fileURL)
                     try location.validate(folder: "Chats", filename: filename)
-                    try Self.validateOwnerIfPresent(fileURL, location: location, basedOn: base)
+                    var copy = session
+                    let prior = try Self.validateOwnerIfPresent(fileURL, location: location, basedOn: base)
+                    if let base, let prior {
+                        if !prior.canContinueHistory(of: base, in: workspace), prior.savedAt != base.savedAt || !prior.hasSameTranscript(as: copy) {
+                            throw ChatDataError.transcriptChanged
+                        }
+                        if prior.savedAt != base.savedAt { copy.preserveChanges(from: prior, since: base) }
+                    }
+                    copy.fileURL = fileURL
+                    copy.savedAt = Date()
+                    let data = try JSONEncoder().encode(copy)
                     try writeTicket?.publication.claim()
                     try data.write(to: fileURL, options: .atomic)
-                    return fileURL
+                    return copy
                 }
                 continuation.resume(with: outcome)
             }

@@ -1171,14 +1171,13 @@ extension OracleViewModel {
         }
 
         guard OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { throw CancellationError() }
-        let base = original ?? sessionToSave
-        if original == nil { sessionToSave.savedAt = Date() }
-        sessionToSave.fileURL = try await chatData.saveChatSession(sessionToSave, for: ws, basedOn: base, writeTicket: ticket)
+        let saved = try await chatData.saveChatSession(sessionToSave, for: ws, basedOn: original ?? sessionToSave, writeTicket: ticket)
         if original == nil, let index = sessions.firstIndex(where: { $0.id == session.id && $0.savedAt == session.savedAt }) {
-            sessions[index].fileURL = sessionToSave.fileURL
-            sessions[index].savedAt = sessionToSave.savedAt
+            var updated = sessions[index].isListStub ? saved.listStub() : saved
+            updated.copyNameAndOwnership(from: sessions[index], changedSince: session)
+            sessions[index] = updated
         }
-        return sessionToSave
+        return saved
     }
 
     // MARK: - Loading All Sessions
@@ -1204,7 +1203,7 @@ extension OracleViewModel {
         guard let winner = try? await chatData.oracleSession(id: base.id, workspace: workspace) else { return false }
         let conflict = await Task.detached { () -> (saved: [AIChatMessage], unsaved: [AIChatMessage])? in
             // A failed rename or a refreshed timestamp does not make older replies authoritative.
-            guard !winner.hasSameTranscript(as: base) else { return nil }
+            guard winner.canContinueHistory(of: base, in: workspace), !winner.hasSameTranscript(as: base) else { return nil }
             let known = Dictionary(base.messages.map { ($0.id, $0.rawText) }, uniquingKeysWith: { first, _ in first })
             let incoming = Dictionary(winner.messages.map { ($0.id, $0.rawText) }, uniquingKeysWith: { first, _ in first })
             let unsaved = rows.filter { !$0.content.isEmpty && known[$0.id] != $0.content && incoming[$0.id] != $0.content }
@@ -1386,7 +1385,7 @@ extension OracleViewModel {
                     if sessionCopy.id != currentSessionID, !isSessionPinned(sessionCopy.id) {
                         updated = updated.listStub()
                     }
-                    updated.copyNameAndOwnership(from: sessions[idx])
+                    updated.copyNameAndOwnership(from: sessions[idx], changedSince: session)
                     sessions[idx] = updated
                 }
                 unloadNonCurrentSessions()

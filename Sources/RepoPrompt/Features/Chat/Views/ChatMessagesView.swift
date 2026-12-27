@@ -305,7 +305,7 @@ struct ChatMessagesView: View {
                 }
             }
             if actionPolicy.allowsMutatingActions, let renderedSessionID {
-                if renderedSessionID == viewModel.currentSessionID, let error = viewModel.sessionOperationError {
+                if renderedSessionID == (viewModel.sessionOperationErrorID ?? viewModel.currentSessionID), let error = viewModel.sessionOperationError {
                     HStack {
                         Text(verbatim: error)
                         Button("Dismiss") { viewModel.setSessionOperationError(nil) }

@@ -204,11 +204,32 @@ struct ChatSession: Codable, Identifiable, Equatable {
 
 extension ChatSession {
     /// These catalog fields can change independently while a transcript is being saved.
-    mutating func copyNameAndOwnership(from session: ChatSession) {
-        name = session.name
-        composeTabID = session.composeTabID
-        agentModeSessionID = session.agentModeSessionID
-        agentModeRunID = session.agentModeRunID
+    mutating func copyNameAndOwnership(from session: ChatSession, changedSince base: ChatSession? = nil) {
+        if base == nil || session.name != base?.name { name = session.name }
+        if base == nil || session.composeTabID != base?.composeTabID { composeTabID = session.composeTabID }
+        if base == nil || session.agentModeSessionID != base?.agentModeSessionID { agentModeSessionID = session.agentModeSessionID }
+        if base == nil || session.agentModeRunID != base?.agentModeRunID { agentModeRunID = session.agentModeRunID }
+    }
+
+    /// Only an ordinary workspace chat may follow a reassignment to another known tab.
+    func canContinueHistory(of base: ChatSession, in workspace: WorkspaceModel) -> Bool {
+        guard id == base.id, workspaceID == base.workspaceID, workspaceID == workspace.id,
+              agentModeSessionID == base.agentModeSessionID, agentModeRunID == base.agentModeRunID,
+              oracleGroupID == base.oracleGroupID, oracleLaneIndex == base.oracleLaneIndex,
+              oracleExecutionAuthority == base.oracleExecutionAuthority, pendingStandaloneOracleTurnIDs == base.pendingStandaloneOracleTurnIDs
+        else { return false }
+        if composeTabID == base.composeTabID { return true }
+        return agentModeSessionID == nil && agentModeRunID == nil && oracleGroupID == nil && oracleExecutionAuthority == nil
+            && workspace.composeTabs.contains { $0.id == composeTabID }
+    }
+
+    mutating func preserveChanges(from latest: ChatSession, since base: ChatSession) {
+        if latest.name != base.name { name = latest.name }
+        if latest.composeTabID != base.composeTabID { composeTabID = latest.composeTabID }
+        if latest.selectedFilePaths != base.selectedFilePaths { selectedFilePaths = latest.selectedFilePaths }
+        if latest.selectedPromptIDs != base.selectedPromptIDs { selectedPromptIDs = latest.selectedPromptIDs }
+        if latest.preferredAIModel != base.preferredAIModel { preferredAIModel = latest.preferredAIModel }
+        if latest.selectedChatPresetID != base.selectedChatPresetID { selectedChatPresetID = latest.selectedChatPresetID }
     }
 
     /// Older autosaves regenerated timestamps and normalized empty selection and attachment lists.

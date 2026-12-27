@@ -1642,10 +1642,109 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testForeignDeleteWaitsForTrailingAnswerAndSucceedsAfterReload() async throws {
+        try await withPendingAnswerHandoff(trailing: true) { closing, successor, chat, url, query, response in
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            let earlier = chat.messages[1].id
+            await successor.removeMessage(earlier, from: chat.id)
+            await successor.drainTrackedAutosaves(for: workspaceID)
+            XCTAssertEqual(successor.sessionOperationErrorID, chat.id)
+            XCTAssertTrue(successor.sessionOperationError?.contains("Another window") == true)
+            XCTAssertEqual(successor.messages.map(\.content), ["Original", "First answer", "Edited"])
+            let pending = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(pending.messages.map(\.rawText), ["Original", "First answer", "Edited"])
+            response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let answered = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(answered.messages.map(\.rawText), ["Original", "First answer", "Edited", "Answer"])
+            await successor.loadChatSession(from: url)
+            await successor.removeMessage(earlier, from: chat.id)
+            await successor.drainTrackedAutosaves(for: workspaceID)
+            XCTAssertNil(successor.sessionOperationError)
+            let deleted = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(deleted.messages.map(\.rawText), ["Original", "Edited", "Answer"])
+        }
+    }
+
+    func testPhysicalOwnerCanDeleteEarlierRowDuringTrailingAnswer() async throws {
+        try await withPendingAnswerHandoff(trailing: true) { closing, _, chat, url, query, response in
+            await closing.removeMessage(chat.messages[1].id, from: chat.id)
+            XCTAssertFalse(closing.messages.contains { $0.id == chat.messages[1].id })
+            response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Original", "Edited", "Answer"])
+        }
+    }
+
+    func testPhysicalOwnerCanCancelByDeletingItsPendingAnswer() async throws {
+        try await withPendingAnswerHandoff(trailing: true) { closing, _, chat, url, query, _ in
+            await closing.removeMessage(query, from: chat.id)
+            await closing.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            XCTAssertFalse(closing.messages.contains { $0.id == query })
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Original", "First answer", "Edited"])
+        }
+    }
+
+    func testLateAnswerPreservesSuccessorControlsAndTab() async throws {
+        let secondTab = ComposeTabState(id: UUID())
+        try await withPendingAnswerHandoff(trailing: true, secondTab: secondTab) { closing, successor, chat, url, query, response in
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            let promptID = UUID()
+            successor.promptViewModel.selectedPromptIDsForChat = [promptID]
+            successor.renameSession(id: chat.id, newName: "Successor")
+            await successor.assignSession(chat.id, toTabID: secondTab.id, setActiveForTab: false)
+            await successor.drainTrackedAutosaves(for: workspaceID)
+            let assigned = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(assigned.selectedPromptIDs, [promptID])
+            XCTAssertEqual(assigned.composeTabID, secondTab.id)
+            response.yield(.init(text: "Late answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Original", "First answer", "Edited", "Late answer"])
+            XCTAssertEqual(saved.name, "Successor")
+            XCTAssertEqual(saved.selectedPromptIDs, [promptID])
+            XCTAssertEqual(saved.composeTabID, secondTab.id)
+            XCTAssertEqual(closing.currentSession, saved)
+        }
+    }
+
+    func testLateAnswerCannotBePublishedToChangedAgentOwner() async throws {
+        try await withPendingAnswerHandoff { closing, _, _, url, query, response in
+            let workspace = try XCTUnwrap(closing.workspaceManager.activeWorkspace)
+            var reassigned = try await ChatDataService().loadChatSession(from: url)
+            reassigned.agentModeSessionID = UUID()
+            _ = try await ChatDataService().saveChatSession(reassigned, for: workspace)
+            response.yield(.init(text: "Private answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.agentModeSessionID, reassigned.agentModeSessionID)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited"])
+            XCTAssertNil(closing.currentSession?.agentModeSessionID)
+            XCTAssertEqual(closing.messages.last?.content, "Private answer")
+            XCTAssertNotNil(closing.sessionOperationError)
+        }
+    }
+
     private func withPendingAnswerHandoff(
+        trailing: Bool = false, secondTab: ComposeTabState? = nil,
         _ body: (OracleViewModel, OracleViewModel, ChatSession, URL, UUID, AsyncThrowingStream<ChatStreamOutput, Error>.Continuation) async throws -> Void
     ) async throws {
         try await withEditableChat { closing, chat, url in
+            if trailing {
+                await closing.removeMessage(chat.messages[3].id, from: chat.id)
+                await closing.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            }
+            if let secondTab {
+                let index = try XCTUnwrap(closing.workspaceManager.workspaces.firstIndex { $0.id == chat.workspaceID })
+                closing.workspaceManager.workspaces[index].composeTabs.append(secondTab)
+            }
             let workspace = try XCTUnwrap(closing.workspaceManager.activeWorkspace)
             let next = WindowStateCompositionFactory.make(
                 windowID: -9343, sharedMCPService: MCPService(), loadStoredAPISettingsDataOnInit: false,
@@ -1669,9 +1768,9 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
             defer { response.finish() }
             closing.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream) }
-            let accepted = await closing.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            let accepted = await closing.editAndResendMessage(messageId: chat.messages[trailing ? 2 : 0].id, newContent: "Edited", in: chat.id)
             XCTAssertTrue(accepted)
-            XCTAssertEqual(successor.messages.map(\.content), ["Edited"])
+            XCTAssertEqual(successor.messages.map(\.content), trailing ? ["Original", "First answer", "Edited"] : ["Edited"])
             let query = try XCTUnwrap(closing.activeQueryId(for: chat.id))
             try await body(closing, successor, chat, url, query, response)
         }
