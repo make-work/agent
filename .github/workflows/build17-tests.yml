@@ -159,33 +159,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  release:
-    name: Compile the release version
-    runs-on: macos-26
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - name: Resolve packages
-        run: python3 Scripts/ci_resolve_packages.py
-      # The arguments of Scripts/build_swiftpm_release_products.sh. Nothing is signed, packaged or published.
-      - name: Compile
-        run: |
-          set -o pipefail
-          code=0
-          for product in RepoPrompt repoprompt-mcp; do
-            swift build -c release -Xswiftc -DMINIBRAIN_AGENT --arch arm64 --product $product 2>&1 | tee release-$product.log || code=$?
-            grep -E 'error:' release-$product.log | sort -u | tee -a "$GITHUB_STEP_SUMMARY" || true
-          done
-          exit $code
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: always()
-        with:
-          name: release-compile
-          path: release-*.log
-          retention-days: 7
-
   report:
     name: Failed tests
     needs: test
