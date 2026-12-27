@@ -2257,6 +2257,87 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testReturningToCurrentChatDuringTabAssignmentKeepsFocusAndDrafts() async throws {
+        try await checkTabAssignmentFocus { oracle, current, _ in
+            await oracle.switchToSession(current.id)
+            XCTAssertNil(oracle.sessionSwitchInProgressID)
+        }
+    }
+
+    func testUserTabSelectionSupersedesPendingAssignment() async throws {
+        try await checkTabAssignmentFocus { oracle, current, _ in
+            await oracle.handleActiveComposeTabChanged(tabID: current.composeTabID, userInitiated: true)
+            XCTAssertNil(oracle.sessionSwitchInProgressID)
+        }
+    }
+
+    func testAssignedTabClaimedByAnotherChatDoesNotTakeFocus() async throws {
+        try await checkTabAssignmentFocus { oracle, _, tab in
+            tab.activeChatSessionID = UUID()
+            oracle.workspaceManager.updateComposeTabStoredOnly(tab)
+        }
+    }
+
+    private func checkTabAssignmentFocus(
+        whileHeld: (OracleViewModel, ChatSession, inout ComposeTabState) async -> Void
+    ) async throws {
+        try await withEditableChat { oracle, current, _ in
+            let manager = oracle.workspaceManager
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            let tabID = try XCTUnwrap(current.composeTabID)
+            manager.setActiveChatSessionID(current.id, forTabID: tabID)
+            let other = ChatSession(
+                workspaceID: workspace.id, messages: [StoredMessage(isUser: true, rawText: "Other", sequenceIndex: 0)],
+                selectedFilePaths: ["Original.swift"]
+            )
+            _ = try await oracle.chatData.saveChatSession(other, for: workspace)
+            await oracle.loadSessionsFromWorkspace()
+            oracle.autosaveChatHistory(for: current.id, force: true)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let row = current.messages[0]
+            let editor = oracle.editor(for: row.id, in: current.id)
+            editor.begin(row.rawText)
+            editor.text = "Unsent edit"
+
+            let turn = try oracle.beginPhysicalOracleTurn(sessionID: other.id, workspaceID: workspace.id)
+            let fence = TestReleaseFence(name: "Replacement tab assigned before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await fence.enterAndWait() }
+            let pending = Task { await oracle.switchToSession(other.id) }
+            try await AsyncScope.withCleanup({}, cleanup: {
+                fence.release()
+                await oracle.chatData.setAfterChatWriteForTesting(nil)
+                await pending.value
+                await oracle.finishPhysicalOracleTurn(turn)
+            }) {
+                let arrived = await fence.waitUntilEntered()
+                XCTAssertTrue(arrived)
+                await oracle.chatData.setAfterChatWriteForTesting(nil)
+                let saved = try await ChatDataService().oracleSession(id: other.id, workspace: workspace)
+                let destination = try XCTUnwrap(saved?.composeTabID)
+                var tab = try XCTUnwrap(manager.composeTab(with: destination))
+                tab.promptText = "New tab draft"
+                tab.selection = StoredSelection(selectedPaths: ["New.swift"], slices: [:], codemapAutoEnabled: false)
+                tab.activeSubView = .context
+                manager.updateComposeTabStoredOnly(tab)
+
+                await oracle.handleActiveComposeTabChanged(tabID: tabID)
+                XCTAssertEqual(oracle.sessionSwitchInProgressID, other.id, "A redundant notification must not interrupt navigation")
+                await whileHeld(oracle, current, &tab)
+                fence.release()
+                await pending.value
+                XCTAssertEqual(oracle.currentSessionID, current.id)
+                XCTAssertEqual(oracle.promptViewModel.activeComposeTabID, tabID)
+                XCTAssertEqual(oracle.messages.map(\.id), current.messages.map(\.id))
+                XCTAssertEqual(oracle.editor(for: row.id, in: current.id).text, "Unsent edit")
+                let retained = try XCTUnwrap(manager.composeTab(with: destination))
+                XCTAssertEqual(retained.promptText, tab.promptText)
+                XCTAssertEqual(retained.selection, tab.selection)
+                XCTAssertEqual(retained.activeSubView, tab.activeSubView)
+                XCTAssertEqual(retained.activeChatSessionID, tab.activeChatSessionID)
+            }
+        }
+    }
+
     func testLoadedLegacyChatCanRetryTabSelectionAndEditAfterWriteFailure() async throws {
         try await withCatalogFixture { composition, workspace, tab in
             let oracle = composition.oracleViewModel

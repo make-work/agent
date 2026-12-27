@@ -156,11 +156,10 @@ extension OracleViewModel {
     }
 
     @MainActor
-    func handleActiveComposeTabChanged(tabID: UUID?) async {
+    func handleActiveComposeTabChanged(tabID: UUID?, userInitiated: Bool = false) async {
         refreshSessionLists()
-        guard !isSwitchingTabsForSession else { return }
-        guard tabID != nil else { return }
-        _ = await ensureActiveSessionForCurrentTab(createIfMissing: true, fromPresentation: true)
+        guard !isSwitchingTabsForSession, let tabID, tabID == promptViewModel.activeComposeTabID else { return }
+        _ = await ensureActiveSessionForCurrentTab(createIfMissing: true, fromPresentation: !userInitiated)
     }
 
     @MainActor
@@ -171,6 +170,7 @@ extension OracleViewModel {
         if let activeID = workspaceManager.activeChatSessionID(forTabID: tabID),
            sessions.contains(where: { $0.id == activeID })
         {
+            if fromPresentation, activeID == currentSessionID { return activeID }
             await switchToSession(activeID, setActiveForTab: false)
             return currentSessionID == activeID ? activeID : nil
         }
@@ -180,6 +180,7 @@ extension OracleViewModel {
             .first
         {
             workspaceManager.setActiveChatSessionID(candidate.id, forTabID: tabID)
+            if fromPresentation, candidate.id == currentSessionID { return candidate.id }
             await switchToSession(candidate.id, setActiveForTab: false)
             return candidate.id
         }
@@ -233,6 +234,8 @@ extension OracleViewModel {
             return tabID
         }
 
+        guard let workspaceID = workspaceManager.activeWorkspaceID,
+              session.workspaceID == nil || session.workspaceID == workspaceID else { return nil }
         // An in-flight reply needs a registered destination for the writer to attest the move.
         // Otherwise a failed assignment can veto creation before the tab appears.
         let registerFirst = OracleHistoryAdmission.shared.activeTurn(for: session.id) != nil
@@ -246,19 +249,16 @@ extension OracleViewModel {
         ) else { return nil }
         if registerFirst, await !link(newTab) { return nil }
 
-        var updatedTab = newTab
-        updatedTab.selection = StoredSelection(
-            selectedPaths: session.selectedFilePaths,
-            slices: [:],
-            codemapAutoEnabled: true
-        )
-        // Note: Chat session prompt IDs are managed separately from compose tab meta prompts.
-        // Don't write session.selectedPromptIDs into tab.selectedMetaPromptIDs as they are
-        // different concepts (chat prompts vs copy/clipboard meta prompts).
-        updatedTab.activeSubView = nil
-        workspaceManager.updateComposeTabStoredOnly(updatedTab)
-
-        return updatedTab.id
+        // A registered tab may have been edited or claimed while the assignment was saving.
+        guard workspaceManager.activeWorkspaceID == workspaceID,
+              var tab = workspaceManager.composeTab(for: .init(workspaceID: workspaceID, tabID: newTab.id)),
+              tab.activeAgentSessionID == newTab.activeAgentSessionID,
+              tab.activeChatSessionID == nil || tab.activeChatSessionID == session.id else { return nil }
+        if tab.selection == newTab.selection {
+            tab.selection = StoredSelection(selectedPaths: session.selectedFilePaths, slices: [:], codemapAutoEnabled: true)
+            guard workspaceManager.updateComposeTabStoredOnly(tab, inWorkspaceID: workspaceID) else { return nil }
+        }
+        return tab.id
     }
 
     @MainActor
@@ -835,6 +835,10 @@ extension OracleViewModel {
     @MainActor
     func switchToSession(_ id: UUID, setActiveForTab: Bool = true) async {
         guard currentSessionID != id else {
+            if let pending = sessionSwitchInProgressID, pending != id {
+                sessionSwitchGeneration += 1
+                setSessionSwitchInProgressID(nil)
+            }
             return
         }
 
