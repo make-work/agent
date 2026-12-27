@@ -370,7 +370,6 @@ struct MessageBubble: View {
                                 if !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Task {
                                         await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                        isEditingMessage = false
                                     }
                                 }
                             }
@@ -395,7 +394,6 @@ struct MessageBubble: View {
                             Button {
                                 Task {
                                     await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                    isEditingMessage = false
                                 }
                             } label: {
                                 HStack(spacing: 4) {

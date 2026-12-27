@@ -94,30 +94,18 @@ extension OracleViewModel {
         }
 
         if hasSubsequentMessages {
-            if messageIndex == 0 {
-                // If editing the first message, just remove it and all subsequent messages
-                // No need to fork - we're essentially restarting the chat
-                let removedIds = messageStore[session.id]?.map(\.id) ?? []
-                withSessionMessages(session.id) { $0.removeAll() }
-                for id in removedIds {
-                    sessionIDByMessageId.removeValue(forKey: id)
-                }
-            } else {
+            guard messageIndex == 0 else {
                 // Fork to the message BEFORE the one we're editing
                 // This way the forked chat will end right before the message we want to replace
                 let previousMessageId = liveMessages[messageIndex - 1].id
                 await forkChatSession(from: previousMessageId)
+                await sendMessage(newContent)
+                return
             }
-        } else {
-            // Just editing the last message - remove it so we can replace it
-            withSessionMessages(session.id) { msgs in
-                msgs.removeAll { $0.id == messageId }
-            }
-            sessionIDByMessageId.removeValue(forKey: messageId)
         }
 
         // Send the edited message (this creates a new user message and gets AI response)
-        await sendMessage(newContent)
+        await sendMessage(newContent, sessionID: session.id, replacing: messageId)
     }
 
     func validatedOverrideAIMessage(
@@ -185,6 +173,7 @@ extension OracleViewModel {
     func sendMessage(
         _ newUserMessage: String,
         sessionID: UUID? = nil,
+        replacing messageID: UUID? = nil,
         overrideModel: AIModel? = nil,
         overrideChatPresetID: UUID? = nil,
         oraclePromptConfiguration: OraclePromptConfiguration? = nil,
@@ -293,6 +282,17 @@ extension OracleViewModel {
             sequenceIndex: nextSequenceIndex(for: targetSessionID),
             fileAttachments: fileAttachments
         )
+        let model = overrideModel ?? promptViewModel.modelFromCurrentChatPreset() ?? promptViewModel.preferredAIModel
+        if let messageID {
+            guard promptViewModel.isModelAvailable(model), let rows = messageStore[targetSessionID],
+                  let index = rows.firstIndex(where: { $0.id == messageID }), index == 0 || index == rows.count - 1 else { return nil }
+            let saved: Bool = await withCheckedContinuation { completion in
+                autosaveChatHistory(for: targetSessionID, force: true, proposed: Array(rows.prefix(index)) + [userMessage]) { completion.resume(returning: $0) }
+            }
+            guard saved, (try? admission.requirePublication(turn)) != nil else { return nil }
+            rows[index...].forEach { if sessionIDByMessageId[$0.id] == targetSessionID { sessionIDByMessageId[$0.id] = nil } }
+            withSessionMessages(targetSessionID) { $0 = Array(rows.prefix(index)) }
+        }
         withSessionMessages(targetSessionID) { msgs in
             msgs.append(userMessage)
         }
@@ -302,9 +302,6 @@ extension OracleViewModel {
 
         // Gather currently selected file paths
         let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
-
-        let presetModel = promptViewModel.modelFromCurrentChatPreset()
-        let model = overrideModel ?? presetModel ?? promptViewModel.preferredAIModel
 
         // Check if the selected model is actually available (provider configured)
         #if DEBUG

@@ -1257,6 +1257,7 @@ extension OracleViewModel {
     func autosaveChatHistory(
         for sessionID: UUID,
         force: Bool = false,
+        proposed: [AIChatMessage]? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
         // ------------------------------------------------------------------
@@ -1266,7 +1267,7 @@ extension OracleViewModel {
             completion?(false)
             return
         }
-        guard let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
+        guard let liveMessages = proposed ?? messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
             completion?(false)
             return
         }

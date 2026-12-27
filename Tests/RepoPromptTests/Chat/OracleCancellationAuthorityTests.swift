@@ -1017,6 +1017,91 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testRefusedEditLeavesRepliesIntact() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let scope = OracleHistoryAdmission.Scope.session(chat.workspaceID, chat.id)
+            XCTAssertTrue(OracleHistoryAdmission.shared.close(scope))
+            defer { OracleHistoryAdmission.shared.reopen(scope) }
+            await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited")
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testCancelledEditLeavesRepliesIntact() async throws {
+        try await withEditableChat { oracle, chat, url in
+            await Task { @MainActor in
+                withUnsafeCurrentTask { $0?.cancel() }
+                await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited")
+            }.value
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testFailedEditSaveLeavesRepliesIntact() async throws {
+        try await withEditableChat { oracle, chat, url in
+            // The workspace has gone away. autosaveSession must refuse the write.
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
+            oracle.sessions[index].workspaceID = UUID()
+            await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited")
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testAcceptedEditPersistsReplacementBeforeAnswer() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            defer { response.finish() }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream) }
+            await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited")
+            let query = try XCTUnwrap(oracle.activeQueryId(for: chat.id))
+            let pending = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(pending.messages.map(\.rawText), ["Edited"])
+            XCTAssertEqual(oracle.messages.map(\.content), ["Edited", ""])
+            XCTAssertTrue(chat.messages.allSatisfy { oracle.sessionIDByMessageId[$0.id] == nil })
+            response.yield(.init(text: "New answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await oracle.waitForOracleTurnFinalization(query)
+            let saved = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Edited", "New answer"])
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "New answer"])
+        }
+    }
+
+    private func assertOriginalChat(_ oracle: OracleViewModel, _ chat: ChatSession, _ url: URL) async throws {
+        XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+        XCTAssertEqual(oracle.messages.map(\.id), chat.messages.map(\.id))
+        XCTAssertEqual(oracle.messages.map(\.content), chat.messages.map(\.rawText))
+        XCTAssertTrue(chat.messages.allSatisfy { oracle.sessionIDByMessageId[$0.id] == chat.id })
+        let saved = try await oracle.chatData.loadChatSession(from: url)
+        XCTAssertEqual(saved.messages.map(\.id), chat.messages.map(\.id))
+        XCTAssertEqual(saved.messages.map(\.rawText), chat.messages.map(\.rawText))
+    }
+
+    private func withEditableChat(_ body: (OracleViewModel, ChatSession, URL) async throws -> Void) async throws {
+        try await withCatalogFixture { composition, workspace, tab in
+            let oracle = composition.oracleViewModel
+            oracle.disableActiveComposeTabChangedListenerForTesting()
+            composition.apiSettingsViewModel.openAIApiKey = "test-key"
+            composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                XCTFail("Rejected edit reached transport")
+                throw CancellationError()
+            }
+            defer { oracle.setOraclePostPackagingTransportOverrideForTesting(nil) }
+            let rows = ["Original", "First answer", "Follow-up", "Last answer"].enumerated().map { index, text in
+                StoredMessage(isUser: index.isMultiple(of: 2), rawText: text, sequenceIndex: index)
+            }
+            let chat = ChatSession(
+                workspaceID: workspace.id, composeTabID: tab.id, messages: rows,
+                preferredAIModel: AIModel.gpt54.rawValue, selectedChatPresetID: ChatPreset.BuiltIn.manual.id
+            )
+            let url = try await oracle.chatData.saveChatSession(chat, for: workspace)
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            try await body(oracle, chat, url)
+        }
+    }
+
     private func withCatalogFixture(
         _ body: (WindowStateComposition, WorkspaceModel, ComposeTabState) async throws -> Void
     ) async throws {
