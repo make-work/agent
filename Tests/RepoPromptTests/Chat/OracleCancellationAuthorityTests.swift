@@ -1626,19 +1626,32 @@ final class OracleCancellationAuthorityTests: XCTestCase {
 
     func testSuccessorDeletionSurvivesLateAnswerAndReleasesTurn() async throws {
         try await withPendingAnswerHandoff { closing, successor, chat, url, query, response in
+            let workspace = try XCTUnwrap(successor.workspaceManager.activeWorkspace)
+            let initial = try await ChatDataService().oracleSession(id: chat.id, workspace: workspace)
+            XCTAssertEqual(initial?.messages.map(\.rawText), ["Edited"])
             await successor.deleteSession(try XCTUnwrap(successor.currentSession))
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-            let workspaceID = try XCTUnwrap(chat.workspaceID)
-            XCTAssertThrowsError(try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspaceID, sessionID: chat.id))
+            XCTAssertFalse(successor.sessions.contains { $0.id == chat.id })
+            XCTAssertEqual(OracleHistoryAdmission.shared.activeTurn(for: chat.id)?.queryID, query)
+            XCTAssertThrowsError(try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspace.id, sessionID: chat.id)) { error in
+                XCTAssertTrue(error is CancellationError)
+            }
             response.yield(.init(text: "Late", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
             response.finish()
             try await closing.waitForOracleTurnFinalization(query)
             XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
             XCTAssertNil(closing.physicalOracleWork[query])
+            XCTAssertNil(closing.activeQueryId(for: chat.id))
+            XCTAssertNil(closing.streamIDsByQueryId[query])
+            XCTAssertTrue(closing.messages.contains { $0.id == query && $0.isFinalized && $0.content == "Late" })
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-            closing.autosaveChatHistory(for: chat.id, force: true)
-            await closing.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            var saved: Bool?
+            closing.autosaveChatHistory(for: chat.id, force: true) { saved = $0 }
+            await closing.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(saved, false)
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            let deleted = try await ChatDataService().oracleSession(id: chat.id, workspace: workspace)
+            XCTAssertNil(deleted)
         }
     }
 
@@ -1724,6 +1737,8 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             await successor.drainTrackedAutosaves(for: workspaceID)
             let assigned = try await ChatDataService().loadChatSession(from: url)
             XCTAssertEqual(assigned.composeTabID, tab.id)
+            successor.workspaceManager.prepareForWindowClose()
+            XCTAssertTrue(successor.workspaceManager.isPreparingForWindowClose)
             response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
             response.finish()
             try await closing.waitForOracleTurnFinalization(query)
@@ -1731,6 +1746,88 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             XCTAssertEqual(saved.composeTabID, tab.id)
             XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "Answer"])
             XCTAssertEqual(closing.currentSession, saved)
+        }
+    }
+
+    func testLateAnswerRejectsTabChangeWithoutCommittedAssignment() async throws {
+        let second = ComposeTabState(id: UUID())
+        try await withPendingAnswerHandoff(secondTab: second) { closing, _, _, url, query, response in
+            let workspace = try XCTUnwrap(closing.workspaceManager.activeWorkspace)
+            var reassigned = try await ChatDataService().loadChatSession(from: url)
+            reassigned.composeTabID = second.id
+            _ = try await ChatDataService().saveChatSession(reassigned, for: workspace)
+            response.yield(.init(text: "Private answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.composeTabID, second.id)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited"])
+            XCTAssertEqual(closing.messages.last?.content, "Private answer")
+            XCTAssertNotNil(closing.sessionOperationError)
+        }
+    }
+
+    func testQueuedLiveControlsCanReturnToTheirOriginalValues() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            let prompt = oracle.promptViewModel
+            let selection = UUID()
+            let path = url.deletingLastPathComponent().appendingPathComponent("Selection.swift").path
+            XCTAssertTrue(chat.selectedPromptIDs.isEmpty)
+            XCTAssertTrue(chat.selectedFilePaths.isEmpty)
+            prompt.fileManager.selectPath(path, kind: nil)
+            prompt.selectedChatPresetID = ChatPreset.BuiltIn.chat.id
+            prompt.restorePreferredModelForSession(AIModel.gpt54Mini.rawValue)
+            prompt.selectedPromptIDsForChat = [selection]
+            let written = TestReleaseFence(name: "Live controls written before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            let entered = await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertTrue(entered)
+            let first = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(first.selectedPromptIDs, [selection])
+            XCTAssertEqual(first.selectedFilePaths, [(path as NSString).standardizingPath])
+            XCTAssertEqual(first.preferredAIModel, AIModel.gpt54Mini.rawValue)
+            XCTAssertEqual(first.selectedChatPresetID, ChatPreset.BuiltIn.chat.id)
+            prompt.fileManager.deselectPath(path, kind: nil)
+            prompt.selectedChatPresetID = chat.selectedChatPresetID
+            prompt.restorePreferredModelForSession(chat.preferredAIModel)
+            prompt.selectedPromptIDsForChat = []
+            var saved: Bool?
+            oracle.autosaveChatHistory(for: chat.id, force: true) { saved = $0 }
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspaceID)
+            XCTAssertEqual(saved, true)
+            let final = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(final.selectedPromptIDs, [])
+            XCTAssertEqual(final.selectedFilePaths, [])
+            XCTAssertEqual(final.preferredAIModel, chat.preferredAIModel)
+            XCTAssertEqual(final.selectedChatPresetID, chat.selectedChatPresetID)
+            XCTAssertEqual(oracle.currentSession, final)
+            XCTAssertTrue(prompt.selectedPromptIDsForChat.isEmpty)
+        }
+    }
+
+    func testExplicitRenameBackToOriginalWhileFirstSaveIsHeld() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            let written = TestReleaseFence(name: "First rename before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            oracle.renameSession(id: chat.id, newName: "Intermediate")
+            let entered = await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertTrue(entered)
+            let first = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(first.name, "Intermediate")
+            oracle.renameSession(id: chat.id, newName: chat.name)
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspaceID)
+            let final = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(final.name, chat.name)
+            XCTAssertEqual(oracle.currentSession, final)
         }
     }
 
@@ -1786,12 +1883,49 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             XCTAssertEqual(saved.name, "Other window")
             XCTAssertEqual(saved.messages.last?.id, input.id)
             XCTAssertEqual(oracle.currentSession, saved)
+            XCTAssertEqual(oracle.promptViewModel.selectedPromptIDsForChat, [prompt])
+            var repeated: Bool?
+            oracle.autosaveChatHistory(for: chat.id, force: true) { repeated = $0 }
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(repeated, true)
+            let unchanged = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(unchanged.selectedPromptIDs, [prompt])
             let deliberate = UUID()
             oracle.promptViewModel.selectedPromptIDsForChat = [deliberate]
             oracle.autosaveChatHistory(for: chat.id, force: true)
             await oracle.drainTrackedAutosaves(for: workspace.id)
             let changed = try await ChatDataService().loadChatSession(from: url)
             XCTAssertEqual(changed.selectedPromptIDs, [deliberate])
+        }
+    }
+
+    func testMergedPromptsDoNotFollowFocusToAnotherTab() async throws {
+        try await withEditableChat { oracle, chat, url in
+            var workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var other = try await ChatDataService().loadChatSession(from: url)
+            other.selectedPromptIDs = [UUID()]
+            _ = try await ChatDataService().saveChatSession(other, for: workspace)
+            let written = TestReleaseFence(name: "Switch tabs before merged prompt publication")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            let initial = oracle.promptViewModel.selectedPromptIDsForChat
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            let entered = await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertTrue(entered)
+            let tab = ComposeTabState(id: UUID())
+            workspace.composeTabs.append(tab)
+            workspace.activeComposeTabID = tab.id
+            let index = try XCTUnwrap(oracle.workspaceManager.workspaces.firstIndex { $0.id == workspace.id })
+            oracle.workspaceManager.workspaces[index] = workspace
+            oracle.promptViewModel.loadComposeTabsFromWorkspace(workspace)
+            oracle.promptViewModel.selectedPromptIDsForChat = initial
+            XCTAssertEqual(oracle.promptViewModel.activeComposeTabID, tab.id)
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(oracle.promptViewModel.selectedPromptIDsForChat, initial)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.selectedPromptIDs, other.selectedPromptIDs)
         }
     }
 
@@ -1875,11 +2009,21 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             }
             let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
             defer { response.finish() }
-            closing.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream) }
+            let streamID = UUID()
+            closing.setOraclePostPackagingTransportOverrideForTesting { _, _ in (streamID, stream) }
             let accepted = await closing.editAndResendMessage(messageId: chat.messages[trailing ? 2 : 0].id, newContent: "Edited", in: chat.id)
             XCTAssertTrue(accepted)
             XCTAssertEqual(successor.messages.map(\.content), trailing ? ["Original", "First answer", "Edited"] : ["Edited"])
             let query = try XCTUnwrap(closing.activeQueryId(for: chat.id))
+            // A query ID precedes the producer's admission check. Wait for actual consumption.
+            let ready = self.expectation(description: "Edited turn received transport activity")
+            closing.streamOutputObservedForTesting = { id, output in
+                if id == query, output.isTransportActivity { ready.fulfill() }
+            }
+            response.yield(.init(text: "", reasoning: nil, tokens: .init(), isTransportActivity: true))
+            await self.fulfillment(of: [ready], timeout: 10)
+            closing.streamOutputObservedForTesting = nil
+            XCTAssertEqual(closing.streamIDsByQueryId[query], streamID)
             try await body(closing, successor, chat, url, query, response)
         }
     }

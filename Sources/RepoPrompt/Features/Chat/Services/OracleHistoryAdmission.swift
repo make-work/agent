@@ -59,6 +59,8 @@ final class OracleHistoryAdmission {
         fileprivate let storage: Storage?
         fileprivate var canPublish = true
         fileprivate(set) var edit: EditPermit?
+        // Copies of this turn share the destination committed by the file queue until finalization.
+        let committedTab = OSAllocatedUnfairLock<(file: URL, id: UUID)?>(initialState: nil)
     }
 
     private var turns: [UUID: Turn] = [:]
@@ -84,6 +86,11 @@ final class OracleHistoryAdmission {
 
     func activeTurn(for sessionID: UUID) -> Turn? {
         turns[sessionID]
+    }
+
+    func physicalTurn(for sessionID: UUID, in workspace: WorkspaceModel) -> Turn? {
+        guard let turn = turns[sessionID], case .physical = turn.origin, turn.storage == Storage(workspace) else { return nil }
+        return turn
     }
 
     func beginTurn(

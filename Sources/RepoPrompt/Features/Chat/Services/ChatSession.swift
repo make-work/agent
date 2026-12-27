@@ -216,6 +216,18 @@ extension ChatSession {
         if originalControls == nil { originalControls = Controls(name: name, model: preferredAIModel, preset: selectedChatPresetID) }
     }
 
+    /// Live control changes can be queued before the catalog sees the preceding save.
+    /// Compare them with that submission, leaving name and ownership observations intact.
+    mutating func observeSubmittedControls(_ submitted: ChatSession) {
+        selectedFilePaths = submitted.selectedFilePaths
+        selectedPromptIDs = submitted.selectedPromptIDs
+        preferredAIModel = submitted.preferredAIModel
+        selectedChatPresetID = submitted.selectedChatPresetID
+        if let originalControls {
+            self.originalControls = Controls(name: originalControls.name, model: preferredAIModel, preset: selectedChatPresetID)
+        }
+    }
+
     mutating func markSaved() {
         savedAt = Date()
         originalControls = nil
@@ -230,7 +242,7 @@ extension ChatSession {
     }
 
     /// Only an ordinary workspace chat may follow a reassignment to another known tab.
-    func canContinueHistory(of base: ChatSession, in workspace: WorkspaceModel) -> Bool {
+    func canContinueHistory(of base: ChatSession, in workspace: WorkspaceModel, assignedTab: UUID? = nil) -> Bool {
         guard id == base.id, workspaceID == base.workspaceID, workspaceID == workspace.id,
               agentModeSessionID == base.agentModeSessionID, agentModeRunID == base.agentModeRunID,
               oracleGroupID == base.oracleGroupID, oracleLaneIndex == base.oracleLaneIndex,
@@ -238,15 +250,16 @@ extension ChatSession {
         else { return false }
         if composeTabID == base.composeTabID { return true }
         return agentModeSessionID == nil && agentModeRunID == nil && oracleGroupID == nil && oracleExecutionAuthority == nil
-            && workspace.composeTabs.contains { $0.id == composeTabID }
+            && assignedTab != nil && composeTabID == assignedTab
     }
 
     mutating func applyChanges(from latest: ChatSession, since captured: ChatSession) {
         var base = captured
         if let original = captured.originalControls {
-            base.name = original.name
-            base.preferredAIModel = original.model
-            base.selectedChatPresetID = original.preset
+            // An explicit change since capture wins, including changing back to the original value.
+            if latest.name == captured.name { base.name = original.name }
+            if latest.preferredAIModel == captured.preferredAIModel { base.preferredAIModel = original.model }
+            if latest.selectedChatPresetID == captured.selectedChatPresetID { base.selectedChatPresetID = original.preset }
         }
         copyNameAndOwnership(from: latest, changedSince: base)
         if latest.oracleExecutionAuthority != base.oracleExecutionAuthority { oracleExecutionAuthority = latest.oracleExecutionAuthority }
