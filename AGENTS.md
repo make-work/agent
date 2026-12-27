@@ -65,7 +65,7 @@ Run the fast repository preflight before committing and pushing (whitespace, red
 ```
 
 - Local `docs/investigations/*.md` reports are unignored so RepoPrompt can read them; do not stage or commit them unless explicitly requested.
-- **Get explicit user confirmation immediately before each** force-push, history rewrite, branch or fork deletion, credential rotation, public release or tag change, or other destructive GitHub action. For production apps at any path, confirm before stopping or replacing the app and again before launching or relaunching it.
+- **Get explicit user confirmation immediately before each** force-push, history rewrite, branch or fork deletion, credential rotation, public release or tag change, or other destructive GitHub action. Exception: the maintainer has approved public releases of `make-work/agent` in advance. The agent assigned to release a build may dispatch `makework-qa.yml` with `publish_release=true` once its tests and independent review have passed. For production apps at any path, confirm before stopping or replacing the app and again before launching or relaunching it.
 
 ## Deeper References (Read Only When Relevant)
 

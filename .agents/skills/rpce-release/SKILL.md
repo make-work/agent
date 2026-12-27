@@ -5,7 +5,7 @@ description: Build local RepoPrompt CE release candidates or guide a maintainer 
 
 # RepoPrompt CE Release
 
-Read [docs/releasing.md](../../../docs/releasing.md) before any production release action. Before every tag, commit, or push, run `rpce-contribution-check` and obtain explicit confirmation immediately before each destructive action or publication. Confirm before stopping or replacing a production app at any path and again before launching or relaunching it.
+Read [docs/releasing.md](../../../docs/releasing.md) before any production release action. Before every tag, commit, or push, run `rpce-contribution-check` and obtain explicit confirmation immediately before each destructive action or publication (`make-work/agent` releases have an exception in `AGENTS.md`). Confirm before stopping or replacing a production app at any path and again before launching or relaunching it.
 
 ## 1. Contributor / verification candidate (secret-free)
 
