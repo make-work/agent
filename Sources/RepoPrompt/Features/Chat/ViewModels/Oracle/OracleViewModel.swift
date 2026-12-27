@@ -805,7 +805,8 @@ class OracleViewModel: ObservableObject {
             stream: AsyncThrowingStream<ChatStreamOutput, Error>
         )
 
-        var beforeEditPublicationForTesting: (@MainActor () async -> Void)?
+        var beforeEditPublicationForTesting: (@MainActor () async throws -> Void)?
+        var afterEditCommitForTesting: (@MainActor () async -> Void)?
         var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
 
         var oracleReviewPackagingTraceObserverForTesting:

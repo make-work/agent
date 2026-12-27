@@ -65,11 +65,11 @@ extension OracleViewModel {
         autosaveChatHistory(for: sessionID)
     }
 
-    struct MessageEdit {
-        let original: AIChatMessage
-        let prefixCount: Int
-        let rows: [AIChatMessage]
+    struct CommittedEdit {
+        let prompt: AIMessage
+        let rowID: UUID
         let generation: Int
+        let selectedPaths: [String]
     }
 
     func isCurrentEditTarget(_ sessionID: UUID, generation: Int) -> Bool {
@@ -84,75 +84,104 @@ extension OracleViewModel {
         guard !newContent.isEmpty, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
               isCurrentEditTarget(sessionID, generation: generation), let rows = messageStore[sessionID],
               let index = rows.firstIndex(where: { $0.id == messageId && $0.isUser }) else { return false }
-        let model = promptViewModel.modelFromCurrentChatPreset() ?? promptViewModel.preferredAIModel
+        guard let workspace = workspaceManager.activeWorkspace else { return false }
+        await drainTrackedAutosaves(for: workspace.id, sessionID: sessionID)
+        guard isCurrentEditTarget(sessionID, generation: generation), let source = currentSession,
+              source.workspaceID == workspace.id, messageStore[sessionID] == rows else { return false }
+
+        // A middle edit has no visible fork until the complete edited transcript is durable.
+        let forks = index > 0 && index < rows.count - 1
+        var target = forks ? makeFork(of: source) : source
+        if !forks {
+            target.selectedPromptIDs = Array(promptViewModel.selectedPromptIDsForChat)
+            target.preferredAIModel = promptViewModel.preferredModel
+            target.selectedChatPresetID = promptViewModel.selectedChatPresetID
+        }
+        let preset = target.selectedChatPresetID.map { PromptViewModel.resolvedWorkspaceChatPreset(for: $0) } ?? promptViewModel.currentChatPreset()
+        let preferred = target.preferredAIModel ?? promptViewModel.currentAgentModelsProfile().preferredComposeModelRaw ?? ""
+        let model = promptViewModel.modelFromChatPreset(preset) ?? AIModel.fromModelName(preferred) ?? .claude4Sonnet
         guard promptViewModel.isModelAvailable(model) else {
             setSessionOperationError("The selected model is unavailable. Check its provider settings before editing.")
             return false
         }
-        let target: UUID
-        if index > 0, index < rows.count - 1 {
-            guard let fork = await forkChatSession(from: rows[index - 1].id, in: sessionID) else { return false }
-            target = fork
-        } else {
-            target = sessionID
+        guard let turn = try? beginPhysicalOracleTurn(sessionID: target.id, workspaceID: workspace.id) else { return false }
+        var dispatched = false
+        defer { if !dispatched { OracleHistoryAdmission.shared.finishTurn(turn) } }
+        let old = rows[index]
+        let edited = AIChatMessage(
+            content: newContent, isUser: true, sequenceIndex: old.sequenceIndex,
+            allowedFilePaths: old.allowedFilePaths, fileAttachments: old.fileAttachments
+        )
+        let replacement = Array(rows.prefix(index)) + [edited]
+        target.messages = replacement.map(Self.storedMessage)
+        target.messageCount = nil
+        target.selectedFilePaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+        let prompt: AIMessage
+        let saved: ChatSession
+        do {
+            prompt = try await promptViewModel.packagePrompt(
+                conversation: replacement.map { ConversationEntry(role: $0.isUser ? .user : .assistant, content: $0.content) },
+                overrideModel: model, overrideChatPreset: preset
+            )
+            await drainTrackedAutosaves(for: workspace.id, sessionID: sessionID)
+            guard isCurrentEditTarget(sessionID, generation: generation), currentSession == source else { return false }
+            saved = try await saveEdit(target, replacing: source, rows: rows, replacement: replacement, workspace: workspace, turn: turn, generation: generation, model: model)
+        } catch {
+            if !(error is CancellationError) { setSessionOperationError(error.asFriendlyString()) }
+            return false
         }
-        guard let targetRows = messageStore[target], target == sessionID || targetRows.map(\.id) == rows.prefix(index).map(\.id) else { return false }
-        let edit = MessageEdit(original: rows[index], prefixCount: index, rows: targetRows, generation: sessionSwitchGeneration)
-        return await sendMessage(newContent, sessionID: target, edit: edit) != nil
+
+        // A committed edit remains successful even if focus or publication authority changed during I/O.
+        #if DEBUG
+            await afterEditCommitForTesting?()
+        #endif
+        guard workspaceManager.activeWorkspaceID == workspace.id,
+              (try? OracleHistoryAdmission.shared.requirePublication(turn)) != nil else { return true }
+        if forks, !sessions.contains(where: { $0.id == saved.id }) { sessions.append(saved) }
+        guard isCurrentEditTarget(sessionID, generation: generation) else { return true }
+        if forks { await switchToSession(saved.id) }
+        let edit = CommittedEdit(prompt: prompt, rowID: edited.id, generation: generation + (forks ? 1 : 0), selectedPaths: saved.selectedFilePaths)
+        dispatched = await sendMessage(newContent, sessionID: saved.id, edit: edit, overrideModel: model, reservedTurn: turn) != nil
+        return true
     }
 
-    private func commitEdit(
-        _ edit: MessageEdit, userMessage: AIChatMessage, model: AIModel, selectedPaths: [String], turn: OracleHistoryAdmission.Turn
-    ) async throws -> AIMessage {
-        let id = turn.sessionID
-        guard isCurrentEditTarget(id, generation: edit.generation), let workspace = workspaceManager.activeWorkspace,
-              workspace.id == turn.workspaceID, promptViewModel.isModelAvailable(model) else { throw CancellationError() }
-        // Package before yielding to persistence. A later tab switch must never change what goes to the provider.
-        let replacement = Array(edit.rows.prefix(edit.prefixCount)) + [userMessage]
-        let promptIDs = Array(promptViewModel.selectedPromptIDsForChat)
-        let preferredModel = promptViewModel.preferredModel
-        let preset = promptViewModel.selectedChatPresetID
-        let prompt = try await promptViewModel.packagePrompt(
-            conversation: replacement.map { ConversationEntry(role: $0.isUser ? .user : .assistant, content: $0.content) },
-            overrideModel: model
-        )
-        await drainTrackedAutosaves(for: workspace.id, sessionID: id)
-        guard isCurrentEditTarget(id, generation: edit.generation), let original = currentSession,
-              let index = sessions.firstIndex(where: { $0.id == id }), messageStore[id] == edit.rows else { throw CancellationError() }
-        deferredEditSaves[id] = []
+    private func saveEdit(
+        _ target: ChatSession, replacing source: ChatSession, rows: [AIChatMessage], replacement: [AIChatMessage], workspace: WorkspaceModel,
+        turn: OracleHistoryAdmission.Turn, generation: Int, model: AIModel
+    ) async throws -> ChatSession {
+        let id = target.id
+        let inPlace = id == source.id
+        var base = source
+        if inPlace {
+            pinSession(id)
+            deferredEditSaves[id] = []
+        }
         defer {
-            if let requests = deferredEditSaves.removeValue(forKey: id), !requests.isEmpty {
-                autosaveChatHistory(for: id, force: true) { saved in requests.forEach { $0?(saved) } }
+            if inPlace {
+                if let requests = deferredEditSaves.removeValue(forKey: id), !requests.isEmpty {
+                    autosaveChatHistory(for: id, force: true, matching: base) { saved in requests.forEach { $0?(saved) } }
+                }
+                unpinSession(id)
             }
         }
-        var session = original
-        session.messages = replacement.map(Self.storedMessage)
-        session.messageCount = nil
-        session.selectedFilePaths = selectedPaths
-        session.selectedPromptIDs = promptIDs
-        session.preferredAIModel = preferredModel
-        session.selectedChatPresetID = preset
-        let publish: @MainActor @Sendable (ChatSession) -> Void = { saved in
-            self.sessions[index] = saved
-            for row in edit.rows[edit.prefixCount...] where self.sessionIDByMessageId[row.id] == id {
-                self.sessionIDByMessageId[row.id] = nil
-            }
-            self.registerMessage(userMessage.id, sessionID: id)
-            self.nextSequenceIndexBySession[id] = userMessage.sequenceIndex + 1
-            self.withSessionMessages(id) { $0 = replacement }
-            self.setSessionOperationError(nil)
-        }
-        _ = try await chatData.saveOracleSession(session, for: workspace, edit: (original, publish), requireCurrent: {
+        let saved = try await chatData.saveOracleSession(target, for: workspace, matching: inPlace ? source : nil, requireCurrent: {
             #if DEBUG
-                await self.beforeEditPublicationForTesting?()
+                try await self.beforeEditPublicationForTesting?()
             #endif
         }, requireHistory: {
             try OracleHistoryAdmission.shared.requirePublication(turn)
-            guard self.isCurrentEditTarget(id, generation: edit.generation), self.workspaceManager.activeWorkspaceID == workspace.id,
-                  self.sessions.indices.contains(index), self.sessions[index] == original,
-                  self.messageStore[id] == edit.rows, self.promptViewModel.isModelAvailable(model) else { throw CancellationError() }
+            guard self.isCurrentEditTarget(source.id, generation: generation), self.currentSession == source,
+                  self.messageStore[source.id] == rows, self.promptViewModel.isModelAvailable(model) else { throw CancellationError() }
         })
-        return prompt
+        if inPlace, let index = sessions.firstIndex(where: { $0.id == id }) {
+            base = saved
+            var updated = saved
+            updated.name = sessions[index].name
+            sessions[index] = updated
+            installSessionMessages(replacement, for: id, shouldAffectDisplayed: currentSessionID == id)
+        }
+        setSessionOperationError(nil)
+        return saved
     }
 
     func validatedOverrideAIMessage(
@@ -220,7 +249,7 @@ extension OracleViewModel {
     func sendMessage(
         _ newUserMessage: String,
         sessionID: UUID? = nil,
-        edit: MessageEdit? = nil,
+        edit: CommittedEdit? = nil,
         overrideModel: AIModel? = nil,
         overrideChatPresetID: UUID? = nil,
         oraclePromptConfiguration: OraclePromptConfiguration? = nil,
@@ -283,7 +312,7 @@ extension OracleViewModel {
         let fileAttachments: [AIChatFileAttachment]
         do {
             if oracleAttachments.isEmpty {
-                fileAttachments = edit?.original.fileAttachments ?? []
+                fileAttachments = []
             } else {
                 #if DEBUG
                     if let override = oracleImageThumbnailsForTesting {
@@ -318,31 +347,23 @@ extension OracleViewModel {
         defer {
             if !publishedQuery, reservedTurn == nil { admission.finishTurn(turn) }
         }
-        let userId = UUID()
-        let userMessage = AIChatMessage(
-            id: userId,
-            content: newUserMessage,
-            isUser: true,
-            sequenceIndex: edit?.original.sequenceIndex ?? nextSequenceIndex(for: targetSessionID),
-            allowedFilePaths: edit?.original.allowedFilePaths ?? [],
-            fileAttachments: fileAttachments
-        )
         let model = overrideModel ?? promptViewModel.modelFromCurrentChatPreset() ?? promptViewModel.preferredAIModel
-        let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
-        let editedPrompt: AIMessage?
+        let userId = edit?.rowID ?? UUID()
+        let selectedPaths: [String]
         if let edit {
-            do {
-                editedPrompt = try await commitEdit(edit, userMessage: userMessage, model: model, selectedPaths: selectedPaths, turn: turn)
-            } catch {
-                if !(error is CancellationError) { setSessionOperationError(error.asFriendlyString()) }
-                return nil
-            }
+            guard isCurrentEditTarget(targetSessionID, generation: edit.generation), currentSession?.workspaceID == turn.workspaceID,
+                  messageStore[targetSessionID]?.last?.id == edit.rowID, promptViewModel.isModelAvailable(model) else { return nil }
+            selectedPaths = edit.selectedPaths
         } else {
-            editedPrompt = nil
+            selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+            let userMessage = AIChatMessage(
+                id: userId, content: newUserMessage, isUser: true,
+                sequenceIndex: nextSequenceIndex(for: targetSessionID), fileAttachments: fileAttachments
+            )
             withSessionMessages(targetSessionID) { $0.append(userMessage) }
             registerMessage(userId, sessionID: targetSessionID)
         }
-        if overrideModel == nil { clearMCPSessionUIState(for: targetSessionID) }
+        if overrideModel == nil || edit != nil { clearMCPSessionUIState(for: targetSessionID) }
         let conversation = edit == nil ? buildConversationEntries(for: targetSessionID) : []
 
         // Check if the selected model is actually available (provider configured)
@@ -379,7 +400,7 @@ extension OracleViewModel {
         // Normal UI sends should remember the chat controls immediately.  Final
         // autosave can happen after the user switches compose tabs; by then
         // promptViewModel may already reflect the destination tab.
-        if edit == nil, overrideModel == nil, selectionOverride == nil {
+        if overrideModel == nil, selectionOverride == nil {
             refreshSessionChatControlsFromLivePromptState(for: targetSessionID)
         }
 
@@ -459,8 +480,8 @@ extension OracleViewModel {
                 }
 
                 var aiMessage: AIMessage
-                if let editedPrompt {
-                    aiMessage = editedPrompt
+                if let edit {
+                    aiMessage = edit.prompt
                 } else if let overrideAIMessage = overrideAIMessage.flatMap({
                     self.validatedOverrideAIMessage(
                         $0,
@@ -502,6 +523,10 @@ extension OracleViewModel {
                 }
                 guard await shouldContinueStreaming() else {
                     throw CancellationError()
+                }
+                if let edit {
+                    guard self.isCurrentEditTarget(targetSessionID, generation: edit.generation), self.currentSession?.workspaceID == turn.workspaceID else { throw CancellationError() }
+                    try admission.requirePublication(turn)
                 }
                 #if DEBUG
                     OracleReviewPackagingDiagnostics.recordSubmission(aiMessage)
@@ -1447,9 +1472,8 @@ extension OracleViewModel {
 
         // Persist the rename: use the appropriate save method based on whether
         // this is the current session or not.
-        if id == currentSessionID {
-            // Current session: autosaveChatHistory updates from live messages
-            autosaveChatHistory(force: true)
+        if id == currentSessionID || deferredEditSaves[id] != nil {
+            autosaveChatHistory(for: id, force: true)
         } else {
             // Non-current session: explicitly save it (stub-safe via autosaveSession)
             let sessionToSave = sessions[index]
