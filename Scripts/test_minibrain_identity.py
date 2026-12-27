@@ -347,7 +347,7 @@ class GuardTests(unittest.TestCase):
         # A literal that opens with an interpolation extends another owned name.
         owned = {text.replace("\0", "7") for path in OWNERS for _, text in swift_literals(self.source(path)) if not text.startswith("\0")}
         generic = {f"{stem}{flavor}.json" for stem in ("discovery", "mcp-config", "mcp-routing") for flavor in ("", "_debug")}
-        generic |= {"MCP", "LaunchConfigs", "mcp__7", "/tmp/7-7", "open-windows", "rp", "rp-", "rp."}
+        generic |= {"Agent", "MCP", "LaunchConfigs", "mcp__7", "/tmp/7-7", "open-windows", "rp", "rp-", "rp."}
         missed = {name for name in owned if not scan_swift("Sources/RepoPromptVCS/Stray.swift", f'let stray = "{name}"\n')}
         self.assertEqual(missed, generic)
         # Scripts also build the SwiftPM products and mention the brand, so these stay ambiguous there.

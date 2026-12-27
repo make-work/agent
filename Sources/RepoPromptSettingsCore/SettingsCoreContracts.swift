@@ -82,8 +82,11 @@ extension GlobalSettingsStore: GlobalIgnoreSettingsProviding {
 package extension GlobalSettingsStore {
     /// Named here because the design system and the settings panes cannot import the product identity.
     nonisolated static let fontScaleNotificationName = MCPFilesystemIdentity.current.fontScaleNotificationName
-    /// The same in debug and release builds.
-    nonisolated static let productName = MCPFilesystemIdentity.current.releaseCounterpart.productDisplayName
+    nonisolated static let productName = MCPFilesystemIdentity.current.productDisplayName
+    nonisolated static let debugBuildDescription = switch MCPFilesystemIdentity.current.product {
+    case .repoPromptCE: "\(productName) debug build"
+    case .minibrainAgent: MCPFilesystemIdentity.current.withBuildFlavor(.debug).productDisplayName
+    }
 }
 
 /// Retains the existing DEBUG XCTest isolation without depending on app launch wiring.

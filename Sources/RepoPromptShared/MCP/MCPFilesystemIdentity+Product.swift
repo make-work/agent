@@ -39,11 +39,24 @@ public extension MCPFilesystemIdentity {
         "\(applicationSupportDirectoryName).app"
     }
 
-    /// The name used in menus.
     var shortDisplayName: String {
         switch product {
         case .repoPromptCE: "RepoPrompt"
+        case .minibrainAgent: "Agent"
+        }
+    }
+
+    var menuDisplayName: String {
+        switch product {
+        case .repoPromptCE: shortDisplayName
         case .minibrainAgent: productDisplayName
+        }
+    }
+
+    var sentenceName: String {
+        switch product {
+        case .repoPromptCE: productDisplayName
+        case .minibrainAgent: shortDisplayName
         }
     }
 

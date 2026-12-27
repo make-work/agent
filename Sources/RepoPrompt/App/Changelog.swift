@@ -299,7 +299,7 @@ struct WelcomeView: View {
                             .font(fontPreset.headlineFont)
                             .fontWeight(.bold)
 
-                        Text("\(MCPFilesystemIdentity.current.productDisplayName) makes the core feature set available without paid license gates:")
+                        Text("\(MCPFilesystemIdentity.current.sentenceName) makes the core feature set available without paid license gates:")
                             .lineSpacing(4)
 
                         VStack(alignment: .leading, spacing: 12) {

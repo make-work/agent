@@ -401,7 +401,7 @@ extension CLIProvidersSettingsView {
     var codexCard: some View {
         providerCard(
             title: "Codex CLI",
-            subtitle: "Runs \(MCPFilesystemIdentity.current.productDisplayName)'s managed Codex runtime with a separate sign-in from ~/.codex.",
+            subtitle: "Runs \(MCPFilesystemIdentity.current.sentenceName)'s managed Codex runtime with a separate sign-in from ~/.codex.",
             infoURL: "https://developers.openai.com/codex/cli/",
             isConnected: viewModel.directConnectedCLIProviders.contains(.codexExec),
             isExpanded: $isCodexExpanded
@@ -562,7 +562,7 @@ extension CLIProvidersSettingsView {
                                 }
                                 .buttonStyle(CustomButtonStyle())
                             }
-                            Text("Open the verification page in a browser, enter the code, and leave this panel open. \(MCPFilesystemIdentity.current.productDisplayName) will keep checking this separate Codex sign-in until it completes or expires.")
+                            Text("Open the verification page in a browser, enter the code, and leave this panel open. \(MCPFilesystemIdentity.current.sentenceName) will keep checking this separate Codex sign-in until it completes or expires.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
