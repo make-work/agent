@@ -412,7 +412,7 @@ enum AgentModePrompts {
         }
 
         #if DEBUG
-            @TaskLocal static var testQualifiedPrompt: (@Sendable (Int) -> Void)?
+            static let testQualifiedPrompt = BoxedTaskLocal<(@Sendable (Int) -> Void)?>(nil)
         #endif
 
         /// Qualify RepoPrompt MCP tool references for providers whose model-visible
@@ -426,7 +426,7 @@ enum AgentModePrompts {
                 .union(["RepoPrompt__read_file"])
                 .sorted { $0.count > $1.count }
             #if DEBUG
-                testQualifiedPrompt?(toolNames.count)
+                testQualifiedPrompt.get()?(toolNames.count)
             #endif
             for toolName in toolNames {
                 let canonical = toolName == "RepoPrompt__read_file" ? "read_file" : toolName

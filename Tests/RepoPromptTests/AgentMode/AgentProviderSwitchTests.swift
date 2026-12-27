@@ -48,7 +48,7 @@ import RepoPromptAgentRuntime
 
             // Count only synchronous work under the actual presentation sink, never unrelated tasks.
             let passes = OSAllocatedUnfairLock(initialState: [Int]())
-            await AgentModePrompts.Fragments.$testQualifiedPrompt.withValue({ count in
+            await AgentModePrompts.Fragments.testQualifiedPrompt.withValue({ count in
                 passes.withLock { $0.append(count) }
             }) {
                 var installed = 0
