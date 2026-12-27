@@ -2458,21 +2458,21 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
                 "Certified quiet rows must stay hidden regardless of hydration order (itemsFirst=\(itemsFirst))"
             )
 
-            // Revoking whole-turn omission still leaves a bare acknowledgement out of the preview.
+            // Revoking the turn's quietLocal carrier exposes the certified row immediately.
             var revokedTranscript = savedTranscript
             revokedTranscript.turns[0].quietLocal = nil
             restored.transcript = revokedTranscript
-            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop]")
 
-            // Missing completedAt also invalidates the carrier without making the token a preview.
+            // Malformed quietLocal (missing completedAt) also fails open and exposes the row.
             var malformedTranscript = savedTranscript
             malformedTranscript.turns[0].quietLocal = AgentTranscriptQuietLocalTurn(
                 summary: nil, conclusionActivityID: nil, completedAt: nil
             )
             restored.transcript = malformedTranscript
-            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop]")
 
-            // Editing the row revokes its stamp and makes the entire reply visible.
+            // Restoring valid quietLocal hides it again; editing the row revokes its stamp and exposes it.
             restored.transcript = savedTranscript
             XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
             let lastIndex = restored.items.count - 1

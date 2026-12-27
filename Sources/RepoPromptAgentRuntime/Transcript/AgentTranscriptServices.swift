@@ -971,26 +971,27 @@ package enum AgentTranscriptIO {
         }
     }
 
+    /// Completion notifications describe only the latest turn. Its retained conclusion can predate a quiet reply.
     package static func latestAssistantPreviewText(from transcript: AgentTranscript) -> String? {
-        for turn in transcript.turns.reversed() {
-            if let text = latestAssistantPreviewText(in: turn) {
-                return text
-            }
-        }
-        return nil
+        guard let turn = transcript.turns.last else { return nil }
+        let activities = turn.allActivities
+        guard let latest = activities.last(where: {
+            ($0.itemKind == .assistant || $0.itemKind == .assistantInline) && AgentDisplayableText.hasDisplayableBody($0.text)
+        }), !AgentQuietCheckInMode.isExactToken(latest.text) else { return nil }
+        return latest.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Extract assistant preview text from a single turn.
     package static func latestAssistantPreviewText(in turn: AgentTranscriptTurn) -> String? {
-        func isVisible(_ activity: AgentTranscriptActivity) -> Bool {
-            (activity.itemKind == .assistant || activity.itemKind == .assistantInline)
-                && !AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: activity.isStreaming)
-                && AgentDisplayableText.hasDisplayableBody(activity.text)
-        }
-        if let activity = conclusionActivity(in: turn), isVisible(activity) {
+        if let activity = conclusionActivity(in: turn),
+           AgentDisplayableText.hasDisplayableBody(activity.text)
+        {
             return activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return turn.allActivities.last(where: isVisible)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for activity in turn.allActivities.reversed() where (activity.itemKind == .assistant || activity.itemKind == .assistantInline) && AgentDisplayableText.hasDisplayableBody(activity.text) {
+            return activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
     }
 
     /// Assemble the terminal MCP response from the contiguous trailing assistant run.

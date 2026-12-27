@@ -256,7 +256,9 @@ package final class AgentSessionObservationRuntime {
 
     private func derivedTranscriptProjectionLooksStale(for session: AgentTabSession) -> Bool {
         guard !session.transcript.turns.isEmpty else { return false }
-        let expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript)
+        // The current base projection already applies local visibility before windowing. Saved counts include quiet replies.
+        if session.transcriptProjectionsAreStale { return true }
+        let expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.baseTranscriptProjection)
         if session.transcriptProjectionCounts != expectedCounts { return true }
         let presentedWorkingCount = AgentTranscriptProjectionBuilder.presentedItemCount(
             for: session.workingTranscriptProjection.workingBlocks
