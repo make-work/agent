@@ -1,0 +1,236 @@
+name: Repeat Build 85 round 1 failed tests on saved artifact
+
+on:
+  push:
+    branches: ['ci/build17-b85-r1-failed-only-v2']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+
+jobs:
+  repeat:
+    name: Build 85 R1 three failed tests
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 28fdc91f93eb0a4c9102b4b0d502e5ec28966b23
+          persist-credentials: false
+      - name: Verify pinned candidate source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "28fdc91f93eb0a4c9102b4b0d502e5ec28966b23"
+          test "$(git rev-parse HEAD^{tree})" = "042a654549b31555a11b3e764fe3fd19ce107d80"
+          test -z "$(git status --porcelain=v1)"
+          echo "Verified 28fdc91f93eb0a4c9102b4b0d502e5ec28966b23 (042a654549b31555a11b3e764fe3fd19ce107d80)"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: build-minibrain
+          run-id: 52132400232
+          github-token: ${{ github.token }}
+      - name: Run three original failures isolated three times each
+        run: |
+          set -euo pipefail
+          tar -xzf products.tgz
+          rm products.tgz
+          mkdir -p .build/modularization
+          mv tests.txt .build/modularization/ci-test-list.txt
+          python3 - <<'PY'
+          import json, os, re, shutil, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          RUN_ID = '52132400232'
+          CANDIDATE_SHA = '28fdc91f93eb0a4c9102b4b0d502e5ec28966b23'
+          CANDIDATE_TREE = '042a654549b31555a11b3e764fe3fd19ce107d80'
+          REQUESTED = [
+              'RepoPromptTests.ConcurrentSameWorkspaceAgentRunAdmissionTests/testStopReturnsQueuedCodexMessagesAboveThePaneDraft',
+              'RepoPromptTests.OracleCancellationAuthorityTests/testSuccessorDeletionSurvivesLateAnswerAndReleasesTurn',
+              'RepoPromptTests.WindowlessDirectSendTests/testConnectedMapSteersFourTimesWithoutInterruptingAntigravity',
+          ]
+          TRIALS = 3
+
+          secret_patterns = [
+              (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', re.S), '<redacted-private-key>'),
+              (re.compile(r'github_pat_[A-Za-z0-9_]{20,}'), '<redacted>'),
+              (re.compile(r'gh[pousr]_[A-Za-z0-9_]{20,}'), '<redacted>'),
+              (re.compile(r'sk-(?:ant-)?[A-Za-z0-9_-]{16,}'), '<redacted>'),
+              (re.compile(r'xox[baprs]-[A-Za-z0-9-]{10,}'), '<redacted>'),
+              (re.compile(r'AKIA[0-9A-Z]{16}'), '<redacted>'),
+              (re.compile(r'(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)\S+'), r'\1<redacted>'),
+              (re.compile(r'(?i)((?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|client[_-]?secret)\s*[:=]\s*["\']?)[^\s"\',;]+'), r'\1<redacted>'),
+              (re.compile(r'(https?://)[^/\s:@]+:[^/\s@]+@'), r'\1<redacted>@'),
+          ]
+          case_re = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds?\)")
+          started_re = re.compile(r"Test Case '-\[([\w.]+) (\w+)\]' started\.")
+          diagnostic_re = re.compile(r'error:|XCTAssert|XCTFail|Fatal error|Test Case .* (started|passed|failed|skipped)')
+
+          def redact(text):
+              text = text.replace('\r\n', '\n').replace('\r', '\n')
+              for pattern, replacement in secret_patterns:
+                  text = pattern.sub(replacement, text)
+              return text
+
+          def parse_trial(test, raw_text, code, elapsed, log_name):
+              started_list = [f'{s_cls}/{s_name}' for s_cls, s_name in started_re.findall(raw_text)]
+              case_rows = case_re.findall(raw_text)
+              cases = {
+                  f'{case_cls}/{case_name}': (status, float(seconds))
+                  for case_cls, case_name, status, seconds in case_rows
+              }
+              missing = sorted({test} - cases.keys())
+              unexpected = sorted(cases.keys() - {test})
+              started_ok = started_list == [test]
+              outcomes_ok = (
+                  [f'{case_cls}/{case_name}' for case_cls, case_name, _, _ in case_rows] == [test]
+                  and not missing
+                  and not unexpected
+              )
+              outcome = cases.get(test, (None, None))[0]
+              passed = code == 0 and started_ok and outcomes_ok and outcome == 'passed'
+              redacted = redact(raw_text)
+              diagnostics = [
+                  redact(line) for line in redacted.splitlines() if diagnostic_re.search(line)
+              ]
+              result = {
+                  'test': test,
+                  'log': log_name,
+                  'exit_code': code,
+                  'seconds': elapsed,
+                  'started': started_list,
+                  'started_ok': started_ok,
+                  'cases': cases,
+                  'missing': missing,
+                  'unexpected': unexpected,
+                  'outcomes_ok': outcomes_ok,
+                  'passed': passed,
+                  'diagnostics': diagnostics,
+              }
+              return result, redacted, diagnostics
+
+          def build_summary(listing_count, requested, expected, absent, results):
+              passed_count = sum(1 for result in results if result['passed'])
+              lines = [
+                  f'Manifest: listed={listing_count}, requested={len(requested)}, present={len(expected)}, absent={len(absent)}',
+                  *[f'Absent from saved build: {test}' for test in absent],
+                  *[
+                      f"TRIAL {result['trial']} {'PASS' if result['passed'] else 'FAIL'} {result['test']} "
+                      f"exit={result['exit_code']} elapsed={result['seconds']}s "
+                      f"started_ok={result['started_ok']} outcomes_ok={result['outcomes_ok']} outcomes={result['cases']}"
+                      for result in results
+                  ],
+                  f'Passed: {passed_count}/{len(requested) * TRIALS}',
+              ]
+              return '\n'.join(lines) + '\n', passed_count
+
+          def write_report(out, listing_count, requested, expected, absent, results):
+              summary, passed_count = build_summary(listing_count, requested, expected, absent, results)
+              (out / 'results.json').write_text(json.dumps(dict(
+                  run_id=RUN_ID,
+                  candidate_sha=CANDIDATE_SHA,
+                  candidate_tree=CANDIDATE_TREE,
+                  listed=listing_count,
+                  requested=requested,
+                  present=expected,
+                  absent=absent,
+                  results=results,
+              ), indent=2))
+              (out / 'summary.txt').write_text(summary)
+              return summary, passed_count
+
+          def write_manifest(out, listing_count, requested, expected, absent):
+              (out / 'manifest.txt').write_text('\n'.join([
+                  f'run_id={RUN_ID}',
+                  f'candidate_sha={CANDIDATE_SHA}',
+                  f'candidate_tree={CANDIDATE_TREE}',
+                  f'listed={listing_count}',
+                  f'requested={len(requested)}',
+                  f'present={len(expected)}',
+                  f'absent={len(absent)}',
+                  *[f'absent {test}' for test in absent],
+                  '',
+              ]))
+
+          def main():
+              sys.path.insert(0, 'Scripts')
+              import ci_app_test_runner as runner
+              from modularization_ci_artifact import ROOT, product_directory
+
+              listing = set(Path('.build/modularization/ci-test-list.txt').read_text().splitlines())
+              absent = [test for test in REQUESTED if test not in listing]
+              expected = [test for test in REQUESTED if test in listing]
+              print(f'Manifest: {len(listing)} listed; requested {len(REQUESTED)}, present {len(expected)}, absent {len(absent)}', flush=True)
+              for test in absent:
+                  print(f'Absent from saved build: {test}', flush=True)
+              out = Path('repeat')
+              out.mkdir()
+              write_manifest(out, len(listing), REQUESTED, expected, absent)
+
+              dylib = runner.compile_userdefaults_sandbox_dylib(Path(tempfile.mkdtemp(prefix='rpce-dylib-')))
+              results = []
+              for trial in range(1, TRIALS + 1):
+                  for index, test in enumerate(expected, 1):
+                      cls, name = test.split('/', 1)
+                      log_name = f'trial-{trial:02d}-{index:02d}-{name}.log'
+                      log = out / log_name
+                      bundles = runner.resolve_bundle_selection(
+                          swift_binary='swift', cwd=None, suites=[test], prebuilt_bin_path=product_directory(ROOT))
+                      command = runner.command_for_suite(test, swift_binary='swift', bundle_selection=bundles)
+                      assert command[-3:-1] == ('-XCTest', test), command
+                      domain = f'com.repoprompt.ce.test-sandbox.repeat.85.r1.failed.{trial:02d}.{index:02d}'
+                      home = Path(tempfile.mkdtemp(prefix='rpce-tests-'))
+                      raw_file = Path(tempfile.mkstemp(prefix='rpce-raw-', suffix='.log')[1])
+                      start = time.monotonic()
+                      raw_text = ''
+                      try:
+                          env = runner.isolated_suite_environment(
+                              home, test, userdefaults_dylib=dylib, userdefaults_suite=domain)
+                          env['SWIFT_TESTING_ENABLED'] = '0'
+                          with raw_file.open('wb') as output:
+                              try:
+                                  code = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=300).returncode
+                              except subprocess.TimeoutExpired:
+                                  code = 124
+                                  output.write(b'\nTest exceeded 300 seconds\n')
+                      finally:
+                          runner.cleanup_userdefaults_suite(domain)
+                          shutil.rmtree(home, ignore_errors=True)
+                          raw_text = raw_file.read_text(errors='replace')
+                          raw_file.unlink(missing_ok=True)
+                      elapsed = round(time.monotonic() - start, 3)
+                      result, redacted, diagnostics = parse_trial(test, raw_text, code, elapsed, log_name)
+                      result['trial'] = trial
+                      result['order'] = index
+                      log.write_text(redacted)
+                      print(
+                          f'{log_name}: trial={trial} test={test} exit={code} elapsed={elapsed}s '
+                          f'started={result["started"]} outcomes={result["cases"]} '
+                          f'started_ok={result["started_ok"]} outcomes_ok={result["outcomes_ok"]} passed={result["passed"]}',
+                          flush=True,
+                      )
+                      if diagnostics:
+                          for line in diagnostics:
+                              print(f'DIAGNOSTIC: {line}', flush=True)
+                      else:
+                          print('DIAGNOSTIC: No assertion or XCTest diagnostic line recorded. See redacted log in artifact.', flush=True)
+                      results.append(result)
+              summary, passed_count = write_report(out, len(listing), REQUESTED, expected, absent, results)
+              print(summary, flush=True)
+              sys.exit(0 if not absent and len(results) == len(REQUESTED) * TRIALS and passed_count == len(REQUESTED) * TRIALS else 1)
+
+          if __name__ == '__main__':
+              main()
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: repeat-b85-r1-failed-only-v2
+          path: repeat
+          if-no-files-found: ignore
+          retention-days: 7
