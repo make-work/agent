@@ -604,6 +604,29 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.model.isOn(.devin))
     }
 
+    func testDevinConnectAfterInstallStartsOneModelRefresh() async throws {
+        // The fixture owns its switch. Keep the process-wide gate closed so no CLI can start.
+        turn(.devin, on: false)
+        for wasEnabled in [true, false] {
+            var installed = false
+            let settings = try makeSettings(on: wasEnabled ? [.devin] : [], devinInstalled: { installed })
+            let model = settings.model
+            XCTAssertFalse(model.isDevinRuntimeInstalled)
+            if wasEnabled { model.setDevinModelDiscoveryMessage("Devin CLI is not installed.") }
+            let started = expectation(description: "Model refresh after Connect, previously enabled: \(wasEnabled)")
+            started.assertForOverFulfill = true
+            let subscription = model.$isDiscoveringDevinModels.sink { if $0 { started.fulfill() } }
+            defer { subscription.cancel() }
+
+            installed = true
+            try await model.connectDevin()
+            await fulfillment(of: [started], timeout: 5)
+            await model.devinModelsTask?.value
+            XCTAssertTrue(model.directConnectedCLIProviders.contains(.devin))
+            XCTAssertNil(model.devinModelDiscoveryMessage)
+        }
+    }
+
     func testSharedKeyDoesNotEnableCompatibleBackendsOrDirectAPIs() async throws {
         let settings = try makeSettings()
         try await settings.model.saveCompatibleBackendSecret("fixture", for: .glmZAI)

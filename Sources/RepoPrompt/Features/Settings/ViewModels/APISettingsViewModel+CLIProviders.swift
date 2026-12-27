@@ -1012,12 +1012,15 @@ extension APISettingsViewModel {
 
     /// Devin manages its own login. Only a user request may enable it after installation.
     func connectDevin() async throws {
+        let wasEnabled = isOn(.devin)
         try await checkCLIConnection(.devin) {
             guard await refreshDirectCLIProviderConnectionState(afterProviderChange: true) else { throw CancellationError() }
             guard isDevinRuntimeInstalled else {
                 throw AIProviderError.invalidConfiguration(detail: "Install and authenticate Devin, then try again.")
             }
         }
+        // Turning support on already schedules discovery. The installation check alone does not.
+        if wasEnabled { refreshDevinModels(force: true) }
     }
 
     // MARK: - OpenCode CLI / ACP
