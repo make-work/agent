@@ -2,7 +2,6 @@ import AppKit
 import Combine
 import Darwin
 import ObjectiveC
-import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -387,94 +386,6 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertTrue(host.presented === state)
         window.contentView = nil
         await tearDown(owner, windows: [window])
-    }
-
-    func testStartupRecordsTheFirstForegroundDrawThenATypableChatInThatWindow() async throws {
-        final class Probe: StartupDrawWitness.ProbeView {
-            var shown = true
-            var redraws = 0
-            override var needsDisplay: Bool {
-                didSet { redraws += 1 }
-            }
-
-            override func isPresented(in _: NSWindow) -> Bool {
-                shown
-            }
-        }
-        let log = StartupPhaseLogTests.Recorder(ticks: [1])
-        log.installLifecycleTrace()
-        StartupDrawWitness.resetForTesting()
-        defer {
-            StartupDrawWitness.resetForTesting()
-            log.resetLifecycleTrace()
-        }
-        func lines() -> [String] {
-            StartupPhaseLog.drainOnceForTesting()
-            return log.emissions.filter { $0.hasPrefix("phase=firstWindowDraw ") || $0.hasPrefix("phase=firstUsableChat ") }
-        }
-        let owner = manager()
-        let scene = try agentDetailScene(in: owner)
-        let other = try agentDetailScene(in: owner)
-        let id = scene.host.windowID
-        let tab = ComposeTabState(name: "Chat")
-        await seedAgentDetailWorkspace(
-            WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id), in: scene.state
-        )
-        func probe(_ milestone: StartupDrawWitness.Milestone, in scene: (host: MainWindowSceneHost, state: WindowState, window: AgentDetailTestWindow)) -> Probe {
-            let probe = Probe(milestone: milestone, windowID: scene.host.windowID, viewModel: scene.state.agentModeViewModel)
-            scene.window.contentView?.addSubview(probe)
-            return probe
-        }
-        let window = probe(.window, in: scene)
-        let otherWindow = probe(.window, in: other)
-
-        window.draw(.zero)
-        XCTAssertEqual(lines(), [], "Not in front yet")
-        scene.window.key = true
-        window.shown = false
-        window.draw(.zero)
-        XCTAssertEqual(lines(), [], "Not on screen")
-        window.shown = true
-        let invalidated = expectation(description: "Closing before any window is chosen still updates mounted witnesses")
-        withObservationTracking { _ = StartupDrawWitness.current?.windowID } onChange: { invalidated.fulfill() }
-        StartupDrawWitness.close()
-        await fulfillment(of: [invalidated], timeout: 1)
-        XCTAssertNil(StartupDrawWitness.current)
-        window.draw(.zero)
-        XCTAssertEqual(lines(), [], "Startup is over")
-        StartupDrawWitness.resetForTesting()
-        window.draw(.zero)
-        other.window.key = true
-        otherWindow.draw(.zero)
-        let drawn = "phase=firstWindowDraw boundary=event window=\(id) elapsed_ms=1000"
-        XCTAssertEqual(lines(), [drawn])
-        let chat = probe(.chat(tabID: tab.id), in: scene)
-        chat.draw(.zero)
-        XCTAssertEqual(lines(), [drawn], "No window is chosen until the drawing pass is over")
-        try await AsyncTestWait.waitUntil("The drawn window is chosen") { StartupDrawWitness.current?.windowID == id }
-        await seedAgentDetailWorkspace(
-            WorkspaceModel(name: "Other", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id), in: other.state
-        )
-        probe(.chat(tabID: tab.id), in: other).draw(.zero)
-        XCTAssertEqual(lines(), [drawn], "Another window's usable chat does not count")
-        let workspaces = scene.state.workspaceManager
-        chat.isInputEnabled = false
-        chat.draw(.zero)
-        XCTAssertEqual(lines(), [drawn], "The composer is disabled")
-        chat.isInputEnabled = true
-        workspaces.setWorkspaceSwitchOverlay(state: nil, visible: true)
-        chat.draw(.zero)
-        XCTAssertEqual(lines(), [drawn], "The switch overlay covers the composer")
-        workspaces.setWorkspaceSwitchOverlay(state: nil, visible: false)
-        workspaces.workspaces[0].activeComposeTabID = nil
-        chat.draw(.zero)
-        XCTAssertEqual(lines(), [drawn], "The workspace does not show this tab yet")
-        let redraws = chat.redraws
-        workspaces.workspaces[0].activeComposeTabID = tab.id
-        XCTAssertGreaterThan(chat.redraws, redraws, "The same workspace catching up asks for another pass")
-        chat.draw(.zero)
-        XCTAssertEqual(lines(), [drawn, "phase=firstUsableChat boundary=event window=\(id) elapsed_ms=1000"])
-        try await AsyncTestWait.waitUntil("Startup timing closes") { StartupDrawWitness.current == nil }
     }
 
     func testOnlyAWindowThatStartsHiddenWaitsForItsFirstShow() throws {

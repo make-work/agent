@@ -186,12 +186,6 @@ struct AgentInputBar: View {
             bannerGap: geometry.bannerGap,
             bannerHeight: $providerSwitchBannerHeight
         )
-        .background {
-            // Inside `disabled`, so the probe sees whether the composer accepts input.
-            if StartupDrawWitness.current != nil, let agentModeVM, let currentTabID {
-                StartupDrawWitness(milestone: .chat(tabID: currentTabID), windowID: windowID, viewModel: agentModeVM)
-            }
-        }
         .disabled(composerUI.isConfiguring)
         .onChange(of: geometry.effectiveComposerInset) { _, inset in composerBottomInset = inset }
         .onChange(of: geometry.effectiveTranscriptClearance) { _, clearance in transcriptBottomClearance = clearance }

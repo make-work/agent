@@ -352,12 +352,15 @@ final class StartupPhaseLogTests: XCTestCase {
             recorder.emit($0)
         }))
         XCTAssertTrue(StartupPhaseLog.once(.bridgeSubscribe, .begin, window: 3))
-        XCTAssertTrue(StartupPhaseLog.once(.bridgeSubscribe, .end, window: 3))
         XCTAssertFalse(StartupPhaseLog.once(.bridgeSubscribe, .begin, window: 4))
+        XCTAssertTrue(StartupPhaseLog.once(.bridgeSubscribe, .end, window: 3))
+        XCTAssertTrue(StartupPhaseLog.once(.firstComposerAppear, window: 4))
+        XCTAssertFalse(StartupPhaseLog.once(.firstComposerAppear, window: 3))
         StartupPhaseLog.drainOnceForTesting()
         XCTAssertEqual(recorder.emissions, [
             "phase=bridgeSubscribe boundary=begin window=3 elapsed_ms=2000",
-            "phase=bridgeSubscribe boundary=end window=3 elapsed_ms=5000 span_ms=3000"
+            "phase=bridgeSubscribe boundary=end window=3 elapsed_ms=5000 span_ms=3000",
+            "phase=firstComposerAppear boundary=event window=4 elapsed_ms=9000"
         ])
     }
 

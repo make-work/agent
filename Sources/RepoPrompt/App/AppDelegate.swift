@@ -258,7 +258,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchConfiguration = AppLaunchConfiguration.current
-        StartupDrawWitness.closeAfterLaunch()
         ProcessTermination.resetAppTerminationFastPath()
         terminationSignalRouter.install()
 

@@ -30,8 +30,8 @@ enum StartupPhaseLog {
         case authorityBootstrap
         case bridgeSubscribe
         case nativeRestoreFinished
-        case firstWindowDraw
-        case firstUsableChat
+        case firstWindowFocus
+        case firstComposerAppear
         case bridgeInitialProjection
         case oversightIntentLoad
         case oversightLaunchSeed
@@ -185,30 +185,24 @@ enum StartupPhaseLog {
     private static let onceTimes = OSAllocatedUnfairLock(initialState: [OnceKey: TimeInterval]())
     private static let onceQueue = DispatchQueue(label: "StartupPhaseLog.once", qos: .utility)
 
-    /// Records a boundary the first time it happens in this process. The time is taken here;
-    /// formatting and emission happen on a background queue. Returns false for a repeat.
+    /// Only the first caller samples the clock. Render and emit off the calling actor.
     @discardableResult
     static func once(_ phase: Phase, _ boundary: Boundary = .event, window: Int? = nil) -> Bool {
         let runtime = runtime()
-        let now = runtime.uptime()
-        let claim = onceTimes.withLock { times -> (isFirst: Bool, begin: TimeInterval?) in
+        let sample = onceTimes.withLock { times -> (now: TimeInterval, start: TimeInterval?)? in
             let key = OnceKey(phase: phase, boundary: boundary)
-            guard times[key] == nil else { return (false, nil) }
+            guard times[key] == nil else { return nil }
+            let now = runtime.uptime()
             times[key] = now
-            return (true, boundary == .end ? times[OnceKey(phase: phase, boundary: .begin)] : nil)
+            return (now, boundary == .end ? times[OnceKey(phase: phase, boundary: .begin)] : nil)
         }
-        guard claim.isFirst else { return false }
+        guard let sample else { return false }
         onceQueue.async {
-            runtime.emit(
-                render(
-                    phase: phase,
-                    boundary: boundary.rawValue,
-                    window: window,
-                    elapsedMS: elapsedMilliseconds(now: now, processStart: runtime.processStartUptime),
-                    spanMS: claim.begin.map { spanMilliseconds(from: $0, to: now) },
-                    fields: [:]
-                )
-            )
+            runtime.emit(render(
+                phase: phase, boundary: boundary.rawValue, window: window,
+                elapsedMS: elapsedMilliseconds(now: sample.now, processStart: runtime.processStartUptime),
+                spanMS: sample.start.map { spanMilliseconds(from: $0, to: sample.now) }, fields: [:]
+            ))
         }
         return true
     }
