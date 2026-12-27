@@ -749,7 +749,8 @@ extension APISettingsViewModel {
         return url
     }
 
-    func updateAzureModels(httpClient: (any RepoPromptFoundation.HTTPClient)? = nil) async {
+    func updateAzureModels(ifCurrent current: () -> Bool) async {
+        guard current() else { return }
         let trimmedKey = azureApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isOn(.azure),
               isAzureKeyValid,
@@ -766,20 +767,19 @@ extension APISettingsViewModel {
                 apiVersions: discoveryVersions,
                 httpCredentialConsentEndpoint: azureHTTPConsentEndpoint,
                 host: AzureOpenAIAppHost(),
-                httpClient: httpClient
+                httpClient: endpointModelClient
             )
-            guard !Task.isCancelled else { return }
+            guard current() else { return }
             setAvailableAzureModels(AzureOpenAIProvider.mergedWithDefaultDescriptors(descriptors))
         } catch {
-            guard !Task.isCancelled else { return }
+            guard current() else { return }
             AzureOpenAIProvider.debug("Azure deployment refresh failed: \(error)")
         }
         await updateAvailableModels()
     }
 
     func deleteCustomProvider() async throws {
-        try await keyManager.deleteAPIKey(for: .customProvider)
-        CustomProviderConfiguration.delete()
+        try await CustomProviderConfiguration.delete(keyManager: keyManager)
 
         UserDefaults.standard.removeObject(forKey: "customProviderUserModel")
         customProviderUserModel = ""
@@ -796,24 +796,14 @@ extension APISettingsViewModel {
         UserDefaults.standard.removeObject(forKey: "CustomProviderSettings")
     }
 
-    func fetchCustomModels() async {
-        guard isOn(.customEndpoint), !customProviderURL.isEmpty else { return }
-
+    func fetchCustomModels(_ config: CustomProviderConfiguration, key: String, ifCurrent current: () -> Bool) async {
+        guard current() else { return }
         do {
-            let provider = CustomOpenAIProvider(
-                host: CustomOpenAIAppHost(), baseURL: customProviderConsentURL,
-                apiKey: customProviderApiKey,
-                defaultModel: "",
-                defaultTemperature: 0.7,
-                apiVersion: OpenAIURLHelper.splitBaseURLAndVersion(customProviderURL).version,
-                httpCredentialConsentEndpoint: customProviderHTTPConsentEndpoint
-            )
-
-            let models = try await provider.getAvailableModels()
-            guard !Task.isCancelled else { return }
+            let models = try await config.discoverModels(key: key, httpClient: endpointModelClient)
+            guard current() else { return }
             availableCustomModels = models
         } catch {
-            guard !Task.isCancelled else { return }
+            guard current() else { return }
             availableCustomModels = []
             apiSettingsViewModelDebugLog("Error fetching custom models: \(error)")
         }
