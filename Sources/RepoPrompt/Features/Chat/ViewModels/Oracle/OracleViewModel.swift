@@ -966,8 +966,9 @@ class OracleViewModel: ObservableObject {
                       let windowID = notification.userInfo?["windowID"] as? Int,
                       windowID == self.promptViewModel.windowID else { return }
                 let tabID = notification.userInfo?["tabID"] as? UUID
+                let userInitiated = notification.userInfo?["userInitiated"] as? Bool == true
                 Task { [weak self] in
-                    await self?.handleActiveComposeTabChanged(tabID: tabID)
+                    await self?.handleActiveComposeTabChanged(tabID: tabID, userInitiated: userInitiated)
                 }
             }
 
