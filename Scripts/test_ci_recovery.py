@@ -59,7 +59,8 @@ def worker_failure(step):
 class PlannerTests(unittest.TestCase):
     def test_classifier_names_match_the_actual_workflow(self):
         root = Path(__file__).resolve().parent.parent
-        workflow = (root / recovery.WORKFLOW).read_text()
+        workflows = root / '.github/upstream-workflows'
+        workflow = (workflows / Path(recovery.WORKFLOW).name).read_text()
         sections = re.split(r'^  ([\w-]+):\n', workflow.split('\njobs:\n', 1)[1], flags=re.M)
         jobs = dict(zip(sections[1::2], sections[2::2]))
         named = {}
@@ -81,7 +82,7 @@ class PlannerTests(unittest.TestCase):
         for job_name in recovery.SHARD_WORKERS:
             self.assertIn(f'      - name: {SELECT}\n', named[job_name])
         self.assertIn('      - name: Report prerequisites and release eligibility\n', named['Style'])
-        products = (root / recovery.PRODUCT_WORKFLOW).read_text()
+        products = (workflows / Path(recovery.PRODUCT_WORKFLOW).name).read_text()
         for job_name, group in recovery.STAGE_GROUPS.items():
             if job_name == recovery.WORKER:
                 continue
