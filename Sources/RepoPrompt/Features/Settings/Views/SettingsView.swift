@@ -809,7 +809,7 @@ enum SettingsTab: String, CaseIterable {
         case .experimental:
             [
                 "toolbar buttons", "interview", "computer use",
-                "features", "providers", "turn off", "mobile remote", "context builder", "spotlight", "session history", "branch switcher"
+                "features", "turn off", "mobile remote", "context builder", "spotlight", "session history", "branch switcher"
             ]
         case .remote:
             [
@@ -866,6 +866,8 @@ enum SettingsTab: String, CaseIterable {
                 "gemini",
                 "google",
                 "azure",
+                "azure openai",
+                "other api provider support",
                 "openrouter",
                 "deepseek",
                 "groq",
@@ -954,6 +956,12 @@ enum SettingsTab: String, CaseIterable {
                 "agent mode",
                 "opencode",
                 "cursor",
+                "cursor cli",
+                "google antigravity",
+                "devin cli",
+                "grok build",
+                "compatible backend support",
+                "compatible backends",
                 "glm",
                 "z.ai",
                 "zai",

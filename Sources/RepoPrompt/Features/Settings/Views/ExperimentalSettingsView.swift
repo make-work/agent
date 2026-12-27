@@ -9,14 +9,16 @@ struct ExperimentalSettingsView: View {
     @ObservedObject private var settings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
+    static let displayedFeatures = OptionalFeature.allCases.filter { !$0.isProvider }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 SettingSection(
-                    title: "Features and providers",
+                    title: "Features",
                     description: "Turning something off stops its work. Your chats, keys and choices are kept."
                 ) {
-                    ForEach(OptionalFeature.allCases, id: \.self) { feature in
+                    ForEach(Self.displayedFeatures, id: \.self) { feature in
                         SettingToggle(
                             title: feature.name,
                             description: feature.effectOfTurningOff,
