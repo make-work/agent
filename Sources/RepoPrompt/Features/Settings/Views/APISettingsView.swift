@@ -1,8 +1,39 @@
 import AppKit
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import RepoPromptSettingsUI
 import SwiftUI
+
+struct APIProviderSetup<Content: View>: View {
+    @ObservedObject var settings: GlobalSettingsStore
+    let feature: OptionalFeature
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        let enabled = settings.optionalFeatures().isOn(feature)
+        let grouped = feature == .otherHTTP
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(grouped ? "Other API providers" : feature.name).font(.headline)
+                    if grouped {
+                        Text("Ollama, DeepSeek, Fireworks, Grok, Groq and Z.AI turn on and off together.")
+                    }
+                    Text(enabled ? "Disconnecting keeps your saved keys and settings." : "Enable to set up or reuse saved settings and keys.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(enabled ? "Disconnect" : (grouped ? "Enable all six" : "Enable")) {
+                    settings.setFeatures([feature: !enabled])
+                }
+            }
+            if enabled { content() }
+        }
+    }
+}
 
 struct APISettingsView: View {
     @ObservedObject var viewModel: APISettingsViewModel
@@ -165,6 +196,54 @@ struct APISettingsView: View {
                 Divider()
                     .padding(.horizontal, -24)
 
+                // Gemini
+                apiKeySection(
+                    title: "Gemini API Key",
+                    key: $viewModel.geminiApiKey,
+                    isValid: $viewModel.isGeminiKeyValid,
+                    saveAction: validateAndSaveGeminiKey,
+                    deleteAction: deleteGeminiKey,
+                    isLoading: isLoadingGemini,
+                    infoURL: "https://aistudio.google.com",
+                    customModel: $viewModel.geminiCustomModel
+                )
+
+                Divider()
+                    .padding(.horizontal, -24)
+
+                APIProviderSetup(settings: viewModel.featureSettings, feature: .azure) {
+                    azureSettingsView
+                }
+
+                Divider()
+                    .padding(.horizontal, -24)
+
+                otherHTTPProviders
+            }
+            .padding()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $showSecureStorageRepair) {
+            SecureStorageRepairView(viewModel: secureStorageRepairViewModel) {
+                Task {
+                    await viewModel.keyManager.forgetAll()
+                    await viewModel.loadStoredData()
+                    onAPIKeyUpdated?()
+                }
+            }
+        }
+        .alert(isPresented: $showAlert) {
+            Alert(
+                title: Text("API Key Management"),
+                message: Text(alertMessage),
+                dismissButton: .default(Text("OK"))
+            )
+        }
+    }
+
+    private var otherHTTPProviders: some View {
+        APIProviderSetup(settings: viewModel.featureSettings, feature: .otherHTTP) {
+            VStack(alignment: .leading, spacing: 24) {
                 // DeepSeek
                 apiKeySection(
                     title: "DeepSeek API Key",
@@ -239,7 +318,7 @@ struct APISettingsView: View {
                     deleteAction: deleteZAIKey,
                     isLoading: isLoadingZAI,
                     infoURL: "https://z.ai/manage-apikey/apikey-list",
-                    caption: "Also activates CC Zai in Agent Mode — manage it in Settings → CLI Providers.",
+                    caption: "This key is shared with CC Zai in Settings → CLI Providers.",
                     availableModels: viewModel.availableZAIModels,
                     selectedModel: $viewModel.zaiCustomModel
                 )
@@ -247,48 +326,9 @@ struct APISettingsView: View {
                 Divider()
                     .padding(.horizontal, -24)
 
-                // Gemini
-                apiKeySection(
-                    title: "Gemini API Key",
-                    key: $viewModel.geminiApiKey,
-                    isValid: $viewModel.isGeminiKeyValid,
-                    saveAction: validateAndSaveGeminiKey,
-                    deleteAction: deleteGeminiKey,
-                    isLoading: isLoadingGemini,
-                    infoURL: "https://aistudio.google.com",
-                    customModel: $viewModel.geminiCustomModel
-                )
-
-                Divider()
-                    .padding(.horizontal, -24)
-
-                // Azure
-                azureSettingsView
-
-                Divider()
-                    .padding(.horizontal, -24)
-
                 // Ollama
                 ollamaURLView
             }
-            .padding()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(isPresented: $showSecureStorageRepair) {
-            SecureStorageRepairView(viewModel: secureStorageRepairViewModel) {
-                Task {
-                    await viewModel.keyManager.forgetAll()
-                    await viewModel.loadStoredData()
-                    onAPIKeyUpdated?()
-                }
-            }
-        }
-        .alert(isPresented: $showAlert) {
-            Alert(
-                title: Text("API Key Management"),
-                message: Text(alertMessage),
-                dismissButton: .default(Text("OK"))
-            )
         }
     }
 
@@ -788,13 +828,14 @@ struct APISettingsView: View {
     }
 
     private func validateAndSaveOllamaSettings() {
+        let address = viewModel.ollamaURL
         isLoadingOllama = true
         Task {
             do {
                 let isURLValid = try await viewModel.validateOllamaURL()
                 if isURLValid {
                     let isSaved = try await viewModel.validateAndSaveKey(
-                        key: viewModel.ollamaURL,
+                        key: address,
                         for: .ollama
                     ) {
                         true

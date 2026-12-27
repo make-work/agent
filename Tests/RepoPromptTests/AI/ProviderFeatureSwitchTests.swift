@@ -29,9 +29,17 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
-    /// Answers the OpenAI key test without a request.
+    /// Answers key tests without a request.
     private final class StubbedQueries: AIQueriesService {
         var testResult: () -> Bool = { false }
+
+        override func testGroqAPI(with _: String? = nil) async throws -> Bool {
+            testResult()
+        }
+
+        override func testZAICodingPlanAPI(with _: String? = nil) async throws -> Bool {
+            testResult()
+        }
 
         override func testOpenAIAPI(
             with _: String? = nil, baseURL _: String? = nil, httpCredentialConsentEndpoint _: String? = nil
@@ -388,6 +396,70 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
     }
 
+    func testAPIKeyValidationCannotActivateOtherProviders() async throws {
+        let calls = Counter()
+        let settings = try makeSettings(queries: {
+            let queries = StubbedQueries(keyManager: $0)
+            queries.testResult = {
+                calls.add()
+                return false
+            }
+            return queries
+        })
+        settings.model.groqApiKey = "typed"
+        let direct = try await settings.model.validateGroqKey()
+        let wrapped = try await settings.model.validateAndSaveKey(key: "typed", for: .groq) {
+            calls.add()
+            return false
+        }
+        XCTAssertFalse(direct)
+        XCTAssertFalse(wrapped)
+        XCTAssertEqual(calls.value, 0)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+        settings.store.setFeatures([.otherHTTP: true])
+        let failed = try await settings.model.validateGroqKey()
+        XCTAssertFalse(failed)
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertNil(settings.storage.value(for: .groqAPI))
+    }
+
+    func testDisabledAPISetupRefusesValidationBeforeReadingOrSavingKeys() async throws {
+        let settings = try makeSettings()
+        let azure = try await settings.model.validateAzureSettings()
+        let custom = try await settings.model.validateCustomProvider()
+        let router = try await settings.model.validateOpenRouterKey()
+        XCTAssertFalse(azure || custom || router)
+        XCTAssertTrue(settings.storage.calls.isEmpty)
+        XCTAssertTrue(settings.model.providersOn.isEmpty)
+    }
+
+    func testDisconnectDuringAPIValidationPreservesSavedCredential() async throws {
+        let settings = try makeSettings(on: [.otherHTTP], values: [.ollamaURL: "http://saved.test"])
+        let saved = try await settings.model.validateAndSaveKey(key: "http://replacement.test", for: .ollama) {
+            settings.store.setFeatures([.otherHTTP: false])
+            return true
+        }
+        XCTAssertFalse(saved)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+        XCTAssertEqual(settings.storage.value(for: .ollamaURL), "http://saved.test")
+    }
+
+    func testGLMValidationSavesSharedKeyWithoutEnablingOtherHTTP() async throws {
+        let settings = try makeSettings(on: [.compatibleBackends], queries: {
+            let queries = StubbedQueries(keyManager: $0)
+            queries.testResult = { true }
+            return queries
+        })
+        settings.model.zaiApiKey = "glm-key"
+        let saved = try await settings.model.validateZAICodingPlanKey()
+        XCTAssertTrue(saved)
+        XCTAssertEqual(settings.storage.value(for: .zAIAPI), "glm-key")
+        XCTAssertTrue(settings.model.compatibleBackendHasSecret(.glmZAI))
+        XCTAssertFalse(settings.model.isZaiKeyValid)
+        XCTAssertTrue(settings.model.availableZAIModels.isEmpty)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+    }
+
     // MARK: - Switching while the app runs
 
     func testSwitchingOffAndOnKeepsTheKeyAndTheSavedModel() async throws {
@@ -455,7 +527,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
-    func testSavingAKeyTurnsItsProviderOnAndKeepsWhatWasTyped() async throws {
+    func testExplicitTurnOnKeepsTheKeyBeingReplaced() async throws {
         // The Z.AI key is loaded last, so the whole load has finished once it is published.
         let settings = try makeSettings(values: [.zAIAPI: "zai-key"])
         settings.model.groqApiKey = "typed"

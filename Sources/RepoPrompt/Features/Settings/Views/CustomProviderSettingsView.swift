@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import SwiftUI
 
 struct CustomProviderSettingsView: View {
@@ -39,7 +40,10 @@ struct CustomProviderSettingsView: View {
 
     var body: some View {
         ScrollView {
-            settingsContent
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .customEndpoint) {
+                settingsContent
+            }
+            .padding(.horizontal)
         }
         .alert(isPresented: $showAlert) {
             Alert(title: Text("Custom Provider"), message: Text(alertMessage), dismissButton: .default(Text("OK")))
@@ -119,10 +123,8 @@ struct CustomProviderSettingsView: View {
                         defer { isValidating = false }
                         do {
                             let ok = try await viewModel.validateCustomProvider()
-                            if ok {
-                                viewModel.isCustomProviderValid = true
-                                alertMessage = "Custom provider configured successfully"
-                            }
+                            guard ok else { return }
+                            alertMessage = "Custom provider configured successfully"
                         } catch {
                             alertMessage = "Error validating custom provider: \(error.localizedDescription)"
                         }
@@ -164,7 +166,6 @@ struct CustomProviderSettingsView: View {
                 Spacer()
             }
         }
-        .padding(.horizontal)
     }
 
     private var modelListSection: some View {

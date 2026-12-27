@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import SwiftUI
 
 struct OpenRouterSettingsView: View {
@@ -12,7 +13,10 @@ struct OpenRouterSettingsView: View {
 
     var body: some View {
         ScrollView {
-            settingsContent
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .openRouter) {
+                settingsContent
+            }
+            .padding(.horizontal)
         }
         .alert(isPresented: $showAlert) {
             Alert(
@@ -77,7 +81,6 @@ struct OpenRouterSettingsView: View {
                 openRouterFetchedModelsSection
             }
         }
-        .padding(.horizontal)
     }
 }
 
