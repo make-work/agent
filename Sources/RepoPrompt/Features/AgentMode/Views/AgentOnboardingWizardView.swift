@@ -249,7 +249,7 @@ private struct WelcomeStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("Welcome! \(MCPFilesystemIdentity.current.productDisplayName) includes Agent Mode, Context Builder workflows, token-efficient MCP tools, and full context features.")
+            Text("Welcome! \(MCPFilesystemIdentity.current.sentenceName) includes Agent Mode, Context Builder workflows, token-efficient MCP tools, and full context features.")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

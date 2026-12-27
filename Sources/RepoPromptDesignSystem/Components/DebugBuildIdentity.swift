@@ -31,7 +31,7 @@ package enum DebugBuildIdentity {
     )
 
     package static let badgeTitle = "DEBUG"
-    package static let accessibilityDescription = "\(GlobalSettingsStore.productName) debug build"
+    package static let accessibilityDescription = GlobalSettingsStore.debugBuildDescription
 
     /// Height of the accent rule drawn along the top content edge, directly below the titlebar.
     package static let windowEdgeRuleHeight: CGFloat = 2

@@ -297,7 +297,7 @@ enum MinibrainProfileBootstrap {
 
     @MainActor private static func presentFailure(_ error: Error) -> Choice {
         let alert = NSAlert()
-        alert.messageText = "\(MCPFilesystemIdentity.current.productDisplayName) could not open its data"
+        alert.messageText = "\(MCPFilesystemIdentity.current.sentenceName) could not open its data"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Retry")

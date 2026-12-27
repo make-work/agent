@@ -429,8 +429,8 @@ enum SocketProxyError: Swift.Error, LocalizedError {
             return "Connection refused. RepoPrompt may be busy or restarting; try again."
         case let .appUnavailable(errno):
             let cause = String(cString: strerror(errno))
-            let name = MCPFilesystemIdentity.current.productDisplayName
-            return "\(name)'s MCP socket is unavailable (\(cause)). Launch \(name), enable its MCP server, and reconnect your MCP client."
+            let identity = MCPFilesystemIdentity.current
+            return "\(identity.sentenceName)'s MCP socket is unavailable (\(cause)). Launch \(identity.productDisplayName), enable its MCP server, and reconnect your MCP client."
         case let .writeFailed(errno):
             return "Write failed: \(errno)"
         case let .readFailed(errno):

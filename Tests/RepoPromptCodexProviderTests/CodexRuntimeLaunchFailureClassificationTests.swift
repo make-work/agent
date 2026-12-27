@@ -5,7 +5,7 @@ import XCTest
 
 final class CodexRuntimeLaunchFailureClassificationTests: XCTestCase {
     func testSentinelClassifierAcceptsPrefixedMessagesAndRejectsRewrittenGuidance() throws {
-        let name = MCPFilesystemIdentity.current.product == .repoPromptCE ? "RepoPrompt" : MCPFilesystemIdentity.current.productDisplayName
+        let name = MCPFilesystemIdentity.current.product == .repoPromptCE ? "RepoPrompt" : "Agent"
         let failure = try XCTUnwrap(CodexRuntimeAuthority.Failure.bundledResourcesUnavailable.errorDescription)
         XCTAssertTrue(failure.hasPrefix("\(name) could not start Codex:"), failure)
         XCTAssertTrue(CodexProviderHelpers.isCodexExecutableUnavailableMessage(failure))

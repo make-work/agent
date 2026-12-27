@@ -56,7 +56,7 @@ package actor CodexAppServerClient {
             else {
                 return message
             }
-            return "\(message) The active Codex runtime rejected \(MCPFilesystemIdentity.current.shortDisplayName)'s required \(method) request shape. Reinstall or update \(MCPFilesystemIdentity.current.productDisplayName); if a local Codex executable is configured, update it or switch back to the bundled runtime."
+            return "\(message) The active Codex runtime rejected \(MCPFilesystemIdentity.current.shortDisplayName)'s required \(method) request shape. Reinstall or update \(MCPFilesystemIdentity.current.sentenceName); if a local Codex executable is configured, update it or switch back to the bundled runtime."
         }
     }
 
@@ -1623,11 +1623,11 @@ package actor CodexAppServerClient {
         return switch failure.code {
         case Int(ENOENT):
             .executableUnavailable(
-                "\(CodexProviderRuntime.launchFailurePrefix) the selected runtime could not be started. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
+                "\(CodexProviderRuntime.launchFailurePrefix) the selected runtime could not be started. Reinstall \(MCPFilesystemIdentity.current.sentenceName) or configure a valid explicit override."
             )
         case Int(EACCES):
             .executableUnavailable(
-                "\(CodexProviderRuntime.launchFailurePrefix) permission was denied when starting the selected runtime. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
+                "\(CodexProviderRuntime.launchFailurePrefix) permission was denied when starting the selected runtime. Reinstall \(MCPFilesystemIdentity.current.sentenceName) or configure a valid explicit override."
             )
         default:
             nil

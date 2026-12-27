@@ -174,7 +174,7 @@ struct MCPSettingsView: View {
             Text("Feature")
                 .font(fontPreset.headlineFont)
 
-            Text("MCP Server integration is available in \(MCPFilesystemIdentity.current.productDisplayName)")
+            Text("MCP Server integration is available in \(MCPFilesystemIdentity.current.sentenceName)")
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

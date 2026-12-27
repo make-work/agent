@@ -467,7 +467,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
             XCTAssertEqual(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current), link.path)
 
             // Our own app at an installed location can be repaired. Everyone else's stays.
-            let installed = "/Applications/\(MCPFilesystemIdentity.current.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
+            let installed = "/Applications/\(MCPFilesystemIdentity.current.appBundleFileName)/Contents/MacOS/repoprompt-mcp"
             try FileManager.default.removeItem(at: link)
             try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: installed)
             XCTAssertEqual(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current), link.path)
@@ -479,7 +479,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
                 XCTAssertEqual(try destination(), foreign)
             }
             // The user moved the app after its first launch. Only their own request replaces the dead link.
-            let moved = sandbox.appendingPathComponent("Downloads/\(MCPFilesystemIdentity.current.productDisplayName).app/Contents/MacOS/repoprompt-mcp").path
+            let moved = sandbox.appendingPathComponent("Downloads/\(MCPFilesystemIdentity.current.appBundleFileName)/Contents/MacOS/repoprompt-mcp").path
             func relink() throws {
                 try? FileManager.default.removeItem(at: link)
                 try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: moved)

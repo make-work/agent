@@ -432,11 +432,15 @@ final class MinibrainProfileTests: XCTestCase {
             chmod(main.path, 0o755)
             return binaries.appendingPathComponent("repoprompt-mcp")
         }
+        XCTAssertEqual(identity.productDisplayName, "minibrain Agent")
+        XCTAssertEqual(identity.applicationStateDirectoryName, "Minibrain Agent")
+        XCTAssertEqual(identity.cliClientNamePrefix, "Minibrain Agent CLI")
         let helper = try app("Minibrain Agent.app")
         let opened = try verifiedEnclosingApp(executableURL: helper, identity: identity)
         XCTAssertEqual(opened.lastPathComponent, "Minibrain Agent.app")
         // Build 67 has the same bundle identifier, so asking Launch Services could open it instead.
         for wrong in try [
+            app("minibrain Agent.app"),
             app("RepoPrompt CE.app", executable: "RepoPrompt"),
             app("Minibrain Agent.app", executable: "RepoPrompt"),
             app("Minibrain Agent.app", bundle: "dev.minibrain.agent.candidate"),

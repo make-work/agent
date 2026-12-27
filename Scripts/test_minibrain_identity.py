@@ -347,7 +347,7 @@ class GuardTests(unittest.TestCase):
         # A literal that opens with an interpolation extends another owned name.
         owned = {text.replace("\0", "7") for path in OWNERS for _, text in swift_literals(self.source(path)) if not text.startswith("\0")}
         generic = {f"{stem}{flavor}.json" for stem in ("discovery", "mcp-config", "mcp-routing") for flavor in ("", "_debug")}
-        generic |= {"MCP", "LaunchConfigs", "mcp__7", "/tmp/7-7", "open-windows", "rp", "rp-", "rp."}
+        generic |= {"Agent", "MCP", "LaunchConfigs", "mcp__7", "/tmp/7-7", "open-windows", "rp", "rp-", "rp."}
         missed = {name for name in owned if not scan_swift("Sources/RepoPromptVCS/Stray.swift", f'let stray = "{name}"\n')}
         self.assertEqual(missed, generic)
         # Scripts also build the SwiftPM products and mention the brand, so these stay ambiguous there.
@@ -422,7 +422,10 @@ class OwnerParityTests(unittest.TestCase):
                     self.assertEqual(getattr(identity, field), owned(name), field)
                 self.assertEqual(f"{identity.socket_stem}-7.sock", owned("bootstrapSocketName"))
                 # CE's debug bundle carries a flavor its own interface never shows.
-                self.assertEqual(identity.display_name, owned("applicationStateDirectoryName"))
+                display = owned("productDisplayName")
+                if product == product_identity.REPOPROMPT_CE and flavor == "debug":
+                    display += " Debug"
+                self.assertEqual(identity.display_name, display)
                 self.assertEqual(identity.swift_condition, "" if product == product_identity.REPOPROMPT_CE else "MINIBRAIN_AGENT")
                 self.assertFalse(identity.debug_app.startswith(f"{identity.state_directory}/") and product == product_identity.MINIBRAIN_AGENT)
 
@@ -470,7 +473,8 @@ class OwnerParityTests(unittest.TestCase):
         import makework_artifact as mw
 
         self.assertEqual(mw.BUNDLE, self.owner("launchBundleIdentifier", "minibrainAgent"))
-        self.assertEqual(mw.FINAL, self.owner("productDisplayName", "minibrainAgent") + ".app")
+        self.assertEqual(mw.PRODUCT, self.owner("productDisplayName", "minibrainAgent"))
+        self.assertEqual(mw.FINAL, self.owner("applicationSupportDirectoryName", "minibrainAgent") + ".app")
         self.assertEqual(mw.CASK, self.owner("pathCLICommandName", "minibrainAgent"))
         signer = (ROOT / "Scripts/sign_staged_release.sh").read_text(encoding="utf-8")
         self.assertIn(f"BUNDLE_ID='{mw.BUNDLE}'", signer)

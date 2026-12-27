@@ -67,6 +67,8 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.socketDirectoryName, "repoprompt-ce-mcp"),
             (\.userSpaceCLIDirectoryName, "RepoPrompt"),
             (\.productDisplayName, "RepoPrompt CE"),
+            (\.menuDisplayName, "RepoPrompt"),
+            (\.sentenceName, "RepoPrompt CE"),
             (\.deviceIdentityRelativePath, "com.repoprompt/device-id"),
             (\.debugSeedLockFileName, ".repoprompt-ce-debug-seed.lock"),
             (\.debugRecoveryDirectoryName, "RepoPrompt CE Debug Recovery"),
@@ -125,8 +127,11 @@ final class ProductFilesystemIdentityTests: XCTestCase {
 
     func testMinibrainNames() {
         let rows: [(name: KeyPath<MCPFilesystemIdentity, String>, release: String, debug: String)] = [
-            (\.productDisplayName, "Minibrain Agent", "Minibrain Agent Debug"),
-            (\.shortDisplayName, "Minibrain Agent", "Minibrain Agent Debug"),
+            (\.productDisplayName, "minibrain Agent", "minibrain Agent Debug"),
+            (\.menuDisplayName, "minibrain Agent", "minibrain Agent Debug"),
+            (\.shortDisplayName, "Agent", "Agent"),
+            (\.sentenceName, "Agent", "Agent"),
+            (\.appBundleFileName, "Minibrain Agent.app", "Minibrain Agent Debug.app"),
             (\.preferencesDomain, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
             (\.launchBundleIdentifier, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
             (\.appExecutableName, "MinibrainAgent", "MinibrainAgentDebug"),
