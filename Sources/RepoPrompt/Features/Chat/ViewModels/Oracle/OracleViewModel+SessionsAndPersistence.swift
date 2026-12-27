@@ -576,6 +576,8 @@ extension OracleViewModel {
         fromPresentation: Bool = false
     ) async -> UUID? {
         _ = fromPresentation
+        // An older switch could finish while we look for a reusable blank chat.
+        if activateInUI { invalidatePendingSessionSwitch() }
         if let activeWorkspace = workspaceManager.activeWorkspace,
            workspaceID == nil || workspaceID == activeWorkspace.id
         {
@@ -832,13 +834,16 @@ extension OracleViewModel {
         )
     }
 
+    private func invalidatePendingSessionSwitch() {
+        guard sessionSwitchInProgressID != nil else { return }
+        sessionSwitchGeneration += 1
+        setSessionSwitchInProgressID(nil)
+    }
+
     @MainActor
     func switchToSession(_ id: UUID, setActiveForTab: Bool = true) async {
         guard currentSessionID != id else {
-            if let pending = sessionSwitchInProgressID, pending != id {
-                sessionSwitchGeneration += 1
-                setSessionSwitchInProgressID(nil)
-            }
+            if sessionSwitchInProgressID != id { invalidatePendingSessionSwitch() }
             return
         }
 
