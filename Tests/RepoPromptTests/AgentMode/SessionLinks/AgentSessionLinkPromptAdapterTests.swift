@@ -4271,21 +4271,22 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         else { return XCTFail("validated local composer must own ingress") }
         let submitted = await target.viewModel.executeComposerSubmitAttempt(text: marker, claim: claim, createAndActivateSessionTab: { nil })
         XCTAssertEqual(submitted, .submitted)
-        try await AsyncTestWait.waitUntil("authentic Codex producer retained origin", timeout: 5) {
-            target.session.items.contains { $0.text == marker && $0.userInputOrigin == .localComposer }
+        let session = target.session
+        try await AsyncTestWait.waitUntil("target accepted the turn and settled its input", timeout: 5) {
+            !codex.startedTurns.isEmpty && session.test_unsettledLocalComposerCandidateCount == 0
         }
         XCTAssertEqual(codex.startedTurns.count, 1, "actual native Codex physical start")
         // The last finished turn keeps its rows until the new turn ends.
         codex.emit(.turnStarted(turnID: "turn-1"))
         codex.emit(.assistantDelta("Answer to the correction"))
         codex.emit(.turnCompleted(turnID: "turn-1", status: .completed))
-        try await AsyncTestWait.waitUntil("the old rows are trimmed", timeout: 10) {
-            !workingBefore.isSubset(of: target.session.items.map(\.id))
+        try await AsyncTestWait.waitUntil("target turn completed and old rows were trimmed", timeout: 10) {
+            session.runState == .completed && !session.terminalCommitInProgress
+                && !workingBefore.isSubset(of: session.items.map(\.id))
         }
-        let row = try XCTUnwrap(target.session.items.first { $0.text == marker })
+        let row = try XCTUnwrap(session.items.first { $0.text == marker })
         XCTAssertEqual(row.userInputOrigin, .localComposer)
         // Trimming can precede the rebuild that includes composer settlement.
-        let session = target.session
         func logRetention(_ phase: String) {
             let request = session.transcript.turns.first { $0.request?.id == row.id }?.request
             let origin = request.map { $0.userInputOrigin?.rawValue ?? "nil" } ?? "missing"
@@ -4311,6 +4312,31 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         XCTAssertEqual(retained.text, marker)
         XCTAssertEqual(after.epoch, initialSnapshot.epoch, "ordinary retention must preserve the grant's index incarnation")
         XCTAssertEqual(after.producedThrough, initialSnapshot.producedThrough + 1)
+
+        // The fixture's saver returns a URL without writing. Reopen a real save with a fresh reader.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = WorkspaceModel(id: targetEndpoint.workspaceID, name: "Retention", repoPaths: [], customStoragePath: folder)
+        let snapshot = AgentSessionTranscriptRefreshRuntime.prepareSave(
+            for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "test"
+        ).snapshot
+        let payload = AgentSessionPayloadBuilder.makePayload(
+            session: session, sessionID: target.sessionID, workspaceID: workspace.id, name: workspace.name, snapshot: snapshot
+        )
+        let file = try await AgentSessionDataService().saveAgentSession(
+            payload, for: workspace, preparation: .alreadyCanonicalTranscript, durability: .requireOwnCommit
+        )
+        let reopened = try await AgentSessionDataService().loadAgentSession(from: file)
+        XCTAssertEqual(reopened.id, target.sessionID)
+        let savedRequests = try XCTUnwrap(reopened.transcript).turns.compactMap(\.request)
+        XCTAssertTrue(savedRequests.contains { pruned.contains($0.id) })
+        let matches = savedRequests.filter { $0.id == row.id || $0.text == marker }
+        XCTAssertEqual(matches.count, 1)
+        let restored = try XCTUnwrap(matches.first)
+        XCTAssertEqual(restored.id, row.id)
+        XCTAssertEqual(restored.text, marker)
+        XCTAssertEqual(restored.userInputOrigin, .localComposer)
+
         await status(.idle)
         let inventory = try XCTUnwrap(host.publishedPromptInventories[observer.sessionID])
         let passive = try XCTUnwrap(host.publishedPassiveNoticesByEndpoint[observerEndpoint])
@@ -4338,6 +4364,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         let sent = try XCTUnwrap(messages.first)
         XCTAssertTrue(sent.contains("<user_input at="))
         XCTAssertTrue(sent.contains(marker))
+        XCTAssertEqual(sent.components(separatedBy: marker).count, 2, "one occurrence in the authorized delivery")
         XCTAssertFalse(sent.contains("user_inputs_omitted="))
         XCTAssertEqual(readCalls, 1, "real exact Read proof at physical Claude Code boundary")
         XCTAssertNil(bridge.localInputDecoration(observer: observerEndpoint, inventory: inventory, baseline: baseline), "frozen owed range consumed, not vacuous receipt removal")
@@ -4354,7 +4381,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
 
         // Genuine history replacement remains a new incarnation: a typed retained copy is not
         // a new composer event and cannot be caught up through the still-live Read grant.
-        target.session.replaceItems([retained.toItem()])
+        target.session.replaceItems([restored.toItem()])
         target.viewModel.test_refreshDerivedTranscriptState(target.session, reason: .manualRefresh)
         XCTAssertNotEqual(target.session.localInputIndex.epoch, after.epoch)
         await status(.running)
