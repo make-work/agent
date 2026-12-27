@@ -3,6 +3,10 @@ import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var toolCardRunInteraction: AgentRunInteractionUIStore? = nil
+}
+
 func performAgentToolCardExpansionStateUpdateWithoutAnimation(_ update: () -> Void) {
     var transaction = Transaction(animation: nil)
     transaction.disablesAnimations = true
@@ -46,6 +50,7 @@ struct AgentToolCardRenderState: Equatable {
     @MainActor
     enum ToolCardHeaderProbe {
         static var sink: ((Date?) -> Void)?
+        static var disclosure: ((UUID?, Bool, @escaping () -> Void) -> Void)?
     }
 
     extension EnvironmentValues {
@@ -113,6 +118,7 @@ struct ToolCardContainer<Content: View>: View {
     let debugToolName: String?
     let debugBashPhase: AgentToolCardRenderedBashPhase?
     let debugRenderMode: AgentToolCardRenderMode?
+    @Environment(\.toolCardRunInteraction) private var runInteraction
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
 
@@ -164,6 +170,7 @@ struct ToolCardContainer<Content: View>: View {
 
     var body: some View {
         #if DEBUG
+            let _ = ToolCardHeaderProbe.disclosure?(debugItemID, isExpanded, toggleExpansion)
             if collectsRenderStates {
                 cardLayout.preference(key: AgentToolCardRenderStatePreferenceKey.self, value: debugRenderStatePreference)
             } else {
@@ -199,6 +206,11 @@ struct ToolCardContainer<Content: View>: View {
     }
 
     private func toggleExpansion() {
+        // Even the first tool of a new turn can regroup an expanding card and strand its neighbors mid-animation.
+        if runInteraction?.snapshot.runState.isActive == true {
+            performAgentToolCardExpansionStateUpdateWithoutAnimation { isExpanded.toggle() }
+            return
+        }
         withAnimation(.easeInOut(duration: 0.15)) {
             isExpanded.toggle()
         }

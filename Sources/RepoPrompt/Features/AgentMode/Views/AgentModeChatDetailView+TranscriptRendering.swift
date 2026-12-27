@@ -23,6 +23,7 @@ extension AgentTranscriptPaneView {
     private func transcriptViewport(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
         ZStack(alignment: .bottomTrailing) {
             transcriptBottomRevealContent(proxy: proxy, geometry: geometry)
+                .environment(\.toolCardRunInteraction, runInteractionUI)
 
             #if DEBUG
                 if let stressHarness {
