@@ -165,6 +165,8 @@ final class OracleHistoryAdmission {
     func captureWrite(workspaceID: UUID, sessionID: UUID) throws -> Ticket {
         let ticket = try capture(workspaceID: workspaceID)
         try require(ticket, sessionID: sessionID)
+        // Cleanup retains the turn after deletion. Reopening admission cannot revive that turn.
+        if let turn = turns[sessionID] { try requirePublication(turn) }
         ticket.writeSession = sessionID
         return ticket
     }
