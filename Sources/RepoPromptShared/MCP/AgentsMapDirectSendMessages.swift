@@ -5,7 +5,10 @@ package enum DirectSocketClient {
 }
 
 public enum AgentsMapDirectSend {
-    public static let displayName = "Agents Map"
+    public static let displayName = "minibrain Map"
+    package static let shortName = "Map"
+    /// Retained in message history and the direct-send request digest.
+    package static let storedClientLabel = "Agents Map"
     public static let method = "repoprompt/agents-map/direct-send"
     public static let clientName = "RepoPrompt Agents Map CLI"
     public static let maximumRequestBytes = 16 * 1024

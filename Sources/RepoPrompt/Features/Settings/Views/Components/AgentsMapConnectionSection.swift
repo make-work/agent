@@ -1,6 +1,7 @@
 import AppKit
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptShared
 import SwiftUI
 
 enum AgentsMapConnectionClipboard {
@@ -60,7 +61,7 @@ struct AgentsMapConnectionSection: View {
                 } else {
                     Text(connectionState == .unreadable ? "The saved connection can't be read. Connect again to replace it." : "Not connected")
                     Spacer()
-                    Button("Connect", action: openMap).buttonStyle(.borderedProminent)
+                    Button("Connect \(AgentsMapDirectSend.displayName)", action: openMap).buttonStyle(.borderedProminent)
                     if connectionState == .unreadable { Button("Disconnect", action: performDisconnect) }
                 }
             }
@@ -72,7 +73,7 @@ struct AgentsMapConnectionSection: View {
                         Button("Replace connection…") { showReplaceConfirmation = true }
                     }
                     if justCopied {
-                        Text("Copied. Paste the code into \(SettingsTab.agentsMap.title) now. You can’t view it again.")
+                        Text("Copied. Paste the code into \(AgentsMapDirectSend.shortName) now. You can't view it again.")
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.font(fontPreset.captionFont)
@@ -103,7 +104,7 @@ struct AgentsMapConnectionSection: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("\(SettingsTab.agentsMap.title) can’t use its current connection after this.")
+            Text("\(AgentsMapDirectSend.shortName) can't use its current connection after this.")
         }
     }
 
@@ -119,7 +120,7 @@ struct AgentsMapConnectionSection: View {
                 _ = try await URLSession.shared.data(for: request)
                 NSWorkspace.shared.open(url)
             } catch {
-                errorMessage = "\(SettingsTab.agentsMap.title) isn't running on this Mac. Open it, then try again."
+                errorMessage = "\(AgentsMapDirectSend.shortName) isn't running on this Mac. Open it, then try again."
             }
         }
     }

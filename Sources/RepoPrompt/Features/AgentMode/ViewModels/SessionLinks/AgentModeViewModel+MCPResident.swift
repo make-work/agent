@@ -303,7 +303,7 @@ extension AgentModeViewModel {
         _ target: MCPResidentTarget, incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
         when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command,
-        externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
+        externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: AgentsMapDirectSend.storedClientLabel),
         windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
         await runtimeHost.w25AgentsMapSubmitResidentTask(

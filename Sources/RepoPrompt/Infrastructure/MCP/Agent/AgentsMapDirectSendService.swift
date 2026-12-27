@@ -162,7 +162,7 @@ actor AgentsMapDirectSendService {
             return await handle(
                 request,
                 channel: .agentsMap,
-                metadata: .init(origin: .connectedAgentsMap, clientLabel: Wire.displayName, requestId: requestID)
+                metadata: .init(origin: .connectedAgentsMap, clientLabel: Wire.storedClientLabel, requestId: requestID)
             )
         case let .revoke(token):
             do {
@@ -184,7 +184,7 @@ actor AgentsMapDirectSendService {
         return await handle(
             request,
             channel: .agentsMap,
-            metadata: .init(origin: .agentsMap, clientLabel: Wire.displayName, requestId: requestID)
+            metadata: .init(origin: .agentsMap, clientLabel: Wire.storedClientLabel, requestId: requestID)
         )
     }
 

@@ -1183,7 +1183,7 @@ enum SettingsTab: String, CaseIterable {
                 "i'm away"
             ]
         case .agentsMap:
-            [AgentsMapDirectSend.displayName.lowercased(), "connection", "connect \(AgentsMapDirectSend.displayName.lowercased())", "replace connection", "disconnect"]
+            ["agents map", "connection", "connect \(AgentsMapDirectSend.displayName.lowercased())", "replace connection", "disconnect"]
         case .agentMode:
             [
                 "agent mode",

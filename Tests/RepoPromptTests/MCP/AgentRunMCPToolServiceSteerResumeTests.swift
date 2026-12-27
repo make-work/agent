@@ -4169,6 +4169,15 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertEqual(reason(receipt), .init(.epochMismatch, acceptanceUnknown: true))
     }
 
+    func testAgentsMapBadgeUsesCurrentNameForStoredMessagesOnlyFromMap() {
+        for origin in [AgentExternalInputMetadata.Origin.agentsMap, .connectedAgentsMap] {
+            let saved = AgentExternalInputMetadata(origin: origin, clientLabel: "Agents Map")
+            XCTAssertEqual(AgentMessageBubble.externalClientLabel(saved), "From minibrain Map")
+        }
+        let other = AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Agents Map")
+        XCTAssertEqual(AgentMessageBubble.externalClientLabel(other), "From Agents Map")
+    }
+
     func testExternalReadPayloadEmitsIdentityFreeSourceAndContext() throws {
         let cases: [(AgentExternalInputMetadata, String, Bool, String?)] = [
             (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), "local_client", false, "password=[redacted] ~/note"),

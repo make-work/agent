@@ -236,15 +236,15 @@ final class AppOversightConfirmation: ObservableObject {
 }
 
 struct AgentsMapConfirmation: View {
-    static let name = AgentsMapDirectSend.displayName
-    static let explanation = "\(name) can send messages, start chats, answer questions, approve requests and stop turns."
+    static let title = "Connect \(AgentsMapDirectSend.displayName)?"
+    static let explanation = "\(AgentsMapDirectSend.shortName) can send messages, start chats, answer questions, approve requests and stop turns."
     let replacing: Bool
     let answer: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Connect \(Self.name)?").font(.title2.bold())
-            Text("Only connect if you just clicked Connect in \(Self.name). Agent can’t verify which app asked.")
+            Text(Self.title).font(.title2.bold())
+            Text("Only connect if you just clicked Connect in \(AgentsMapDirectSend.shortName). Agent can't verify which app asked.")
             Text(Self.explanation)
             if replacing { Text("This will replace your current connection. The old connection will stop working.").bold() }
             HStack {
@@ -259,7 +259,7 @@ struct AgentsMapConfirmation: View {
 
     static func present(replacing: Bool) async -> AgentsMapDirectSendService.Confirmation {
         guard !Task.isCancelled else { return .refused(.connectionDenied) }
-        let panel = AppOversightConfirmation.reviewPanel(title: Self.name)
+        let panel = AppOversightConfirmation.reviewPanel(title: Self.title)
         let (answers, sender) = AsyncStream<Bool>.makeStream()
         let deadline = ContinuousClock.now.advanced(by: .seconds(120))
         let host = NSHostingView(rootView: Self(replacing: replacing) { sender.yield($0) })
