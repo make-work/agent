@@ -58,6 +58,15 @@ struct DomainWorkspaceAuthorityClient {
         await store.snapshot()
     }
 
+    /// Times the process's first subscription here, off the main actor, so the end does not
+    /// include the bridge's wait to resume there.
+    func subscribe() async -> DomainWorkspaceSnapshotSubscription {
+        let isFirst = StartupPhaseLog.once(.bridgeSubscribe, .begin, window: windowID)
+        let subscription = await store.subscribe()
+        if isFirst { StartupPhaseLog.once(.bridgeSubscribe, .end, window: windowID) }
+        return subscription
+    }
+
     func activationSnapshot(workspaceID: UUID, fileURL: URL) async -> DomainWorkspaceActivationSnapshot {
         await store.activationSnapshot(workspaceID: workspaceID, fileURL: fileURL)
     }
@@ -1009,7 +1018,7 @@ final class DomainWorkspacePresentationBridge {
             }
         }
         subscriptionTask = Task { [weak self, client] in
-            let subscription = await client.store.subscribe()
+            let subscription = await client.subscribe()
             if let self {
                 if isCurrentRun(runID) {
                     await projectInitial(subscription.snapshot, attempt: initialAttempt, runID: runID)

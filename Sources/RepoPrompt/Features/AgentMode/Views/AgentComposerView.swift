@@ -416,6 +416,7 @@ struct AgentComposerView: View, Equatable {
         .onAppear {
             // Restore draft if we have one stored
             if let tabID = currentTabID {
+                if subject.isCurrent { StartupPhaseLog.once(.firstComposerAppear, window: windowID) }
                 loadDraftFromSession(for: tabID)
             }
             routeActivationFocus(tabID: currentTabID, overridesLiveText: false)

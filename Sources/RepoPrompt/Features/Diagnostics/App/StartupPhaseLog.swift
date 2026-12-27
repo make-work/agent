@@ -15,6 +15,8 @@ import RepoPromptShared
 ///
 /// Phase markers contain durations, window ordinals and counts. Oversight attempt records also
 /// identify the observer/target session UUIDs and typed outcomes; no paths, names or content are logged.
+///
+/// `once` lines are written after the fact: order them by `elapsed_ms`, not by log time.
 enum StartupPhaseLog {
     /// Static phase identifiers; new phases are added here, never interpolated at call sites.
     enum Phase: String, CaseIterable {
@@ -25,6 +27,11 @@ enum StartupPhaseLog {
         case windowComposition
         case workspaceCorpusLoad
         case authorityBootstrapWait
+        case authorityBootstrap
+        case bridgeSubscribe
+        case nativeRestoreFinished
+        case firstWindowFocus
+        case firstComposerAppear
         case bridgeInitialProjection
         case oversightIntentLoad
         case oversightLaunchSeed
@@ -166,6 +173,40 @@ enum StartupPhaseLog {
         )
     }
 
+    enum Boundary: String {
+        case begin, end, event
+    }
+
+    private struct OnceKey: Hashable {
+        let phase: Phase
+        let boundary: Boundary
+    }
+
+    private static let onceTimes = OSAllocatedUnfairLock(initialState: [OnceKey: TimeInterval]())
+    private static let onceQueue = DispatchQueue(label: "StartupPhaseLog.once", qos: .utility)
+
+    /// Only the first caller samples the clock. Render and emit off the calling actor.
+    @discardableResult
+    static func once(_ phase: Phase, _ boundary: Boundary = .event, window: Int? = nil) -> Bool {
+        let runtime = runtime()
+        let sample = onceTimes.withLock { times -> (now: TimeInterval, start: TimeInterval?)? in
+            let key = OnceKey(phase: phase, boundary: boundary)
+            guard times[key] == nil else { return nil }
+            let now = runtime.uptime()
+            times[key] = now
+            return (now, boundary == .end ? times[OnceKey(phase: phase, boundary: .begin)] : nil)
+        }
+        guard let sample else { return false }
+        onceQueue.async {
+            runtime.emit(render(
+                phase: phase, boundary: boundary.rawValue, window: window,
+                elapsedMS: elapsedMilliseconds(now: sample.now, processStart: runtime.processStartUptime),
+                spanMS: sample.start.map { spanMilliseconds(from: $0, to: sample.now) }, fields: [:]
+            ))
+        }
+        return true
+    }
+
     typealias OversightRestoreOutcome = WorkspaceRestoreOversightOutcome
 
     static func oversightRestoreAttempt(
@@ -267,12 +308,18 @@ enum StartupPhaseLog {
             stateLock.lock()
             testingRuntime = runtime
             stateLock.unlock()
+            onceTimes.withLock { $0.removeAll() }
         }
 
         static func resetForTesting() {
             stateLock.lock()
             testingRuntime = nil
             stateLock.unlock()
+            onceTimes.withLock { $0.removeAll() }
+        }
+
+        static func drainOnceForTesting() {
+            onceQueue.sync {}
         }
     #endif
 }

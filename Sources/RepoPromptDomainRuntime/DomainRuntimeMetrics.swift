@@ -9,6 +9,9 @@ package enum DomainRuntimeMetricPhase: String, Codable, Sendable {
 }
 
 package struct DomainRuntimeMetric: Codable, Equatable, Sendable {
+    package static let workspaceBootstrapBegin = "workspace_authority_bootstrap_begin"
+    package static let workspaceBootstrapEnd = "workspace_authority_bootstrap_end"
+
     package let phase: DomainRuntimeMetricPhase
     package let name: String
     package let timestamp: Date

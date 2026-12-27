@@ -254,6 +254,7 @@ extension WindowState {
         guard isCurrentlyFocused != focused else { return }
         isCurrentlyFocused = focused
         if focused {
+            if !hasHadInitialFocus { StartupPhaseLog.once(.firstWindowFocus, window: windowID) }
             let forceDevinRefresh = hasHadInitialFocus
             hasHadInitialFocus = true
             Task { [weak apiSettingsViewModel] in
