@@ -11,11 +11,16 @@ struct AgentSessionLinkCardPresentation: Equatable {
     /// Display-only outcome classification for link operations; never claims delivery for queued text
     /// or live permissions for a cached historical card.
     enum OutcomeKind: String, Equatable {
+        case messageSent = "message_sent"
         case messageQueued = "message_queued"
         case attentionRequested = "attention_requested"
         case taskAssigned = "task_assigned"
         case refused
     }
+
+    private static let messageOperations: Set<String> = [
+        "message", "message_overseer", "send", "steer", "create_lane"
+    ]
 
     let operation: String
     let firstSessionID: UUID?
@@ -24,6 +29,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
     /// Display-only outcome tag for queued/attention/task/refused operations; never claims delivery or live rights.
     let outcomeLabel: String?
     let outcomeKind: OutcomeKind?
+    /// Whether the row has message text to disclose. The text itself is read only when opened.
+    let hasMessage: Bool
 
     init(
         operation: String,
@@ -31,7 +38,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
         targetCount: Int,
         laneName: String?,
         outcomeLabel: String? = nil,
-        outcomeKind: OutcomeKind? = nil
+        outcomeKind: OutcomeKind? = nil,
+        hasMessage: Bool = false
     ) {
         self.operation = operation
         self.firstSessionID = firstSessionID
@@ -39,6 +47,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
         self.laneName = laneName
         self.outcomeLabel = outcomeLabel
         self.outcomeKind = outcomeKind
+        self.hasMessage = hasMessage
     }
 
     struct SubtitleSegments: Equatable {
@@ -163,6 +172,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
             resultJSON: resultJSON,
             toolIsError: toolIsError
         )
+        let hasMessage = messageOperations.contains(operation)
+            && (args["message"] as? String).map(displayableMessage) == true
 
         return Self(
             operation: operation,
@@ -170,8 +181,24 @@ struct AgentSessionLinkCardPresentation: Equatable {
             targetCount: count,
             laneName: laneName,
             outcomeLabel: outcomeLabel,
-            outcomeKind: outcomeKind
+            outcomeKind: outcomeKind,
+            hasMessage: hasMessage
         )
+    }
+
+    /// Reads the sent message from tool arguments on demand, only for cards that disclose it.
+    static func messageText(argsJSON: String?) -> String? {
+        guard let args = ToolJSON.rawObject(from: argsJSON),
+              let operation = nonempty(args["op"] as? String)?.lowercased(),
+              messageOperations.contains(operation),
+              let message = args["message"] as? String,
+              displayableMessage(message)
+        else { return nil }
+        return message
+    }
+
+    private static func displayableMessage(_ message: String) -> Bool {
+        message.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
     }
 
     private static func resolveOutcome(
@@ -232,7 +259,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
         case "message", "message_overseer":
             if isExplicitRefusal { return (.refused, "refused") }
             if code == "accepted" || code == "queued" || acceptedFlag == true {
-                return (.messageQueued, "queued")
+                return (.messageSent, "sent")
             }
             return (nil, nil)
         case "request_attention":
@@ -391,6 +418,7 @@ struct AgentSessionLinkToolCard: View {
         let subtitle = segments?.plainText ?? presentation?.subtitle()
         let subtitleAccessory = segments?.link.map { AnyView(AgentSessionLinkJumpButton(link: $0)) }
         let title = toolDisplayName(for: normalizedToolCardName(item.toolName) ?? item.toolName)
+        let hasMessage = presentation?.hasMessage == true
 
         let card = Group {
             if item.kind == .toolCall {
@@ -411,9 +439,12 @@ struct AgentSessionLinkToolCard: View {
                     subtitle: subtitle,
                     subtitleAccessory: subtitleAccessory,
                     status: ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral),
-                    item: item,
+                    timestamp: item.timestamp,
+                    isExpandable: hasMessage,
                     isExpanded: $isExpanded
-                )
+                ) {
+                    AgentSessionLinkMessageContent(argsJSON: item.toolArgsJSON)
+                }
             } else {
                 UnknownToolResultCard(item: item, title: title)
             }
@@ -441,6 +472,21 @@ struct AgentSessionLinkToolCard: View {
         let updated = id.map { NameSnapshot(sessionID: $0, name: lookupName($0)) }
         if nameSnapshot != updated {
             nameSnapshot = updated
+        }
+    }
+}
+
+private struct AgentSessionLinkMessageContent: View {
+    let argsJSON: String?
+    @ObservedObject private var fontScale = FontScaleManager.shared
+
+    private var maxHeight: CGFloat {
+        fontScale.preset.scaledClamped(200, max: 320)
+    }
+
+    var body: some View {
+        if let message = AgentSessionLinkCardPresentation.messageText(argsJSON: argsJSON) {
+            ToolScrollableMarkdownTextView(text: message, maxHeight: maxHeight)
         }
     }
 }
