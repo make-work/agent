@@ -1861,7 +1861,12 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
             var other = try await ChatDataService().loadChatSession(from: url)
             let prompt = UUID()
+            let live = oracle.promptViewModel
+            let originalSelection = live.fileManager.selectedFiles.map(\.fullPath)
             other.selectedPromptIDs = [prompt]
+            other.selectedFilePaths = ["/Other/Selected.swift"]
+            other.preferredAIModel = AIModel.gpt54Mini.rawValue
+            other.selectedChatPresetID = ChatPreset.BuiltIn.chat.id
             other.name = "Other window"
             _ = try await ChatDataService().saveChatSession(other, for: workspace)
             let written = TestReleaseFence(name: "First merged write before catalog refresh")
@@ -1880,6 +1885,9 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             await oracle.drainTrackedAutosaves(for: workspace.id)
             let saved = try await ChatDataService().loadChatSession(from: url)
             XCTAssertEqual(saved.selectedPromptIDs, [prompt])
+            XCTAssertEqual(saved.selectedFilePaths, other.selectedFilePaths)
+            XCTAssertEqual(saved.preferredAIModel, other.preferredAIModel)
+            XCTAssertEqual(saved.selectedChatPresetID, other.selectedChatPresetID)
             XCTAssertEqual(saved.name, "Other window")
             XCTAssertEqual(saved.messages.last?.id, input.id)
             XCTAssertEqual(oracle.currentSession, saved)
@@ -1890,12 +1898,24 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             XCTAssertEqual(repeated, true)
             let unchanged = try await ChatDataService().loadChatSession(from: url)
             XCTAssertEqual(unchanged.selectedPromptIDs, [prompt])
+            XCTAssertEqual(unchanged.selectedFilePaths, other.selectedFilePaths)
+            XCTAssertEqual(unchanged.preferredAIModel, other.preferredAIModel)
+            XCTAssertEqual(unchanged.selectedChatPresetID, other.selectedChatPresetID)
+            XCTAssertEqual(live.fileManager.selectedFiles.map(\.fullPath), originalSelection)
             let deliberate = UUID()
-            oracle.promptViewModel.selectedPromptIDsForChat = [deliberate]
+            let path = "/Local/Chosen.swift"
+            live.fileManager.selectPath(path, kind: nil)
+            live.selectedChatPresetID = ChatPreset.BuiltIn.plan.id
+            live.restorePreferredModelForSession(AIModel.claude4Sonnet.rawValue)
+            live.selectedPromptIDsForChat = [deliberate]
             oracle.autosaveChatHistory(for: chat.id, force: true)
             await oracle.drainTrackedAutosaves(for: workspace.id)
             let changed = try await ChatDataService().loadChatSession(from: url)
             XCTAssertEqual(changed.selectedPromptIDs, [deliberate])
+            XCTAssertEqual(changed.selectedFilePaths, originalSelection + [path])
+            XCTAssertEqual(changed.preferredAIModel, AIModel.claude4Sonnet.rawValue)
+            XCTAssertEqual(changed.selectedChatPresetID, ChatPreset.BuiltIn.plan.id)
+            XCTAssertEqual(changed.messages, saved.messages)
         }
     }
 
