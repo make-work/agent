@@ -35,19 +35,15 @@ extension APISettingsViewModel {
         }
         isCodexConnected = UserDefaults.standard.bool(forKey: "CodexCLIConnected")
         isOpenCodeConnected = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
-
-        loadCustomProviderConfiguration()
     }
 
-    /// Fills in the saved endpoint, or clears the fields when there is none or the endpoint is switched off.
-    func loadCustomProviderConfiguration() {
-        if isOn(.customEndpoint), let customConfig = try? CustomProviderConfiguration.load() {
-            if let version = customConfig.apiVersion, !version.isEmpty {
-                customProviderURL = "\(customConfig.url)/\(version)"
-            } else {
-                customProviderURL = customConfig.url
-            }
+    /// Clear the previous key before changing the address, including for observers of the form.
+    func applyCustomProviderConfiguration(_ customConfig: CustomProviderConfiguration?, key: String) {
+        customProviderApiKey = ""
+        if let customConfig {
+            customProviderURL = customConfig.address
             customProviderHTTPConsentEndpoint = customConfig.httpCredentialConsentEndpoint
+            customProviderApiKey = key
             availableCustomModels = Array(customConfig.enabledModels).sorted()
             setCustomEnabledModelSet(customConfig.enabledModels)
             customProviderMaxTokensString = String(customConfig.maxTokens ?? 8192)
@@ -315,10 +311,10 @@ extension APISettingsViewModel {
         accessMode: KeychainAccessMode
     ) async -> StoredCredential {
         do {
-            guard let key = try await keyManager.getAPIKey(for: provider, accessMode: accessMode), !key.isEmpty else {
-                return .absent
-            }
-            return .found(key)
+            let current = provider == .customProvider || provider == .azure ? endpointCheck(for: provider) : nil
+            guard current?() != false else { return .unreadable }
+            let credential = try await keyManager.storedCredential(for: provider, accessMode: accessMode)
+            return current?() == false ? .unreadable : credential
         } catch {
             recordKeychainAccessDiagnostic(provider: provider, error: error)
             return .unreadable

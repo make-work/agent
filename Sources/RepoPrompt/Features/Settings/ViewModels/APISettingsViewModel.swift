@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -671,6 +672,7 @@ public class APISettingsViewModel: ObservableObject {
     let aiQueriesService: AIQueriesService
     let keyManager: KeyManager
     let featureSettings: GlobalSettingsStore
+    let endpointModelClient: (any RepoPromptFoundation.HTTPClient)?
     let cursorModelPollingService: CursorACPModelPollingService
     let antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)?
     let antigravityCLIInstalledProvider: (@MainActor () -> Bool)?
@@ -699,11 +701,13 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
-        featureSettings: GlobalSettingsStore? = nil
+        featureSettings: GlobalSettingsStore? = nil,
+        endpointModelClient: (any RepoPromptFoundation.HTTPClient)? = nil
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.featureSettings = featureSettings ?? .shared
+        self.endpointModelClient = endpointModelClient
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider

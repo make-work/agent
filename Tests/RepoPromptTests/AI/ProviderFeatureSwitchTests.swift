@@ -576,17 +576,92 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
     }
 
+    func testReenableInAnotherWindowDuringCustomKeySaveDiscoversOnlyTheNewPair() async throws {
+        let writing = expectation(description: "key write admitted")
+        let release = DispatchSemaphore(value: 0)
+        let storage = TestSecureStorageBackend(values: [.customProviderAPI: "old"]) {
+            writing.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let writer = try makeSettings(on: [.customEndpoint], keyManager: keys)
+        let discovery = HeldResponse { request in
+            XCTAssertEqual(request.url?.host, "new.invalid")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer replacement")
+        }
+        let reader = try makeSettings(on: [.customEndpoint], keyManager: keys, endpointModelClient: discovery, storedDataLoadBoundary: {
+            // The old loader had already read the old URL here. Only now let the key change.
+            release.signal()
+        })
+        try CustomProviderConfiguration.save(.init(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom"))
+        writer.model.customProviderURL = "https://new.invalid"
+        writer.model.customProviderApiKey = "replacement"
+        writer.model.customProviderUserModel = ""
+        let probe = HeldResponse()
+        probe.answer.finish()
+        let save = Task { try await writer.model.validateCustomProvider(httpClient: probe) }
+        await fulfillment(of: [writing], timeout: 5)
+        for window in [writer, reader] {
+            window.store.setFeatures([.customEndpoint: false])
+            window.model.applyProviderSwitches()
+        }
+        reader.store.setFeatures([.customEndpoint: true])
+        await reader.model.loadAllKeys()
+        let published = try await save.value
+        XCTAssertFalse(published)
+        await fulfillment(of: [discovery.started], timeout: 5)
+        discovery.answer.finish()
+        await reader.model.customModelsTask?.value
+        XCTAssertEqual(reader.model.customProviderURL, "https://new.invalid")
+        XCTAssertEqual(reader.model.customProviderApiKey, "replacement")
+        XCTAssertEqual(reader.model.availableCustomModels, ["late"])
+    }
+
+    func testSupersededEndpointReadsCannotPublishOrStartDiscovery() async throws {
+        let client = HeldResponse { _ in XCTFail("Unexpected discovery with stale credentials") }
+        client.answer.finish()
+        let settings = try makeSettings(on: [.customEndpoint, .azure], endpointModelClient: client)
+        let model = settings.model
+        let keys = model.keyManager
+        let custom = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
+        let azure = try AzureOpenAIConfiguration(baseURL: XCTUnwrap(URL(string: "https://old.invalid")), apiKey: "old", apiVersion: "2025-04-01-preview")
+        try await CustomProviderConfiguration.save(custom, apiKey: "old", keyManager: keys)
+        try await keys.saveAPIKey(String(decoding: JSONEncoder().encode(azure), as: UTF8.self), for: .azure)
+        for provider in [AIProviderType.customProvider, .azure] {
+            let stale = await model.loadStoredAPIKey(for: provider, accessMode: .interactive)
+            try await keys.deleteAPIKey(for: provider)
+            model.publish(stale, for: provider)
+        }
+        XCTAssertTrue(model.customProviderApiKey.isEmpty && model.azureApiKey.isEmpty)
+        XCTAssertNil(model.customModelsTask)
+        XCTAssertNil(model.azureModelsTask)
+    }
+
+    func testReplacingCustomKeyDiscardsInFlightDiscoveryInAnotherWindow() async throws {
+        let client = HeldResponse()
+        let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"], endpointModelClient: client)
+        let model = settings.model
+        let config = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
+        try CustomProviderConfiguration.save(config)
+        await model.loadAllKeys()
+        let discovery = try XCTUnwrap(model.customModelsTask)
+        await fulfillment(of: [client.started], timeout: 5)
+        try await CustomProviderConfiguration.save(config, apiKey: "replacement", keyManager: model.keyManager)
+        client.answer.finish()
+        await discovery.value
+        XCTAssertTrue(model.availableCustomModels.isEmpty)
+    }
+
     func testSwitchingAzureOffDropsARunningDeploymentLookup() async throws {
         let configuration = try AzureOpenAIConfiguration(
             baseURL: XCTUnwrap(URL(string: "https://azure.test")), apiKey: "key", apiVersion: "2025-04-01-preview"
         )
         let json = try XCTUnwrap(String(data: JSONEncoder().encode(configuration), encoding: .utf8))
-        let settings = try makeSettings(on: [.azure], values: [.azureAPI: json])
+        let client = HeldResponse()
+        let settings = try makeSettings(on: [.azure], values: [.azureAPI: json], endpointModelClient: client)
         await settings.model.loadAllKeys()
         XCTAssertTrue(settings.model.isAzureKeyValid)
-        let client = HeldResponse()
-        let lookup = Task { await settings.model.updateAzureModels(httpClient: client) }
-        settings.model.azureModelsTask = lookup
+        let lookup = try XCTUnwrap(settings.model.azureModelsTask)
         await fulfillment(of: [client.started], timeout: 5)
 
         settings.store.setFeatures([.azure: false])
@@ -809,7 +884,10 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let answer: AsyncStream<Void>.Continuation
         private let answered: AsyncStream<Void>
 
-        init() {
+        private let inspect: @Sendable (URLRequest) -> Void
+
+        init(inspect: @escaping @Sendable (URLRequest) -> Void = { _ in }) {
+            self.inspect = inspect
             (answered, answer) = AsyncStream<Void>.makeStream()
         }
 
@@ -819,6 +897,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
 
         func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+            inspect(request)
             await wait()
             let url = try XCTUnwrap(request.url)
             let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
@@ -986,6 +1065,8 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         on: Set<OptionalFeature> = [],
         values: [SecureStorageAccount: String] = [:],
         keyManager: KeyManager? = nil,
+        endpointModelClient: HeldResponse? = nil,
+        storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)? = nil,
         queries: (KeyManager) -> AIQueriesService = { AIQueriesService(keyManager: $0) },
         cursor: CursorACPModelPollingService = .shared,
         devinInstalled: @escaping @MainActor () -> Bool = { false }
@@ -1007,10 +1088,12 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             keyManager: keys,
             loadStoredDataOnInit: false,
             cursorModelPollingService: cursor,
+            storedDataLoadBoundary: storedDataLoadBoundary,
             antigravityRuntimeInstalledProvider: { false },
             antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: devinInstalled,
-            featureSettings: store
+            featureSettings: store,
+            endpointModelClient: endpointModelClient
         )
         addTeardownBlock { @MainActor in
             model.prepareForWindowClose()

@@ -24,11 +24,15 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
     private(set) var calls: [Call] = []
     private let lock = NSRecursiveLock()
 
-    init(values: [SecureStorageAccount: String] = [:]) {
+    private let beforeSave: (@Sendable () -> Void)?
+
+    init(values: [SecureStorageAccount: String] = [:], beforeSave: (@Sendable () -> Void)? = nil) {
+        self.beforeSave = beforeSave
         self.values = Dictionary(uniqueKeysWithValues: values.map { ($0.key.identifier, $0.value) })
     }
 
     func save(_ value: String, for key: String, accessMode: KeychainAccessMode) throws {
+        beforeSave?()
         try withLock {
             let account = try account(for: key)
             calls.append(Call(operation: .save, account: account, accessMode: accessMode))
