@@ -1322,15 +1322,18 @@ extension OracleViewModel {
             sessionCopy.selectedChatPresetID = promptViewModel.selectedChatPresetID
         }
 
+        let displayed = usesPromptSelections && controls == nil && displayedControlBaseline?.composeTabID == session.composeTabID
+            ? displayedControlBaseline : nil
+        let liveBase = displayed ?? session
         if !force, sessionID == currentSessionID, !session.isListStub, deferredEditSaves[sessionID]?.controls == nil,
            autosaveTasksByWorkspaceID[workspaceID]?[sessionID] == nil,
            session.messages.count == liveMessages.count,
            session.messages.last?.id == liveMessages.last?.id,
            session.messages.last?.rawText == liveMessages.last?.content,
-           (session.preferredAIModel ?? "") == (sessionCopy.preferredAIModel ?? ""),
-           session.selectedChatPresetID == sessionCopy.selectedChatPresetID,
-           Set(session.selectedFilePaths) == Set(sessionCopy.selectedFilePaths),
-           Set(session.selectedPromptIDs) == Set(sessionCopy.selectedPromptIDs)
+           (liveBase.preferredAIModel ?? "") == (sessionCopy.preferredAIModel ?? ""),
+           liveBase.selectedChatPresetID == sessionCopy.selectedChatPresetID,
+           Set(liveBase.selectedFilePaths) == Set(sessionCopy.selectedFilePaths),
+           Set(liveBase.selectedPromptIDs) == Set(sessionCopy.selectedPromptIDs)
         {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")
             completion?(true)
@@ -1364,7 +1367,7 @@ extension OracleViewModel {
                     updated = try await chatData.saveOracleSession(sessionCopy, for: workspace, matching: base, writeTicket: ticket, requireCurrent: {})
                 } else {
                     var intent = captured
-                    if submitted != nil, let prior = previous?.submittedControls, prior.composeTabID == captured.composeTabID {
+                    if submitted != nil, let prior = previous?.submittedControls ?? displayed, prior.composeTabID == captured.composeTabID {
                         intent.observeSubmittedControls(prior)
                     }
                     updated = try await autosaveSession(sessionCopy, basedOn: original, observed: intent)
@@ -1378,13 +1381,16 @@ extension OracleViewModel {
                     }
                     updated.copyNameAndOwnership(from: sessions[idx], changedSince: session)
                     sessions[idx] = updated
-                    // An unchanged live selection would otherwise revert the merge on the next save.
                     if usesPromptSelections, controls == nil, generation == sessionSwitchGeneration, sessionSwitchInProgressID == nil,
                        currentSessionID == sessionID, workspaceManager.activeWorkspaceID == workspaceID, !workspaceManager.isPreparingForWindowClose,
-                       updated.composeTabID == session.composeTabID, promptViewModel.activeComposeTabID == updated.composeTabID,
-                       updated.selectedPromptIDs != sessionCopy.selectedPromptIDs,
-                       promptViewModel.selectedPromptIDsForChat == Set(sessionCopy.selectedPromptIDs) {
-                        promptViewModel.restoreChatPromptSelectionFromSession(updated.selectedPromptIDs)
+                       updated.composeTabID == session.composeTabID, promptViewModel.activeComposeTabID == updated.composeTabID {
+                        // Only chat prompts can be restored without replacing tab selection or applying preset settings.
+                        if updated.selectedPromptIDs != sessionCopy.selectedPromptIDs,
+                           promptViewModel.selectedPromptIDsForChat == Set(sessionCopy.selectedPromptIDs) {
+                            promptViewModel.restoreChatPromptSelectionFromSession(updated.selectedPromptIDs)
+                        }
+                        displayedControlBaseline = submitted
+                        displayedControlBaseline?.selectedPromptIDs = updated.selectedPromptIDs
                     }
                 }
                 unloadNonCurrentSessions()

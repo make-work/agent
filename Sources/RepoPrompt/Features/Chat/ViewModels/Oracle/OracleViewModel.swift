@@ -101,8 +101,11 @@ class OracleViewModel: ObservableObject {
         }
     }
 
+    // The displayed tab can retain different controls from the merged chat history.
+    var displayedControlBaseline: ChatSession?
     @Published var currentSessionID: UUID? {
         didSet {
+            displayedControlBaseline = nil
             syncMCPGlobalsForCurrentSession()
         }
     }
