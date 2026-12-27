@@ -91,8 +91,8 @@ final class AgentTranscriptNoopConclusionFoldingTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), [request.id])
         XCTAssertEqual(rows.first?.crossSessionAttribution, peer)
         XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[request.id]?.completedDate, end)
-        XCTAssertNil(session.latestPeerAssistantText)
-        XCTAssertEqual(AgentSessionLinkCanonicalTranscript.make(from: transcript, sourceItemsRevision: nil).rows.map(\.id), [request.id])
+        XCTAssertEqual(session.latestPeerAssistantText, reply.text)
+        XCTAssertEqual(AgentSessionLinkCanonicalTranscript.make(from: transcript, sourceItemsRevision: nil).rows.map(\.id), [request.id, reply.id])
     }
 
     func testRestoredAcknowledgementCannotReturnAsAnArchivedConclusion() throws {
@@ -118,7 +118,19 @@ final class AgentTranscriptNoopConclusionFoldingTests: XCTestCase {
         let projection = localProjection(transcript)
         XCTAssertEqual(projection.workingRows.filter(\.hasDisplayableAssistantBody).map(\.id), [answer.id])
         XCTAssertEqual(projection.workingBlocks.last?.kind, .conclusion)
-        XCTAssertEqual(AgentTranscriptIO.latestAssistantPreviewText(from: transcript), answer.text)
+        XCTAssertNil(AgentTranscriptIO.latestAssistantPreviewText(from: transcript))
+    }
+
+    func testQuietCompletionUsesGenericNotificationButReportsActualReplyToAgents() throws {
+        let items = [AgentChatItem.user("First"), .assistant("Old answer", sequenceIndex: 1), .user("Next", sequenceIndex: 2)]
+        for reply in [" \t[rp:noop]\n", "[rp:noop] All clear."] {
+            let transcript = AgentTranscriptIO.buildTranscript(
+                from: items + [.assistant(reply, sequenceIndex: 3)], terminalState: .completed, compact: false
+            )
+            let latest = try XCTUnwrap(transcript.turns.last)
+            XCTAssertEqual(AgentTranscriptIO.latestAssistantPreviewText(in: latest), reply.trimmingCharacters(in: .whitespacesAndNewlines))
+            XCTAssertEqual(AgentTranscriptIO.latestAssistantPreviewText(from: transcript), reply == "[rp:noop] All clear." ? reply : nil)
+        }
     }
 
     func testStreamingPrefixWaitsForMismatchOrCompletion() {

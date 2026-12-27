@@ -155,6 +155,29 @@
             )
         }
 
+        func testBindingIntegrityReusesProjectionWithHiddenQuietReply() async {
+            let f = makeFixture()
+            let session = f.session
+            session.hasLoadedPersistedState = true
+            session.runState = .completed
+            session.setItemsSilently([.user("Check"), .assistant("[rp:noop]", sequenceIndex: 1)], reason: .persistedSessionHydration)
+            session.nextSequenceIndex = 2
+            func applyBindings() -> Bool {
+                f.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation, validateProjectionIntegrity: true)
+            }
+
+            XCTAssertTrue(applyBindings())
+            XCTAssertEqual(session.workingTranscriptProjection.workingRows.map(\.text), ["Check"])
+            XCTAssertEqual(AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript).defaultPresentedRowCount, 2)
+            for _ in 0 ..< 3 {
+                XCTAssertFalse(applyBindings(), "A hidden reply must not trigger a repair")
+            }
+            session.workingTranscriptProjection = .empty
+            session.transcriptProjection = .empty
+            XCTAssertTrue(applyBindings(), "A missing request still needs repair")
+            XCTAssertEqual(session.workingTranscriptProjection.workingRows.map(\.text), ["Check"])
+        }
+
         func testScreenUpdateDuringRebuildKeepsTheAppliedTranscript() async {
             let f = makeFixture()
             f.session.hasLoadedPersistedState = true

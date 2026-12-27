@@ -248,12 +248,12 @@ package final class AgentSessionPersistenceRuntime {
     /// Monotonic counter incremented per session whenever `rename(_:to:)` runs.
     private var renameGenerations: [UUID: UInt64] = [:]
     package var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    package var saver: Saver = { payload, workspace, count in
+    /// Storage counts the canonical transcript. The local presentation can omit quiet replies.
+    package var saver: Saver = { payload, workspace, _ in
         try await AgentSessionDataService.shared.saveAgentSession(
             payload,
             for: AgentSessionWorkspaceDescriptor(workspace),
-            preparation: .alreadyCanonicalTranscript,
-            trustedCanonicalItemCount: count
+            preparation: .alreadyCanonicalTranscript
         )
     }
 
