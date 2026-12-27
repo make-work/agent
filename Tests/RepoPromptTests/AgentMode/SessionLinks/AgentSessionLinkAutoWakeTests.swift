@@ -16584,7 +16584,7 @@ extension AgentSessionLinkAutoWakeTests {
         for row in rows {
             XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(row.id), "rehydrated assistant/thinking cannot masquerade as pending markers")
             XCTAssertEqual(fixture.session.items.first(where: { $0.id == row.id })?.quietCheckInWakeID, wakeID)
-            XCTAssertTrue(restoredDisplay.workingRows.contains { $0.id == row.id }, "A raw partial-row import without its ordinary baseline fails visible; it is not a normal persisted transcript")
+            XCTAssertEqual(restoredDisplay.workingRows.contains { $0.id == row.id }, row.id == thinking.id, "A partial import exposes the thinking row but not a bare acknowledgement")
         }
         XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID), "a genuinely capable unmaterialized marker stays pending")
         XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 0))

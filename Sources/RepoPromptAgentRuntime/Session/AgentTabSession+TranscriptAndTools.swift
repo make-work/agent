@@ -247,7 +247,7 @@ package extension AgentTabSession {
     }
 
     nonisolated static func isFinishedPeerAssistant(_ item: AgentChatItem) -> Bool {
-        (item.kind == .assistant || item.kind == .assistantInline) && !item.isStreaming
+        (item.kind == .assistant || item.kind == .assistantInline) && !item.isStreaming && !item.isQuietReply
             && item.text.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil
     }
 

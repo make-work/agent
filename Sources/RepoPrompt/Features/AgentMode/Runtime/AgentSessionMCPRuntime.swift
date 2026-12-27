@@ -1190,7 +1190,7 @@ final class AgentSessionMCPRuntime {
             }
             guard let lastTurn = session.transcript.turns.last else {
                 // Fallback for transcriptless sessions: only use items if latest assistant is newer than latest user
-                let latestAssistant = session.items.reversed().first(where: { $0.hasDisplayableAssistantBody })
+                let latestAssistant = session.items.reversed().first(where: { $0.hasDisplayableAssistantBody && !$0.isQuietReply })
                 let latestUser = session.items.reversed().first(where: { $0.kind == .user })
                 guard let assistant = latestAssistant else { return nil }
                 if let user = latestUser, user.timestamp >= assistant.timestamp {

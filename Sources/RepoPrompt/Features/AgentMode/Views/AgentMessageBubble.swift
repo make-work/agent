@@ -222,7 +222,7 @@ struct AgentMessageBubble: View {
                 .background(BubbleColors.lightBlue)
                 .cornerRadius(20)
 
-                MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true)
+                MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true, runtimeFooter: runtimeFooter)
             }
         }
     }

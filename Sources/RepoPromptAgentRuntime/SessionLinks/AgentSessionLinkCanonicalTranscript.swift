@@ -37,7 +37,7 @@ package struct AgentSessionLinkCanonicalTranscript: Equatable {
         // oversight-only sanitizer then applies its stricter final layer on top of every row.
         let materialized = AgentTranscriptPolicyPipeline.runtimeTranscript(transcript)
         let projection = materialized.projection
-        let rows = (projection.archivedRows + projection.workingRows).sorted { lhs, rhs in
+        let rows = (projection.archivedRows + projection.workingRows).lazy.filter { !$0.isQuietReply }.sorted { lhs, rhs in
             if lhs.sequenceIndex == rhs.sequenceIndex {
                 return lhs.timestamp < rhs.timestamp
             }

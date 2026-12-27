@@ -120,7 +120,7 @@ extension AgentTranscriptProjectionBuilder {
             blocks = Array(blocks.prefix(requestCount)) + ranked.map(\.block)
         }
         if emittedConclusionActivityIDs.isEmpty,
-           let conclusionRow = conclusionRow(for: turn)
+           let conclusionRow = conclusionRow(for: turn, excludingQuiet: context.excludingQuiet)
         {
             blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
@@ -222,7 +222,7 @@ extension AgentTranscriptProjectionBuilder {
             blocks = Array(blocks.prefix(fixedHeaderCount)) + ranked.map(\.block)
         }
         if emittedConclusionActivityIDs.isEmpty,
-           let conclusionRow = conclusionRow(for: turn, preserveFullCondensedText: context.excludingQuiet && turn.quietLocal != nil)
+           let conclusionRow = conclusionRow(for: turn, excludingQuiet: context.excludingQuiet, preserveFullCondensedText: context.excludingQuiet && turn.quietLocal != nil)
         {
             blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
@@ -269,7 +269,7 @@ extension AgentTranscriptProjectionBuilder {
                 activityIDs: [summaryRow.id]
             ))
         }
-        if let conclusionRow = conclusionRow(for: turn, preferRetainedAnswer: context.isLocalReplyPresentation) {
+        if let conclusionRow = conclusionRow(for: turn, excludingQuiet: context.excludingQuiet, preferRetainedAnswer: context.isLocalReplyPresentation) {
             blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
         return blocks
@@ -285,7 +285,7 @@ extension AgentTranscriptProjectionBuilder {
             AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "projection-descriptors", turnID: turn.id, activityCount: activities.count))
         #endif
         for activity in activities {
-            guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil), !isSuppressedActivity(activity) else { continue }
+            guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil), !isSuppressedActivity(activity, excludingQuiet: excludingQuiet) else { continue }
             visit(activity, classify(activity: activity, in: turn))
         }
     }
@@ -343,7 +343,7 @@ extension AgentTranscriptProjectionBuilder {
         #endif
         for activity in orderedActivities {
             guard !(context.excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
-            if isSuppressedActivity(activity) {
+            if isSuppressedActivity(activity, excludingQuiet: context.excludingQuiet) {
                 if context.replyPresentation, !repliesPreclassified,
                    activity.itemKind == .toolCall || activity.itemKind == .toolResult
                 {
@@ -406,13 +406,12 @@ extension AgentTranscriptProjectionBuilder {
         )
     }
 
-    static func isDisplaylessAssistant(_ activity: AgentTranscriptActivity) -> Bool {
-        guard activity.itemKind == .assistant || activity.itemKind == .assistantInline else { return false }
-        return !AgentDisplayableText.hasDisplayableBody(activity.text)
-    }
-
-    static func isSuppressedActivity(_ activity: AgentTranscriptActivity) -> Bool {
-        isDisplaylessAssistant(activity) || AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity)
+    static func isSuppressedActivity(_ activity: AgentTranscriptActivity, excludingQuiet: Bool = false) -> Bool {
+        if activity.itemKind == .assistant || activity.itemKind == .assistantInline {
+            if excludingQuiet, AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: activity.isStreaming) { return true }
+            if !AgentDisplayableText.hasDisplayableBody(activity.text) { return true }
+        }
+        return AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity)
     }
 
     static func collapseOlderHistory(
@@ -1164,11 +1163,19 @@ extension AgentTranscriptProjectionBuilder {
     }
 
     static func conclusionRow(
-        for turn: AgentTranscriptTurn, preserveFullCondensedText: Bool = false, preferRetainedAnswer: Bool = false
+        for turn: AgentTranscriptTurn, excludingQuiet: Bool = false, preserveFullCondensedText: Bool = false, preferRetainedAnswer: Bool = false
     ) -> AgentChatItem? {
+        /// Compacted turns can reconstruct the reply from a summary even when no leaf was emitted.
+        func displayableAssistantText(_ text: String?) -> String? {
+            guard let text, !(excludingQuiet && AgentQuietCheckInMode.hidesReply(text, isStreaming: false)),
+                  AgentDisplayableText.hasDisplayableBody(text) else { return nil }
+            return text
+        }
+
         if let conclusionActivityID = turn.conclusionActivityID,
            let activity = turn.allActivities.first(where: { $0.id == conclusionActivityID })
         {
+            if excludingQuiet, activity.isStreaming, AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: true) { return nil }
             if preferRetainedAnswer, activity.quietCheckInWakeID == nil,
                activity.itemKind == .assistant || activity.itemKind == .assistantInline,
                let body = displayableAssistantText(activity.text)
@@ -1205,15 +1212,6 @@ extension AgentTranscriptProjectionBuilder {
             sequenceIndex: sequenceIndex,
             isStreaming: false
         )
-    }
-
-    static func displayableAssistantText(_ text: String?) -> String? {
-        guard let text,
-              AgentDisplayableText.hasDisplayableBody(text)
-        else {
-            return nil
-        }
-        return text
     }
 
     static func registerAnchors(

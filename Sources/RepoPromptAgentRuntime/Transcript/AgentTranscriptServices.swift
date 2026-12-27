@@ -982,15 +982,15 @@ package enum AgentTranscriptIO {
 
     /// Extract assistant preview text from a single turn.
     package static func latestAssistantPreviewText(in turn: AgentTranscriptTurn) -> String? {
-        if let activity = conclusionActivity(in: turn),
-           AgentDisplayableText.hasDisplayableBody(activity.text)
-        {
+        func isVisible(_ activity: AgentTranscriptActivity) -> Bool {
+            (activity.itemKind == .assistant || activity.itemKind == .assistantInline)
+                && !AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: activity.isStreaming)
+                && AgentDisplayableText.hasDisplayableBody(activity.text)
+        }
+        if let activity = conclusionActivity(in: turn), isVisible(activity) {
             return activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        for activity in turn.allActivities.reversed() where (activity.itemKind == .assistant || activity.itemKind == .assistantInline) && AgentDisplayableText.hasDisplayableBody(activity.text) {
-            return activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return nil
+        return turn.allActivities.last(where: isVisible)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Assemble the terminal MCP response from the contiguous trailing assistant run.
