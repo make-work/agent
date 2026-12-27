@@ -640,11 +640,7 @@ extension OracleViewModel {
             ) {
                 guard sessions[index].name != expectedName else { continue }
                 sessions[index].name = expectedName
-                let savedURL = try await autosaveSession(sessions[index])
-                if let refreshed = sessions.firstIndex(where: { $0.id == member.memberID.rawValue }) {
-                    sessions[refreshed].fileURL = savedURL
-                    sessions[refreshed].savedAt = Date()
-                }
+                try await autosaveSession(sessions[index])
                 continue
             }
             // The app sends from ChatSession history, not the canonical result log.
@@ -1161,11 +1157,7 @@ extension OracleViewModel {
                 projectionSaveFailed = projectionSaveFailed || !saved
             } else {
                 do {
-                    let savedURL = try await autosaveSession(projection)
-                    if let refreshed = sessions.firstIndex(where: { $0.id == projection.id }) {
-                        sessions[refreshed].fileURL = savedURL
-                        sessions[refreshed].savedAt = Date()
-                    }
+                    try await autosaveSession(projection)
                 } catch {
                     projectionSaveFailed = true
                 }

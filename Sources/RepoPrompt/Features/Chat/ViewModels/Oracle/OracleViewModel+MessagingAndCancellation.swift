@@ -1374,6 +1374,7 @@ extension OracleViewModel {
             id: stored.id,
             content: stored.rawText,
             isUser: stored.isUser,
+            timestamp: stored.timestamp,
             isFinalized: true,
             sequenceIndex: stored.sequenceIndex,
             allowedFilePaths: stored.allowedFilePaths ?? [],
@@ -1506,17 +1507,7 @@ extension OracleViewModel {
         if id == currentSessionID || deferredEditSaves[id] != nil {
             autosaveChatHistory(for: id, force: true)
         } else {
-            // Non-current session: explicitly save it (stub-safe via autosaveSession)
-            let sessionToSave = sessions[index]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                do {
-                    try await autosaveSession(sessionToSave)
-                } catch {
-                    setSessionOperationError("Couldn’t save the chat name “\(newName)”. Reopen the chat and try again.")
-                    print("Error saving renamed session: \(error)")
-                }
-            }
+            scheduleMetadataSave(for: sessions[index])
         }
     }
 

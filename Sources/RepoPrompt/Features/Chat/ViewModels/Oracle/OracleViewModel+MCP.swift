@@ -424,11 +424,7 @@ extension OracleViewModel {
         }
         guard changed else { return }
 
-        let sessionToSave = sessions[index]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave)
-        }
+        scheduleMetadataSave(for: sessions[index])
     }
 
     @MainActor
@@ -765,13 +761,7 @@ extension OracleViewModel {
         sessions[sessionIndex].selectedChatPresetID = resolvedExecution.promptConfiguration.chatPresetID
         sessions[sessionIndex].oracleExecutionAuthority = .frozen
         if requiresAuthorityPersistence {
-            let sessionToPersist = sessions[sessionIndex]
-            let savedURL = try await autosaveSession(sessionToPersist)
-            // Record the write that already happened, even if the lane expired during I/O.
-            if let refreshedIndex = sessions.firstIndex(where: { $0.id == chatID }) {
-                sessions[refreshedIndex].fileURL = savedURL
-                sessions[refreshedIndex].savedAt = Date()
-            }
+            try await autosaveSession(sessions[sessionIndex])
             try contextBuilderScope?.checkpoint()
         }
         setMCPSessionUIState(
@@ -1365,8 +1355,7 @@ extension OracleViewModel {
         }
 
         // 3) Persist to disk via ChatDataService
-        let fileURL = try await autosaveSession(session)
-        session.fileURL = fileURL
+        session = try await autosaveSession(session)
 
         // 4) Register in-memory but DO NOT disturb the live session/stream
         if workspace.id == workspaceManager.activeWorkspaceID {

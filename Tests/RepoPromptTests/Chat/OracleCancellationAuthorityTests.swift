@@ -1532,12 +1532,90 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testSuccessorSavesQuestionBeforeOriginalFinishesAnswer() async throws {
+        try await withPendingAnswerHandoff { closing, successor, chat, url, query, response in
+            let question = try await ChatDataService().loadChatSession(from: url)
+            await successor.startNewChatSession(reuseBlankSession: false)
+            await successor.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            let resaved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(resaved.messages, question.messages)
+            XCTAssertNotEqual(resaved.savedAt, question.savedAt)
+            response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await closing.waitForOracleTurnFinalization(query)
+            let saved = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "Answer"])
+            XCTAssertEqual(saved.messages.first, question.messages.first)
+        }
+    }
+
+    func testTimestampOnlyRewriteAllowsSaveButNewReplyMetadataWins() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            let writer = ChatDataService()
+            var disk = try await writer.loadChatSession(from: url)
+            let last = try XCTUnwrap(disk.messages.last)
+            func reply(model: String?) -> StoredMessage {
+                StoredMessage(
+                    id: last.id, isUser: false, rawText: last.rawText, timestamp: Date(timeIntervalSince1970: 42),
+                    sequenceIndex: last.sequenceIndex, modelName: model
+                )
+            }
+            disk.messages[disk.messages.count - 1] = reply(model: nil)
+            _ = try await writer.saveChatSession(disk, for: workspace)
+            var result: Bool?
+            oracle.autosaveChatHistory(for: chat.id, force: true) { result = $0 }
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(result, true)
+            disk.messages[disk.messages.count - 1] = reply(model: "Recorded model")
+            _ = try await writer.saveChatSession(disk, for: workspace)
+            oracle.autosaveChatHistory(for: chat.id, force: true) { result = $0 }
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(result, false)
+            XCTAssertEqual(oracle.messages.last?.modelName, "Recorded model")
+            let reopened = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(reopened.messages.last?.modelName, "Recorded model")
+        }
+    }
+
+    func testAssignmentFirstWriteCarriesBaseToQueuedInput() async throws {
+        try await withEditableChat { oracle, chat, _ in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            let tabID = try XCTUnwrap(chat.composeTabID)
+            let started = await oracle.startNewChatSession(reuseBlankSession: false)
+            let id = try XCTUnwrap(started)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let written = TestReleaseFence(name: "Assigned file before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            await oracle.assignSession(id, toTabID: UUID(), setActiveForTab: false)
+            let entered = await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertTrue(entered)
+            XCTAssertNil(oracle.currentSession?.fileURL)
+            let input = AIChatMessage(content: "Queued input", isUser: true)
+            oracle.withSessionMessages(id) { $0.append(input) }
+            var success: Bool?
+            oracle.autosaveChatHistory(for: id, force: true) { success = $0 }
+            // The next assignment must retain the input even though its captured catalog is still empty.
+            await oracle.assignSession(id, toTabID: tabID, setActiveForTab: false)
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(success, true)
+            XCTAssertEqual(oracle.currentSession?.composeTabID, tabID)
+            let reopened = try await ChatDataService().oracleSession(id: id, workspace: workspace)
+            XCTAssertEqual(reopened?.composeTabID, tabID)
+            XCTAssertEqual(reopened?.messages.map(\.id), [input.id])
+            XCTAssertEqual(reopened?.messages.map(\.rawText), [input.content])
+        }
+    }
+
     func testSuccessorWithOnlyQuestionCannotOverwriteFinalAnswer() async throws {
         try await withPendingAnswerHandoff { closing, successor, chat, url, query, response in
             response.yield(.init(text: "Answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
             response.finish()
             try await closing.waitForOracleTurnFinalization(query)
-            let saved = try await closing.chatData.loadChatSession(from: url)
+            let saved = try await ChatDataService().loadChatSession(from: url)
             XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "Answer"])
             await successor.startNewChatSession(reuseBlankSession: false)
             await successor.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
@@ -1688,7 +1766,10 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             var competingSave: Bool?
             oracle.autosaveChatHistory(for: chat.id, force: true) { competingSave = $0 }
             oracle.renameSession(id: chat.id, newName: "Stale rename")
-            let queued = oracle.scheduleTrackedAutosave(for: chat) { XCTFail("Stale snapshot scheduled during reconciliation") }
+            let queued = oracle.scheduleTrackedAutosave(for: chat) { _ in
+                XCTFail("Stale snapshot scheduled during reconciliation")
+                return nil
+            }
             XCTAssertFalse(queued)
             XCTAssertEqual(competingSave, false)
             XCTAssertEqual(oracle.sessions.first { $0.id == chat.id }?.name, chat.name)

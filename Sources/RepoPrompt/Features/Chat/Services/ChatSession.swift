@@ -203,6 +203,25 @@ struct ChatSession: Codable, Identifiable, Equatable {
 }
 
 extension ChatSession {
+    /// These catalog fields can change independently while a transcript is being saved.
+    mutating func copyNameAndOwnership(from session: ChatSession) {
+        name = session.name
+        composeTabID = session.composeTabID
+        agentModeSessionID = session.agentModeSessionID
+        agentModeRunID = session.agentModeRunID
+    }
+
+    /// Older autosaves regenerated timestamps and normalized empty selection and attachment lists.
+    func hasSameTranscript(as other: ChatSession) -> Bool {
+        messages.elementsEqual(other.messages) { lhs, rhs in
+            lhs.id == rhs.id && lhs.isUser == rhs.isUser && lhs.sequenceIndex == rhs.sequenceIndex && lhs.rawText == rhs.rawText
+                && lhs.modelName == rhs.modelName && lhs.promptTokens == rhs.promptTokens
+                && lhs.completionTokens == rhs.completionTokens && lhs.cost == rhs.cost
+                && (lhs.allowedFilePaths ?? []) == (rhs.allowedFilePaths ?? [])
+                && (lhs.fileAttachments ?? []) == (rhs.fileAttachments ?? [])
+        }
+    }
+
     /// Message count for UI and sorting when `messages` may be unloaded.
     var effectiveMessageCount: Int {
         messageCount ?? messages.count
