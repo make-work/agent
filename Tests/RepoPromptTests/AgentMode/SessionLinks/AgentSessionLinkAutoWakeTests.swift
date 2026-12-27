@@ -16031,10 +16031,10 @@ extension AgentSessionLinkAutoWakeTests {
         return owner
     }
 
-    private func seedMarkerLifetimeBaseline(_ fixture: Fixture) {
+    private func seedMarkerLifetimeBaseline(_ fixture: Fixture, request: String = "Existing ordinary request") {
         XCTAssertNil(fixture.session.activeRunOwnership)
         fixture.session.runState = .completed
-        fixture.session.appendItem(.user("Existing ordinary request", sequenceIndex: fixture.session.nextSequenceIndex))
+        fixture.session.appendItem(.user(request, sequenceIndex: fixture.session.nextSequenceIndex))
         fixture.session.appendItem(.assistant("Existing ordinary conclusion", sequenceIndex: fixture.session.nextSequenceIndex))
         fixture.viewModel.test_refreshDerivedTranscriptState(fixture.session)
         XCTAssertNotNil(fixture.session.transcript.turns.last?.request)
@@ -16066,13 +16066,14 @@ extension AgentSessionLinkAutoWakeTests {
     }
 
     private func assertSavedMarkerLifetimeRowsSurviveFreshRestore(
-        _ fixture: Fixture, savedTranscript: AgentTranscript? = nil, file: StaticString = #filePath, line: UInt = #line
+        _ fixture: Fixture, savedTranscript: AgentTranscript? = nil, manualMarkerID: UUID? = nil,
+        file: StaticString = #filePath, line: UInt = #line
     ) async throws {
         fixture.viewModel.test_refreshDerivedTranscriptState(fixture.session)
         let source = savedTranscript ?? fixture.session.transcript
         let sourceRows = AgentTranscriptIO.workingSourceItems(from: source)
         let expectedIDs = Set(sourceRows.filter { $0.quietCheckInWakeID != nil }.map(\.id))
-        XCTAssertFalse(expectedIDs.isEmpty, file: file, line: line)
+        XCTAssertEqual(expectedIDs.isEmpty, manualMarkerID != nil, file: file, line: line)
         // Normal persistence saves the canonical transcript WITH its local baseline carrier,
         // not a raw source-array import that intentionally lacks that projection context.
         let activeWorkspaceID = await MainActor.run { fixture.workspaceManager.activeWorkspace?.id }
@@ -16092,11 +16093,16 @@ extension AgentSessionLinkAutoWakeTests {
         let display = AgentTranscriptProjectionBuilder.build(from: transcript, excludingQuiet: true)
         XCTAssertTrue(Set(display.workingRows.map(\.id)).isDisjoint(with: expectedIDs), "Saved stamps hide certified rows without a run ledger", file: file, line: line)
         XCTAssertFalse(display.workingRows.contains { $0.text == "private reasoning" }, file: file, line: line)
-        let ordinaryText = Set(restored.items.filter {
-            $0.quietCheckInWakeID == nil && ($0.kind == .user || $0.kind == .assistant)
-        }.map(\.text))
-        for text in ordinaryText {
-            XCTAssertTrue(display.workingRows.contains { $0.text == text }, "Restore must retain ordinary baseline text", file: file, line: line)
+        if let manualMarkerID {
+            XCTAssertEqual(display.workingRows.first { $0.id == manualMarkerID }?.kind, .system, file: file, line: line)
+        }
+        for row in sourceRows where row.quietCheckInWakeID == nil && (row.kind == .user || row.kind == .assistant) {
+            let saved = try XCTUnwrap(restored.items.first { $0.id == row.id }, file: file, line: line)
+            XCTAssertEqual(saved.kind, row.kind, file: file, line: line)
+            XCTAssertEqual(saved.text, row.text, file: file, line: line)
+            let visible = display.workingRows.first { $0.id == row.id && $0.kind == row.kind }
+            let hidden = row.kind == .assistant && row.text == "[rp:noop]"
+            XCTAssertEqual(visible?.text, hidden ? nil : row.text, file: file, line: line)
         }
     }
 
@@ -16271,7 +16277,8 @@ extension AgentSessionLinkAutoWakeTests {
             await fixture.viewModel.clearChatAsync(tabID: fixture.tabID)
             XCTAssertEqual(fixture.session.currentRestorationBindingToken, oldBinding)
             XCTAssertEqual(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake), !manual)
-            seedMarkerLifetimeBaseline(fixture)
+            // Identical user and assistant text must have different visibility after restore.
+            seedMarkerLifetimeBaseline(fixture, request: "[rp:noop]")
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 2, edgeSequenceOffset: 10)
             let successor = try reserveQuietWake(fixture)
             let newOwner = try beginMarkerLifetimeAttempt(fixture, claim: successor)
@@ -16296,7 +16303,10 @@ extension AgentSessionLinkAutoWakeTests {
             XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake))
             XCTAssertEqual(fixture.session.items.first(where: { $0.id == oldWake })?.quietCheckInWakeID, manual ? nil : oldWake)
             XCTAssertFalse(try fixture.session.quietLedger.hiddenSourceIDs.contains(XCTUnwrap(successor.dispatchID.autoWakeID)))
-            if !manual { try await assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture) }
+            try await assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture, manualMarkerID: manual ? oldWake : nil)
+            let messages = fixture.session.transcript.turns.last
+            XCTAssertEqual(messages?.request?.text, "[rp:noop]")
+            XCTAssertEqual(messages?.allActivities.filter { $0.itemKind == .assistant }.map(\.text), ["Existing ordinary conclusion", "[rp:noop]"])
         }
     }
 
@@ -16584,7 +16594,7 @@ extension AgentSessionLinkAutoWakeTests {
         for row in rows {
             XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(row.id), "rehydrated assistant/thinking cannot masquerade as pending markers")
             XCTAssertEqual(fixture.session.items.first(where: { $0.id == row.id })?.quietCheckInWakeID, wakeID)
-            XCTAssertTrue(restoredDisplay.workingRows.contains { $0.id == row.id }, "A raw partial-row import without its ordinary baseline fails visible; it is not a normal persisted transcript")
+            XCTAssertEqual(restoredDisplay.workingRows.contains { $0.id == row.id }, row.id == thinking.id, "A partial import exposes the thinking row but not a bare acknowledgement")
         }
         XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID), "a genuinely capable unmaterialized marker stays pending")
         XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 0))

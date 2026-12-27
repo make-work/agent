@@ -147,13 +147,21 @@ package final class AgentSessionTurnTimingRuntime {
         let anchor = session.pendingTurnRuntimeAnchors.removeFirst()
         let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.first?.userSequenceIndex
         let upperBound = explicitMaxSequenceIndexExclusive ?? nextAnchorUpperBound
-        guard let target = session.items.last(where: { item in
+        // Prefer a real answer. If only the acknowledgement was hidden, keep elapsed time on the request.
+        var hiddenReply = false
+        let target = session.items.last { item in
             guard item.sequenceIndex > anchor.userSequenceIndex else { return false }
             if let upperBound, item.sequenceIndex >= upperBound {
                 return false
             }
-            return item.hasDisplayableAssistantBody
-        }) else {
+            guard item.hasDisplayableAssistantBody else { return false }
+            if item.isQuietReply {
+                hiddenReply = true
+                return false
+            }
+            return true
+        }
+        guard let targetID = target?.id ?? (hiddenReply ? anchor.userItemID : nil) else {
             return AgentTurnUserAnchorRollbackState.CompletedFooter(
                 anchor: anchor,
                 footerItemID: nil,
@@ -161,18 +169,18 @@ package final class AgentSessionTurnTimingRuntime {
                 writtenFooter: nil
             )
         }
-        let previousFooter = session.agentMessageRuntimeFootersByItemID[target.id]
+        let previousFooter = session.agentMessageRuntimeFootersByItemID[targetID]
         let writtenFooter = AgentMessageRuntimeFooter(
-            itemID: target.id,
+            itemID: targetID,
             anchorDate: anchor.startedAt,
             completedDate: max(endedAt, anchor.startedAt),
             statusText: "Worked for"
         )
-        session.agentMessageRuntimeFootersByItemID[target.id] = writtenFooter
+        session.agentMessageRuntimeFootersByItemID[targetID] = writtenFooter
         presentation.requestUIRefresh(for: session, urgent: true)
         return AgentTurnUserAnchorRollbackState.CompletedFooter(
             anchor: anchor,
-            footerItemID: target.id,
+            footerItemID: targetID,
             previousFooter: previousFooter,
             writtenFooter: writtenFooter
         )

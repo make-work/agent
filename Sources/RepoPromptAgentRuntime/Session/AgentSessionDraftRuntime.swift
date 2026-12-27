@@ -2,6 +2,7 @@ import Foundation
 import os
 import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 /// User work belongs to the runtime, not the lifetime of its composer. The existing
 /// fragment ledger remains the one acknowledgement authority; presentation only observes.
@@ -1137,7 +1138,7 @@ package extension AgentTabSession {
         if !drafts.isEmpty {
             let texts = recovery.takeLocalDrafts(self, drafts.map { (draft: $0, peer: nil) })
             if !texts.isEmpty {
-                recovery.restoreDraftText(self, texts.joined(separator: "\n"), "Restored unsent input from Agents Map", .prependAlways)
+                recovery.restoreDraftText(self, texts.joined(separator: "\n"), "Restored unsent input from \(AgentsMapDirectSend.shortName)", .prependAlways)
                 _ = AgentSessionDraftRuntime.restoreAttachments(
                     session: self, attachments: drafts.flatMap(\.attachments), taggedFiles: drafts.flatMap(\.tags)
                 )
@@ -1152,8 +1153,8 @@ package extension AgentTabSession {
         let reason = checkoutChanged ? " because the checkout changed" : ""
         appendDeliveryNotice(
             count == 1
-                ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
-                : "\(count) messages from Agents Map were not sent\(reason). They’re back in the message box."
+                ? "A message from \(AgentsMapDirectSend.shortName) was not sent\(reason). It’s back in the message box."
+                : "\(count) messages from \(AgentsMapDirectSend.shortName) were not sent\(reason). They’re back in the message box."
         )
     }
 

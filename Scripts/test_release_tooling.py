@@ -167,9 +167,9 @@ IDENTITY_MIGRATION_PHASE="${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}"
             return subprocess.run(['bash', '-c', body, 'package', str(SCRIPT_DIR / 'product_identity.py'), configuration],
                                   env={'PATH': os.environ['PATH'], 'MAKEWORK_PRODUCT': 'minibrain-agent', **env}, capture_output=True, text=True)
 
-        self.assertEqual(select('release').stdout, 'dev.minibrain.agent.candidate|MinibrainAgent|Minibrain Agent|\n')
+        self.assertEqual(select('release').stdout, 'dev.minibrain.agent.candidate|MinibrainAgent|minibrain Agent|\n')
         self.assertEqual(select('debug', SIGN_IDENTITY='Apple Development: Fixture').stdout,
-                         'dev.minibrain.agent.debug|MinibrainAgentDebug|Minibrain Agent Debug|alternate-in-memory\n')
+                         'dev.minibrain.agent.debug|MinibrainAgentDebug|minibrain Agent Debug|alternate-in-memory\n')
         for configuration, env in (
             ('release', {'SIGN_IDENTITY': 'Developer ID Application: Fixture'}), ('release', {'LOCAL_SELF_SIGNED_RELEASE': '1'}),
             ('release', {'BUNDLE_ID': 'com.repoprompt.ce'}),

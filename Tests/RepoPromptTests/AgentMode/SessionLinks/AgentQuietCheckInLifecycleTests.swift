@@ -1168,7 +1168,9 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         )
         let display = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation, archivedBlocks: s.archivedTranscriptSnapshot.blocks, hiddenSourceIDs: s.quietLedger.hiddenSourceIDs)
         XCTAssertEqual(s.quietLedger.facts, AgentRunQuietFacts(settledThrough: 1, ordinaryThrough: 1), "\(wire)", file: file, line: line)
-        XCTAssertEqual(display.presentation.visibleRows.map(\.text), expectedTexts, "\(wire)", file: file, line: line)
+        // An ordinary completion keeps its authoritative reply even when the chat hides the acknowledgement.
+        let visibleTexts = expectedTexts.filter { $0 != "[rp:noop]" }
+        XCTAssertEqual(display.presentation.visibleRows.map(\.text), visibleTexts, "\(wire)", file: file, line: line)
         XCTAssertEqual(s.quietLedger.hiddenSourceIDs.isEmpty, true, file: file, line: line)
     }
 
@@ -1449,7 +1451,8 @@ extension AgentQuietCheckInLifecycleTests {
             XCTAssertEqual(session.items.contains { $0.kind == .system && $0.text == "Restart to finish" }, label == "telemetry with text", label)
             vm.test_refreshDerivedTranscriptState(session)
             let shown = AgentTranscriptProjectionBuilder.build(from: session.transcript, excludingQuiet: true)
-            XCTAssertEqual(shown.workingRows.contains { $0.text.contains(token) }, !quiet, label)
+            XCTAssertEqual(shown.workingRows.contains { $0.id == f.wakeID }, !quiet, label)
+            XCTAssertEqual(shown.workingRows.contains { $0.text == reply }, reply != token, label)
         }
     }
 

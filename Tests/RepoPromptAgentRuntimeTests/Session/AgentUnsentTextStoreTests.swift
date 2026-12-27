@@ -327,7 +327,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         next.drafts.takeUnsentText(for: first)
         XCTAssertEqual(first.draftText, message.text)
         XCTAssertEqual(first.pendingFileAttachments, [file])
-        XCTAssertEqual(first.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }), 1)
+        XCTAssertEqual(first.items.count(where: { $0.kind == .system && $0.text.contains("from Map was not sent") }), 1)
         XCTAssertFalse(first.hasDirectFollowUps)
         XCTAssertTrue(second.draftText.isEmpty)
         XCTAssertEqual(second.items.map(\.id), [delivered.id])

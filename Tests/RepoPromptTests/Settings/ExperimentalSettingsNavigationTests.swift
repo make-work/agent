@@ -25,7 +25,14 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         let pages = SettingsView.tabs(in: .agentMode)
         let presence = try XCTUnwrap(pages.firstIndex(of: .operatorPresence))
         XCTAssertEqual(pages.dropFirst(presence + 1).first, .agentsMap)
-        XCTAssertEqual(SettingsTab.agentsMap.title, "Agents Map")
+        XCTAssertEqual(SettingsTab.agentsMap.title, "minibrain Map")
+        XCTAssertEqual(OptionalFeature.agentsMapLiveState.name, "minibrain Map live updates")
+        XCTAssertEqual(AgentsMapConfirmation.title, "Connect minibrain Map?")
+        XCTAssertEqual(
+            AgentsMapConfirmation.explanation,
+            "Map can send messages, start chats, answer questions and stop turns. Approve permission requests in Agent."
+        )
+        XCTAssertEqual(SettingsView.searchResults(for: "minibrain Map"), [.agentsMap])
         XCTAssertEqual(SettingsView.searchResults(for: "agents map"), [.agentsMap])
         XCTAssertTrue(SettingsView.searchResults(for: "connection").contains(.agentsMap))
     }

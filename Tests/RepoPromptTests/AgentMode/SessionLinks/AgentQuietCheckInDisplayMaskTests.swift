@@ -2256,8 +2256,9 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
                 await MainActor.run {
                     vm.test_flushPendingUIRefresh()
                     XCTAssertGreaterThan(frames.count, count)
-                    XCTAssertTrue(members.isSubset(of: frames.ids))
-                    XCTAssertTrue(frames.text.contains("[rp:noop]"))
+                    XCTAssertTrue(members.subtracting([reply]).isSubset(of: frames.ids))
+                    XCTAssertFalse(frames.ids.contains(reply))
+                    XCTAssertFalse(frames.text.contains("[rp:noop]"))
                 }
                 XCTAssertEqual(session.sourceItemsRevision, revision)
                 XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
@@ -2326,7 +2327,7 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("detached viewer reveals staged rows on veto without source edit") {
                     await MainActor.run {
                         guard let rows = viewer.snapshot?.workingRows else { return false }
-                        return members.isSubset(of: Set(rows.map(\.id)))
+                        return members.intersection(rows.map(\.id)) == [marker.id, thought.id]
                     }
                 }
                 XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
@@ -2389,7 +2390,7 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
         try await AsyncTestWait.waitUntil("late-attaching detached viewer refreshes stale inactive mask") {
             await MainActor.run {
                 guard let rows = viewer.snapshot?.workingRows else { return false }
-                return members.isSubset(of: Set(rows.map(\.id)))
+                return members.intersection(rows.map(\.id)) == [marker.id, thought.id]
             }
         }
         XCTAssertGreaterThan(rebuilds, 0)

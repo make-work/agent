@@ -111,6 +111,8 @@ final class AppDeepLinkRouter {
     func route(url: URL, preferredLegacyWindow: WindowState?, trace: WorkspaceRevealTrace? = nil, revealed: WindowState? = nil) async {
         cancelSpotlightNavigation()
         switch AppDeepLinkRoute.parse(url: url) {
+        case .route(.agentsMapSettings):
+            SettingsWindowCoordinator.showAgentsMap(for: url, in: windowStatesManager)
         case let .route(.legacyURL(legacyURL)):
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
         case let .route(.agentSession(route)):
@@ -144,7 +146,7 @@ final class AppDeepLinkRouter {
         switch route {
         case let .agentSession(agentRoute):
             await self.route(notificationRoute: agentRoute)
-        case .workspace, .agentOversight, .sessionLookup:
+        case .workspace, .agentOversight, .sessionLookup, .agentsMapSettings:
             return
         case .legacyURL:
             NSApp.activate(ignoringOtherApps: true)
@@ -455,6 +457,10 @@ final class AppDeepLinkRouter {
         return windowStatesManager.sceneHosts.contains { $0.readyState === window }
     }
 
+    private func openWindows() -> [WindowState] {
+        windowStatesManager.allWindows.filter { !$0.isClosing }
+    }
+
     private func awaitLinkDestination(_ id: UUID, trace: WorkspaceRevealTrace? = nil) async {
         trace?.mark(.restoreStart)
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
@@ -486,11 +492,9 @@ final class AppDeepLinkRouter {
         workspace: WorkspaceModel, windowID: Int?, tabID: UUID?, sessionID: UUID?, interactive: Bool = true
     ) async -> LinkClaim {
         let id = workspace.id
-        let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        let active = windows.filter { $0.workspaceManager.activeWorkspaceID == id }
         if let sessionID {
             let evidence = await AgentSessionCarrierResolver.judgeLink(
-                windows: windows, sessionID: sessionID, workspaceID: id, onDrift: linkDriftHandler(interactive: interactive)
+                windows: { self.openWindows() }, sessionID: sessionID, workspaceID: id, onDrift: linkDriftHandler(interactive: interactive)
             )
             guard evidence.agrees else { return .refused }
             if let owner = evidence.presenter {
@@ -500,7 +504,7 @@ final class AppDeepLinkRouter {
         }
         // Without a tab, preserve frontmost workspace-only selection.
         guard let tabID else { return .absent }
-        let exact = active.filter { window in
+        let exact = openWindows().filter { $0.workspaceManager.activeWorkspaceID == id }.filter { window in
             guard let current = window.workspaceManager.activeWorkspace else { return false }
             return (current.composeTabs + current.stashedTabs.map(\.tab)).contains {
                 $0.id == tabID && (sessionID == nil || $0.activeAgentSessionID == sessionID)
@@ -546,9 +550,8 @@ final class AppDeepLinkRouter {
         }
         func carriers(tabID: UUID? = nil, includeWriters: Bool = true) async -> (agrees: Bool, presenter: AgentSessionCarrierResolver.RuntimeOwner?) {
             guard available() else { return (false, nil) }
-            let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
             let evidence = await AgentSessionCarrierResolver.judgeLink(
-                windows: windows, sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters, onDrift: linkDriftHandler()
+                windows: { self.openWindows() }, sessionID: sessionID, workspaceID: id, tabID: tabID, includeRuntimeOwners: includeWriters, onDrift: linkDriftHandler()
             )
             refused = !evidence.agrees
             return evidence
@@ -1257,12 +1260,11 @@ final class AppDeepLinkRouter {
         }
         return await Self.routeAgentSessionTarget(route, candidates: { () async -> [AgentSessionCandidate<WindowState>] in
             guard !self.windowStatesManager.isTerminating else { return [] }
-            let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }
             // A notification's window is a hint. Resolve the exact live binding
             // before focusing or switching anything, including after a catalog await.
             if let sessionID = route.sessionID {
                 let evidence = await AgentSessionCarrierResolver.judgeLink(
-                    windows: windows, sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID, onDrift: self.linkDriftHandler()
+                    windows: { self.openWindows() }, sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID, onDrift: self.linkDriftHandler()
                 )
                 guard evidence.agrees else { return [] }
                 if let owner = evidence.presenter {
@@ -1274,6 +1276,7 @@ final class AppDeepLinkRouter {
                     return [.showing(window, workspace)]
                 }
             }
+            let windows = self.openWindows()
             let preferred = windows.first { $0.windowID == route.windowID }
             let ordered = preferred.map { [$0] } ?? []
             return (ordered + windows.filter { $0 !== preferred }).compactMap { window in

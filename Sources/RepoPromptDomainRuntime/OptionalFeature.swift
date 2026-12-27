@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptShared
 
 /// A part of the app that can be switched off completely, not only hidden.
 /// Raw values are persisted as setting names; do not rename them.
@@ -26,7 +27,7 @@ package enum OptionalFeature: String, CaseIterable {
         case .contextBuilder: "Context Builder"
         case .spotlight: "Spotlight search"
         case .operatorPresence: "Operator Presence"
-        case .agentsMapLiveState: "Agents Map live updates"
+        case .agentsMapLiveState: "\(AgentsMapDirectSend.displayName) live updates"
         case .history: "Session history"
         case .branchSwitcher: "Sidebar branch switcher"
         case .openCode: "OpenCode"

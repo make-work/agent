@@ -364,6 +364,10 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         self.quietCheckInWakeID = quietCheckInWakeID
     }
 
+    package var isQuietReply: Bool {
+        (kind == .assistant || kind == .assistantInline) && AgentQuietCheckInMode.hidesReply(text, isStreaming: isStreaming)
+    }
+
     public var hasDisplayableAssistantBody: Bool {
         guard kind == .assistant || kind == .assistantInline else { return false }
         return AgentDisplayableText.hasDisplayableBody(text)

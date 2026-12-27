@@ -246,19 +246,12 @@ struct AgentComposerView: View, Equatable {
 
     var isSubmissionPending: Bool {
         if let viewModel, let tabID = currentTabID {
-            // Cancel releases admission immediately, even if the old backend call is settling.
+            // A tab snapshot can outlive the claim. Cancel also unpublishes it before the backend settles.
             return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
-                || viewModel.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID != nil
+                || viewModel.sessions[tabID]?.liveProjectionMirror()?.hasActiveComposerSubmitAttempt == true
         }
         return submissionLatch.isLatched(for: currentTabID)
             || pendingSubmissionStore.hasPendingSubmission(tabID: currentTabID)
-    }
-
-    func retireUnownedSubmissionLatch() {
-        guard let viewModel, let tabID = currentTabID,
-              !isSubmissionPending, let attempt = submissionLatch.activeAttemptsByTabID[tabID],
-              viewModel.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID != attempt.id else { return }
-        submissionLatch.cancel(attempt)
     }
 
     var canSubmitToRenderedTarget: Bool {

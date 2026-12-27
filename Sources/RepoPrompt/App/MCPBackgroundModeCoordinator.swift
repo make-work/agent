@@ -143,7 +143,7 @@ final class MCPBackgroundModeCoordinator: NSObject {
         case .repoPromptCE: break
         case .minibrainAgent:
             // Both products can sit in the menu bar, so this one must not show the shared logo.
-            if let glyph = NSImage(systemSymbolName: "brain", accessibilityDescription: MCPFilesystemIdentity.current.shortDisplayName) {
+            if let glyph = NSImage(systemSymbolName: "brain", accessibilityDescription: MCPFilesystemIdentity.current.menuDisplayName) {
                 glyph.isTemplate = true
                 return glyph
             }
@@ -167,14 +167,14 @@ final class MCPBackgroundModeCoordinator: NSObject {
         workspaceItem.isEnabled = false
         menu.addItem(workspaceItem)
         menu.addItem(.separator())
-        let showItem = NSMenuItem(title: "Show \(MCPFilesystemIdentity.current.shortDisplayName)", action: #selector(restoreAction(_:)), keyEquivalent: "")
+        let showItem = NSMenuItem(title: "Show \(MCPFilesystemIdentity.current.menuDisplayName)", action: #selector(restoreAction(_:)), keyEquivalent: "")
         showItem.target = self
         menu.addItem(showItem)
         let connectionsItem = NSMenuItem(title: "Show MCP Connections…", action: #selector(showConnectionsDashboardAction(_:)), keyEquivalent: "")
         connectionsItem.target = self
         menu.addItem(connectionsItem)
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "Quit \(MCPFilesystemIdentity.current.shortDisplayName)", action: #selector(quitAction(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit \(MCPFilesystemIdentity.current.menuDisplayName)", action: #selector(quitAction(_:)), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
         item.menu = menu

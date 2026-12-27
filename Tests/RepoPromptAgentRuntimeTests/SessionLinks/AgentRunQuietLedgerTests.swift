@@ -176,6 +176,11 @@ final class AgentRunQuietLedgerTests: XCTestCase {
             for type in ["reasoning", "usage", "transport_activity"] {
                 neutral.ledger.noteAcceptedStream(.init(type: type, text: nil, promptTokens: 7), owner: neutral.owner)
             }
+            if provider == .claudeCode {
+                var reset = AIStreamResult(type: AIStreamResult.transportActivityType, text: nil)
+                reset.providerMessageKind = "system/status"
+                neutral.ledger.noteAcceptedStream(reset, owner: neutral.owner)
+            }
             XCTAssertNil(neutral.ledger.firstVeto(owner: neutral.owner), provider.rawValue)
         }
     }

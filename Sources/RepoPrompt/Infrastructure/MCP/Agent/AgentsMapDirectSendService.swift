@@ -123,8 +123,32 @@ actor AgentsMapDirectSendService {
         )
     }
 
-    func handle(_ document: Wire.Document) async -> Wire.Response {
+    enum Confirmation { case approved, refused(Wire.Reason.Code) }
+    private var confirming = false
+
+    func handle(_ document: Wire.Document, confirm: (@Sendable (Bool) async -> Confirmation)? = nil) async -> Wire.Response {
         switch document {
+        case let .connect(id):
+            // Never put a bearer in the receipt ledger, even for a repeated request ID.
+            guard let confirm else { return Self.refusal(document, status: .error, code: .unauthorized) }
+            guard !confirming else { return Self.refusal(document, status: .busy, code: .confirmationOpen) }
+            confirming = true
+            defer { confirming = false }
+            let expected = await connection.snapshot()
+            guard expected.state != .unreadable else { return Self.refusal(document, status: .error, code: .persistenceFailed) }
+            if case let .refused(refusal) = await confirm(expected.state != .notConnected) {
+                return Self.refusal(document, status: .error, code: refusal)
+            }
+            do {
+                let bytes = try await connection.connect(ifUnchanged: expected)
+                let payload = try JSONDecoder().decode(Wire.ConnectPayload.self, from: bytes)
+                await AgentsMapLiveStateProjection.flushConnectionChange()
+                return .connect(id: id, connection: payload, reason: nil)
+            } catch is CancellationError, AgentsMapConnection.ConnectionError.connectionChanged {
+                return Self.refusal(document, status: .error, code: .connectionDenied)
+            } catch {
+                return Self.refusal(document, status: .error, code: .persistenceFailed)
+            }
         case let .request(request, nil):
             if request.requiresBearerToken {
                 return Self.refusal(request, status: .error, code: .invalidBearerToken)
@@ -141,7 +165,7 @@ actor AgentsMapDirectSendService {
             return await handle(
                 request,
                 channel: .agentsMap,
-                metadata: .init(origin: .connectedAgentsMap, clientLabel: "Agents Map", requestId: requestID)
+                metadata: .init(origin: .connectedAgentsMap, clientLabel: Wire.storedClientLabel, requestId: requestID)
             )
         case let .revoke(token):
             do {
@@ -163,7 +187,7 @@ actor AgentsMapDirectSendService {
         return await handle(
             request,
             channel: .agentsMap,
-            metadata: .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: requestID)
+            metadata: .init(origin: .agentsMap, clientLabel: Wire.storedClientLabel, requestId: requestID)
         )
     }
 
@@ -382,6 +406,8 @@ actor AgentsMapDirectSendService {
         switch document {
         case let .request(request, _):
             refusal(request, status: status, code: code, unknown: unknown)
+        case let .connect(id):
+            .connect(id: id, connection: nil, reason: .init(code, acceptanceUnknown: unknown))
         case .revoke:
             .resolve(status: status, target: nil, reason: .init(code, acceptanceUnknown: unknown))
         }

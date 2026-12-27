@@ -39,7 +39,7 @@ final class AgentsMapConnectionTests: XCTestCase {
     func testCreateAcceptsReturnedTokenAndWritesHashed0600Record() async throws {
         let connection = AgentsMapConnection(recordURL: recordURL)
         let fixedDate = Date(timeIntervalSince1970: 1_798_098_660) // 2026-12-24T07:51:00Z
-        let payloadData = try await connection.connect(at: fixedDate)
+        let payloadData = try await connection.connect(ifUnchanged: connection.snapshot(), at: fixedDate)
 
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: payloadData) as? [String: Any])
         XCTAssertEqual(Set(payload.keys), ["version", "token", "token_id", "connected_at"])
@@ -90,18 +90,58 @@ final class AgentsMapConnectionTests: XCTestCase {
 
         let staleRevoke = try await connection.revoke(firstToken)
         XCTAssertFalse(staleRevoke)
+        let liveID = await connection.cachedTokenID
+        XCTAssertNotNil(liveID)
         let stillAccepted = await connection.accepts(secondToken)
         XCTAssertTrue(stillAccepted)
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
 
         let validRevoke = try await connection.revoke(secondToken)
         XCTAssertTrue(validRevoke)
+        let revokedID = await connection.cachedTokenID
+        XCTAssertNil(revokedID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
         let secondState = await connection.state()
         XCTAssertEqual(secondState, .notConnected)
 
         let repeatRevoke = try await connection.revoke(secondToken)
         XCTAssertFalse(repeatRevoke)
+    }
+
+    func testConsentExpiresEvenWhenAConnectionIsCreatedThenRemoved() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let empty = await connection.snapshot()
+        _ = try await connectToken(connection)
+        try await connection.disconnect(ifUnchanged: connection.snapshot())
+        do {
+            _ = try await connection.connect(ifUnchanged: empty)
+            XCTFail("An earlier approval must not undo Disconnect")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+    }
+
+    func testManualActionsCompareMoreThanTheDisplayedTokenID() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        _ = try await connectToken(connection)
+        let displayed = await connection.snapshot()
+        var record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: Any])
+        let hash = try XCTUnwrap(record["token_sha256"] as? String)
+        var digest = try XCTUnwrap(Data(base64Encoded: hash))
+        digest[digest.count - 1] ^= 1
+        record["token_sha256"] = digest.base64EncodedString()
+        let changed = try JSONSerialization.data(withJSONObject: record)
+        try changed.write(to: recordURL, options: .atomic)
+        let current = await connection.state()
+        XCTAssertEqual(displayed.state, current)
+        do {
+            _ = try await connection.connect(ifUnchanged: displayed)
+            XCTFail("Stale replacement succeeded")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
+        do {
+            try await connection.disconnect(ifUnchanged: displayed)
+            XCTFail("Stale disconnect succeeded")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
+        XCTAssertEqual(try Data(contentsOf: recordURL), changed)
     }
 
     func testMissingRecordAcceptsNothingAndDisconnectSucceeds() async throws {
@@ -112,7 +152,7 @@ final class AgentsMapConnectionTests: XCTestCase {
         XCTAssertFalse(accepted)
         let revoked = try await connection.revoke(String(repeating: "a", count: 64))
         XCTAssertFalse(revoked)
-        try await connection.disconnect()
+        try await connection.disconnect(ifUnchanged: connection.snapshot())
         let afterState = await connection.state()
         XCTAssertEqual(afterState, .notConnected)
     }
@@ -140,6 +180,21 @@ final class AgentsMapConnectionTests: XCTestCase {
         }
     }
 
+    func testUnreadableRecordRequiresExplicitDisconnectBeforeConnecting() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let corrupt = Data("{".utf8)
+        try corrupt.write(to: recordURL)
+        let unreadable = await connection.snapshot()
+        do {
+            _ = try await connection.connect(ifUnchanged: unreadable)
+            XCTFail("Unreadable record was replaced")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
+        XCTAssertEqual(try Data(contentsOf: recordURL), corrupt)
+        try await connection.disconnect(ifUnchanged: unreadable)
+        let state = await connection.state()
+        XCTAssertEqual(state, .notConnected)
+    }
+
     func testWriteIntoUnwritableDirectoryThrowsAndPreservesPreviousToken() async throws {
         let connection = AgentsMapConnection(recordURL: recordURL)
         let originalToken = try await connectToken(connection)
@@ -149,7 +204,7 @@ final class AgentsMapConnectionTests: XCTestCase {
         }
 
         do {
-            _ = try await connection.connect()
+            _ = try await connection.connect(ifUnchanged: connection.snapshot())
             XCTFail("Expected write into read-only directory to throw")
         } catch {
             // Expected failure
@@ -160,7 +215,7 @@ final class AgentsMapConnectionTests: XCTestCase {
     }
 
     private func connectToken(_ connection: AgentsMapConnection) async throws -> String {
-        let data = try await connection.connect()
+        let data = try await connection.connect(ifUnchanged: connection.snapshot())
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         return try XCTUnwrap(json["token"] as? String)
     }

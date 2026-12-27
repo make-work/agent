@@ -1,6 +1,7 @@
 import AppKit
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptShared
 import SwiftUI
 
 enum AgentsMapConnectionClipboard {
@@ -35,84 +36,54 @@ struct AgentsMapConnectionSection: View {
         fontScale.preset
     }
 
-    @State private var connectionState: AgentsMapConnection.State = .notConnected
+    @State private var snapshot: AgentsMapConnection.Snapshot?
+    @State private var pendingReplacement: AgentsMapConnection.Snapshot?
     @State private var justCopied = false
     @State private var errorMessage: String?
     @State private var isWorking = false
     @State private var showReplaceConfirmation = false
 
     init(
-        connection: AgentsMapConnection = .shared,
+        connection: AgentsMapConnection = .shared, initialSnapshot: AgentsMapConnection.Snapshot? = nil,
         copyToPasteboard: @escaping @MainActor @Sendable (Data) -> Bool = { AgentsMapConnectionClipboard.copyConnectJSON($0) }
     ) {
+        _snapshot = State(initialValue: initialSnapshot)
         self.connection = connection
         self.copyToPasteboard = copyToPasteboard
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            switch connectionState {
-            case .notConnected:
-                Text("Anything on this Mac that can read the saved connection can send as Agents Map.")
-                    .font(fontPreset.captionFont)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Button("Connect Agents Map") {
-                    performConnect()
-                }
-                .buttonStyle(CustomButtonStyle())
-                .disabled(isWorking)
-
-            case let .connected(tokenID, createdAt):
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Connection \(tokenID), created \(Self.formatCreatedDate(createdAt)).")
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if justCopied {
-                        Text("Copied. Paste it into Agents Map now. It can't be shown again.")
-                            .font(fontPreset.captionFont)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                if let snapshot, snapshot.state != .notConnected {
+                    if snapshot.state == .unreadable {
+                        Text("The saved connection can’t be read. Disconnect first, then connect again.")
+                    } else {
+                        Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     }
-                }
-
-                HStack(spacing: 10) {
-                    Button("Replace…") {
-                        showReplaceConfirmation = true
-                    }
-                    .buttonStyle(CustomButtonStyle())
-                    .disabled(isWorking)
-
-                    Button("Disconnect") {
-                        performDisconnect()
-                    }
-                    .buttonStyle(CustomButtonStyle())
-                    .disabled(isWorking)
-                }
-
-            case .unreadable:
-                Text("The saved connection can't be read. Connect again to replace it.")
-                    .font(fontPreset.captionFont)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: 10) {
-                    Button("Connect Agents Map") {
-                        performConnect()
-                    }
-                    .buttonStyle(CustomButtonStyle())
-                    .disabled(isWorking)
-
-                    Button("Disconnect") {
-                        performDisconnect()
-                    }
-                    .buttonStyle(CustomButtonStyle())
-                    .disabled(isWorking)
+                    Spacer()
+                    Button("Disconnect") { performDisconnect(snapshot) }
+                } else {
+                    Text("Not connected")
+                    Spacer()
+                    Button("Connect \(AgentsMapDirectSend.displayName)", action: openMap).buttonStyle(.borderedProminent)
                 }
             }
+            DisclosureGroup("Connect an older \(AgentsMapDirectSend.shortName)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let snapshot, snapshot.state == .notConnected {
+                        Button("Copy connection code") { performConnect(snapshot) }
+                    } else if let snapshot, case .connected = snapshot.state {
+                        Button("Replace connection…") {
+                            pendingReplacement = snapshot
+                            showReplaceConfirmation = true
+                        }
+                    }
+                    if justCopied {
+                        Text("Copied. Paste the code into \(AgentsMapDirectSend.shortName) now. You can't view it again.")
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.font(fontPreset.captionFont).disabled(snapshot == nil || snapshot?.state == .unreadable)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -121,7 +92,11 @@ struct AgentsMapConnectionSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .disabled(isWorking)
         .preference(key: SectionCount.self, value: 1)
+        .onReceive(NotificationCenter.default.publisher(for: AgentsMapConnection.didChange, object: connection).receive(on: DispatchQueue.main)) { _ in
+            refreshState()
+        }
         .onAppear {
             justCopied = false
             errorMessage = nil
@@ -130,46 +105,71 @@ struct AgentsMapConnectionSection: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshState()
         }
-        .alert("Replace the connection?", isPresented: $showReplaceConfirmation) {
+        .alert("Replace the connection?", isPresented: $showReplaceConfirmation, presenting: pendingReplacement) { expected in
             Button("Replace", role: .destructive) {
-                performConnect()
+                performConnect(expected)
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Agents Map can't use its current one after this.")
+        } message: { _ in
+            Text("\(AgentsMapDirectSend.shortName) can't use its current connection after this.")
+        }
+    }
+
+    private static let mapRoot = "http://127.0.0.1:47613/"
+
+    static func connectionPage(for response: URLResponse) -> URL? {
+        guard let http = response as? HTTPURLResponse, http.url?.absoluteString == mapRoot,
+              http.statusCode == 200, http.value(forHTTPHeaderField: "X-Agents-Map") != nil else { return nil }
+        return URL(string: mapRoot + "#connect-minibrain-agent")
+    }
+
+    private func openMap() {
+        guard let url = URL(string: Self.mapRoot) else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            defer { isWorking = false }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+            request.httpMethod = "HEAD"
+            do {
+                let (_, response) = try await URLSession.shared.data(for: request)
+                guard let page = Self.connectionPage(for: response) else { throw URLError(.badServerResponse) }
+                NSWorkspace.shared.open(page)
+            } catch {
+                errorMessage = "\(AgentsMapDirectSend.shortName) isn't running on this Mac. Open it, then try again."
+            }
         }
     }
 
     private func refreshState() {
         Task {
-            let next = await connection.state()
-            connectionState = next
-            if case .connected = next {} else {
+            let next = await connection.snapshot()
+            if snapshot != next {
                 justCopied = false
+                errorMessage = nil
             }
+            snapshot = next
         }
     }
 
-    private func performConnect() {
+    private func performConnect(_ expected: AgentsMapConnection.Snapshot) {
         isWorking = true
         justCopied = false
         errorMessage = nil
         Task {
             do {
-                let payload = try await connection.connect()
-                let next = await connection.state()
-                connectionState = next
+                let payload = try await connection.connect(ifUnchanged: expected)
+                snapshot = await connection.snapshot()
                 if copyToPasteboard(payload) {
                     justCopied = true
                     errorMessage = nil
                 } else {
                     justCopied = false
-                    errorMessage = "Couldn't copy the connection. Choose Replace… to make a new one."
+                    errorMessage = "Couldn't copy the connection. Choose Replace connection… to make a new one."
                 }
                 isWorking = false
             } catch {
-                let next = await connection.state()
-                connectionState = next
+                snapshot = await connection.snapshot()
                 justCopied = false
                 errorMessage = "Couldn't save the connection. Nothing changed."
                 isWorking = false
@@ -177,30 +177,20 @@ struct AgentsMapConnectionSection: View {
         }
     }
 
-    private func performDisconnect() {
+    private func performDisconnect(_ expected: AgentsMapConnection.Snapshot) {
         isWorking = true
         justCopied = false
         errorMessage = nil
         Task {
             do {
-                try await connection.disconnect()
-                let next = await connection.state()
-                connectionState = next
+                try await connection.disconnect(ifUnchanged: expected)
+                snapshot = await connection.snapshot()
                 isWorking = false
             } catch {
-                let next = await connection.state()
-                connectionState = next
+                snapshot = await connection.snapshot()
                 errorMessage = "Couldn't remove the connection. It still works."
                 isWorking = false
             }
         }
-    }
-
-    static func formatCreatedDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = "d MMM yyyy"
-        return formatter.string(from: date)
     }
 }

@@ -854,7 +854,7 @@ actor InteractiveMCPClientSession {
     }
 
     func sendAgentsMapRequest(_ params: AgentsMapDirectSend.Document) async throws -> AgentsMapDirectSend.Response {
-        try await sendDirectClientRequest { try await $0.send(AgentsMapSendMethod.request(params)) }
+        try await sendDirectClientRequest(replySeconds: params.replySeconds) { try await $0.send(AgentsMapSendMethod.request(params)) }
     }
 
     func sendExternalClientRequest(_ params: ExternalClientSend.Request) async throws -> ExternalClientSend.Response {
@@ -864,11 +864,11 @@ actor InteractiveMCPClientSession {
     func sendOperatorPresence(_ params: OperatorPresence.SocketParameters, request: OperatorPresence.Request) async throws -> OperatorPresence.Response {
         // Only Announce waits for serial provider starts (1...64 validated targets).
         let starts = request.action == .announce ? request.targets.count : 1
-        return try await sendDirectClientRequest(responseUnits: starts) { try await $0.send(OperatorPresenceMethod.request(params)) }
+        return try await sendDirectClientRequest(replySeconds: 35 * starts) { try await $0.send(OperatorPresenceMethod.request(params)) }
     }
 
     private func sendDirectClientRequest<Reply: Codable & Hashable & Sendable>(
-        responseUnits: Int = 1,
+        replySeconds: Int = 35,
         _ send: (MCP.Client) async throws -> RequestContext<Reply>
     ) async throws -> Reply {
         guard let client, let agentsMapTransport, !Task.isCancelled else {
@@ -876,7 +876,7 @@ actor InteractiveMCPClientSession {
         }
         let start = ContinuousClock.now
         let writeDeadline = start.advanced(by: .seconds(35))
-        let deadline = start.advanced(by: .seconds(35 * responseUnits))
+        let deadline = start.advanced(by: .seconds(replySeconds))
         await agentsMapTransport.setWriteDeadline(writeDeadline)
         guard !Task.isCancelled, ContinuousClock.now < writeDeadline else {
             throw AgentsMapDirectSendCLI.CallFailure.notSent

@@ -25,11 +25,11 @@ enum CLISymlinkManagerUserSpace {
         var errorDescription: String? {
             switch self {
             case .helperMissing:
-                "\(identity.productDisplayName) is missing its command line helper. Reinstall the app, then try again."
+                "\(identity.sentenceName) is missing its command line helper. Reinstall the app, then try again."
             case let .unsupportedPath(path):
-                "\(path) contains whitespace, which MCP clients cannot launch reliably. Link \(identity.productDisplayName)'s helper from a path without spaces and configure the client with that path."
+                "\(path) contains whitespace, which MCP clients cannot launch reliably. Link \(identity.sentenceName)'s helper from a path without spaces and configure the client with that path."
             case let .unavailable(path, reason):
-                "The \(identity.productDisplayName) command is not available at \(path). \(reason)"
+                "The \(identity.sentenceName) command is not available at \(path). \(reason)"
             }
         }
     }

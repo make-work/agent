@@ -59,15 +59,15 @@ package enum CodexRuntimeAuthority {
             case let .unsupportedArchitecture(architecture):
                 "\(CodexProviderRuntime.launchFailurePrefix) architecture `\(architecture)` is unsupported. Supported macOS architectures are arm64 and x86_64."
             case .bundledResourcesUnavailable:
-                "\(CodexProviderRuntime.launchFailurePrefix) the app's bundled runtime resources are unavailable. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
+                "\(CodexProviderRuntime.launchFailurePrefix) the app's bundled runtime resources are unavailable. Reinstall \(MCPFilesystemIdentity.current.sentenceName)."
             case let .bundledPackageMissing(target):
-                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package is missing. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
+                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package is missing. Reinstall \(MCPFilesystemIdentity.current.sentenceName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
             case let .bundledMetadataUnreadable(target):
-                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package metadata is missing or corrupt. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
+                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package metadata is missing or corrupt. Reinstall \(MCPFilesystemIdentity.current.sentenceName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
             case let .bundledMetadataMismatch(expectedTarget, actualTarget, actualVersion):
-                "\(CodexProviderRuntime.launchFailurePrefix) bundled package identity mismatch (expected target \(expectedTarget), version \(bundledVersion); found target \(actualTarget ?? "unknown"), version \(actualVersion ?? "unknown")). Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
+                "\(CodexProviderRuntime.launchFailurePrefix) bundled package identity mismatch (expected target \(expectedTarget), version \(bundledVersion); found target \(actualTarget ?? "unknown"), version \(actualVersion ?? "unknown")). Reinstall \(MCPFilesystemIdentity.current.sentenceName)."
             case let .bundledLayoutIncomplete(target, component):
-                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package is incomplete at `\(component)`. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
+                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package is incomplete at `\(component)`. Reinstall \(MCPFilesystemIdentity.current.sentenceName)."
             case .externalPreferenceMalformed:
                 "\(CodexProviderRuntime.launchFailurePrefix) the saved custom executable preference has no usable path. Choose another executable in Settings or restore the included runtime."
             case .externalOverrideMustBeAbsolute:

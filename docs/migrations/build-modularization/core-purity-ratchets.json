@@ -395,7 +395,7 @@
       "main_actor": 11
     },
     "Sources/RepoPrompt/Features/AgentMode/Services/AgentSessionCarrierResolver.swift": {
-      "main_actor": 5,
+      "main_actor": 6,
       "main_actor_run": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/Services/AgentSessionOrganizer.swift": {

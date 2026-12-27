@@ -17,7 +17,15 @@ package actor AgentsMapConnection {
         case unreadable
     }
 
+    package struct Snapshot: Equatable {
+        package let state: State
+        // The displayed token ID is only a prefix. Compare the entire record for consent.
+        fileprivate let digest: Data?
+        fileprivate let revision: UInt64
+    }
+
     package enum ConnectionError: Error, Equatable {
+        case connectionChanged
         case removeFailed(Int32)
     }
 
@@ -67,20 +75,6 @@ package actor AgentsMapConnection {
         }
     }
 
-    private struct ConnectPayload: Encodable {
-        let version: Int
-        let token: String
-        let tokenID: String
-        let connectedAt: String
-
-        enum CodingKeys: String, CodingKey {
-            case version
-            case token
-            case tokenID = "token_id"
-            case connectedAt = "connected_at"
-        }
-    }
-
     private enum LoadResult {
         case missing
         case loaded(digest: Data, connectedAt: Date)
@@ -96,18 +90,37 @@ package actor AgentsMapConnection {
         self.recordURL = recordURL
     }
 
-    package func state() -> State {
-        switch loadRecord() {
-        case .missing:
-            .notConnected
-        case let .loaded(digest, connectedAt):
-            .connected(tokenID: Self.tokenID(for: digest), at: connectedAt)
-        case .unreadable:
-            .unreadable
+    package static let didChange = Notification.Name("AgentsMapConnection.didChange")
+    package private(set) var cachedTokenID: String? {
+        didSet {
+            if cachedTokenID != oldValue { NotificationCenter.default.post(name: Self.didChange, object: self) }
         }
     }
 
-    package func connect(at date: Date = Date()) throws -> Data {
+    /// A connect followed by a revoke can leave the same empty record during a prompt.
+    private var revision: UInt64 = 0
+
+    package func state() -> State {
+        snapshot().state
+    }
+
+    package func snapshot() -> Snapshot {
+        switch loadRecord() {
+        case .missing:
+            cachedTokenID = nil
+            return Snapshot(state: .notConnected, digest: nil, revision: revision)
+        case let .loaded(digest, connectedAt):
+            let id = Self.tokenID(for: digest)
+            cachedTokenID = id
+            return Snapshot(state: .connected(tokenID: id, at: connectedAt), digest: digest, revision: revision)
+        case .unreadable:
+            cachedTokenID = nil
+            return Snapshot(state: .unreadable, digest: nil, revision: revision)
+        }
+    }
+
+    package func connect(ifUnchanged expected: Snapshot, at date: Date = Date()) throws -> Data {
+        guard expected.state != .unreadable, snapshot() == expected else { throw ConnectionError.connectionChanged }
         let token = Self.generateToken()
         let digest = SHA256.hash(data: Data(token.utf8))
         let digestData = Data(digest)
@@ -120,18 +133,26 @@ package actor AgentsMapConnection {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let recordBytes = try encoder.encode(record)
-        try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
-        let payload = ConnectPayload(
-            version: 1,
+        let id = Self.tokenID(for: digestData)
+        let payload = AgentsMapDirectSend.ConnectPayload(
             token: token,
-            tokenID: Self.tokenID(for: digestData),
+            tokenID: id,
             connectedAt: timestamp
         )
-        return try encoder.encode(payload)
+        let bytes = try encoder.encode(payload)
+        try Task.checkCancellation()
+        try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
+        revision &+= 1
+        cachedTokenID = id
+        return bytes
     }
 
     package func accepts(_ token: String) -> Bool {
-        guard case let .loaded(storedDigest, _) = loadRecord() else { return false }
+        guard case let .loaded(storedDigest, _) = loadRecord() else {
+            cachedTokenID = nil
+            return false
+        }
+        cachedTokenID = Self.tokenID(for: storedDigest)
         let candidate = SHA256.hash(data: Data(token.utf8))
         return candidate == storedDigest
     }
@@ -141,7 +162,8 @@ package actor AgentsMapConnection {
         return try removeRecordFile()
     }
 
-    package func disconnect() throws {
+    package func disconnect(ifUnchanged expected: Snapshot) throws {
+        guard snapshot() == expected else { throw ConnectionError.connectionChanged }
         _ = try removeRecordFile()
     }
 
@@ -183,12 +205,11 @@ package actor AgentsMapConnection {
     }
 
     private func removeRecordFile() throws -> Bool {
-        guard unlink(recordURL.path) == 0 else {
-            let code = errno
-            if code == ENOENT { return false }
-            throw ConnectionError.removeFailed(code)
-        }
-        return true
+        let removed = unlink(recordURL.path) == 0
+        if !removed, errno != ENOENT { throw ConnectionError.removeFailed(errno) }
+        if removed { revision &+= 1 }
+        cachedTokenID = nil
+        return removed
     }
 
     private static func generateToken() -> String {

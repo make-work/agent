@@ -1199,12 +1199,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     #else
         let bypassesAgentSessionPersistenceSuppressionForTesting = false
     #endif
-    private(set) var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
+    private(set) var agentSessionSaver: AgentSessionSaver = { session, workspace, _ in
         try await AgentSessionDataService.shared.saveAgentSession(
             session,
             for: AgentSessionWorkspaceDescriptor(workspace),
-            preparation: .alreadyCanonicalTranscript,
-            trustedCanonicalItemCount: canonicalItemCount
+            preparation: .alreadyCanonicalTranscript
         )
     } {
         didSet {

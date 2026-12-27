@@ -5,11 +5,11 @@ import RepoPromptShared
 /// The panels of the setup flow. They run before the app's main loop and keep no state.
 @MainActor
 struct MinibrainImportPanels: MinibrainImportInterface {
-    private let product = MCPFilesystemIdentity.current.productDisplayName
+    private let product = MCPFilesystemIdentity.current.sentenceName
     private let source = MCPFilesystemIdentity.repoPromptCE(.release).productDisplayName
 
     func chooseSetup() -> MinibrainImportController.Choice {
-        let alert = alert("Set up \(product)", """
+        let alert = alert("Set up \(MCPFilesystemIdentity.current.productDisplayName)", """
         Start with an empty profile, or copy your workspaces and conversations from \(source).
 
         This is offered once. After you start fresh, a copy can no longer be imported into this profile. \(source) keeps working \
@@ -107,7 +107,7 @@ struct MinibrainImportPanels: MinibrainImportInterface {
         if counts.blockedConversations > 0 {
             text += " \(counts.blockedConversations) conversations ran in a folder that was not copied. You can read them, and start a new chat to continue."
         }
-        let alert = alert("The copy is ready", text, buttons: ["Open \(product)"])
+        let alert = alert("The copy is ready", text, buttons: ["Open \(MCPFilesystemIdentity.current.productDisplayName)"])
         let details = Self.details(report)
         if !details.isEmpty { alert.accessoryView = self.details(details) }
         alert.runModal()

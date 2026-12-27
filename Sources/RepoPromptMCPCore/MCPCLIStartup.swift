@@ -102,7 +102,7 @@ func repoPromptLaunchArguments(executableURL: URL, identity: MCPFilesystemIdenti
 /// own signature before it opens any state.
 func verifiedEnclosingApp(executableURL: URL, identity: MCPFilesystemIdentity) throws -> URL {
     let app = enclosingApp(of: executableURL)
-    guard app.lastPathComponent == "\(identity.productDisplayName).app",
+    guard app.lastPathComponent == identity.appBundleFileName,
           executableURL.path == app.appendingPathComponent("Contents/MacOS/repoprompt-mcp").path
     else { throw AppLaunchError.outsideApp(executableURL.path) }
     let main = app.appendingPathComponent("Contents/MacOS/\(identity.appExecutableName)")

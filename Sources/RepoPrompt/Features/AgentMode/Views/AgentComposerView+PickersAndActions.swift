@@ -816,10 +816,12 @@ extension AgentComposerView {
     }
 
     func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool, manual: Bool = false) {
-        retireUnownedSubmissionLatch()
         guard !isSubmissionPending else {
             logViewSubmitRejection(reason: "local_attempt_latched", target: renderedSubmitTarget)
             return
+        }
+        if let tabID = currentTabID, let attempt = submissionLatch.activeAttemptsByTabID[tabID] {
+            submissionLatch.cancel(attempt)
         }
         guard props.canSendWithCurrentProvider else {
             if props.hasAvailableAgentProviders {

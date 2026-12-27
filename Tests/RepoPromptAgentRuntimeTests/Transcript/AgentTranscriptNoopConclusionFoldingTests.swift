@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import XCTest
 
@@ -49,6 +50,115 @@ final class AgentTranscriptNoopConclusionFoldingTests: XCTestCase {
             sequenceIndex: base + 1 + toolCount * 2
         ))
         return items
+    }
+
+    private func localProjection(_ transcript: AgentTranscript) -> AgentTranscriptProjection {
+        AgentTranscriptProjectionBuilder.buildWithCaches(
+            from: transcript, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+        ).projection
+    }
+
+    func testToolUsingWakeKeepsMarkerAndToolWithoutAcknowledgement() throws {
+        let marker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: 1)
+        let tools = bashPair(base: 2, label: "check")
+        let reply = AgentChatItem.assistant(" \t[rp:noop]\r\n", sequenceIndex: 4)
+        let items = [AgentChatItem.user("Watch the build"), marker] + tools + [reply]
+        let transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        let turn = try XCTUnwrap(transcript.turns.last)
+        XCTAssertTrue(turn.isCompleted)
+        XCTAssertNil(turn.quietLocal)
+        let rows = localProjection(transcript).workingRows
+        XCTAssertTrue(rows.contains { $0.id == marker.id })
+        XCTAssertTrue(rows.contains { $0.kind == .toolResult && $0.toolInvocationID == tools[1].toolInvocationID })
+        XCTAssertFalse(rows.contains { $0.kind == .assistant })
+        XCTAssertTrue(AgentTranscriptIO.buildForkTranscriptXML(from: transcript).contains("[rp:noop]"))
+    }
+
+    @AgentSessionActor
+    func testPeerRequestKeepsElapsedFooterWithoutInlineAcknowledgement() async {
+        let peer = AgentCrossSessionAttribution(sourceSessionID: UUID(), sourceName: "Peer", linkID: UUID())
+        let request = AgentChatItem.user("Check in", crossSessionAttribution: peer)
+        let reply = AgentChatItem.assistantInline("[rp:noop]", sequenceIndex: 1)
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let timing = AgentSessionTurnTimingRuntime(presentation: AgentSessionPresentationRuntime())
+        _ = timing.recordAgentTurnUserAnchor(for: session, userItem: request)
+        session.appendItem(request)
+        session.appendItem(reply)
+        let end = request.timestamp.addingTimeInterval(4)
+        _ = timing.completeNextAgentTurnRuntimeFooterIfNeeded(for: session, endedAt: end)
+        let transcript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed, compact: false)
+        let rows = localProjection(transcript).workingRows
+        XCTAssertEqual(rows.map(\.id), [request.id])
+        XCTAssertEqual(rows.first?.crossSessionAttribution, peer)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[request.id]?.completedDate, end)
+        XCTAssertEqual(session.latestPeerAssistantText, reply.text)
+        XCTAssertEqual(AgentSessionLinkCanonicalTranscript.make(from: transcript, sourceItemsRevision: nil).rows.map(\.id), [request.id, reply.id])
+    }
+
+    func testRestoredAcknowledgementCannotReturnAsAnArchivedConclusion() throws {
+        let request = AgentChatItem.user("Check")
+        let items = [request, .assistant("[rp:noop]", sequenceIndex: 1)]
+        var saved = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        for tier in [AgentTranscriptRetentionTier.full, .condensed, .summary, .archived] {
+            saved.turns[0].retentionTier = tier
+            if tier == .archived { saved.turns[0].responseSpans = [] }
+            let restored = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(saved))
+            let audit = AgentTranscriptProjectionBuilder.build(from: restored)
+            XCTAssertTrue((audit.workingRows + audit.archivedRows).contains { $0.text == "[rp:noop]" }, "\(tier)")
+            let local = localProjection(restored)
+            XCTAssertEqual((local.workingRows + local.archivedRows).map(\.id), [request.id], "\(tier)")
+        }
+    }
+
+    func testAcknowledgementLeavesEarlierAnswerAsTheOnlyReply() {
+        let answer = AgentChatItem.assistant("The build passed.", sequenceIndex: 1)
+        let transcript = AgentTranscriptIO.buildTranscript(
+            from: [.user("Status?"), answer, .assistant("[rp:noop]", sequenceIndex: 2)], terminalState: .completed, compact: false
+        )
+        let projection = localProjection(transcript)
+        XCTAssertEqual(projection.workingRows.filter(\.hasDisplayableAssistantBody).map(\.id), [answer.id])
+        XCTAssertEqual(projection.workingBlocks.last?.kind, .conclusion)
+        XCTAssertNil(AgentTranscriptIO.latestAssistantPreviewText(from: transcript))
+    }
+
+    func testQuietCompletionUsesGenericNotificationButReportsActualReplyToAgents() throws {
+        let items = [AgentChatItem.user("First"), .assistant("Old answer", sequenceIndex: 1), .user("Next", sequenceIndex: 2)]
+        for reply in [" \t[rp:noop]\n", "[rp:noop] All clear."] {
+            let transcript = AgentTranscriptIO.buildTranscript(
+                from: items + [.assistant(reply, sequenceIndex: 3)], terminalState: .completed, compact: false
+            )
+            let latest = try XCTUnwrap(transcript.turns.last)
+            XCTAssertEqual(AgentTranscriptIO.latestAssistantPreviewText(in: latest), reply.trimmingCharacters(in: .whitespacesAndNewlines))
+            XCTAssertEqual(AgentTranscriptIO.latestAssistantPreviewText(from: transcript), reply == "[rp:noop] All clear." ? reply : nil)
+        }
+    }
+
+    func testStreamingPrefixWaitsForMismatchOrCompletion() {
+        let token = AgentQuietCheckInMode.token
+        let request = AgentChatItem.user("Check")
+        var reply = AgentChatItem.assistant("", sequenceIndex: 1, isStreaming: true)
+        func displayed() -> [String] {
+            let transcript = AgentTranscriptIO.buildTranscript(from: [request, reply], terminalState: reply.isStreaming ? .running : .completed, compact: false)
+            return localProjection(transcript).workingRows.map(\.text)
+        }
+        for length in 1 ... token.count {
+            reply.text = "\t" + token.prefix(length)
+            XCTAssertEqual(displayed(), [request.text])
+        }
+        reply.text += "!"
+        XCTAssertEqual(displayed(), [request.text, reply.text])
+        reply.text = "[rp:no"
+        reply.isStreaming = false
+        XCTAssertEqual(displayed(), [request.text, reply.text])
+    }
+
+    func testOnlyAnExactAssistantAcknowledgementDisappears() {
+        let text = ["[rp:noop] Done", "Saw [rp:noop]", "[rp:noop].", "[rp:noop]\u{200B}"]
+        let replies = text.enumerated().map { AgentChatItem.assistant($0.element, sequenceIndex: $0.offset + 1) }
+        let transcript = AgentTranscriptIO.buildTranscript(
+            from: [.user("[rp:noop]")] + replies + [.assistant("[rp:noop]", sequenceIndex: 5)], terminalState: .completed, compact: false
+        )
+        XCTAssertEqual(localProjection(transcript).workingRows.map(\.text), ["[rp:noop]"] + text)
     }
 
     func testUncertifiedNoopCheckInDoesNotFoldEarlierAnswerIntoRanCommands() throws {

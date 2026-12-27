@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "${MAKEWORK_PRODUCT:-repoprompt-ce}" != repoprompt-ce ]]; then
-	echo "ERROR: Minibrain Agent Debug installs its own command. Use Settings > MCP in the app." >&2
+	echo "ERROR: Agent installs its own command. Use Settings > MCP in the app." >&2
 	exit 1
 fi
 

@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import os
@@ -11,6 +12,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
+import SwiftUI
 import XCTest
 
 @MainActor
@@ -514,6 +516,94 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertNil(activeAttempt)
         XCTAssertEqual(destTextsAfter, [send.text])
         XCTAssertEqual(draftAfter, "Next message")
+    }
+
+    func testReturnAndQueueIgnoreReleasedClaimCapturedWhilePinningTranscript() async throws {
+        let (vm, session, composer) = try await runningComposerWithReleasedClaim(.antigravity)
+        let next = try await composerClaim(viewModel: vm, session: session, text: "Follow-up")
+        XCTAssertTrue(composer.isSubmissionPending)
+        _ = await vm.releaseComposerSubmitClaim(next)
+    }
+
+    private func runningComposerWithReleasedClaim(
+        _ agent: AgentProviderKind
+    ) async throws -> (AgentModeViewModel, AgentModeViewModel.TabSession, AgentComposerView) {
+        let vm = try await makeSendingViewModel()
+        let tabID = UUID()
+        vm.test_setCurrentTabIDOverride(tabID)
+        let session = await vm.session(for: tabID)
+        try await installRestoredWriter(viewModel: vm, session: session)
+        await AgentSessionActor.run { session.selectedAgent = agent }
+        let claim = try await composerClaim(viewModel: vm, session: session, text: "First message")
+
+        // Pinning the pending message resolves the tab before the runner takes the input.
+        _ = await vm.session(for: tabID)
+        let captured = try XCTUnwrap(vm.w25_tabSessionSnapshotsByTabID[tabID])
+        await AgentSessionActor.run {
+            claim.cancellation.retainProducer()
+            XCTAssertTrue(vm.test_linkExecution.releaseComposerSubmitClaim(claim))
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "test")
+            session.runState = .running
+            // Keep the keyboard test's follow-up in the steering queue without a transport.
+            if agent == .claudeCode { session.isMCPInstructionDispatchInProgress = true }
+            vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        }
+        // Deliver the captured snapshot late, after the live claim has been released.
+        vm.w25_applyTabSessionSnapshot(captured)
+        XCTAssertEqual(vm.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID, claim.attempt.id)
+        let composer = AgentComposerView(
+            props: AgentComposerProjection.props(vm: vm, subject: .tab(tabID)), placeholderText: "",
+            actions: .make(vm: vm, subject: .tab(tabID), composerUI: vm.ui.composer, windowID: 1),
+            promptManager: nil, workspaceSearchService: nil, selectionCoordinator: nil,
+            windowID: 1, currentTabID: tabID, viewModel: vm, subject: .tab(tabID),
+            pendingSubmissionStore: vm.ui.composer, resetTextFieldTrigger: .constant(false),
+            composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0),
+            bubbleTopOverflow: .constant(0), isFocused: .init()
+        )
+        XCTAssertTrue(composer.props.canQueueWhileRunning)
+        XCTAssertNotNil(composer.renderedSubmitTarget)
+        XCTAssertFalse(composer.isSubmissionPending)
+        await AgentSessionActor.run { claim.cancellation.releaseProducer() }
+        vm.w25_applyTabSessionSnapshot(captured)
+        return (vm, session, composer)
+    }
+
+    func testHostedReturnSubmitsOnceDespiteReleasedClaimAndPreservesPendingDraft() async throws {
+        let (vm, session, composer) = try await runningComposerWithReleasedClaim(.claudeCode)
+        let tabID = session.tabID
+        let editor = try ResizableTextFieldHostingFixture(
+            initialText: "", onReturn: composer.sendMessage,
+            nativeEditor: composer.nativeComposerEditor, nativeEditorIdentity: tabID
+        )
+        defer { editor.tearDown() }
+        editor.insertNativeText("Follow-up")
+        XCTAssertTrue(editor.undoManager.canUndo)
+        XCTAssertNotNil(vm.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID)
+        try editor.sendReturn()
+        XCTAssertEqual(editor.textView.string, "")
+        XCTAssertFalse(editor.undoManager.canUndo)
+        XCTAssertEqual(vm.ui.composer.pendingSubmissions.values.map(\.text), ["Follow-up"])
+
+        // A second Return before the first handoff settles must leave new typing alone.
+        editor.insertNativeText("Next draft")
+        try editor.sendReturn()
+        XCTAssertEqual(editor.textView.string, "Next draft")
+        XCTAssertTrue(editor.undoManager.canUndo)
+        XCTAssertEqual(vm.ui.composer.pendingSubmissions.count, 1)
+        try await AsyncTestWait.waitUntil("follow-up handed off") {
+            vm.ui.composer.pendingSubmissions.isEmpty && session.liveProjectionMirror()?.isComposerSubmissionInFlight == false
+        }
+        let steers = await AgentSessionActor.run { session.pendingClaudeSteeringInstructions.map(\.draftText) }
+        XCTAssertEqual(steers, ["Follow-up"])
+
+        _ = await vm.session(for: tabID)
+        let next = try await composerClaim(viewModel: vm, session: session, text: "Next draft")
+        XCTAssertTrue(composer.isSubmissionPending)
+        try editor.sendReturn()
+        XCTAssertEqual(editor.textView.string, "Next draft")
+        XCTAssertTrue(vm.ui.composer.pendingSubmissions.isEmpty)
+        _ = await vm.releaseComposerSubmitClaim(next)
     }
 
     func testLocalInputOnlyComposerClaimGivesRetainedQueuedRowPositiveOrigin() async throws {

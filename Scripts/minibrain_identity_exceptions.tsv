@@ -7,7 +7,7 @@ bundle	Sources/RepoPrompt/Infrastructure/MCP/ServerController.swift	1	Bundle.mai
 bundle	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift	1	Provenance(generatedFrom:	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift
 bundle	Sources/RepoPromptMCPCore/MCPCLIProcess.swift	1	if invokedName ==	repoprompt-mcp
 bundle	Sources/RepoPromptMCPCore/MCPCLIStartup.swift	1	app.appendingPathComponent(	Contents/MacOS/repoprompt-mcp
-bundle	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		.app/Contents/MacOS/repoprompt-mcp
+bundle	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		/Contents/MacOS/repoprompt-mcp
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let debugStoragePlistKey =	RepoPromptDebugSecureStorageBackend
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let localServiceGenerationPlistKey =	RepoPromptLocalSecureStorageGeneration
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let localSigningFingerprintPlistKey =	RepoPromptLocalSigningCertificateSHA256
@@ -54,6 +54,7 @@ display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .emptyCommand(serverName):	RepoPrompt CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .unresolvedCommand(serverName, command):	RepoPrompt CLI
 display	Sources/RepoPromptMCPCore/Exec/ExecMCPService.swift	2	fputs(	RepoPrompt.app
+display	Sources/RepoPromptShared/MCP/AgentsMapDirectSendMessages.swift	1	public static let displayName =	minibrain
 display	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	1	case .cli:	RepoPrompt CLI
 distribution	.github/workflows/makework-qa.yml	2	${{	Minibrain-Agent-arm64
 distribution	.github/workflows/makework-qa.yml	1	MAKEWORK_PRODUCT=	minibrain-agent
@@ -63,13 +64,13 @@ distribution	.github/workflows/makework-qa.yml	1	key=	minibrain-agent-arm64-
 distribution	.github/workflows/makework-qa.yml	1	path=	minibrain-agent.rb
 distribution	.github/workflows/makework-qa.yml	1	python3	minibrain-agent.rb
 distribution	.github/workflows/makework-qa.yml	1	restore-keys:	minibrain-agent-arm64-
-distribution	AppBundle/Info.plist.template	1	<key>SUBundleName</key><string>Minibrain	Minibrain Agent
 distribution	Scripts/makework_artifact.py	1	BUNDLE=	dev.minibrain.agent
 distribution	Scripts/makework_artifact.py	1	CASK=	minibrain-agent
 distribution	Scripts/makework_artifact.py	1	DMG=	Minibrain-Agent-arm64
 distribution	Scripts/makework_artifact.py	1	FEED=	minibrain-agent
 distribution	Scripts/makework_artifact.py	1	REPOPROMPT_CE_FEED=	agent-updates/main/stable/appcast.xml
 distribution	Scripts/makework_artifact.py	1	name=	RepoPrompt CE
+distribution	Scripts/makework_artifact.py	1	update_name=	Minibrain Agent
 distribution	Scripts/makework_ci.sh	1	app=	Minibrain Agent.app
 distribution	Scripts/makework_ci.sh	1	request=	Minibrain-Agent-arm64
 distribution	Scripts/makework_updates.py	1	SOURCE_BRANCH,	minibrain-agent
@@ -195,7 +196,6 @@ tooling	Scripts/install_debug_cli.sh	1	LEGACY_USER_LINK=	Application Support/Rep
 tooling	Scripts/install_debug_cli.sh	1	PATH_LINK=	rpce-cli-debug
 tooling	Scripts/install_debug_cli.sh	1	USER_LINK=	repoprompt_ce_cli_debug
 tooling	Scripts/install_debug_cli.sh	1	canonical_debug_cli=	Application Support/RepoPrompt CE/DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp
-tooling	Scripts/install_debug_cli.sh	1	echo	Minibrain Agent Debug
 tooling	Scripts/install_debug_cli.sh	2	if	repoprompt-ce
 tooling	Scripts/install_local_production.sh	1	-inkey	repoprompt-ce-local-signing-key.pem
 tooling	Scripts/install_local_production.sh	1	-keyout	repoprompt-ce-local-signing-key.pem
@@ -256,6 +256,7 @@ trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remotePairedDevice:	com.repoprompt.ce.remote.device
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let account =	RepoPromptIdentityMigrationStateV2
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let bridgeManifestAccount =	RepoPromptIdentityMigrationBridgeManifestV2
+wire	Sources/RepoPrompt/Features/Settings/Views/Components/AgentsMapConnectionSection.swift	1	URL(string:	connect-minibrain-agent
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	.union(	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let canonical = toolName ==	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let codeQuestionWorkflow =	RepoPrompt__*
