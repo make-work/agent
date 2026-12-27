@@ -329,12 +329,12 @@ private final class TextFieldEventWindow: NSWindow {
 }
 
 @MainActor
-private final class ResizableTextFieldHostingFixture {
-    let publishedTexts = ValueBox<[String]>([])
+final class ResizableTextFieldHostingFixture {
+    fileprivate let publishedTexts = ValueBox<[String]>([])
     let textView: AttachmentAwareTextView
     let coordinator: CustomTextField.Coordinator
     let scrollView: NSScrollView
-    let window: TextFieldEventWindow
+    fileprivate let window: TextFieldEventWindow
 
     private let boundText: ValueBox<String>
     private let externalUpdateTick: ValueBox<Int>
@@ -457,12 +457,19 @@ private final class ResizableTextFieldHostingFixture {
             windowNumber: window.windowNumber, context: nil, characters: "\r",
             charactersIgnoringModifiers: "\r", isARepeat: repeatKey, keyCode: 36
         ))
+        XCTAssertTrue(window.firstResponder === textView)
         window.injectedEvent = currentWindowEvent ?? event
         defer { window.injectedEvent = nil }
         if modifiers.contains(.command), textView.performKeyEquivalent(with: event) { return }
         undoManager.beginUndoGrouping()
         window.sendEvent(event)
-        undoManager.endUndoGrouping()
+        // An accepted Return clears the editor's undo history, closing the group.
+        if undoManager.groupingLevel == 0 {
+            XCTAssertTrue(textView.string.isEmpty)
+        } else {
+            undoManager.endUndoGrouping()
+        }
+        XCTAssertEqual(undoManager.groupingLevel, 0)
     }
 
     func beginMarkedText(_ text: String) {
