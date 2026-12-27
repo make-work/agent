@@ -6,6 +6,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 @testable import RepoPromptFoundation
 import RepoPromptHTTPProviders
@@ -154,6 +155,60 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         turn(.compatibleBackends, on: true)
         _ = try await resolver.resolve(variant: .glm, requestedModel: nil)
         XCTAssertEqual(reads.value, 1)
+    }
+
+    private actor RefusedConfig: ClaudeCLIConfigPreparing {
+        func prepareClaudeEmptyLaunchConfig() throws -> any ClaudeCLIConfigLease {
+            XCTFail("A revoked backend reached launch preparation")
+            throw CancellationError()
+        }
+    }
+
+    func testCompatibleProbeRequiresTheSamePermissionThroughLaunchAndPublication() async throws {
+        enum Change: CaseIterable { case none, duringBinaryCheck, duringSecretRead, windowClosed, afterLaunch }
+        preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
+        for change in Change.allCases {
+            let settings = try makeSettings(on: [.compatibleBackends])
+            let model = settings.model
+            var config = ClaudeCodeCompatibleBackendID.custom.defaultPreset
+            config.baseURL = "https://backend.example"
+            config.isEnabled = true
+            model.saveCompatibleBackendConfig(config)
+            model.compatibleBackendSecretPresence[.custom] = true
+            var launches = 0
+            let result = await model.testCompatibleBackendConnection(.custom, binaryStatus: {
+                if change == .duringBinaryCheck { settings.store.setFeatures([.compatibleBackends: false]) }
+                return true
+            }) { validate in
+                XCTAssertNotEqual(change, .duringBinaryCheck)
+                try validate()
+                if change == .duringSecretRead {
+                    // Another window changes the store while this view still has the old config.
+                    let store = model.compatibleBackendStore
+                    let resolver = ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil }, backendSecretProvider: { id in
+                        var latest = store.config(for: id)
+                        latest.isEnabled = false
+                        store.saveConfig(latest)
+                        return "fixture"
+                    })
+                    let provider = ClaudeCodeProvider(configService: RefusedConfig(), makeLaunchResolver: { resolver })
+                    return try await provider.testCompatibleBackendConnection(
+                        variant: .customCompatible, requestedModel: { nil }, validateLaunch: validate
+                    )
+                }
+                if change == .windowClosed { model.prepareForWindowClose() }
+                try validate()
+                launches += 1
+                if change == .afterLaunch {
+                    settings.store.setFeatures([.compatibleBackends: false])
+                    settings.store.setFeatures([.compatibleBackends: true])
+                }
+                return true
+            }
+            XCTAssertEqual(launches, change == .none || change == .afterLaunch ? 1 : 0, "\(change)")
+            XCTAssertEqual(result.isSuccess, change == .none, "\(change)")
+            XCTAssertEqual(model.compatibleBackendLastTestResult[.custom] != nil, change == .none, "\(change)")
+        }
     }
 
     // MARK: - Discovery

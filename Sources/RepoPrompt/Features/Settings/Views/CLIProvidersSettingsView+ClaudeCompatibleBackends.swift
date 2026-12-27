@@ -278,7 +278,7 @@ extension CLIProvidersSettingsView {
         for backendID: ClaudeCodeCompatibleBackendID,
         config: ClaudeCodeCompatibleBackendConfig
     ) -> some View {
-        let isTesting = testingCompatibleBackends.contains(backendID)
+        let isTesting = testingCompatibleBackends[backendID] != nil
         let result = viewModel.compatibleBackendLastTestResult[backendID]
         let canAttempt = viewModel.canTestCompatibleBackend(backendID)
         VStack(alignment: .leading, spacing: 8) {
@@ -294,6 +294,10 @@ extension CLIProvidersSettingsView {
                 }
                 .disabled(isTesting || !canAttempt)
                 .buttonStyle(CustomButtonStyle())
+                .onDisappear { testingCompatibleBackends[backendID]?.cancel() }
+                .onChange(of: canAttempt) { _, allowed in
+                    if !allowed { testingCompatibleBackends[backendID]?.cancel() }
+                }
 
                 Spacer()
             }

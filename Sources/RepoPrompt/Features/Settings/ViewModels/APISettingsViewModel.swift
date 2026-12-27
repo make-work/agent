@@ -775,7 +775,10 @@ public class APISettingsViewModel: ObservableObject {
     // Leases keep the exact captured settings owner active. Closing a window releases its UI
     // ownership, but subscriptions remain active while a runtime holds a lease.
     private(set) var managedRuntimeLeaseCount = 0
-    var windowCloseRequested = false
+    private nonisolated let closeRequested = OSAllocatedUnfairLock(initialState: false)
+    nonisolated var windowCloseRequested: Bool {
+        closeRequested.withLock { $0 }
+    }
 
     var canAcquireManagedRuntimeLease: Bool {
         !hasPreparedForWindowClose
@@ -793,7 +796,7 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func prepareForWindowClose() {
-        windowCloseRequested = true
+        closeRequested.withLock { $0 = true }
         guard managedRuntimeLeaseCount == 0, !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
         cliAvailabilityRefresh?.task.cancel()

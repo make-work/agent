@@ -1,9 +1,11 @@
 import Combine
+import os
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -101,7 +103,7 @@ extension APISettingsViewModel {
             await runner.cancelAll()
             guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
             guard result.status == 0 else {
-                setClaudeCodeCLIStatus(.binaryMissing(message: Self.claudeCodeBinaryUnavailableMessage(from: result)))
+                setClaudeCodeCLIStatus(.binaryMissing(message: ClaudeCodeCLIDiagnostics.binaryUnavailableMessage(from: result)))
                 notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
                 await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
                 return false
@@ -114,7 +116,7 @@ extension APISettingsViewModel {
             collector.append("Claude Code binary probe failed: \(error.localizedDescription)")
             await runner.cancelAll()
             guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-            setClaudeCodeCLIStatus(.binaryMissing(message: Self.claudeCodeBinaryUnavailableMessage(from: error)))
+            setClaudeCodeCLIStatus(.binaryMissing(message: ClaudeCodeCLIDiagnostics.binaryUnavailableMessage(from: error)))
             notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
             await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
             return false
@@ -142,6 +144,26 @@ extension APISettingsViewModel {
 
     @discardableResult
     func testCompatibleBackendConnection(_ id: ClaudeCodeCompatibleBackendID) async -> ClaudeCompatibleBackendTestResult {
+        await testCompatibleBackendConnection(id, binaryStatus: { await refreshClaudeCodeBinaryStatus() }) { validate in
+            let provider = ClaudeCodeProvider()
+            return try await AsyncScope.withCleanup({}, cleanup: { await provider.dispose() }) {
+                try await provider.testCompatibleBackendConnection(
+                    variant: ClaudeCLIAppModelPolicy.runtimeVariant(for: id),
+                    requestedModel: { ClaudeCLIAppModelPolicy.compatibleBackendTestRequestedModel(for: id) },
+                    timeout: 30,
+                    validateLaunch: validate
+                )
+            }
+        }
+    }
+
+    func testCompatibleBackendConnection(
+        _ id: ClaudeCodeCompatibleBackendID,
+        binaryStatus: () async -> Bool,
+        probe: (@escaping @Sendable () throws -> Void) async throws -> Bool
+    ) async -> ClaudeCompatibleBackendTestResult {
+        let cancelled = ClaudeCompatibleBackendTestResult.failed(message: CancellationError().localizedDescription)
+        guard !Task.isCancelled, !windowCloseRequested, isOn(.compatibleBackends) else { return cancelled }
         guard canTestCompatibleBackend(id) else {
             let result: ClaudeCompatibleBackendTestResult = if claudeCodeCLIStatus.isKnownMissing {
                 .binaryMissing(message: currentClaudeCodeBinaryUnavailableMessage)
@@ -154,22 +176,34 @@ extension APISettingsViewModel {
             return result
         }
 
-        let binaryPresent = await refreshClaudeCodeBinaryStatus()
+        // The runner checks this off-main immediately before spawn. A later re-enable
+        // cannot revive an earlier test, even if the same configuration is still selected.
+        let config = compatibleBackendConfig(for: id)
+        let key = SecureKeysService.changes(in: id.secureStorageAccount)
+        let revoked = OSAllocatedUnfairLock(initialState: false)
+        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(.compatibleBackends) }
+            .sink { _ in revoked.withLock { $0 = true } }
+        defer { observation.cancel() }
+        let current: @Sendable () -> Bool = { [weak self, featureSettings, compatibleBackendStore] in
+            !Task.isCancelled && self?.windowCloseRequested == false && !revoked.withLock { $0 }
+                && featureSettings.optionalFeatures().isOn(.compatibleBackends)
+                && compatibleBackendStore.config(for: id) == config
+                && SecureKeysService.changes(in: id.secureStorageAccount) == key
+        }
+        let binaryPresent = await binaryStatus()
+        guard current(), canTestCompatibleBackend(id) else { return cancelled }
         guard binaryPresent else {
             let result = ClaudeCompatibleBackendTestResult.binaryMissing(message: currentClaudeCodeBinaryUnavailableMessage)
             setCompatibleBackendLastTestResult(result, for: id)
             return result
         }
 
-        let provider = ClaudeCodeProvider()
         let start = Date()
         do {
-            let ok = try await provider.testCompatibleBackendConnection(
-                variant: ClaudeCLIAppModelPolicy.runtimeVariant(for: id),
-                requestedModel: { ClaudeCLIAppModelPolicy.compatibleBackendTestRequestedModel(for: id) },
-                timeout: 30
-            )
-            await provider.dispose()
+            let ok = try await probe {
+                guard current() else { throw CancellationError() }
+            }
+            guard current(), canTestCompatibleBackend(id) else { return cancelled }
             let elapsed = max(1, Int(Date().timeIntervalSince(start) * 1000))
             let result: ClaudeCompatibleBackendTestResult = ok
                 ? .success(responseTimeMilliseconds: elapsed)
@@ -177,8 +211,8 @@ extension APISettingsViewModel {
             setCompatibleBackendLastTestResult(result, for: id)
             return result
         } catch {
-            await provider.dispose()
-            let result = Self.compatibleBackendTestResult(from: error)
+            guard current(), canTestCompatibleBackend(id) else { return cancelled }
+            let result = ClaudeCodeCLIDiagnostics.compatibleBackendTestResult(from: error)
             setCompatibleBackendLastTestResult(result, for: id)
             if case let .binaryMissing(message) = result {
                 let previousStatus = claudeCodeCLIStatus
@@ -198,92 +232,6 @@ extension APISettingsViewModel {
             return message
         }
         return "Claude Code CLI isn't installed or isn't on PATH."
-    }
-
-    static func claudeCodeBinaryUnavailableMessage(from result: CLIProcessRunner.Result) -> String {
-        if result.timedOut {
-            return "Claude Code CLI did not respond to `claude --version` before the timeout. Check that the installed `claude` command can run from Terminal."
-        }
-        let stderr = String(data: result.stderr.prefix(800), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let stdout = String(data: result.stdout.prefix(800), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let detail = stderr.isEmpty ? stdout : stderr
-        guard !detail.isEmpty else {
-            return "Claude Code CLI exited with status \(result.status) while running `claude --version`. Check that the installed `claude` command is runnable."
-        }
-        return "Claude Code CLI is installed but could not run `claude --version` (exit \(result.status)): \(detail)"
-    }
-
-    static func claudeCodeBinaryUnavailableMessage(from error: Error) -> String {
-        if let runnerError = error as? CLIProcessRunnerError {
-            switch runnerError {
-            case .commandNotFound:
-                return "Claude Code CLI isn't installed or isn't on PATH."
-            case let .spawnFailed(message):
-                return "Claude Code CLI couldn't be launched: \(message)"
-            case let .waitFailed(message):
-                return "Claude Code CLI couldn't be verified: \(message)"
-            case .inputEncodingFailed, .inputWriteFailed:
-                return "Claude Code CLI couldn't be verified. Check that the installed `claude` command is runnable."
-            }
-        }
-        let message = friendlyClaudeCodeErrorMessage(error)
-        let lower = message.lowercased()
-        if lower.contains("permission denied") {
-            return "Permission denied while launching Claude Code CLI. Ensure the `claude` executable is runnable."
-        }
-        if lower.contains("no such file or directory") || lower.contains("command not found") || lower.contains("not installed") || lower.contains("not in path") {
-            return "Claude Code CLI isn't installed or isn't on PATH."
-        }
-        return "Claude Code CLI couldn't be verified: \(message)"
-    }
-
-    static func compatibleBackendTestResult(from error: Error) -> ClaudeCompatibleBackendTestResult {
-        let message = friendlyClaudeCodeErrorMessage(error)
-        let lower = message.lowercased()
-        if errorLooksLikeClaudeCodeBinaryMissing(error) || lower.contains("not installed") || lower.contains("not in path") {
-            return .binaryMissing(message: claudeCodeBinaryUnavailableMessage(from: error))
-        }
-        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") || lower.contains("invalid api key") || lower.contains("authentication") || lower.contains("auth") {
-            return .backendAuthRejected(message: "Backend rejected the API key. Check the key and auth header style.")
-        }
-        if lower.contains("404") || lower.contains("not found") || lower.contains("model") && lower.contains("missing") || lower.contains("model_not_found") {
-            return .modelNotFound(message: "Backend could not find the configured model. Check the slot mapping or backend model settings.")
-        }
-        if lower.contains("network") || lower.contains("timed out") || lower.contains("timeout") || lower.contains("cannot connect") || lower.contains("cannot find host") || lower.contains("econnreset") || lower.contains("unreachable") {
-            return .networkError(message: "Network error while reaching backend: \(message)")
-        }
-        return .failed(message: message)
-    }
-
-    static func errorLooksLikeClaudeCodeBinaryMissing(_ error: Error) -> Bool {
-        if let runnerError = error as? CLIProcessRunnerError,
-           case .commandNotFound = runnerError
-        {
-            return true
-        }
-        let message = friendlyClaudeCodeErrorMessage(error).lowercased()
-        return message.contains("command not found")
-            || message.contains("no such file or directory")
-            || message.contains("not installed")
-            || message.contains("not in path")
-            || message.contains("permission denied")
-            || message.contains("not executable")
-            || message.contains("couldn't be launched")
-            || message.contains("could not be launched")
-    }
-
-    static func friendlyClaudeCodeErrorMessage(_ error: Error) -> String {
-        if let providerError = error as? AIProviderError {
-            switch providerError {
-            case let .invalidConfiguration(detail), let .invalidResponse(detail):
-                return detail
-            case let .apiError(source):
-                return source?.localizedDescription ?? providerError.localizedDescription
-            default:
-                return providerError.localizedDescription
-            }
-        }
-        return error.localizedDescription
     }
 
     /// Persists a Claude Code-compatible backend config and refreshes availability only if
@@ -461,7 +409,7 @@ extension APISettingsViewModel {
             await provider.dispose()
             collector.append("Claude Code provider disposed")
             setClaudeCodeCLIStatus(
-                Self.errorLooksLikeClaudeCodeBinaryMissing(error)
+                ClaudeCodeCLIDiagnostics.looksLikeMissingBinary(error)
                     ? .binaryMissing(message: "Claude Code CLI isn't installed or isn't on PATH.")
                     : .binaryPresent
             )

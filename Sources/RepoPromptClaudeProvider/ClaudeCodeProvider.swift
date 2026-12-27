@@ -638,15 +638,19 @@ package final class ClaudeCodeProvider: AIProvider {
     package func testCompatibleBackendConnection(
         variant: ClaudeCodeRuntimeVariant,
         requestedModel: () -> String?,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        validateLaunch: @escaping @Sendable () throws -> Void
     ) async throws -> Bool {
+        try validateLaunch()
         let resolver = makeLaunchResolver()
         let launchEnvironment = try await resolver.resolve(
             variant: variant,
             requestedModel: requestedModel()
         )
+        try validateLaunch()
         let emptyConfigLease = try await configService.prepareClaudeEmptyLaunchConfig()
         defer { emptyConfigLease.release() }
+        try validateLaunch()
         var options = ClaudeCLIOptions()
         options.disallowedTools = disallowedTools
         options.mcpConfigPath = emptyConfigLease.url.path
@@ -667,8 +671,12 @@ package final class ClaudeCodeProvider: AIProvider {
                 timeout: options.timeout,
                 additionalEnvironment: additionalEnvironment,
                 additionalRemovedKeys: launchEnvironment.removedEnvironmentKeys,
-                environmentFilter: environmentFilter(variant.agentKind)
+                environmentFilter: environmentFilter(variant.agentKind),
+                cancelChildOnTaskCancellation: true,
+                validateBeforeSpawn: validateLaunch
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw mapProcessError(error)
         }
