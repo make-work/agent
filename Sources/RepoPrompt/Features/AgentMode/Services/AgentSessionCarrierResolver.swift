@@ -691,11 +691,12 @@ enum AgentSessionCarrierResolver {
 
     /// Windows can publish readiness concurrently with a census. Bound the work even during a full restore.
     static func judgeLink(
-        windows: [WindowState], sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil,
+        windows: @MainActor @Sendable () -> [WindowState], sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil,
         includeRuntimeOwners: Bool = true, onDrift: (@Sendable (UUID) async -> Void)?
     ) async -> (agrees: Bool, presenter: RuntimeOwner?) {
         for _ in 0 ..< (onDrift == nil ? 1 : 4) {
-            let census = capture(windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: includeRuntimeOwners)
+            let currentWindows = await windows()
+            let census = capture(windows: currentWindows, sessionIDs: [sessionID], includeRuntimeOwners: includeRuntimeOwners)
             #if DEBUG
                 if let hook = test_afterLinkCapture.get() { await hook() }
             #endif

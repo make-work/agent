@@ -1997,7 +1997,11 @@ import XCTest
             try await checkLinkDuringPublication(.conflict)
         }
 
-        private enum LinkPublication { case link, notification, continuous, conflict }
+        func testChatLinkRechecksWindowsAfterFirstCapture() async throws {
+            try await checkLinkDuringPublication(.windowList)
+        }
+
+        private enum LinkPublication { case link, notification, continuous, conflict, windowList }
 
         private func checkLinkDuringPublication(_ scenario: LinkPublication) async throws {
             let sessionID = UUID()
@@ -2035,6 +2039,21 @@ import XCTest
                 window.nsWindow = native
                 defer { withExtendedLifetime(native) { window.nsWindow = nil } }
                 let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let secondWindow: WindowState?
+                if scenario == .windowList {
+                    let candidate = f.makeWindow()
+                    await candidate.workspaceManager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(candidate)
+                    candidate.windowStatesManager = registry
+                    secondWindow = candidate
+                } else {
+                    secondWindow = nil
+                }
+                defer {
+                    if let secondWindow, registry.allWindows.contains(where: { $0 === secondWindow }) {
+                        registry.unregisterWindowState(secondWindow)
+                    }
+                }
                 let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
                 await vm.test_waitForSessionListCacheRefresh()
                 let store = vm.sessionIndexStore
@@ -2046,12 +2065,16 @@ import XCTest
                     if scenario == .conflict, captures.count == 1 {
                         manager.workspaces[index].stashedTabs.append(StashedTab(tab: ComposeTabState(name: "Competing", activeAgentSessionID: sessionID)))
                     }
+                    if scenario == .windowList, captures.count == 1, let secondWindow {
+                        window.beginClose()
+                        registry.registerWindowState(secondWindow)
+                    }
                     if captures.count == 1 || scenario == .continuous || (scenario == .notification && captures.count <= 3) {
                         store.setSessionListCacheReady(!store.ownerValidatedSessionListCacheReady, for: owner)
                     }
                 }
                 await AgentSessionCarrierResolver.test_afterLinkCapture.withValue({ await publish() }) {
-                    if scenario == .notification {
+                    if scenario == .notification || scenario == .windowList {
                         await router.route(notificationRoute: .init(workspaceID: active.id, tabID: tab.id, sessionID: sessionID))
                     } else {
                         await router.route(url: url)
@@ -2072,6 +2095,15 @@ import XCTest
                     XCTAssertEqual(window.promptManager.activeComposeTabID, selected.id)
                     XCTAssertEqual(manager.activeWorkspace?.stashedTabs.count, scenario == .continuous ? 1 : 2)
                     XCTAssertEqual(native.fronts, 0)
+                case .windowList:
+                    let target = try XCTUnwrap(secondWindow)
+                    XCTAssertGreaterThanOrEqual(captures.count, 2)
+                    let shownID = await target.agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tab.id)
+                    XCTAssertEqual(shownID, sessionID)
+                    XCTAssertEqual(target.promptManager.activeComposeTabID, tab.id)
+                    XCTAssertEqual(target.workspaceManager.activeWorkspace?.stashedTabs.count, 0)
+                    XCTAssertNil(target.workspaceManager.pendingWorkspaceSwitchBlockedNotice)
+                    XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
                 }
             }
         }
