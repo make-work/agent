@@ -615,7 +615,7 @@ struct AgentModeGeneralSettingsView: View {
             if apiSettingsVM.antigravitySetupStatus == .installed {
                 return "Google Antigravity is installed. Open CLI Providers to check sign-in."
             }
-            return "Connect a CLI agent (Claude Code, Codex, OpenCode, Cursor) to run anything in Agent Mode."
+            return "Open CLI Providers to connect an agent."
         }
         return "\(connected) of \(total) CLI providers connected. Manage auth, installs, and models in CLI Providers."
     }
@@ -626,10 +626,30 @@ struct AgentModeGeneralSettingsView: View {
         AgentProviderBindingID.allCases
     }
 
+    static func providerStatusRows(maxPerRow: Int) -> [[AgentProviderBindingID]] {
+        let providers = AgentProviderBindingID.allCases
+        let size = max(1, maxPerRow)
+        return stride(from: 0, to: providers.count, by: size).map {
+            Array(providers[$0 ..< min($0 + size, providers.count)])
+        }
+    }
+
     private var providerStatusStrip: some View {
-        HStack(spacing: fontPreset.scaledClamped(10, max: 14)) {
-            ForEach(cliStatusProviders, id: \.self) { provider in
-                providerStatusChip(for: provider)
+        ViewThatFits(in: .horizontal) {
+            providerStatusRowsView(maxPerRow: 7)
+            providerStatusRowsView(maxPerRow: 4)
+            providerStatusRowsView(maxPerRow: 3)
+            providerStatusRowsView(maxPerRow: 2)
+            providerStatusRowsView(maxPerRow: 1)
+        }
+    }
+
+    private func providerStatusRowsView(maxPerRow: Int) -> some View {
+        VStack(alignment: .leading, spacing: fontPreset.scaledClamped(6, max: 8)) {
+            ForEach(Self.providerStatusRows(maxPerRow: maxPerRow), id: \.self) { row in
+                HStack(spacing: fontPreset.scaledClamped(8, max: 12)) {
+                    ForEach(row, id: \.self) { providerStatusChip(for: $0) }
+                }
             }
         }
     }
@@ -655,6 +675,7 @@ struct AgentModeGeneralSettingsView: View {
             Text(provider.displayName)
                 .font(fontPreset.captionFont)
                 .foregroundColor(connected ? .primary : .secondary)
+                .lineLimit(1)
         }
         .padding(.horizontal, fontPreset.scaledClamped(8, max: 12))
         .padding(.vertical, fontPreset.scaledClamped(3, max: 5))
@@ -662,6 +683,7 @@ struct AgentModeGeneralSettingsView: View {
             Capsule()
                 .fill(connected ? Color.green.opacity(0.12) : Color.secondary.opacity(0.08))
         )
+        .fixedSize()
         .hoverTooltip(detail)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("\(provider.displayName): \(status)"))
@@ -669,14 +691,13 @@ struct AgentModeGeneralSettingsView: View {
 
     private func isProviderConnected(_ provider: AgentProviderBindingID) -> Bool {
         switch provider {
-        case .claude: apiSettingsVM.isClaudeCodeConnected
-        case .codex: apiSettingsVM.isCodexConnected
-        case .openCode: apiSettingsVM.isOpenCodeConnected
+        case .claude: apiSettingsVM.showsClaudeCodeConnectedBadge
+        case .codex: apiSettingsVM.directConnectedCLIProviders.contains(.codexExec)
+        case .openCode: apiSettingsVM.directConnectedCLIProviders.contains(.openCode)
         case .antigravity: apiSettingsVM.antigravitySetupStatus == .connected
-        case .cursor: apiSettingsVM.isCursorConnected
-        case .grokBuild: apiSettingsVM.isGrokBuildConnected
-        // Devin owns its own auth, so the installed CLI is the connection.
-        case .devin: apiSettingsVM.isDevinRuntimeInstalled
+        case .cursor: apiSettingsVM.directConnectedCLIProviders.contains(.cursor)
+        case .grokBuild: apiSettingsVM.directConnectedCLIProviders.contains(.grokBuild)
+        case .devin: apiSettingsVM.directConnectedCLIProviders.contains(.devin)
         }
     }
 
