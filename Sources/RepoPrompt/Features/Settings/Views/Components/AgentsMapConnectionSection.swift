@@ -65,7 +65,7 @@ struct AgentsMapConnectionSection: View {
                     if connectionState == .unreadable { Button("Disconnect", action: performDisconnect) }
                 }
             }
-            DisclosureGroup("Connect manually") {
+            DisclosureGroup("Connect an older \(AgentsMapDirectSend.shortName)") {
                 VStack(alignment: .leading, spacing: 8) {
                     if connectionState == .notConnected {
                         Button("Copy connection code", action: performConnect)
