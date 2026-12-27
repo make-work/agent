@@ -244,7 +244,7 @@ extension OracleViewModel {
         guard let newTab = await promptViewModel.createBackgroundComposeTab(
             strategy: .blank, name: session.name, onCreated: registerFirst ? nil : link
         ) else { return nil }
-        if registerFirst, !(await link(newTab)) { return nil }
+        if registerFirst, await !link(newTab) { return nil }
 
         var updatedTab = newTab
         updatedTab.selection = StoredSelection(
