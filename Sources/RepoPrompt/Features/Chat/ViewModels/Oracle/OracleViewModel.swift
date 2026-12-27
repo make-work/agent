@@ -811,6 +811,7 @@ class OracleViewModel: ObservableObject {
 
         var beforeEditPublicationForTesting: (@MainActor () async throws -> Void)?
         var afterEditCommitForTesting: (@MainActor () async -> Void)?
+        var beforeDeferredEditReconciliationForTesting: (@MainActor () async -> Void)?
         var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
 
         var oracleReviewPackagingTraceObserverForTesting:

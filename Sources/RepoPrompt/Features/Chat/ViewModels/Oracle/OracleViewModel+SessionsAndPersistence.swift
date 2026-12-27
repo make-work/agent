@@ -1179,7 +1179,7 @@ extension OracleViewModel {
             }
         }
 
-        guard deferredEditSaves[session.id] == nil else { throw CancellationError() }
+        guard OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { throw CancellationError() }
         return try await chatData.saveChatSession(sessionToSave, for: ws)
     }
 
@@ -1224,11 +1224,15 @@ extension OracleViewModel {
 
     // MARK: - Autosave
 
+    @discardableResult
     func scheduleTrackedAutosave(
         for session: ChatSession,
+        matching base: ChatSession? = nil,
         operation: @escaping @MainActor () async -> Void
-    ) {
-        guard let workspaceID = session.workspaceID else { return }
+    ) -> Bool {
+        // Reject stale snapshots at capture, even if the task wouldn't start until the edit releases its turn.
+        guard let workspaceID = session.workspaceID,
+              base != nil || OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { return false }
         let taskID = UUID()
         if let tabID = session.composeTabID {
             beginTabChatWork(for: tabID)
@@ -1243,6 +1247,7 @@ extension OracleViewModel {
             self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
         }
         autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = TrackedAutosave(sessionID: session.id, task: task)
+        return true
     }
 
     func drainTrackedAutosaves(for workspaceID: UUID, sessionID: UUID? = nil) async {
@@ -1331,7 +1336,7 @@ extension OracleViewModel {
         if !session.isListStub { sessionCopy.messageCount = nil }
         sessionCopy.savedAt = Date()
 
-        scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
+        let scheduled = scheduleTrackedAutosave(for: sessionCopy, matching: base) { [weak self] in
             guard let self else { return }
             do {
                 var updated = sessionCopy
@@ -1354,11 +1359,15 @@ extension OracleViewModel {
                 completion?(true)
             } catch {
                 if let base, let workspace = workspaceForOracleAdmission(base.workspaceID) {
+                    #if DEBUG
+                        await beforeDeferredEditReconciliationForTesting?()
+                    #endif
                     _ = await reconcileEditConflict(base: base, rows: liveMessages, workspace: workspace)
                 }
                 print("Autosave failed: \(error)")
                 completion?(false)
             }
         }
+        if !scheduled { completion?(false) }
     }
 }

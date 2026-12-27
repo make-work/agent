@@ -1074,11 +1074,17 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 let task = try XCTUnwrap(editor.submission)
                 await self.fulfillment(of: [staged], timeout: 5)
                 XCTAssertEqual(oracle.sessions.map(\.id), ids)
+                var deferredSave: Bool?
+                oracle.autosaveChatHistory(for: chat.id, force: true) { deferredSave = $0 }
+                XCTAssertNil(deferredSave)
                 editor.begin("Pencil pressed again")
                 editor.cancel()
                 fence.release()
                 await task.value
                 XCTAssertTrue(task.isCancelled)
+                XCTAssertEqual(deferredSave, true)
+                XCTAssertNil(oracle.deferredEditSaves[chat.id])
+                XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
                 XCTAssertTrue(editor.isEditing)
                 XCTAssertEqual(editor.text, "Draft")
                 XCTAssertEqual(oracle.sessions.map(\.id), ids)
@@ -1247,7 +1253,9 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             editor.submit(oracle, messageID: rowID, sessionID: chat.id, policy: .standard)
             await editor.submission?.value
             XCTAssertTrue(editor.isEditing)
-            await oracle.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            XCTAssertNil(oracle.deferredEditSaves[chat.id])
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
             let disk = try await oracle.chatData.loadChatSession(from: url)
             XCTAssertEqual(disk.name, "Renamed in background")
             XCTAssertEqual(disk.selectedPromptIDs, [outgoingPrompt])
@@ -1370,8 +1378,37 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                     response.finish()
                 })
             }
-            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            // The original is still actionable in another popover after the fork takes focus.
+            oracle.pinSession(chat.id)
+            let conflict = TestReleaseFence(name: "Outgoing source save lost the file revision")
+            oracle.beforeDeferredEditReconciliationForTesting = { await conflict.enterAndWait() }
+            var returned = false
+            let submit = Task { @MainActor in
+                defer { returned = true }
+                return await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            }
+            await conflict.waitUntilEntered()
+            XCTAssertFalse(returned)
+            XCTAssertNotNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id)?.edit)
+            XCTAssertNotEqual(oracle.currentSessionID, chat.id)
+            await oracle.removeMessage(chat.messages[1].id, from: chat.id)
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.id), chat.messages.map(\.id))
+            var competingSave: Bool?
+            oracle.autosaveChatHistory(for: chat.id, force: true) { competingSave = $0 }
+            oracle.renameSession(id: chat.id, newName: "Stale rename")
+            let queued = oracle.scheduleTrackedAutosave(for: chat) { XCTFail("Stale snapshot scheduled during reconciliation") }
+            XCTAssertFalse(queued)
+            XCTAssertEqual(competingSave, false)
+            XCTAssertEqual(oracle.sessions.first { $0.id == chat.id }?.name, chat.name)
+            conflict.release()
+            let accepted = await submit.value
+            oracle.beforeDeferredEditReconciliationForTesting = nil
             XCTAssertTrue(accepted)
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            XCTAssertNil(oracle.deferredEditSaves[chat.id])
+            XCTAssertTrue(oracle.isSessionPinnedForTesting(chat.id))
+            oracle.unpinSession(chat.id)
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
             let fork = try XCTUnwrap(oracle.currentSessionID)
             XCTAssertNotEqual(fork, chat.id)
             if let query = oracle.activeQueryId(for: fork) { try await oracle.waitForOracleTurnFinalization(query) }
@@ -1384,6 +1421,10 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             XCTAssertEqual(oracle.currentSession?.name, winner.name)
             XCTAssertEqual(oracle.messages.map(\.content), ["Original", "Newer original"])
             XCTAssertEqual(oracle.currentSession?.selectedPromptIDs, winner.selectedPromptIDs)
+            await oracle.removeMessage(winner.messages[1].id, from: chat.id)
+            await oracle.drainTrackedAutosaves(for: workspace.id, sessionID: chat.id)
+            let afterDelete = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(afterDelete.messages.map(\.id), [winner.messages[0].id])
         }
     }
 
@@ -1530,6 +1571,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             defer {
                 oracle.beforeEditPublicationForTesting = nil
                 oracle.afterEditCommitForTesting = nil
+                oracle.beforeDeferredEditReconciliationForTesting = nil
                 oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
             }
             let preview = AIChatFileAttachment(thumbnailData: Data([1, 2, 3]), fileName: "preview.jpg")
