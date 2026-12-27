@@ -200,7 +200,7 @@ extension OracleViewModel {
         }
     }
 
-    // Forks can share row IDs. Retain only active editors across lazy row and chat changes.
+    /// Forks can share row IDs. Retain only active editors across lazy row and chat changes.
     func unmatchedEditors(in session: UUID, rows: [AIChatMessage]) -> [Editor] {
         guard let active = messageEditors[session] else { return [] }
         return active.compactMap { id, editor in rows.contains { $0.id == id && $0.isUser } ? nil : editor }

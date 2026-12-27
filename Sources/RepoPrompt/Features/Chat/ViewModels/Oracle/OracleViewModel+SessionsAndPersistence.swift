@@ -1191,7 +1191,7 @@ extension OracleViewModel {
         )
     }
 
-    // Reconcile even when no autosave was deferred. A later rename must see the winning transcript.
+    /// Reconcile even when no autosave was deferred. A later rename must see the winning transcript.
     func reconcileEditConflict(base: ChatSession, rows: [AIChatMessage], workspace: WorkspaceModel) async -> Bool {
         guard let winner = try? await chatData.oracleSession(id: base.id, workspace: workspace) else { return false }
         let conflict = await Task.detached { () -> (saved: [AIChatMessage], unsaved: [AIChatMessage])? in
@@ -1204,7 +1204,9 @@ extension OracleViewModel {
         }.value
         guard let conflict, let index = sessions.firstIndex(where: { $0.id == base.id }) else { return false }
         // Switching chats can evict the captured rows. Recovery is independent of replacing live UI.
-        for row in conflict.unsaved { editor(for: row.id, in: base.id).begin(row.content) }
+        for row in conflict.unsaved {
+            editor(for: row.id, in: base.id).begin(row.content)
+        }
         guard messageStore[base.id] == rows else { return true }
         if sessions[index].name != base.name, sessions[index].name != winner.name {
             setSessionOperationError("Couldn’t rename “\(base.name)” to “\(sessions[index].name)” because the chat changed in another window. Review it and try again.")
@@ -1278,7 +1280,9 @@ extension OracleViewModel {
                 guard let tracked = tasks[sessionID] else { return }
                 _ = await tracked.task.value
             } else {
-                for tracked in tasks.values { _ = await tracked.task.value }
+                for tracked in tasks.values {
+                    _ = await tracked.task.value
+                }
             }
         }
     }
@@ -1308,7 +1312,8 @@ extension OracleViewModel {
         completion: ((Bool) -> Void)? = nil
     ) {
         guard let session = sessions.first(where: { $0.id == sessionID }), let workspaceID = session.workspaceID,
-              let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
+              let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil)
+        else {
             completion?(false)
             return
         }
@@ -1396,10 +1401,12 @@ extension OracleViewModel {
                     sessions[idx] = updated
                     if usesPromptSelections, controls == nil, generation == sessionSwitchGeneration, sessionSwitchInProgressID == nil,
                        currentSessionID == sessionID, workspaceManager.activeWorkspaceID == workspaceID, !workspaceManager.isPreparingForWindowClose,
-                       updated.composeTabID == session.composeTabID, promptViewModel.activeComposeTabID == updated.composeTabID {
+                       updated.composeTabID == session.composeTabID, promptViewModel.activeComposeTabID == updated.composeTabID
+                    {
                         // Only chat prompts can be restored without replacing tab selection or applying preset settings.
                         if updated.selectedPromptIDs != sessionCopy.selectedPromptIDs,
-                           promptViewModel.selectedPromptIDsForChat == Set(sessionCopy.selectedPromptIDs) {
+                           promptViewModel.selectedPromptIDsForChat == Set(sessionCopy.selectedPromptIDs)
+                        {
                             promptViewModel.restoreChatPromptSelectionFromSession(updated.selectedPromptIDs)
                         }
                         displayedControlBaseline = submitted

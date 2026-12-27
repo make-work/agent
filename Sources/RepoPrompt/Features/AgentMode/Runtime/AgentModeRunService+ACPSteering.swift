@@ -718,7 +718,9 @@ extension AgentModeRunService {
         while end > 0 {
             var start = end - 1
             let local = entries[start].managed == nil
-            while start > 0, (entries[start - 1].managed == nil) == local { start -= 1 }
+            while start > 0, (entries[start - 1].managed == nil) == local {
+                start -= 1
+            }
             let group = Array(entries[start ..< end])
             if local {
                 restoreLocalACPSteeringDrafts(group, tabID: session.tabID, session: session, stopFence: stopFence)

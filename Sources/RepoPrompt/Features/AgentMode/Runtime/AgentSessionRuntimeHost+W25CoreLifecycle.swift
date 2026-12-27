@@ -690,9 +690,11 @@ extension AgentSessionRuntimeHost {
         // A delivery or mutation can outlive its sheet. Ordinary presentation events need
         // only metadata, and a visible preview already renders its own destination below.
         let mutation = scope.handoff.providerSwitchMutation
-        let needsCurrent = hasPendingDelivery || (mutation?.tabID == session.tabID
-            && mutation?.sessionObjectID == ObjectIdentifier(session)
-            && mutation?.binding == session.currentRestorationBindingToken)
+        let needsCurrent = hasPendingDelivery || (
+            mutation?.tabID == session.tabID
+                && mutation?.sessionObjectID == ObjectIdentifier(session)
+                && mutation?.binding == session.currentRestorationBindingToken
+        )
         let links = scope.linkExecution
         var instructions = openingInstructions ?? []
         var provenance: [String] = []

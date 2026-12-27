@@ -5241,7 +5241,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     XCTAssertTrue(window.mcpServer.windowToolsExplicitlyDisabled)
                 }
             }
-            let expected = sends.map { $0.1 }.joined(separator: "\n")
+            let expected = sends.map(\.1).joined(separator: "\n")
             if scenario == .fourSends {
                 // The in-flight request and three queued requests have optimistic rows but no write admission.
                 await AgentSessionActor.run {

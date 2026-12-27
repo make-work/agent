@@ -1052,7 +1052,7 @@ extension WindowStatesManager {
         let presentingWindowWorkspaceInitialized: Bool
         let presentingWindowWorkspaceID: UUID?
         let presentingWindowOwnsOpenTab: Bool
-        // With no current owner, read the last departing window's setting after the actor hop.
+        /// With no current owner, read the last departing window's setting after the actor hop.
         let toolsAllowed: Bool?
     }
 

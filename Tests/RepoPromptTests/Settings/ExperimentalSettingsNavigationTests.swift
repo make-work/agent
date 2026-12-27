@@ -179,7 +179,7 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         for (capacity, counts) in [(7, [7]), (4, [4, 3]), (3, [3, 3, 1]), (2, [2, 2, 2, 1]), (1, [1, 1, 1, 1, 1, 1, 1])] {
             let rows = AgentModeGeneralSettingsView.providerStatusRows(maxPerRow: capacity)
             XCTAssertEqual(rows.map(\.count), counts)
-            XCTAssertEqual(rows.flatMap { $0 }, AgentProviderBindingID.allCases)
+            XCTAssertEqual(rows.flatMap(\.self), AgentProviderBindingID.allCases)
         }
     }
 }

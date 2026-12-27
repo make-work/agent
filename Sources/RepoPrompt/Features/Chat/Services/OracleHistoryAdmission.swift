@@ -37,7 +37,10 @@ final class OracleHistoryAdmission {
     final class EditPermit: Sendable {
         private let available = OSAllocatedUnfairLock(initialState: true)
 
-        func revoke() { available.withLock { $0 = false } }
+        func revoke() {
+            available.withLock { $0 = false }
+        }
+
         func claim() throws {
             try available.withLock { valid in
                 guard valid else { throw CancellationError() }
@@ -59,7 +62,7 @@ final class OracleHistoryAdmission {
         fileprivate let storage: Storage?
         fileprivate var canPublish = true
         fileprivate(set) var edit: EditPermit?
-        // Copies of this turn share the destination committed by the file queue until finalization.
+        /// Copies of this turn share the destination committed by the file queue until finalization.
         let committedTab = OSAllocatedUnfairLock<(file: URL, id: UUID)?>(initialState: nil)
     }
 

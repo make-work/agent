@@ -34,8 +34,8 @@ struct ChatSession: Codable, Identifiable, Equatable {
     var oracleLaneIndex: Int?
     var oracleGroupSize: Int?
     var oracleModelRaw: String?
-    // These controls can change in the catalog before an autosave is even requested.
-    // Keep the original values across failed writes, outside CodingKeys.
+    /// These controls can change in the catalog before an autosave is even requested.
+    /// Keep the original values across failed writes, outside CodingKeys.
     struct Controls: Equatable {
         let name: String
         let model: String?
@@ -43,7 +43,10 @@ struct ChatSession: Codable, Identifiable, Equatable {
     }
 
     private(set) var originalControls: Controls?
-    var name: String { willSet { if name != newValue { captureControls() } } }
+    var name: String {
+        willSet { if name != newValue { captureControls() } }
+    }
+
     var savedAt: Date
     var fileURL: URL?
     var messages: [StoredMessage]
@@ -54,10 +57,14 @@ struct ChatSession: Codable, Identifiable, Equatable {
     var selectedPromptIDs: [UUID]
 
     /// NEW: The user's selected AI model at the time of saving.
-    var preferredAIModel: String? { willSet { if preferredAIModel != newValue { captureControls() } } }
+    var preferredAIModel: String? {
+        willSet { if preferredAIModel != newValue { captureControls() } }
+    }
 
     /// NEW: The selected Chat Preset for this session
-    var selectedChatPresetID: UUID? { willSet { if selectedChatPresetID != newValue { captureControls() } } }
+    var selectedChatPresetID: UUID? {
+        willSet { if selectedChatPresetID != newValue { captureControls() } }
+    }
 
     var oracleExecutionAuthority: OracleExecutionAuthority?
     /// Exact standalone receipts that do not yet have a durable assistant reply.

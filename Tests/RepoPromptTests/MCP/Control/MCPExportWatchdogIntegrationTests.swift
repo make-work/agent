@@ -3967,7 +3967,9 @@ import XCTest
                 await runtime.domainHost.debugSetBeforeProviderActivationForTesting(nil)
                 await manager.debugSetBeforeToolResultFormattingForTesting(nil)
                 await manager.debugSetResolvedToolOperationOverride(toolName: MCPWindowToolName.prompt, operation: nil)
-                for gate in gates { await gate.release() }
+                for gate in gates {
+                    await gate.release()
+                }
                 let settled = await Self.waitUntil {
                     let active = await runtime.domainHost.snapshot().activeInvocationCount
                     return active == baseline && manager.withdrawalBudget.count(for: endpoint.connectionID) == 0
@@ -4049,7 +4051,7 @@ import XCTest
                 XCTAssertTrue(try Self.toolResultText(current).contains("surviving-prompt"), current.rawJSON)
                 let phases = MCPLifecycleDiagnostics.shared.snapshot(connectionID: id).filter { $0.invocationID == withdrawn }.map(\.phase)
                 XCTAssertFalse(phases.contains(.providerEntered))
-                XCTAssertEqual(phases.filter { $0 == .handlerReturning }.count, 1)
+                XCTAssertEqual(phases.count(where: { $0 == .handlerReturning }), 1)
             }
         }
 
@@ -4077,7 +4079,7 @@ import XCTest
                 XCTAssertEqual(error["settlement"] as? String, "not_started")
                 XCTAssertEqual(manager.withdrawalBudget.count(for: endpoint.connectionID), 0)
                 let phases = MCPLifecycleDiagnostics.shared.snapshot(connectionID: endpoint.connectionID).map(\.phase)
-                XCTAssertEqual(phases.filter { $0 == .settledDuringGrace }.count, 1)
+                XCTAssertEqual(phases.count(where: { $0 == .settledDuringGrace }), 1)
                 XCTAssertFalse(phases.contains(.providerEntered))
             }
         }
