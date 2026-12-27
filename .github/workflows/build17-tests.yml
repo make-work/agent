@@ -1,8 +1,8 @@
-name: Run Build 84 round 1
+name: Run Build 84 round 2
 
 on:
   push:
-    branches: ['ci/build17-b84-r1']
+    branches: ['ci/build17-b84-r2']
 
 concurrency:
   group: build17-tests-${{ github.ref }}
