@@ -24,6 +24,10 @@ private enum AppDomainRuntimeMetrics {
             EditFlowPerf.event(EditFlowPerf.Stage.MCPToolCall.domainHostQueueWait, dimensions)
         case "mcp_domain_host_execution":
             EditFlowPerf.event(EditFlowPerf.Stage.MCPToolCall.domainHostExecution, dimensions)
+        case DomainRuntimeMetric.workspaceBootstrapBegin:
+            StartupPhaseLog.once(.authorityBootstrap, .begin)
+        case DomainRuntimeMetric.workspaceBootstrapEnd:
+            StartupPhaseLog.once(.authorityBootstrap, .end)
         default:
             break
         }

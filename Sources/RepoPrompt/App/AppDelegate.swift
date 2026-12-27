@@ -237,6 +237,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     @objc private func finishedRestoringWindows(_ notification: Notification) {
+        StartupPhaseLog.once(.nativeRestoreFinished)
         WindowStatesManager.shared.nativeRestorationFinished()
     }
 
@@ -257,6 +258,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchConfiguration = AppLaunchConfiguration.current
+        StartupDrawWitness.closeAfterLaunch()
         ProcessTermination.resetAppTerminationFastPath()
         terminationSignalRouter.install()
 

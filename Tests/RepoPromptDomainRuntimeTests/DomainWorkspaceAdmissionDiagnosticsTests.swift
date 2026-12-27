@@ -48,6 +48,22 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testConcurrentBootstrapCallersRecordOneBeginAndOneEnd() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let names = OSAllocatedUnfairLock(initialState: [String]())
+        let authority = fixture.authority(metrics: .init { metric in names.withLock { $0.append(metric.name) } })
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0 ..< 8 {
+                group.addTask { _ = await authority.readySubscription() }
+            }
+        }
+        _ = await authority.readySnapshot()
+        XCTAssertEqual(names.withLock { $0 }, [
+            DomainRuntimeMetric.workspaceBootstrapBegin, DomainRuntimeMetric.workspaceBootstrapEnd
+        ])
+    }
+
     func testAgentCarrierJournalCommitSurvivesRestartWithoutSavingPendingWorkspaceChanges() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -956,7 +972,7 @@ private struct Fixture {
         root = other.root
     }
 
-    func authority() -> DomainWorkspaceContextAuthority {
+    func authority(metrics: DomainRuntimeMetricsSink = .disabled) -> DomainWorkspaceContextAuthority {
         let configuration = DomainRuntimeConfiguration(
             mode: .app,
             profileIdentifier: "admission-diagnostics",
@@ -967,7 +983,7 @@ private struct Fixture {
             externalReloadInterval: nil
         )
         let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 0, mode: .app, createdAt: Date())
-        return .init(identity: identity, persistence: .init(configuration: configuration, identity: identity), metrics: .disabled)
+        return .init(identity: identity, persistence: .init(configuration: configuration, identity: identity), metrics: metrics)
     }
 
     func command(_ command: DomainWorkspaceCommand) -> DomainWorkspaceCommandEnvelope {

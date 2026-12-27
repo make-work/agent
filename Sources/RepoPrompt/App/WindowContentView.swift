@@ -131,6 +131,11 @@ private struct PresentedWindow: View {
 
     var body: some View {
         ContentView(windowState: windowState)
+            .background {
+                if StartupDrawWitness.current != nil {
+                    StartupDrawWitness(milestone: .window, windowID: windowState.windowID, viewModel: windowState.agentModeViewModel)
+                }
+            }
             .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
             .safeAreaInset(edge: .top) { WorkspaceRecoveryBackupBlockBanner(workspaceManager: windowState.workspaceManager) }
             .debugBuildWindowEdge()
